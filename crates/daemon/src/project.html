@@ -1,0 +1,778 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Project dashboard</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --line: #2a303b; --text: #e6e9ef;
+    --muted: #8b93a3; --accent: #7aa2f7; --good: #51cf66; --warn: #fcc419; --bad: #ff6b6b;
+    --chip: #232937; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  body { display: grid; grid-template-columns: 210px 1fr; grid-template-rows: 48px 1fr; height: 100vh; }
+  header { grid-column: 1 / 3; display: flex; align-items: center; gap: 14px; padding: 0 18px;
+    background: var(--panel); border-bottom: 1px solid var(--line); }
+  header .logo { font-weight: 700; letter-spacing: .02em; }
+  header .project { color: var(--accent); font-weight: 600; }
+  header .root { color: var(--muted); font-family: var(--mono); font-size: 12px; }
+  header .conn { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block; }
+  .dot.on { background: var(--good); } .dot.off { background: var(--bad); }
+  nav { background: var(--panel); border-right: 1px solid var(--line); padding: 12px 8px; }
+  nav button { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 8px;
+    padding: 9px 12px; margin-bottom: 4px; border: 0; border-radius: 8px; background: transparent;
+    color: var(--text); font: inherit; cursor: pointer; text-align: left; }
+  nav button:hover { background: var(--panel2); }
+  nav button.active { background: var(--chip); color: var(--accent); }
+  nav .count { color: var(--muted); font-size: 12px; }
+  main { position: relative; overflow: hidden; }
+  section { position: absolute; inset: 0; overflow: auto; }
+  .banner { position: absolute; z-index: 5; top: 10px; left: 50%; transform: translateX(-50%);
+    background: #3b2a12; border: 1px solid var(--warn); color: var(--warn); padding: 8px 14px; border-radius: 8px; }
+
+  /* Journal */
+  .toolbar { position: sticky; top: 0; z-index: 2; display: flex; gap: 8px; padding: 12px 18px;
+    background: var(--bg); border-bottom: 1px solid var(--line); }
+  .toolbar input, .toolbar select { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
+    border-radius: 6px; padding: 6px 10px; font: inherit; }
+  .toolbar input { flex: 1; }
+  .toolbar .shown { color: var(--muted); align-self: center; font-size: 12px; }
+  #entries { padding: 8px 18px 40px; }
+  .entry { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; margin: 6px 0; }
+  .entry > .head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; padding: 8px 12px; cursor: pointer; }
+  .entry .id { color: var(--accent); font-family: var(--mono); }
+  .entry .date { color: var(--muted); font-size: 12px; font-family: var(--mono); }
+  .entry .cat { font-size: 12px; padding: 1px 7px; border-radius: 10px; background: var(--chip); }
+  .entry .title { flex-basis: 100%; }
+  .chip { font-size: 11px; padding: 1px 6px; border-radius: 9px; background: var(--chip); color: var(--muted); }
+  .flag { font-size: 11px; padding: 1px 6px; border-radius: 9px; border: 1px solid var(--line); }
+  .flag.open { border-color: var(--warn); color: var(--warn); }
+  .flag.closed { color: var(--muted); text-decoration: line-through; }
+  .flag.binding { border-color: var(--accent); color: var(--accent); }
+  .flag.verified { border-color: var(--good); color: var(--good); }
+  .flag.deprecated { border-color: var(--bad); color: var(--bad); }
+  .entry .body { display: none; padding: 0 12px 12px; }
+  .entry.expanded .body { display: block; }
+  .entry.expanded > .head .title { display: none; }
+  .body pre, .text { white-space: pre-wrap; word-wrap: break-word; margin: 0; font: inherit; }
+  .links { margin-top: 8px; color: var(--muted); font-size: 12px; }
+  a.ref { color: var(--accent); cursor: pointer; text-decoration: none; }
+  a.ref:hover { text-decoration: underline; }
+  .entry.flash { outline: 2px solid var(--accent); }
+
+  /* Mind maps */
+  #mindmaps { overflow: hidden; }
+  #graph { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; display: block; }
+  #graph.dragging { cursor: grabbing; }
+  .legend { position: absolute; left: 14px; top: 12px; color: var(--muted); font-size: 12px;
+    background: rgba(15,17,21,.75); padding: 8px 10px; border-radius: 8px; pointer-events: none; }
+  .tip { position: absolute; pointer-events: none; background: var(--panel2); border: 1px solid var(--line);
+    border-radius: 6px; padding: 4px 8px; font-size: 12px; max-width: 360px; }
+  #panel { position: absolute; left: 0; right: 0; bottom: 0; height: 42%; background: var(--panel);
+    border-top: 1px solid var(--line); overflow: auto; padding: 12px 18px; }
+  #panel .close { position: sticky; top: 0; float: right; background: var(--chip); color: var(--text);
+    border: 0; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
+  #panel h3 { margin: 0 0 4px; font-size: 15px; }
+  #panel .sub { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  #panel .charts .viewport { max-height: 420px; }
+
+  /* Flowcharts */
+  #charts { padding: 12px 18px 40px; }
+  .card { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; margin: 0 0 16px; }
+  .card > .head { display: flex; gap: 10px; align-items: baseline; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+  .card .zoom { margin-left: auto; display: flex; gap: 4px; }
+  .card .zoom button { background: var(--chip); color: var(--text); border: 0; border-radius: 5px; padding: 2px 9px; cursor: pointer; font: inherit; }
+  .viewport { overflow: auto; max-height: 75vh; cursor: grab; background: #12161c; }
+  .viewport.dragging { cursor: grabbing; }
+  .viewport svg { display: block; }
+  .closedmap { opacity: .6; }
+
+  /* Agents */
+  #agents { display: grid; grid-template-columns: 340px 1fr; }
+  #sessions { border-right: 1px solid var(--line); overflow: auto; }
+  .session { padding: 10px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
+  .session:hover { background: var(--panel2); }
+  .session.active { background: var(--chip); }
+  .session .name { font-weight: 600; display: flex; gap: 8px; align-items: center; }
+  .session .meta { color: var(--muted); font-size: 12px; }
+  #conversation { overflow: auto; padding: 14px 22px 40px; }
+  #conversation .empty, .empty { color: var(--muted); padding: 30px; }
+  .msg { margin: 10px 0; padding: 10px 14px; border-radius: 10px; max-width: 900px; }
+  .msg.user { background: #1f2b44; border: 1px solid #2c3d61; }
+  .msg.text { background: var(--panel); border: 1px solid var(--line); }
+  .msg.inbound, .msg.notice { background: #2a2414; border: 1px solid #4a3d1c; font-size: 13px; }
+  .msg.error { background: #3a1717; border: 1px solid #6b2a2a; color: #ffb3b3; }
+  .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .05em; }
+  details.tool, details.thinking { margin: 6px 0; max-width: 900px; font-size: 13px; }
+  details.tool summary, details.thinking summary { cursor: pointer; color: var(--muted); }
+  details pre { white-space: pre-wrap; word-wrap: break-word; background: #12161c; border: 1px solid var(--line);
+    border-radius: 6px; padding: 8px; font-family: var(--mono); font-size: 12px; max-height: 400px; overflow: auto; }
+  .turn { color: var(--muted); font-size: 11px; margin: 14px 0 4px; border-top: 1px dashed var(--line); padding-top: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <span class="logo">multitool</span>
+  <span class="project" id="project">…</span>
+  <span class="root" id="root"></span>
+  <span class="conn"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span>
+</header>
+<nav>
+  <button data-tab="journal">Journal <span class="count" id="n-journal"></span></button>
+  <button data-tab="mindmaps">Mind maps <span class="count" id="n-mindmaps"></span></button>
+  <button data-tab="flowcharts">Flowcharts <span class="count" id="n-flowcharts"></span></button>
+  <button data-tab="agents">Agents <span class="count" id="n-agents"></span></button>
+</nav>
+<main>
+  <div class="banner" id="banner" hidden></div>
+  <section id="journal" hidden>
+    <div class="toolbar">
+      <input id="q" type="search" placeholder="Filter by words">
+      <select id="cat"><option value="">Every category</option></select>
+      <select id="flag"><option value="">Every flag</option></select>
+      <span class="shown" id="shown"></span>
+    </div>
+    <div id="entries"></div>
+  </section>
+  <section id="mindmaps" hidden>
+    <canvas id="graph"></canvas>
+    <div class="legend">Drag to rotate · wheel to zoom · Shift+drag or right drag to pan · click a node or an edge</div>
+    <div class="tip" id="tip" hidden></div>
+    <div id="panel" hidden></div>
+  </section>
+  <section id="flowcharts" hidden><div id="charts"></div></section>
+  <section id="agents" hidden>
+    <div id="sessions"></div>
+    <div id="conversation"><div class="empty">Choose a session to read its conversation.</div></div>
+  </section>
+</main>
+<script>
+"use strict";
+// The project dashboard (CON-206). One WebSocket brings the whole project once and then only what
+// changed; every change touches only its own part of the page. Nothing here polls.
+
+const base = location.pathname.replace(/\/$/, "");
+const query = location.search;
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };
+const day = (ms) => new Date(ms).toISOString().replace("T", " ").slice(0, 16);
+const refsHtml = (text) => esc(text).replace(/journal#(\d+)/g, (m, id) => `<a class="ref" data-ref="${id}">${m}</a>`);
+
+const store = { entries: new Map(), maps: new Map(), flows: new Map(), sessions: new Map() };
+const shown = { entries: new Map() }; // the JSON each row was drawn from
+
+// ---- Tabs ----
+let tab = (location.hash || "#journal").slice(1);
+function showTab(name) {
+  if (!["journal", "mindmaps", "flowcharts", "agents"].includes(name)) name = "journal";
+  tab = name;
+  for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
+  for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== name;
+  history.replaceState(null, "", "#" + name);
+  if (name === "mindmaps") { graph.resize(); graph.wake(); }
+}
+for (const b of document.querySelectorAll("nav button")) b.onclick = () => showTab(b.dataset.tab);
+function counts() {
+  $("n-journal").textContent = store.entries.size || "";
+  $("n-mindmaps").textContent = store.maps.size || "";
+  $("n-flowcharts").textContent = store.flows.size || "";
+  $("n-agents").textContent = store.sessions.size || "";
+}
+
+// ---- Journal ----
+const FLAG_CLASS = { specification: "binding", constraint: "binding", invariant: "binding", principle: "binding", verified: "verified", deprecated: "deprecated" };
+const OPENABLE = ["todo", "question", "wait-for-decision", "problem", "unverified"];
+function entryTitle(e) { const line = (e.body || "").split("\n").find((l) => l.trim()) || ""; return line.length > 220 ? line.slice(0, 220) + "…" : line; }
+function flagsHtml(e) {
+  return (e.flags || []).map((f) => {
+    const cls = OPENABLE.includes(f.flag) ? (f.open ? "open" : "closed") : (FLAG_CLASS[f.flag] || "");
+    return `<span class="flag ${cls}">${esc(f.flag)}</span>`;
+  }).join("");
+}
+function entryHead(e) {
+  return `<span class="id">#${e.id}</span><span class="date">${esc((e.created || "").slice(0, 16).replace("T", " "))}</span>` +
+    `<span class="cat">${esc(e.category)}</span>${(e.tags || []).map((t) => `<span class="chip">${esc(t)}</span>`).join("")}${flagsHtml(e)}` +
+    `<span class="title">${refsHtml(entryTitle(e))}</span>`;
+}
+function entryBody(e) {
+  const links = (e.links || []).map((l) => `${esc(l.kind)} ${l.dir === "out" ? "→" : "←"} <a class="ref" data-ref="${l.id}">#${l.id}</a>`).join(" · ");
+  const resolutions = (e.flags || []).filter((f) => f.resolution).map((f) => `<div class="links">${esc(f.flag)} closed: ${refsHtml(f.resolution)}</div>`).join("");
+  const proofs = (e.proofs || []).length ? `<div class="links">proofs: ${(e.proofs || []).map(esc).join(", ")}</div>` : "";
+  return `<pre>${refsHtml(e.body)}</pre>${resolutions}${proofs}${links ? `<div class="links">${links}</div>` : ""}` +
+    `${e.feature ? `<div class="links">feature: ${esc(e.feature)} · salience ${esc(e.salience)}</div>` : ""}`;
+}
+const rows = new Map();
+function placeRow(row, e) {
+  // Newest first, by when it was written, then by id.
+  const list = $("entries");
+  const key = (x) => [x.created_at || 0, x.id];
+  let before = null;
+  for (const other of list.children) {
+    const o = store.entries.get(+other.dataset.id);
+    if (!o || o.id === e.id) continue;
+    const [a, b] = [key(o), key(e)];
+    if (a[0] < b[0] || (a[0] === b[0] && a[1] < b[1])) { before = other; break; }
+  }
+  if (row.nextSibling !== before || row.parentNode !== list) list.insertBefore(row, before);
+}
+function putEntry(e, bulk) {
+  const json = JSON.stringify(e);
+  if (shown.entries.get(e.id) === json) return;
+  const isNew = !rows.has(e.id);
+  store.entries.set(e.id, e);
+  shown.entries.set(e.id, json);
+  let row = rows.get(e.id);
+  if (!row) {
+    row = el("div", "entry");
+    row.dataset.id = e.id;
+    row.append(el("div", "head"), el("div", "body"));
+    rows.set(e.id, row);
+  }
+  row.firstChild.innerHTML = entryHead(e);
+  row.lastChild.innerHTML = row.classList.contains("expanded") ? entryBody(e) : "";
+  if (bulk && isNew) $("entries").append(row); else placeRow(row, e);
+  addOption($("cat"), e.category);
+  for (const f of e.flags || []) addOption($("flag"), f.flag);
+  filterRow(row);
+  if (!bulk) updateShown();
+}
+function dropEntry(id) {
+  const row = rows.get(id);
+  if (row) row.remove();
+  rows.delete(id); store.entries.delete(id); shown.entries.delete(id);
+  updateShown();
+}
+function addOption(select, value) {
+  if (!value || [...select.options].some((o) => o.value === value)) return;
+  const option = el("option"); option.value = value; option.textContent = value;
+  // Kept in order, among the options after the first.
+  const after = [...select.options].slice(1).find((o) => o.value > value);
+  select.insertBefore(option, after || null);
+}
+function filterRow(row) {
+  const e = store.entries.get(+row.dataset.id);
+  const words = $("q").value.toLowerCase().split(/\s+/).filter(Boolean);
+  const text = `#${e.id} ${e.category} ${(e.tags || []).join(" ")} ${e.body}`.toLowerCase();
+  const ok = words.every((w) => text.includes(w)) && (!$("cat").value || e.category === $("cat").value) &&
+    (!$("flag").value || (e.flags || []).some((f) => f.flag === $("flag").value));
+  row.hidden = !ok;
+}
+function updateShown() {
+  let n = 0; for (const r of rows.values()) if (!r.hidden) n++;
+  $("shown").textContent = `${n} of ${rows.size}`;
+  counts();
+}
+let filterTimer = 0;
+for (const id of ["q", "cat", "flag"]) $(id).addEventListener("input", () => {
+  clearTimeout(filterTimer);
+  filterTimer = setTimeout(() => { for (const r of rows.values()) filterRow(r); updateShown(); }, 120);
+});
+$("entries").addEventListener("click", (ev) => {
+  const ref = ev.target.closest("a.ref");
+  if (ref) { ev.stopPropagation(); return openEntry(+ref.dataset.ref); }
+  const head = ev.target.closest(".head");
+  if (!head) return;
+  const row = head.parentNode;
+  row.classList.toggle("expanded");
+  row.lastChild.innerHTML = row.classList.contains("expanded") ? entryBody(store.entries.get(+row.dataset.id)) : "";
+});
+function openEntry(id) {
+  const row = rows.get(id);
+  if (!row) return;
+  showTab("journal");
+  row.hidden = false;
+  if (!row.classList.contains("expanded")) { row.classList.add("expanded"); row.lastChild.innerHTML = entryBody(store.entries.get(id)); }
+  row.scrollIntoView({ block: "center" });
+  row.classList.add("flash"); setTimeout(() => row.classList.remove("flash"), 1200);
+}
+
+// ---- Flowcharts ----
+const cards = new Map();
+function chartViewport(svgText, zoomState) {
+  const viewport = el("div", "viewport");
+  viewport.innerHTML = svgText;
+  const svg = viewport.querySelector("svg");
+  const w = +svg.getAttribute("width"), h = +svg.getAttribute("height");
+  const z = zoomState || { k: 1 };
+  const apply = () => { svg.setAttribute("width", w * z.k); svg.setAttribute("height", h * z.k); };
+  apply();
+  // Ctrl+wheel (or a pinch) zooms around the pointer; the plain wheel scrolls it and the page.
+  viewport.addEventListener("wheel", (ev) => {
+    if (!ev.ctrlKey && !ev.metaKey) return;
+    ev.preventDefault();
+    zoomAt(ev.deltaY < 0 ? 1.15 : 1 / 1.15, ev.clientX, ev.clientY);
+  }, { passive: false });
+  function zoomAt(f, cx, cy) {
+    const r = viewport.getBoundingClientRect();
+    const px = (cx ?? r.left + r.width / 2) - r.left + viewport.scrollLeft, py = (cy ?? r.top + r.height / 2) - r.top + viewport.scrollTop;
+    const k = Math.min(6, Math.max(0.2, z.k * f)); const g = k / z.k; z.k = k; apply();
+    viewport.scrollLeft = px * g - (px - viewport.scrollLeft); viewport.scrollTop = py * g - (py - viewport.scrollTop);
+  }
+  let drag = null;
+  viewport.addEventListener("mousedown", (ev) => { if (ev.button) return; drag = { x: ev.clientX, y: ev.clientY, l: viewport.scrollLeft, t: viewport.scrollTop }; viewport.classList.add("dragging"); ev.preventDefault(); });
+  window.addEventListener("mousemove", (ev) => { if (!drag) return; viewport.scrollLeft = drag.l - (ev.clientX - drag.x); viewport.scrollTop = drag.t - (ev.clientY - drag.y); });
+  window.addEventListener("mouseup", () => { drag = null; viewport.classList.remove("dragging"); });
+  viewport.zoom = { by: (f) => zoomAt(f), reset: () => { z.k = 1; apply(); }, fit: () => { z.k = Math.min(1, (viewport.clientWidth - 4) / w); apply(); } };
+  return viewport;
+}
+function chartHead(map) {
+  return `<span class="id">#${map.id}</span><strong>${esc(map.title)}</strong><span class="chip">${map.node_count} symbols</span>` +
+    `${map.state !== "open" ? '<span class="chip">closed</span>' : ""}<span class="zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button><button data-z="1">1:1</button></span>`;
+}
+function putFlow(item) {
+  const map = item.map;
+  store.flows.set(map.id, item);
+  let card = cards.get(map.id);
+  if (!card) {
+    card = el("div", "card");
+    card.dataset.id = map.id;
+    card.zoomState = { k: 1 };
+    card.append(el("div", "head"));
+    cards.set(map.id, card);
+    const list = $("charts");
+    const before = [...list.children].find((c) => +c.dataset.id < map.id);
+    list.insertBefore(card, before || null);
+  }
+  card.classList.toggle("closedmap", map.state !== "open");
+  card.firstChild.innerHTML = chartHead(map);
+  // Only this chart's drawing is replaced, at the zoom it had.
+  const viewport = chartViewport(item.svg, card.zoomState);
+  if (card.children[1]) card.replaceChild(viewport, card.children[1]); else card.append(viewport);
+  counts();
+}
+function dropFlow(id) { const c = cards.get(id); if (c) c.remove(); cards.delete(id); store.flows.delete(id); counts(); }
+$("charts").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-z]");
+  if (!b) return;
+  const z = b.closest(".card").children[1].zoom;
+  ({ in: () => z.by(1.25), out: () => z.by(0.8), fit: z.fit, 1: z.reset })[b.dataset.z]();
+});
+
+// ---- Mind maps: a 3D graph drawn here ----
+const KIND_COLOR = { topic: "#7aa2f7", goal: "#51cf66", decision: "#fcc419", task: "#4dabf7", fact: "#c0c5ce", hypothesis: "#da77f2",
+  question: "#ff922b", idea: "#3bc9db", "dead-end": "#868e96", note: "#adb5bd", project: "#ffffff" };
+const graph = (() => {
+  const canvas = $("graph"), cx = canvas.getContext("2d");
+  const nodes = new Map(); // key -> node
+  let edges = [];          // {a, b, kind, label, refs, map}
+  const cam = { yaw: 0.6, pitch: 0.35, dist: 1400, px: 0, py: 0 };
+  let alpha = 0, frame = 0, hover = null, selected = null, w = 0, h = 0, dpr = 1, fitted = false;
+  const P = { key: "P", x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, kind: "project", text: "", fixed: true };
+  nodes.set("P", P);
+
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    w = canvas.clientWidth; h = canvas.clientHeight;
+    canvas.width = Math.max(1, w * dpr); canvas.height = Math.max(1, h * dpr);
+    draw();
+  }
+  function around(id, r) { // a direction of its own for each map, spread evenly over a sphere
+    const u = ((id * 0.6180339887) % 1), v = ((id * 0.7548776662) % 1);
+    const y = 1 - 2 * u, rad = Math.sqrt(1 - y * y), t = v * Math.PI * 2;
+    return [Math.cos(t) * rad * r, y * r, Math.sin(t) * rad * r];
+  }
+  function setMap(map) {
+    const prefix = `m${map.id}:`;
+    const keep = new Set();
+    for (const n of map.nodes) {
+      const key = prefix + n.id; keep.add(key);
+      let node = nodes.get(key);
+      if (!node) {
+        // A new node starts beside its parent, outward from the centre: the layout keeps the rest.
+        const parent = n.parent == null ? P : nodes.get(prefix + n.parent);
+        let [x, y, z] = n.parent == null ? around(map.id, 420) : [parent?.x || 0, parent?.y || 0, parent?.z || 0];
+        if (n.parent != null) { const d = Math.hypot(x, y, z) || 1; x += x / d * 40 + (Math.random() - .5) * 30; y += y / d * 40 + (Math.random() - .5) * 30; z += z / d * 40 + (Math.random() - .5) * 30; }
+        node = { key, x, y, z, vx: 0, vy: 0, vz: 0 };
+        nodes.set(key, node);
+      }
+      Object.assign(node, { map: map.id, id: n.id, kind: n.parent == null ? "topic" : n.kind, text: n.text, state: n.state, refs: n.refs, root: n.parent == null, title: map.title, mapState: map.state });
+    }
+    for (const key of [...nodes.keys()]) if (key.startsWith(prefix) && !keep.has(key)) nodes.delete(key);
+    rebuildEdges();
+    reheat(0.5);
+  }
+  function dropMap(id) {
+    const prefix = `m${id}:`;
+    for (const key of [...nodes.keys()]) if (key.startsWith(prefix)) nodes.delete(key);
+    rebuildEdges(); reheat(0.3);
+  }
+  function rebuildEdges() {
+    edges = [];
+    const seen = new Set();
+    for (const map of store.maps.values()) {
+      const at = (id) => nodes.get(`m${map.id}:${id}`);
+      for (const n of map.nodes) {
+        const a = n.parent == null ? P : at(n.parent), b = at(n.id);
+        if (a && b) edges.push({ a, b, kind: n.parent == null ? "root" : "tree", map: map.id });
+      }
+      for (const e of map.edges) { const a = at(e.from), b = at(e.to); if (a && b) edges.push({ a, b, kind: "edge", label: e.label, refs: e.refs, map: map.id, id: e.id }); }
+      for (const l of map.links || []) {
+        const key = `${l.from_map}:${l.from_node}>${l.to_map}:${l.to_node}`;
+        if (seen.has(key)) continue; seen.add(key);
+        const a = nodes.get(`m${l.from_map}:${l.from_node}`), b = nodes.get(`m${l.to_map}:${l.to_node}`);
+        if (a && b) edges.push({ a, b, kind: "cross", label: l.label, map: map.id });
+      }
+    }
+  }
+  function reheat(a) { alpha = Math.max(alpha, a); wake(); }
+  function wake() { if (!frame && tab === "mindmaps") frame = requestAnimationFrame(tick); }
+  function step() {
+    const list = [...nodes.values()];
+    const n = list.length;
+    // Repulsion between all pairs, cut off far away.
+    for (let i = 0; i < n; i++) {
+      const a = list[i];
+      for (let j = i + 1; j < n; j++) {
+        const b = list[j];
+        let dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        let d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > 90000 && !(a.root && b.root)) continue;
+        if (d2 < 1) { dx = Math.random() - .5; dy = Math.random() - .5; dz = Math.random() - .5; d2 = 1; }
+        const f = 900 / d2 * alpha;
+        a.vx += dx * f; a.vy += dy * f; a.vz += dz * f;
+        b.vx -= dx * f; b.vy -= dy * f; b.vz -= dz * f;
+      }
+    }
+    for (const e of edges) {
+      const len = e.kind === "root" ? 380 : e.kind === "tree" ? 55 : e.kind === "edge" ? 70 : 160;
+      const k = e.kind === "cross" ? 0.004 : 0.03;
+      const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, dz = e.b.z - e.a.z;
+      const d = Math.hypot(dx, dy, dz) || 1, f = (d - len) / d * k * alpha;
+      e.a.vx += dx * f; e.a.vy += dy * f; e.a.vz += dz * f;
+      e.b.vx -= dx * f; e.b.vy -= dy * f; e.b.vz -= dz * f;
+    }
+    for (const a of list) {
+      if (a.fixed) { a.x = a.y = a.z = a.vx = a.vy = a.vz = 0; continue; }
+      a.vx *= 0.6; a.vy *= 0.6; a.vz *= 0.6;
+      a.x += a.vx; a.y += a.vy; a.z += a.vz;
+    }
+    alpha *= 0.985;
+    if (alpha < 0.01) {
+      alpha = 0;
+      // The first time the layout settles, the camera steps back until the whole graph is in view.
+      if (!fitted) { fitted = true; fit(); }
+    }
+  }
+  function fit() {
+    let r = 0;
+    for (const n of nodes.values()) r = Math.max(r, Math.hypot(n.x, n.y, n.z));
+    const side = Math.max(200, Math.min(w, h) / 2 - 30);
+    cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
+    cam.px = 0; cam.py = 0;
+  }
+  function project(p) {
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const x1 = p.x * cy - p.z * sy, z1 = p.x * sy + p.z * cy;
+    const y2 = p.y * cp - z1 * sp, z2 = p.y * sp + z1 * cp;
+    const depth = z2 + cam.dist;
+    if (depth < 20) return null;
+    const s = 900 / depth;
+    return { x: w / 2 + cam.px + x1 * s, y: h / 2 + cam.py + y2 * s, s, depth };
+  }
+  function draw() {
+    if (!w || !h) return;
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cx.clearRect(0, 0, w, h);
+    const at = new Map();
+    for (const n of nodes.values()) { const p = project(n); if (p) at.set(n, p); }
+    for (const e of edges) {
+      const a = at.get(e.a), b = at.get(e.b);
+      if (!a || !b) continue;
+      const near = Math.min(1, 1600 / ((a.depth + b.depth) / 2));
+      const on = selected && selected.edge === e;
+      cx.strokeStyle = on ? "#ffffff" : e.kind === "cross" ? `rgba(252,196,25,${0.7 * near})` : e.kind === "edge" ? `rgba(218,119,242,${0.7 * near})` : e.kind === "root" ? `rgba(122,162,247,${0.35 * near})` : `rgba(160,170,190,${0.45 * near})`;
+      cx.lineWidth = on ? 2.5 : e.kind === "cross" ? 1.4 : 1;
+      cx.setLineDash(e.kind === "cross" ? [5, 4] : []);
+      cx.beginPath(); cx.moveTo(a.x, a.y); cx.lineTo(b.x, b.y); cx.stroke();
+    }
+    cx.setLineDash([]);
+    const order = [...at.entries()].sort((p, q) => q[1].depth - p[1].depth);
+    for (const [n, p] of order) {
+      const r = Math.max(2, (n.kind === "project" ? 16 : n.root ? 9 : 5.5) * p.s);
+      cx.globalAlpha = (n.state === "dropped" || n.mapState === "closed") ? 0.35 : Math.min(1, 0.35 + 1200 / p.depth * 0.5);
+      cx.fillStyle = KIND_COLOR[n.kind] || "#adb5bd";
+      cx.beginPath(); cx.arc(p.x, p.y, r, 0, Math.PI * 2); cx.fill();
+      if (n.state === "done") { cx.strokeStyle = "#51cf66"; cx.lineWidth = 1.5; cx.stroke(); }
+      if (n === hover || (selected && selected.node === n)) { cx.strokeStyle = "#fff"; cx.lineWidth = 2; cx.beginPath(); cx.arc(p.x, p.y, r + 3, 0, Math.PI * 2); cx.stroke(); }
+      p.r = r;
+    }
+    cx.globalAlpha = 1;
+    // Names: the project, the maps' roots when near, and the node under the pointer.
+    cx.font = "12px system-ui, sans-serif"; cx.textAlign = "center";
+    for (const [n, p] of order) {
+      if (!(n.kind === "project" || (n.root && (store.maps.size <= 24 || p.s > 0.9)) || n === hover || (selected && selected.node === n))) continue;
+      const label = n.kind === "project" ? $("project").textContent : (n.root ? `#${n.map} ${n.title}` : n.text);
+      const text = label.length > 60 ? label.slice(0, 60) + "…" : label;
+      cx.fillStyle = "rgba(15,17,21,.8)"; const tw = cx.measureText(text).width;
+      cx.fillRect(p.x - tw / 2 - 4, p.y + p.r + 3, tw + 8, 16);
+      cx.fillStyle = n.kind === "project" ? "#fff" : "#e6e9ef"; cx.fillText(text, p.x, p.y + p.r + 15);
+    }
+    graph.lastProjection = at;
+  }
+  function tick() {
+    frame = 0;
+    if (tab !== "mindmaps") return;
+    const started = performance.now();
+    if (alpha > 0) for (let i = 0; i < 2; i++) step();
+    draw();
+    graph.frameMs = performance.now() - started;
+    if (alpha > 0) wake();
+  }
+  function pick(mx, my) {
+    const at = graph.lastProjection || new Map();
+    let best = null, bd = 12;
+    for (const [n, p] of at) { const d = Math.hypot(p.x - mx, p.y - my) - (p.r || 3); if (d < bd) { bd = d; best = n; } }
+    if (best) return { node: best };
+    let be = null, ed = 6;
+    for (const e of edges) {
+      const a = at.get(e.a), b = at.get(e.b); if (!a || !b) continue;
+      const vx = b.x - a.x, vy = b.y - a.y, l2 = vx * vx + vy * vy || 1;
+      const t = Math.max(0, Math.min(1, ((mx - a.x) * vx + (my - a.y) * vy) / l2));
+      const d = Math.hypot(a.x + vx * t - mx, a.y + vy * t - my);
+      if (d < ed) { ed = d; be = e; }
+    }
+    return be ? { edge: be } : null;
+  }
+  // Interaction: drag rotates, Shift or right drag pans, the wheel zooms, a click selects.
+  let drag = null;
+  canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  canvas.addEventListener("mousedown", (ev) => { drag = { x: ev.clientX, y: ev.clientY, pan: ev.button === 2 || ev.shiftKey, moved: false }; canvas.classList.add("dragging"); });
+  window.addEventListener("mousemove", (ev) => {
+    const r = canvas.getBoundingClientRect();
+    if (drag) {
+      const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+      if (drag.pan) { cam.px += dx; cam.py += dy; } else { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.006)); }
+      drag.x = ev.clientX; drag.y = ev.clientY;
+      wake(); return;
+    }
+    if (tab !== "mindmaps" || ev.target !== canvas) return;
+    const hit = pick(ev.clientX - r.left, ev.clientY - r.top);
+    const next = hit && hit.node ? hit.node : null;
+    const tip = $("tip");
+    if (hit) {
+      tip.hidden = false; tip.style.left = (ev.clientX - r.left + 14) + "px"; tip.style.top = (ev.clientY - r.top + 10) + "px";
+      tip.textContent = hit.node ? (hit.node.kind === "project" ? "the project" : `${hit.node.kind}: ${hit.node.text}`) : `${hit.edge.kind === "cross" ? "link across maps" : hit.edge.kind === "edge" ? "arrow" : "branch"}${hit.edge.label ? ": " + hit.edge.label : ""}`;
+    } else tip.hidden = true;
+    if (next !== hover) { hover = next; wake(); }
+  });
+  window.addEventListener("mouseup", (ev) => {
+    if (!drag) return;
+    const was = drag; drag = null; canvas.classList.remove("dragging");
+    if (was.moved || ev.target !== canvas) return;
+    const r = canvas.getBoundingClientRect();
+    const hit = pick(ev.clientX - r.left, ev.clientY - r.top);
+    selected = hit; showPanel(hit); wake();
+  });
+  canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); cam.dist = Math.max(150, Math.min(9000, cam.dist * (ev.deltaY < 0 ? 0.88 : 1.14))); wake(); }, { passive: false });
+  window.addEventListener("resize", () => tab === "mindmaps" && resize());
+  return { cam, setMap, dropMap, wake, resize, reheat, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null };
+})();
+
+function entriesHtml(ids) {
+  if (!ids || !ids.length) return '<div class="sub">No journal entries are linked here.</div>';
+  return ids.map((id) => {
+    const e = store.entries.get(id);
+    if (!e) return `<div class="entry"><div class="head"><span class="id">#${id}</span><span class="title">not in this journal</span></div></div>`;
+    return `<div class="entry expanded" data-panel-ref="${id}"><div class="head">${entryHead(e)}</div><div class="body">${entryBody(e)}</div></div>`;
+  }).join("");
+}
+function showPanel(hit) {
+  const panel = $("panel");
+  if (!hit) { panel.hidden = true; return; }
+  let html = '<button class="close" id="closepanel">Close</button>';
+  const flows = [];
+  if (hit.node && hit.node.kind === "project") {
+    html += `<h3>${esc($("project").textContent)}</h3><div class="sub">${store.maps.size} mind maps · ${store.flows.size} flowcharts · ${store.entries.size} journal entries</div>`;
+  } else if (hit.node) {
+    const n = hit.node, map = store.maps.get(n.map);
+    html += `<h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)} · map <strong>#${n.map} ${esc(map ? map.title : "")}</strong>${map && map.state !== "open" ? " (closed)" : ""}</div>`;
+    const refs = [...(n.refs || [])];
+    for (const l of (map && map.links) || []) {
+      const mine = (l.from_map === n.map && l.from_node === n.id), theirs = (l.to_map === n.map && l.to_node === n.id);
+      if (!mine && !theirs) continue;
+      const other = mine ? l.to_map : l.from_map, otherNode = mine ? l.to_node : l.from_node;
+      if (store.flows.has(other)) flows.push({ id: other, label: l.label });
+      else if (store.maps.has(other)) {
+        const m = store.maps.get(other), on = m.nodes.find((x) => x.id === otherNode);
+        html += `<div class="sub">${esc(l.label || "linked")} ${mine ? "→" : "←"} map #${other} ${esc(m.title)}: ${esc(on ? on.text : "")}</div>`;
+      }
+    }
+    html += entriesHtml(refs);
+  } else {
+    const e = hit.edge, map = store.maps.get(e.map);
+    const kind = e.kind === "cross" ? "Link across maps" : e.kind === "edge" ? "Arrow" : "Branch";
+    html += `<h3>${kind}${e.label ? ": " + esc(e.label) : ""}</h3><div class="sub">${esc(e.a.kind === "project" ? "the project" : e.a.text)} → ${esc(e.b.text)} · map #${e.map} ${esc(map ? map.title : "")}</div>`;
+    for (const end of [e.a, e.b]) {
+      if (!end.map) continue;
+      const m = store.maps.get(end.map);
+      for (const l of (m && m.links) || []) if (l.from_map === end.map && l.from_node === end.id && store.flows.has(l.to_map)) flows.push({ id: l.to_map, label: l.label });
+    }
+    html += entriesHtml(e.refs || []);
+  }
+  panel.innerHTML = html;
+  if (flows.length) {
+    const box = el("div", "charts");
+    const seen = new Set();
+    for (const f of flows) {
+      if (seen.has(f.id)) continue; seen.add(f.id);
+      const item = store.flows.get(f.id);
+      const card = el("div", "card");
+      card.append(el("div", "head", `<span class="id">#${item.map.id}</span><strong>${esc(item.map.title)}</strong>${f.label ? `<span class="chip">${esc(f.label)}</span>` : ""}`));
+      card.append(chartViewport(item.svg, { k: 1 }));
+      box.append(card);
+    }
+    panel.append(box);
+  }
+  panel.hidden = false;
+  $("closepanel").onclick = () => { panel.hidden = true; graph.selected = null; graph.wake(); };
+}
+$("panel").addEventListener("click", (ev) => { const ref = ev.target.closest("a.ref"); if (ref) openEntry(+ref.dataset.ref); });
+
+function putMap(map) { store.maps.set(map.id, map); graph.setMap(map); counts(); }
+function dropMap(id) { store.maps.delete(id); graph.dropMap(id); counts(); }
+
+// ---- Agents ----
+const sessionRows = new Map();
+let openSession = null, logSocket = null;
+function sessionHtml(s) {
+  const name = s.nick ? `${esc(s.nick)} <span class="meta">${esc(s.title)}</span>` : esc(s.title);
+  return `<div class="name"><span class="dot ${s.open ? "on" : ""}" title="${s.open ? "open now" : "not open"}"></span>${name}</div>` +
+    `<div class="meta">${esc(s.model || "no model yet")} · ${s.messages} message${s.messages === 1 ? "" : "s"} · ${s.last_ms ? day(s.last_ms) : ""}</div>`;
+}
+function putSession(s) {
+  store.sessions.set(s.id, s);
+  let row = sessionRows.get(s.id);
+  if (!row) { row = el("div", "session"); row.dataset.id = s.id; sessionRows.set(s.id, row); row.onclick = () => openConversation(s.id); }
+  row.innerHTML = sessionHtml(s);
+  row.classList.toggle("active", openSession === s.id);
+  // Newest first: moved only when its place changed.
+  const list = $("sessions");
+  const before = [...list.children].find((c) => c !== row && (store.sessions.get(c.dataset.id)?.last_ms || 0) < s.last_ms) || null;
+  if (row.parentNode !== list || (row.nextSibling !== before && row !== before)) list.insertBefore(row, before);
+  counts();
+}
+function dropSession(id) { const r = sessionRows.get(id); if (r) r.remove(); sessionRows.delete(id); store.sessions.delete(id); counts(); }
+
+const pendingCalls = new Map();
+function addItems(box, items) {
+  for (const it of items) {
+    const last = box.lastElementChild;
+    if (it.k === "text" && last && last.classList.contains("text") && last.dataset.open === "1") { last.querySelector(".text").textContent += it.t; continue; }
+    if (it.k === "thinking" && last && last.classList.contains("thinking") && last.dataset.open === "1") { last.querySelector("pre").textContent += it.t; continue; }
+    if (last) last.dataset.open = "0";
+    let node;
+    if (it.k === "user") node = el("div", "msg user", `<div class="who">user${it.at ? " · " + day(it.at) : ""}</div><div class="text"></div>`);
+    else if (it.k === "text") node = el("div", "msg text", `<div class="who">agent</div><div class="text"></div>`);
+    else if (it.k === "inbound" || it.k === "notice") node = el("div", `msg ${it.k}`, `<div class="who">${esc(it.label)}</div><div class="text"></div>`);
+    else if (it.k === "error") node = el("div", "msg error", `<div class="who">error</div><div class="text"></div>`);
+    else if (it.k === "thinking") { node = el("details", "thinking", `<summary>Thinking</summary><pre></pre>`); node.querySelector("pre").textContent = it.t; }
+    else if (it.k === "turn") node = el("div", "turn", `turn · ${esc(it.model)}${it.at ? " · " + day(it.at) : ""}`);
+    else if (it.k === "call") { node = el("details", "tool", `<summary>⚙ ${esc(it.name)}</summary><pre class="input"></pre>`); node.querySelector(".input").textContent = it.input; pendingCalls.set(it.id, node); }
+    else if (it.k === "result") {
+      const call = pendingCalls.get(it.id);
+      const pre = el("pre"); pre.textContent = it.t;
+      if (call) { call.append(pre); if (it.err) call.querySelector("summary").textContent += " (error)"; pendingCalls.delete(it.id); continue; }
+      node = el("details", "tool", `<summary>result${it.err ? " (error)" : ""}</summary>`); node.append(pre);
+    } else continue;
+    const text = node.querySelector(".text"); if (text && it.t !== undefined) text.textContent = it.t;
+    node.dataset.open = "1";
+    box.append(node);
+  }
+}
+function openConversation(id) {
+  if (logSocket) { logSocket.onclose = null; logSocket.close(); logSocket = null; }
+  openSession = id;
+  for (const [sid, row] of sessionRows) row.classList.toggle("active", sid === id);
+  const box = $("conversation");
+  box.innerHTML = '<div class="empty">Loading…</div>';
+  pendingCalls.clear();
+  const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/log/${encodeURIComponent(id)}/ws${query}`;
+  const sock = new WebSocket(url);
+  logSocket = sock;
+  sock.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    const atBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 40;
+    if (m.reset) {
+      box.innerHTML = "";
+      pendingCalls.clear();
+      if (m.earlier) box.append(el("div", "empty", `${m.earlier} earlier items are not shown.`));
+      if (!m.items.length) box.append(el("div", "empty", "Nothing said yet."));
+    }
+    addItems(box, m.items || []);
+    if (m.reset || atBottom) box.scrollTop = box.scrollHeight;
+  };
+  sock.onclose = () => { if (openSession === id && logSocket === sock) setTimeout(() => openSession === id && openConversation(id), 2000); };
+}
+
+// ---- The feed ----
+function apply(item) {
+  switch (item.t) {
+    case "entry": return putEntry(item.entry, applying);
+    case "entry_gone": return dropEntry(+item.id);
+    case "map": return putMap(item.map);
+    case "map_gone": return dropMap(+item.id);
+    case "flowchart": return putFlow(item);
+    case "flowchart_gone": return dropFlow(+item.id);
+    case "session": return putSession(item.session);
+    case "session_gone": return dropSession(item.id);
+  }
+}
+let applying = false, failures = 0;
+function connect() {
+  const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/ws${query}`);
+  sock.onopen = () => { failures = 0; $("dot").className = "dot on"; $("conn").textContent = "live"; $("banner").hidden = true; };
+  sock.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.t === "hello") {
+      $("project").textContent = m.project.name; $("root").textContent = m.project.root;
+      document.title = `${m.project.name} · multitool`;
+    } else if (m.t === "state") {
+      // The whole project, after a connect: what is no longer there goes, the rest is drawn once.
+      const has = { entry: new Set(), map: new Set(), flowchart: new Set(), session: new Set() };
+      for (const it of m.items) has[it.t]?.add(String(it.entry?.id ?? it.map?.id ?? it.session?.id));
+      for (const id of [...store.entries.keys()]) if (!has.entry.has(String(id))) dropEntry(id);
+      for (const id of [...store.maps.keys()]) if (!has.map.has(String(id))) dropMap(id);
+      for (const id of [...store.flows.keys()]) if (!has.flowchart.has(String(id))) dropFlow(id);
+      for (const id of [...store.sessions.keys()]) if (!has.session.has(String(id))) dropSession(id);
+      applying = rows.size === 0;
+      // Mind maps after their entries, so a click finds them.
+      for (const it of m.items) if (it.t === "entry") apply(it);
+      applying = false;
+      for (const it of m.items) if (it.t !== "entry") apply(it);
+      updateShown();
+      window.stateAt = performance.now();
+    } else if (m.t === "delta") {
+      for (const it of m.items) apply(it);
+      if (graph.selected && $("panel").hidden === false && m.items.some((i) => i.t === "entry" || i.t === "map")) {
+        const sel = graph.selected;
+        if (sel.node && !graph.nodes.has(sel.node.key)) { graph.selected = null; showPanel(null); } else showPanel(sel);
+      }
+    }
+  };
+  sock.onclose = async () => {
+    $("dot").className = "dot off"; $("conn").textContent = "reconnecting…";
+    failures++;
+    // Once, not on a timer: is it the daemon's token that is gone?
+    if (failures === 1 || failures % 5 === 0) {
+      try {
+        const r = await fetch(location.pathname + query, { method: "GET", cache: "no-store" });
+        if (r.status === 401) { $("banner").textContent = "The daemon was restarted: open the dashboard again from a window's ▦ Dashboard button."; $("banner").hidden = false; return; }
+      } catch (e) {
+        if (failures >= 5) { $("banner").textContent = "The daemon does not answer at this address: open the dashboard again from a window's ▦ Dashboard button."; $("banner").hidden = false; }
+      }
+    }
+    setTimeout(connect, 2000);
+  };
+}
+showTab(tab);
+connect();
+</script>
+</body>
+</html>

@@ -32,6 +32,8 @@ pub enum Target {
     Session(usize),
     Action(usize),
     Settings,
+    /// The `▦ Dashboard` button above Settings (CON-206).
+    Dashboard,
     /// A session tab of the header.
     Tab(usize),
     /// The `+` after the tabs.
@@ -132,6 +134,9 @@ fn draw_all(f: &mut Frame, s: &AppState, t: &Theme) -> Drawn {
     out
 }
 
+/// The height of the Dashboard and Settings buttons together, the least the composer's row is.
+const BUTTONS_HEIGHT: u16 = 6;
+
 fn inset(r: Rect) -> Rect {
     Rect { x: r.x + 1, width: r.width.saturating_sub(2), ..r }
 }
@@ -159,7 +164,8 @@ fn workspace(f: &mut Frame, area: Rect, s: &AppState, w: &Workspace, t: &Theme, 
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(widgets::panel_height(v, area.width)),
-        Constraint::Length(widgets::composer_height(&v.composer, inset(area).width.saturating_sub(15))),
+        // At least the two buttons' height beside it (CON-206).
+        Constraint::Length(widgets::composer_height(&v.composer, inset(area).width.saturating_sub(15)).max(BUTTONS_HEIGHT)),
     ])
     .areas(body);
     let tr = inset(transcript);
@@ -214,9 +220,15 @@ fn workspace(f: &mut Frame, area: Rect, s: &AppState, w: &Workspace, t: &Theme, 
     let [input, _, button] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(14)]).areas(inset(bottom));
     widgets::composer(f, input, t, &v.composer);
-    let button = Rect { height: button.height.min(4), ..button };
-    widgets::button(f, button, t, "⚙ Settings", "Ctrl+,");
-    out.hits.push(Hit { rect: button, target: Target::Settings });
+    // Two buttons, one above the other (CON-206): Dashboard, then Settings. The shortcut line
+    // shows when there is room for it.
+    let each = (button.height / 2).clamp(3, 4);
+    let dashboard = Rect { height: each, ..button };
+    let settings = Rect { y: button.y + each, height: each, ..button };
+    widgets::button(f, dashboard, t, "▦ Dashboard", if each > 3 { "/dashboard" } else { "" });
+    widgets::button(f, settings, t, "⚙ Settings", if each > 3 { "Ctrl+," } else { "" });
+    out.hits.push(Hit { rect: dashboard, target: Target::Dashboard });
+    out.hits.push(Hit { rect: settings, target: Target::Settings });
     // An overlay takes the clicks: only its own targets stay live.
     if let Some(o) = &w.overlay {
         out.hits.clear();

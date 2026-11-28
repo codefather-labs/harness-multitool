@@ -31,6 +31,7 @@ pub mod trackers;
 pub mod games;
 pub mod hand_db;
 pub mod ws;
+pub mod project_dash;
 
 /// A window that polled within this long is still there.
 const LISTENING: std::time::Duration = std::time::Duration::from_secs(60);
@@ -271,6 +272,13 @@ pub struct Daemon {
     registry: Mutex<project_callbacks::Registry>,
     /// The handler runs going on, by their reply token.
     runs: Mutex<HashMap<String, HandlerRun>>,
+    /// The project folders the daemon has served a journal call for, so the project dashboard finds
+    /// a project by its id (CON-206).
+    roots: Mutex<std::collections::BTreeSet<String>>,
+    /// Bumped by every journal call, to wake the project dashboards at once (CON-206).
+    dash_wake: (Mutex<u64>, Condvar),
+    /// The projects found by their dashboard id, so a folder's git remote is asked once.
+    dash_projects: Mutex<HashMap<String, project_dash::Project>>,
 }
 
 /// A project handler's run, while it may still answer (CON-183).
@@ -363,6 +371,9 @@ impl Daemon {
             trust: Mutex::new(project_callbacks::Trust::load(&dir)),
             registry: Mutex::new(project_callbacks::Registry::load(&dir)),
             runs: Mutex::new(HashMap::new()),
+            roots: Mutex::new(Default::default()),
+            dash_wake: (Mutex::new(0), Condvar::new()),
+            dash_projects: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
             admin,
             data_dir: data_dir.to_path_buf(),
@@ -819,6 +830,155 @@ impl Daemon {
         }
     }
 
+    /// Wakes every project dashboard to look for changes (CON-206).
+    pub fn wake_dashboards(&self) {
+        let (count, wake) = &self.dash_wake;
+        *count.lock().expect("dashboard wake") += 1;
+        wake.notify_all();
+    }
+
+    /// Waits until woken or `wait` passes.
+    fn wait_dashboards(&self, seen: u64, wait: std::time::Duration) -> u64 {
+        let (count, wake) = &self.dash_wake;
+        let guard = count.lock().expect("dashboard wake");
+        if *guard != seen {
+            return *guard;
+        }
+        let (guard, _) = wake.wait_timeout(guard, wait).expect("dashboard wake");
+        *guard
+    }
+
+    /// The project with this dashboard id, among the folders of the open windows and those the
+    /// daemon served a journal for (CON-206).
+    pub fn project_by_id(&self, pid: &str) -> Option<project_dash::Project> {
+        if let Some(project) = self.dash_projects.lock().expect("dashboard projects").get(pid) {
+            return Some(project.clone());
+        }
+        // The folders of the open windows first, then those of the journal calls served and of the
+        // conversations hosted before.
+        let mut roots: Vec<String> = self.conversations().map(|h| h.open_windows().into_iter().map(|w| w.root).collect()).unwrap_or_default();
+        roots.extend(self.roots.lock().expect("roots").iter().cloned());
+        roots.extend(known::load(&self.data_dir.join("daemon")).into_iter().map(|k| k.root));
+        let mut seen = std::collections::HashSet::new();
+        roots.retain(|r| seen.insert(r.clone()));
+        let known: Vec<String> = self.dash_projects.lock().expect("dashboard projects").values().map(|p| p.root.clone()).collect();
+        for root in roots.into_iter().filter(|r| !known.contains(r)) {
+            let place = harness_memory_journal::project::place(&self.data_dir, Path::new(&root), git_origin(&root).as_deref());
+            let id = project_dash::project_id(&place.key);
+            let project = project_dash::Project { root, file: place.file, key: place.key, data_dir: self.data_dir.clone() };
+            self.dash_projects.lock().expect("dashboard projects").entry(id.clone()).or_insert_with(|| project.clone());
+            if id == pid {
+                return Some(project);
+            }
+        }
+        None
+    }
+
+    /// `/dashboard/project/<pid>…` (CON-206): the page, its feed of the project, and a feed per
+    /// conversation the page opened.
+    fn serve_project(&self, request: tiny_http::Request, method: &str, rest: &str, token: &str) {
+        let respond = |request: tiny_http::Request, status: u16, kind: &str, text: String| {
+            let response = tiny_http::Response::from_string(text).with_status_code(status).with_header(tiny_http::Header::from_bytes(&b"content-type"[..], kind.as_bytes()).expect("a valid header"));
+            let _ = request.respond(response);
+        };
+        if token != self.admin {
+            return respond(request, 401, "text/plain", "the dashboard needs the daemon's token: open it from a window's Dashboard button".to_string());
+        }
+        let (pid, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let Some(project) = self.project_by_id(pid) else {
+            return respond(request, 404, "text/plain", "no such project here: open the dashboard from a window of it".to_string());
+        };
+        if method != "GET" {
+            return respond(request, 405, "text/plain", "only GET".to_string());
+        }
+        let socket = |request: tiny_http::Request| {
+            let key = request.headers().iter().find(|h| h.field.equiv("sec-websocket-key")).map(|h| h.value.as_str().to_string())?;
+            let response = tiny_http::Response::empty(101).with_header(tiny_http::Header::from_bytes(&b"Sec-WebSocket-Accept"[..], ws::accept(&key).as_bytes()).expect("a valid header"));
+            Some(request.upgrade("websocket", response))
+        };
+        match tail {
+            "" => respond(request, 200, "text/html; charset=utf-8", PROJECT_PAGE.to_string()),
+            "ws" => {
+                if let Some(stream) = socket(request) {
+                    self.project_feed(stream, project);
+                }
+            }
+            _ => match tail.strip_prefix("log/").and_then(|s| s.strip_suffix("/ws")).and_then(|s| project_dash::LogFeed::new(&project, s)) {
+                Some(feed) => {
+                    if let Some(stream) = socket(request) {
+                        self.log_feed(stream, feed);
+                    }
+                }
+                None => respond(request, 404, "text/plain", "no such conversation".to_string()),
+            },
+        }
+    }
+
+    /// A project's feed on one socket (CON-206): the whole project once, then only what changed.
+    /// Woken at once by the daemon's journal calls; every second it also looks whether anyone else
+    /// wrote the journal or a session's log grew. It ends when the page goes or the daemon stops.
+    fn project_feed(&self, mut stream: Box<dyn tiny_http::ReadWrite + Send>, project: project_dash::Project) {
+        let online = |root: &str| -> Vec<(String, Option<String>)> {
+            let mut open: Vec<(String, Option<String>)> = self.conversations().map(|h| h.open_sessions()).unwrap_or_default().into_iter().filter(|s| s.root == root).map(|s| (s.id, s.nick)).collect();
+            open.sort();
+            open
+        };
+        let hello = json!({"t": "hello", "project": {"name": project.name(), "root": project.root}});
+        let root = project.root.clone();
+        let mut feed = project_dash::Feed::new(project);
+        let mut items = feed.journal_changes();
+        items.extend(feed.session_changes(online(&root)));
+        if ws::send_text(&mut *stream, &hello.to_string()).and_then(|_| ws::send_text(&mut *stream, &json!({"t": "state", "items": items}).to_string())).is_err() {
+            return;
+        }
+        let mut seen = self.wait_dashboards(u64::MAX, std::time::Duration::ZERO);
+        let mut pinged = std::time::Instant::now();
+        loop {
+            if self.stopping() {
+                let _ = stream.write_all(&ws::frame(0x8, &[]));
+                return;
+            }
+            seen = self.wait_dashboards(seen, std::time::Duration::from_secs(1));
+            let mut items = feed.journal_changes();
+            items.extend(feed.session_changes(online(&root)));
+            if !items.is_empty() && ws::send_text(&mut *stream, &json!({"t": "delta", "items": items}).to_string()).is_err() {
+                return;
+            }
+            if pinged.elapsed() > std::time::Duration::from_secs(15) {
+                if stream.write_all(&ws::frame(0x9, b"")).and_then(|_| stream.flush()).is_err() {
+                    return;
+                }
+                pinged = std::time::Instant::now();
+            }
+        }
+    }
+
+    /// One conversation's feed (CON-206): its items once, then what its log grows by.
+    fn log_feed(&self, mut stream: Box<dyn tiny_http::ReadWrite + Send>, mut feed: project_dash::LogFeed) {
+        if ws::send_text(&mut *stream, &feed.first().to_string()).is_err() {
+            return;
+        }
+        let mut pinged = std::time::Instant::now();
+        loop {
+            if self.stopping() {
+                let _ = stream.write_all(&ws::frame(0x8, &[]));
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            if let Some(more) = feed.more()
+                && ws::send_text(&mut *stream, &more.to_string()).is_err()
+            {
+                return;
+            }
+            if pinged.elapsed() > std::time::Duration::from_secs(15) {
+                if stream.write_all(&ws::frame(0x9, b"")).and_then(|_| stream.flush()).is_err() {
+                    return;
+                }
+                pinged = std::time::Instant::now();
+            }
+        }
+    }
+
     pub fn admin_token(&self) -> &str {
         &self.admin
     }
@@ -838,6 +998,11 @@ impl Daemon {
         // The dashboard (ADR 0029): a page and its API, for whoever has the daemon's token.
         if path == "/dashboard" || path.starts_with("/dashboard/") {
             let token = query.split('&').find_map(|kv| kv.strip_prefix("token=")).unwrap_or_default();
+            // A project's dashboard (CON-206): its page, and its sockets.
+            if let Some(rest) = path.strip_prefix("/dashboard/project/") {
+                self.serve_project(request, &method, rest, token);
+                return;
+            }
             // Its feed: a WebSocket the daemon pushes on (journal#1039).
             if path == "/dashboard/ws" && method == "GET" && token == self.admin {
                 let Some(key) = request.headers().iter().find(|h| h.field.equiv("sec-websocket-key")).map(|h| h.value.as_str().to_string()) else {
@@ -1447,6 +1612,9 @@ impl Daemon {
         let host = self.conversations();
         let writer = request.window.as_deref().zip(request.tab).and_then(|(window, tab)| host.as_ref()?.session_of(window, tab));
         let answer = memory::serve(&store, request.call);
+        // The project dashboards look again (CON-206): a write shows there at once.
+        self.roots.lock().expect("roots").insert(request.root.clone());
+        self.wake_dashboards();
         match answer {
             Ok(result) => {
                 if let (memory::Call::JournalAdd { .. }, Some(session), Some(id)) = (&call, &writer, result["id"].as_u64()) {
@@ -1638,6 +1806,9 @@ fn off_types(root: &str) -> HashSet<String> {
 
 /// The dashboard's page: one file, no build step (ADR 0029).
 const DASHBOARD: &str = include_str!("dashboard.html");
+
+/// The project dashboard's page: one file, no build step, no outside library (CON-206).
+const PROJECT_PAGE: &str = include_str!("project.html");
 
 /// A project's journal as the tracker worker reads it.
 struct TrackerJournal(JournalMemory);

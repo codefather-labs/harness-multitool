@@ -362,8 +362,8 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
 
 /// Sessions are kept per project folder.
 fn sessions_dir(data_dir: &str, root: &str) -> String {
-    let slug: String = root.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();
-    format!("{}/sessions/{}", data_dir.trim_end_matches('/'), slug.trim_matches('-'))
+    // One place says where a folder's logs are: the daemon's project dashboard reads them too (CON-206).
+    harness_daemon::project_dash::sessions_dir(std::path::Path::new(data_dir.trim_end_matches('/')), root).to_string_lossy().into_owned()
 }
 
 /// What the startup page shows of a session.

@@ -120,7 +120,7 @@ splash (the key points of the harness as bullets, ideas and concepts tagged; OK 
 | session | Ctrl+O · click `▸ Thought for …` | fold or unfold the newest reasoning · that one |
 | session | Ctrl+T · Ctrl+W · Alt+1..9 · click a tab or `+` | new session tab · close the tab and end its session at once, a run in it stopped (the last tab gives way to a new empty one, journal#1690) · switch tab |
 | session | drag with the left button · Esc | select text and copy it on release (CON-188) · clear the selection; Shift+drag is the terminal's own selection |
-| session | click `⚙ Settings` | open the settings window |
+| session | click `⚙ Settings` · click `▦ Dashboard` or `/dashboard` | open the settings window · open the project's dashboard in the browser, or show its address when no browser opens (CON-206) |
 | permission prompt | 1 · 2 · 3 · ←→ / Tab · Enter · Esc · click a button | allow once · always allow · deny · choose · confirm · deny |
 | settings | Tab · ↑↓ · Space / Enter · Ctrl+S · Esc · click | change pane · move · select (provider, field, box) · save · close |
 | maps | Ctrl+click a `#N` ref (mind map) · click a node or an arrow pill with refs (flowchart) · click an entry's header in the ticket · click again or the ticket | unfold the entries as a ticket on the right of the map card · show that entry, fold the others · fold the ticket |

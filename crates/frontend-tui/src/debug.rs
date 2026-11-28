@@ -33,6 +33,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/flowchart [down]", "every flowchart symbol and gate / a flow top to bottom"),
     ("/permission", "a tool call waiting for approval"),
     ("/settings", "the settings window"),
+    ("/dashboard", "the project's dashboard in the browser: journal, mind maps, flowcharts, agents"),
     ("/tool read|edit|cat|tg|a2a|journal|fail|run", "tool call"),
     ("/hook start|compact|block|fail|timeout|run", "hooks firing on a loop event"),
     ("/hooks", "every hook outcome"),
@@ -477,6 +478,16 @@ pub fn sample_journal() -> JournalEvent {
     }
 }
 
+/// The project's dashboard (CON-206): a live window asks for it to be opened in the browser.
+pub fn open_dashboard(w: &mut Workspace) {
+    if w.live {
+        let tab = w.tabs[w.active].id;
+        w.outbox.push(Outgoing::OpenDashboard { tab });
+    } else {
+        w.toast = Some(Toast { kind: InboundKind::System, from: "dashboard".into(), text: "The dashboard is the daemon's page of a live window's project.".into() });
+    }
+}
+
 /// Runs a debug command (the text after `/`).
 fn command(w: &mut Workspace, cmd: &str) {
     let (name, arg) = cmd.split_once(' ').unwrap_or((cmd, ""));
@@ -617,6 +628,7 @@ fn command(w: &mut Workspace, cmd: &str) {
         }
         "permission" => w.overlay = Some(crate::model::Overlay::Permission(crate::overlay::sample_permission())),
         "settings" => crate::overlay::open_settings(w),
+        "dashboard" => open_dashboard(w),
         "tool" | "t" => match sample_tool(or(arg, "read")) {
             Some(c) => attach(v, Item::Tool(c)),
             None => v.transcript.push(Item::Tips { label: "UNKNOWN TOOL".into(), lines: vec!["/tool read|edit|cat|tg|a2a|journal|fail|run".into()] }),

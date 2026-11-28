@@ -1,0 +1,317 @@
+//! CON-206: a project's dashboard feed. The whole project once, then only what changed, pushed at
+//! once for the daemon's own journal calls and within a few seconds for anyone else's; and a
+//! conversation's feed that sends what its log grows by.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use harness_daemon::*;
+use serde_json::{Value, json};
+
+fn http(port: u16, path: &str) -> String {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+fn handshake(port: u16, path: &str) -> (TcpStream, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+    let mut head = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if s.read(&mut b).unwrap() == 0 {
+            break;
+        }
+        head.push(b[0]);
+    }
+    (s, String::from_utf8_lossy(&head).into_owned())
+}
+
+/// The next text message, skipping pings.
+fn next_text(s: &mut TcpStream) -> Value {
+    loop {
+        let mut h = [0u8; 2];
+        s.read_exact(&mut h).unwrap();
+        let mut len = u64::from(h[1] & 0x7f);
+        if len == 126 {
+            let mut b = [0u8; 2];
+            s.read_exact(&mut b).unwrap();
+            len = u64::from(u16::from_be_bytes(b));
+        } else if len == 127 {
+            let mut b = [0u8; 8];
+            s.read_exact(&mut b).unwrap();
+            len = u64::from_be_bytes(b);
+        }
+        let mut payload = vec![0u8; len as usize];
+        s.read_exact(&mut payload).unwrap();
+        if h[0] & 0x0f == 0x1 {
+            return serde_json::from_slice(&payload).unwrap();
+        }
+    }
+}
+
+fn memory(data: &Path, root: &str, call: Value) -> Value {
+    let client = client::Client::find(data).expect("the daemon");
+    let (status, answer) = client.request("POST", "/memory", "", &json!({"root": root, "owner": "test", "call": call}).to_string()).unwrap();
+    assert_eq!(status, 200, "{answer}");
+    answer["result"].clone()
+}
+
+fn add_entry(data: &Path, root: &str, body: &str) -> u64 {
+    let answer = memory(data, root, json!({"op": "journal_add", "entry": {"body": body, "category": "finding", "tags": ["dash"], "flags": [], "salience": null, "feature": null}}));
+    answer["id"].as_u64().unwrap_or_else(|| panic!("{answer}"))
+}
+
+/// The newest node of a map's answer with this text.
+fn newest(map: &Value, text: &str) -> u64 {
+    map["nodes"].as_array().unwrap().iter().filter(|n| n["text"] == text).filter_map(|n| n["id"].as_u64()).max().unwrap_or_else(|| panic!("no {text} in {map}"))
+}
+
+fn project_path(data: &Path, root: &str) -> String {
+    let place = harness_memory_journal::project::place(data, Path::new(root), None);
+    format!("/dashboard/project/{}", project_dash::project_id(&place.key))
+}
+
+fn log_line(seq: u64, event: Value) -> String {
+    let mut v = json!({"seq": seq, "at_ms": 1_800_000_000_000u64 + seq});
+    v.as_object_mut().unwrap().extend(event.as_object().unwrap().clone());
+    format!("{v}\n")
+}
+
+#[test]
+fn a_project_feed_sends_the_project_once_then_only_what_changed() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    let first = add_entry(data.path(), &root, "the first finding");
+    let map = memory(data.path(), &root, json!({"op": "map_new", "kind": "mindmap", "title": "a plan", "direction": null}));
+    let map_id = map["id"].as_u64().unwrap();
+    let flow = memory(data.path(), &root, json!({"op": "map_new", "kind": "flowchart", "title": "a flow", "direction": "down"}));
+    let flow_id = flow["id"].as_u64().unwrap();
+    let sessions = project_dash::sessions_dir(data.path(), &root);
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("s-one.jsonl"), log_line(0, json!({"event": "user_message", "text": "build the dashboard"}))).unwrap();
+
+    let path = project_path(data.path(), &root);
+    let token = daemon.admin_token().to_string();
+    // The page, and what is refused.
+    let page = http(daemon.port(), &format!("{path}?token={token}"));
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("Mind maps"), "{}", &page[..page.len().min(300)]);
+    assert!(http(daemon.port(), &format!("{path}?token=wrong")).starts_with("HTTP/1.1 401"));
+    assert!(http(daemon.port(), &format!("/dashboard/project/0000000000000000?token={token}")).starts_with("HTTP/1.1 404"));
+    assert!(!path.contains(folder.path().file_name().unwrap().to_str().unwrap()), "no folder in the address: {path}");
+
+    let (mut s, head) = handshake(daemon.port(), &format!("{path}/ws?token={token}"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let hello = next_text(&mut s);
+    assert_eq!(hello["t"], "hello");
+    assert_eq!(hello["project"]["root"], root.as_str());
+    let state = next_text(&mut s);
+    assert_eq!(state["t"], "state");
+    let kinds: Vec<&str> = state["items"].as_array().unwrap().iter().map(|i| i["t"].as_str().unwrap()).collect();
+    assert_eq!(kinds.iter().filter(|k| **k == "entry").count(), 1, "{kinds:?}");
+    assert!(kinds.contains(&"map") && kinds.contains(&"flowchart") && kinds.contains(&"session"), "{kinds:?}");
+    let flowchart = state["items"].as_array().unwrap().iter().find(|i| i["t"] == "flowchart").unwrap();
+    assert!(flowchart["svg"].as_str().unwrap().starts_with("<svg"), "the daemon draws the chart");
+
+    // The daemon's own journal call: pushed at once, and nothing else with it.
+    let made = Instant::now();
+    let second = add_entry(data.path(), &root, &format!("cites journal#{first}"));
+    let delta = next_text(&mut s);
+    assert!(made.elapsed() < Duration::from_millis(1500), "pushed in {:?}", made.elapsed());
+    assert_eq!(delta["t"], "delta");
+    let items = delta["items"].as_array().unwrap();
+    // The cited entry changed too: it shows the new link.
+    let ids: Vec<u64> = items.iter().filter(|i| i["t"] == "entry").map(|i| i["entry"]["id"].as_u64().unwrap()).collect();
+    assert!(ids.contains(&second) && items.iter().all(|i| i["t"] == "entry"), "{delta}");
+
+    // A node added to the mind map: one map, nothing else.
+    memory(data.path(), &root, json!({"op": "map_add", "map": map_id, "node": {"text": "a task", "kind": "task", "parent": null, "after": null, "label": "", "refs": [first]}}));
+    let delta = next_text(&mut s);
+    let items = delta["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{delta}");
+    assert_eq!((items[0]["t"].as_str(), items[0]["map"]["id"].as_u64()), (Some("map"), Some(map_id)));
+
+    // A symbol added to the flowchart: that chart, drawn again.
+    memory(data.path(), &root, json!({"op": "map_add", "map": flow_id, "node": {"text": "Start", "kind": "start", "parent": null, "after": null, "label": "", "refs": []}}));
+    let delta = next_text(&mut s);
+    let items = delta["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{delta}");
+    assert_eq!(items[0]["t"], "flowchart");
+    assert!(items[0]["svg"].as_str().unwrap().contains("Start"));
+
+    // A writer outside the daemon, as a session with no daemon: seen within a few seconds.
+    let place = harness_memory_journal::project::place(data.path(), Path::new(&root), None);
+    let mut conn = harness_memory_journal::journal::open_at(&place.file, &place.key, false).unwrap().unwrap();
+    let outside = harness_memory_journal::journal::NewEntry { body: "written outside".into(), category: "finding".into(), tags: vec!["dash".into()], salience: "medium".into(), ..Default::default() };
+    let made = Instant::now();
+    harness_memory_journal::journal::add(&mut conn, &outside, 10).unwrap();
+    let delta = next_text(&mut s);
+    assert!(made.elapsed() < Duration::from_secs(3), "seen in {:?}", made.elapsed());
+    assert_eq!(delta["items"][0]["entry"]["body"], "written outside", "{delta}");
+
+    // A session's log grows: its row changes.
+    let mut log = std::fs::OpenOptions::new().append(true).open(sessions.join("s-one.jsonl")).unwrap();
+    log.write_all(log_line(1, json!({"event": "turn_started", "turn": 1, "provider": "ollama", "model": "gemma"})).as_bytes()).unwrap();
+    let delta = next_text(&mut s);
+    assert_eq!(delta["items"][0]["t"], "session", "{delta}");
+    assert_eq!(delta["items"][0]["session"]["model"], "gemma");
+}
+
+#[test]
+fn a_conversation_feed_sends_its_items_then_what_it_grows_by() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    add_entry(data.path(), &root, "a project with a journal");
+    let sessions = project_dash::sessions_dir(data.path(), &root);
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("s-a.jsonl"), log_line(0, json!({"event": "user_message", "text": "hello"}))).unwrap();
+    std::fs::write(sessions.join("s-b.jsonl"), log_line(0, json!({"event": "user_message", "text": "other"}))).unwrap();
+    let path = project_path(data.path(), &root);
+    let token = daemon.admin_token();
+    let (_, refused) = handshake(daemon.port(), &format!("{path}/log/..%2Fetc/ws?token={token}"));
+    assert!(refused.starts_with("HTTP/1.1 404"), "{refused}");
+    let (mut s, head) = handshake(daemon.port(), &format!("{path}/log/s-a/ws?token={token}"));
+    assert!(head.starts_with("HTTP/1.1 101"), "{head}");
+    let first = next_text(&mut s);
+    assert_eq!((first["reset"].as_bool(), first["items"][0]["t"].as_str()), (Some(true), Some("hello")), "{first}");
+    // The other session's growth is not this feed's.
+    let mut other = std::fs::OpenOptions::new().append(true).open(sessions.join("s-b.jsonl")).unwrap();
+    other.write_all(log_line(1, json!({"event": "text_delta", "text": "not yours"})).as_bytes()).unwrap();
+    let mut log = std::fs::OpenOptions::new().append(true).open(sessions.join("s-a.jsonl")).unwrap();
+    log.write_all(log_line(1, json!({"event": "text_delta", "text": "Hi "})).as_bytes()).unwrap();
+    log.write_all(log_line(2, json!({"event": "text_delta", "text": "there"})).as_bytes()).unwrap();
+    let more = next_text(&mut s);
+    assert_eq!(more["items"], json!([{"k": "text", "t": "Hi there"}]), "{more}");
+}
+
+/// For a browser (CON-206): with MT_PROJECT_DASH_LIVE=<seconds> and MT_PROJECT_DASH_URL=<file>, a
+/// daemon of its own serves a fixture project and writes the page's address to the file. After 25 s
+/// it makes one change of each kind, 3 s apart, and says so in <file>.changes. Skipped otherwise.
+#[test]
+fn project_dashboard_live_demo() {
+    let (Some(secs), Some(out)) = (std::env::var("MT_PROJECT_DASH_LIVE").ok().and_then(|s| s.parse::<u64>().ok()), std::env::var_os("MT_PROJECT_DASH_URL")) else { return };
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::Builder::new().prefix("demo-project").tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    let d = data.path();
+    let mut ids = Vec::new();
+    let categories = ["decision", "finding", "update", "bug", "todo", "lesson"];
+    for i in 0..30u64 {
+        let flags: Vec<&str> = match i % 6 { 0 => vec!["specification", "constraint"], 3 => vec!["todo"], 4 => vec!["unverified"], _ => vec![] };
+        let cite = ids.last().map(|p: &u64| format!(" It cites journal#{p}.")).unwrap_or_default();
+        let answer = memory(d, &root, json!({"op": "journal_add", "entry": {"body": format!("Entry {i}: a {} about part {} of the demo.{cite}\nIts second line says more about it.", categories[i as usize % 6], i % 5), "category": categories[i as usize % 6], "tags": [format!("part{}", i % 5), "demo"], "flags": flags, "salience": null, "feature": null}}));
+        ids.push(answer["id"].as_u64().unwrap());
+    }
+    let node = |map: u64, text: &str, kind: &str, parent: Option<u64>, refs: Vec<u64>| -> u64 {
+        let answer = memory(d, &root, json!({"op": "map_add", "map": map, "node": {"text": text, "kind": kind, "parent": parent, "after": null, "label": "", "refs": refs}}));
+        newest(&answer, text)
+    };
+    let mut maps = Vec::new();
+    for m in 0..8u64 {
+        let made = memory(d, &root, json!({"op": "map_new", "kind": "mindmap", "title": format!("Plan {m}: part {}", m % 5), "direction": null}));
+        let id = made["id"].as_u64().unwrap();
+        let root_node = made["root"].as_u64().unwrap();
+        let goal = node(id, "The goal", "goal", None, vec![ids[m as usize]]);
+        let decision = node(id, "A decision", "decision", None, vec![ids[m as usize + 1], ids[m as usize + 2]]);
+        for t in 0..3 {
+            node(id, &format!("Task {t}"), "task", Some(decision), vec![ids[(m as usize * 3 + t) % 30]]);
+        }
+        node(id, "A question", "question", Some(goal), vec![]);
+        maps.push((id, root_node, goal, decision));
+    }
+    let flow = memory(d, &root, json!({"op": "map_new", "kind": "flowchart", "title": "How a change reaches the page", "direction": "down"}));
+    let flow_id = flow["id"].as_u64().unwrap();
+    let mut after: Option<u64> = None;
+    for (text, kind) in [("A change", "start"), ("Through the daemon?", "decision"), ("Wake at once", "process"), ("Send the delta", "io"), ("Patched", "end")] {
+        let answer = memory(d, &root, json!({"op": "map_add", "map": flow_id, "node": {"text": text, "kind": kind, "parent": null, "after": after, "label": "", "refs": []}}));
+        after = Some(newest(&answer, text));
+    }
+    let flow2 = memory(d, &root, json!({"op": "map_new", "kind": "flowchart", "title": "A second flow", "direction": "right"}));
+    let flow2_id = flow2["id"].as_u64().unwrap();
+    let mut after2: Option<u64> = None;
+    for (text, kind) in [("Begin", "start"), ("Read", "io"), ("Done", "end")] {
+        let answer = memory(d, &root, json!({"op": "map_add", "map": flow2_id, "node": {"text": text, "kind": kind, "parent": null, "after": after2, "label": "", "refs": []}}));
+        after2 = Some(newest(&answer, text));
+    }
+    // Links: two mind maps, and a mind map's decision to the flowchart.
+    let place = harness_memory_journal::project::place(d, Path::new(&root), None);
+    let mut conn = harness_memory_journal::journal::open_at(&place.file, &place.key, false).unwrap().unwrap();
+    let flow_nodes = harness_memory_journal::mindmap::load(&conn, flow_id as i64).unwrap().unwrap();
+    harness_memory_journal::mindmap::add_cross_link(&mut conn, maps[0].0 as i64, maps[0].3 as i64, maps[1].0 as i64, maps[1].2 as i64, "depends on", 1).unwrap();
+    harness_memory_journal::mindmap::add_cross_link(&mut conn, maps[0].0 as i64, maps[0].3 as i64, flow_id as i64, flow_nodes.nodes[1].id, "the flow", 1).unwrap();
+    harness_memory_journal::mindmap::add_edge(&mut conn, maps[2].0 as i64, maps[2].2 as i64, maps[2].3 as i64, "leads to", &[ids[5] as i64], 1).unwrap();
+    // MT_PROJECT_DASH_SCALE=<n>: n times as much again, written straight to the journal, to see the
+    // page at a real project's size.
+    let scale: usize = std::env::var("MT_PROJECT_DASH_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+    let owner = harness_memory_journal::mindmap::Owner { nick: "demo".into(), host: None };
+    for i in 0..scale * 60 {
+        let body = format!("Bulk entry {i}: a decision about part {} with a body long enough to look like a real one. It weighs options, names files such as crates/daemon/src/lib.rs:{i}, and cites journal#{}.", i % 7, 1 + i % 30);
+        harness_memory_journal::journal::add(&mut conn, &harness_memory_journal::journal::NewEntry { body, category: categories[i % 6].into(), tags: vec![format!("bulk{}", i % 9)], salience: "medium".into(), ..Default::default() }, 100 + i as i64).unwrap();
+    }
+    for m in 0..scale * 4 {
+        let (id, root_node) = harness_memory_journal::mindmap::create(&mut conn, &format!("Bulk plan {m}"), &owner, 200).unwrap();
+        let mut parent = root_node;
+        for k in 0..8 {
+            let n = harness_memory_journal::mindmap::add_node(&mut conn, id, Some(if k % 3 == 0 { root_node } else { parent }), ["task", "decision", "fact", "goal"][k % 4], &format!("Node {k} of plan {m}"), &[1 + (k as i64 % 30)], 200).unwrap();
+            parent = n;
+        }
+        if m > 0 && m % 3 == 0 {
+            let _ = harness_memory_journal::mindmap::add_cross_link(&mut conn, id, root_node, maps[m % maps.len()].0 as i64, maps[m % maps.len()].1 as i64, "relates", 200);
+        }
+    }
+    let sessions = project_dash::sessions_dir(d, &root);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut seq = 0;
+    let mut lines = String::new();
+    for event in [
+        json!({"event": "user_message", "text": "Build the project dashboard, please."}),
+        json!({"event": "turn_started", "turn": 1, "provider": "anthropic", "model": "claude-opus-5-5"}),
+        json!({"event": "thinking_delta", "text": "The daemon already serves a page; "}),
+        json!({"event": "thinking_delta", "text": "I will build on it."}),
+        json!({"event": "text_delta", "text": "I will read the daemon first. "}),
+        json!({"event": "model_tool_call", "call": {"id": "c1", "name": "read", "input": {"path": "crates/daemon/src/lib.rs"}}}),
+        json!({"event": "tool_result", "id": "c1", "output": "pub struct Daemon { … }", "is_error": false}),
+        json!({"event": "text_delta", "text": "It has a WebSocket already."}),
+    ] {
+        lines.push_str(&log_line(seq, event));
+        seq += 1;
+    }
+    std::fs::write(sessions.join("s-builder.jsonl"), &lines).unwrap();
+    std::fs::write(sessions.join("s-reviewer.jsonl"), log_line(0, json!({"event": "user_message", "text": "Review the dashboard's feed."}))).unwrap();
+    std::fs::write(&out, format!("http://127.0.0.1:{}{}?token={}", daemon.port(), project_path(d, &root), daemon.admin_token())).unwrap();
+    let changes = Path::new(&out).with_extension("changes");
+    let say = |what: &str| {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&changes).unwrap();
+        let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis();
+        writeln!(f, "{what} at {ms}").unwrap();
+    };
+    std::thread::sleep(Duration::from_secs(25));
+    let added = add_entry(d, &root, "A new entry, pushed live.");
+    say(&format!("entry {added}"));
+    std::thread::sleep(Duration::from_secs(3));
+    let n = node(maps[3].0, "A node added live", "idea", Some(maps[3].2), vec![added]);
+    say(&format!("node {} {n}", maps[3].0));
+    std::thread::sleep(Duration::from_secs(3));
+    memory(d, &root, json!({"op": "map_add", "map": flow2_id, "node": {"text": "Added live", "kind": "process", "parent": null, "after": after2, "label": "", "refs": []}}));
+    say(&format!("flowchart {flow2_id}"));
+    std::thread::sleep(Duration::from_secs(3));
+    let mut log = std::fs::OpenOptions::new().append(true).open(sessions.join("s-builder.jsonl")).unwrap();
+    log.write_all(log_line(seq, json!({"event": "text_delta", "text": " And now a line came live."})).as_bytes()).unwrap();
+    say("log s-builder");
+    let end = Instant::now() + Duration::from_secs(secs);
+    while Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}

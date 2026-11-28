@@ -2683,6 +2683,20 @@ impl Live {
                 Outgoing::Unqueue { tab, text } => {
                     self.sessions.unqueue(tab, &text);
                 }
+                Outgoing::OpenDashboard { tab } => {
+                    let text = match dashboard_url(&self.root) {
+                        Ok(url) if can_open_browser() && open_browser(&url) => "Opened the project's dashboard in the browser.".to_string(),
+                        Ok(url) => {
+                            // No browser here (an ssh window): the address on a line of its own, to copy.
+                            if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab) {
+                                t.view.transcript.push(frontend_tui::model::Item::Tips { label: "DASHBOARD".into(), lines: vec!["Open it in a browser on the daemon's machine:".into(), url] });
+                            }
+                            "No browser here: the dashboard's address is in the conversation.".to_string()
+                        }
+                        Err(why) => why,
+                    };
+                    w.toast = Some(frontend_tui::model::Toast { kind: frontend_tui::model::InboundKind::System, from: "dashboard".into(), text });
+                }
                 Outgoing::Init { tab } => {
                     let lines = match init_project(&self.root) {
                         Ok(created) if created.is_empty() => vec!["Nothing to do: the docs tree and .harness/ are already here.".to_string()],
@@ -3130,6 +3144,24 @@ fn provider_base_url(session: &harness_session::Settings, id: &str) -> String {
 const LOCAL_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
 /// Opens the user's browser. MULTITOOL_BROWSER names another command, or `none`.
+/// The address of a project's dashboard (CON-206): the daemon's page of this folder's project,
+/// with the daemon's token. The project is named by a hash of its key, not by its folder.
+fn dashboard_url(root: &str) -> Result<String, String> {
+    let data = config::data_dir().map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(harness_daemon::address_path(&data)).map_err(|_| "The dashboard is the daemon's: no daemon is running here.".to_string())?;
+    let address: harness_daemon::Address = serde_json::from_str(&text).map_err(|e| format!("The daemon's address is unreadable: {e}"))?;
+    Ok(format!("http://127.0.0.1:{}/dashboard/project/{}?token={}", address.port, harness_daemon::project_dash::id_of_folder(&data, root), address.admin))
+}
+
+/// Whether this window can show a browser: on Linux and the BSDs only with a display; an ssh
+/// session without one gets the address instead (CON-206).
+fn can_open_browser() -> bool {
+    if std::env::var("MULTITOOL_BROWSER").is_ok() || cfg!(any(target_os = "macos", windows)) {
+        return true;
+    }
+    std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some()
+}
+
 fn open_browser(url: &str) -> bool {
     use std::process::{Command, Stdio};
     let mut command = match std::env::var("MULTITOOL_BROWSER") {

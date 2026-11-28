@@ -98,6 +98,19 @@ The daemon serves a page on its HTTP port, `/dashboard`, local only, opened with
 
 The token lets whoever has it see and start games, so keep it to yourself.
 
+### The project dashboard
+
+`▦ Dashboard` in a session, above `⚙ Settings`, or `/dashboard`, opens the daemon's page of the window's project in the browser: `/dashboard/project/<pid>?token=…`, where `<pid>` is a hash of the project's key, so no folder name is in the address (CON-206). The page is one file with no build and no outside library, in English, with a sidebar:
+
+- **Journal**: the entries, newest first, with their id, date, category, tags and flags; a click opens the body and its links. Filters by words, category and flag.
+- **Mind maps**: every mind map of the project as one 3D graph. The project is point 0 at the centre, each map's root hangs from it and its nodes from their parents; a map's own edges and the links across maps (CON-196) are drawn too. Drag rotates, the wheel zooms, Shift+drag or a right drag pans. A click on a node or an edge opens a panel at the bottom with the journal entries it refers to and the flowcharts linked to it.
+- **Flowcharts**: every flowchart, drawn in full one under the other, as the daemon draws them for Telegram. The wheel scrolls a chart up, down, left and right and the page past it; Ctrl+wheel, a pinch or the `− + fit 1:1` buttons zoom it; a drag pans it.
+- **Agents**: the project's sessions, newest first, the open ones marked. A click opens the conversation, tool calls folded.
+
+The page holds one WebSocket to the daemon and never polls. The daemon sends only what changed, an entry, a map, a chart, a session or a conversation's new messages, and the page changes only that part. Changes made through the daemon arrive at once. Changes made by a program that opened the journal itself (a session with no daemon, the command line) arrive within about a second, when the daemon notices the database changed (SQLite's `data_version`), and so do sessions' new messages, when their logs grow. A conversation opened on the Agents tab has a socket of its own, which sends what its log grows by.
+
+The token is the daemon's, made anew at each start: after a restart an open page says so, and the button opens the new address.
+
 ## Across machines
 
 The project's principles name many agents across machines as the normal case (P-9), and the roadmap plans for it. Today the daemon serves one machine.

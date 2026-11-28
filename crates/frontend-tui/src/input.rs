@@ -441,6 +441,10 @@ pub fn click(s: &mut AppState, drawn: &Drawn, col: u16, row: u16) -> Outcome {
             crate::overlay::open_settings(w);
             Outcome::Stay
         }
+        (Mode::Session(w), Target::Dashboard) => {
+            crate::debug::open_dashboard(w);
+            Outcome::Stay
+        }
         (Mode::Session(w), Target::Tab(i)) => {
             switch_tab(w, i);
             Outcome::Stay
@@ -523,6 +527,39 @@ mod tests {
         let Mode::Session(w) = &s.mode else { unreachable!() };
         assert!(matches!(w.overlay, Some(crate::model::Overlay::Settings(_))));
         assert!(w.outbox.contains(&crate::model::Outgoing::ProjectCallbacks { tab }), "{:?}", w.outbox);
+    }
+
+    /// CON-206: Dashboard sits above Settings, each its own button; a click on it, or /dashboard,
+    /// asks for the project's dashboard, and Settings still opens the settings.
+    #[test]
+    fn the_dashboard_button_sits_above_settings_and_asks_for_the_dashboard() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let t = crate::theme::Theme::builtin("dark").unwrap();
+        let mut s = fixtures::maps();
+        let Mode::Session(w) = &mut s.mode else { unreachable!() };
+        w.live = true;
+        let tab = w.tabs[w.active].id;
+        let mut term = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        let mut drawn = Drawn::default();
+        term.draw(|f| drawn = crate::draw(f, &s, &t)).unwrap();
+        let dashboard = drawn.hits.iter().find(|h| matches!(h.target, Target::Dashboard)).expect("the dashboard button").rect;
+        let settings = drawn.hits.iter().find(|h| matches!(h.target, Target::Settings)).expect("the settings button").rect;
+        assert_eq!((dashboard.x, dashboard.width), (settings.x, settings.width), "one column");
+        assert_eq!(dashboard.y + dashboard.height, settings.y, "Dashboard right above Settings");
+        assert!(dashboard.height >= 3 && settings.height >= 3);
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Dashboard") && screen.contains("Settings"));
+        click(&mut s, &drawn, dashboard.x + 1, dashboard.y + 1);
+        let Mode::Session(w) = &mut s.mode else { unreachable!() };
+        assert!(w.outbox.contains(&crate::model::Outgoing::OpenDashboard { tab }), "{:?}", w.outbox);
+        assert!(w.overlay.is_none(), "the dashboard is not the settings");
+        w.outbox.clear();
+        w.view_mut().composer.text = "/dashboard".into();
+        crate::debug::submit(w);
+        assert!(w.outbox.contains(&crate::model::Outgoing::OpenDashboard { tab }), "{:?}", w.outbox);
+        click(&mut s, &drawn, settings.x + 1, settings.y + 1);
+        let Mode::Session(w) = &s.mode else { unreachable!() };
+        assert!(matches!(w.overlay, Some(crate::model::Overlay::Settings(_))));
     }
 
     /// A session whose tab sent 'a', 'b' and 'c', with `draft` typed.

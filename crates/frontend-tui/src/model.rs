@@ -216,6 +216,8 @@ pub enum Outgoing {
     /// Ctrl+W: the tab's session ends at once, a run in it stopped, so what it holds (an Ollama
     /// model) is let go (journal#1690).
     CloseTab { tab: u64 },
+    /// Open the project's dashboard in the browser (CON-206).
+    OpenDashboard { tab: u64 },
     /// The user's message in a room's tab, to every member (CON-203).
     RoomPost { tab: u64, text: String },
     /// `/room close` in a room's tab.
