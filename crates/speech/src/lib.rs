@@ -305,8 +305,36 @@ pub fn transcribe(data_dir: &Path, chosen: Model, note: &[u8]) -> Result<String,
     transcribe_samples(data_dir, chosen, &decode(note)?)
 }
 
-/// The words in 16 kHz mono samples. The model is loaded for each and let go: seconds to load,
-/// against gigabytes held by the daemon between notes.
+/// The longest piece the engine is given: Whisper hears 30 s at a time and drops the rest of a
+/// longer recording without a word (journal#1733), so a note is cut into pieces under that.
+const PIECE: usize = 28 * 16_000;
+/// A piece is cut no earlier than this, at its quietest moment after it.
+const SHORTEST_CUT: usize = 20 * 16_000;
+/// The span whose loudness is weighed for a cut: 100 ms.
+const WINDOW: usize = 1_600;
+/// Pieces per run of the engine: the model loads once for each run, and a run is not handed
+/// thousands of files for a recording of hours.
+const BATCH: usize = 32;
+
+/// Where a recording is cut: pieces of at most [`PIECE`] samples, each ending at the quietest
+/// [`WINDOW`] between [`SHORTEST_CUT`] and [`PIECE`], so that no word is split; together they hold
+/// every sample once, in order. A recording of any length is cut so (journal#1733).
+fn pieces(samples: &[f32]) -> Vec<std::ops::Range<usize>> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    while samples.len() - start > PIECE {
+        let energy = |at: usize| samples[at..at + WINDOW].iter().map(|x| x * x).sum::<f32>();
+        let quietest = (start + SHORTEST_CUT..=start + PIECE - WINDOW).step_by(WINDOW / 2).min_by(|a, b| energy(*a).total_cmp(&energy(*b))).unwrap_or(start + PIECE - WINDOW);
+        let cut = quietest + WINDOW / 2;
+        out.push(start..cut);
+        start = cut;
+    }
+    out.push(start..samples.len());
+    out
+}
+
+/// The words in 16 kHz mono samples, of any length. The model is loaded for each run and let go:
+/// seconds to load, against gigabytes held by the daemon between notes.
 pub fn transcribe_samples(data_dir: &Path, chosen: Model, samples: &[f32]) -> Result<String, String> {
     if !ready(data_dir, chosen) {
         return Err(MISSING_BACKEND.to_string());
@@ -314,37 +342,57 @@ pub fn transcribe_samples(data_dir: &Path, chosen: Model, samples: &[f32]) -> Re
     let dir = model_dir(data_dir, chosen);
     let needed = |ending: &str| file_ending(&dir, ending).ok_or(format!("the model has no {ending} file"));
     let (encoder, decoder, tokens) = (needed("encoder.int8.onnx")?, needed("decoder.int8.onnx")?, needed("tokens.txt")?);
+    let joiner = match chosen.engine {
+        Engine::Parakeet => Some(needed("joiner.int8.onnx")?),
+        Engine::Whisper => None,
+    };
     let _running = RUNNING.lock().map_err(|_| "an earlier note broke the engine".to_string())?;
-    let sound = speech_dir(data_dir).join(format!("note-{}.wav", std::process::id()));
-    write_wav(&sound, samples)?;
-    let mut command = Command::new(runtime_program(data_dir));
-    command.arg(format!("--tokens={}", tokens.display())).arg(format!("--num-threads={THREADS}"));
-    match chosen.engine {
-        Engine::Whisper => {
-            command.arg(format!("--whisper-encoder={}", encoder.display())).arg(format!("--whisper-decoder={}", decoder.display())).arg("--whisper-task=transcribe");
+    let mut words: Vec<String> = Vec::new();
+    let cuts = pieces(samples);
+    for (batch, ranges) in cuts.chunks(BATCH).enumerate() {
+        let sounds: Vec<PathBuf> = (0..ranges.len()).map(|i| speech_dir(data_dir).join(format!("note-{}-{batch}-{i}.wav", std::process::id()))).collect();
+        let written = ranges.iter().zip(&sounds).try_for_each(|(range, sound)| write_wav(sound, &samples[range.clone()]));
+        let output = written.and_then(|()| {
+            let mut command = Command::new(runtime_program(data_dir));
+            command.arg(format!("--tokens={}", tokens.display())).arg(format!("--num-threads={THREADS}"));
+            match &joiner {
+                None => {
+                    command.arg(format!("--whisper-encoder={}", encoder.display())).arg(format!("--whisper-decoder={}", decoder.display())).arg("--whisper-task=transcribe");
+                }
+                Some(joiner) => {
+                    command.arg(format!("--encoder={}", encoder.display())).arg(format!("--decoder={}", decoder.display())).arg(format!("--joiner={}", joiner.display()));
+                }
+            }
+            command.args(&sounds).stdin(Stdio::null()).output().map_err(|e| format!("starting the speech runtime: {e}"))
+        });
+        for sound in &sounds {
+            let _ = std::fs::remove_file(sound);
         }
-        Engine::Parakeet => {
-            let joiner = needed("joiner.int8.onnx")?;
-            command.arg(format!("--encoder={}", encoder.display())).arg(format!("--decoder={}", decoder.display())).arg(format!("--joiner={}", joiner.display()));
+        let output = output?;
+        let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() {
+            let tail: Vec<&str> = text.lines().rev().take(4).collect();
+            return Err(format!("the speech runtime failed: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" ")));
         }
+        // One result per piece, in the order given: fewer would be a transcript with a hole.
+        let texts = texts_in(&text);
+        if texts.len() != ranges.len() {
+            return Err(format!("the speech runtime gave {} results for {} pieces of the note", texts.len(), ranges.len()));
+        }
+        words.extend(texts.into_iter().filter(|t| !t.is_empty()));
     }
-    let output = command.arg(&sound).stdin(Stdio::null()).output().map_err(|e| format!("starting the speech runtime: {e}"));
-    let _ = std::fs::remove_file(&sound);
-    let output = output?;
-    let text = format!("{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-    if !output.status.success() {
-        let tail: Vec<&str> = text.lines().rev().take(4).collect();
-        return Err(format!("the speech runtime failed: {}", tail.into_iter().rev().collect::<Vec<_>>().join(" ")));
-    }
-    words_in(&text).ok_or_else(|| "the speech runtime gave no result".to_string())
+    Ok(words.join(" "))
 }
 
-/// The runtime ends with a line of JSON holding the text.
-fn words_in(output: &str) -> Option<String> {
-    output.lines().rev().find_map(|line| {
-        let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
-        Some(value["text"].as_str()?.trim().to_string())
-    })
+/// The runtime prints a line of JSON holding the text for each file it was given, in order.
+fn texts_in(output: &str) -> Vec<String> {
+    output
+        .lines()
+        .filter_map(|line| {
+            let value: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
+            Some(value["text"].as_str()?.trim().to_string())
+        })
+        .collect()
 }
 
 fn write_wav(path: &Path, samples: &[f32]) -> Result<(), String> {
@@ -660,8 +708,10 @@ mod tests {
 
     #[test]
     fn the_runtimes_last_line_holds_the_words() {
-        assert_eq!(words_in("noise\n{\"lang\": \"\", \"text\": \" привет \", \"tokens\":[]}\n").as_deref(), Some("привет"));
-        assert_eq!(words_in("Elapsed: 1\n"), None);
+        assert_eq!(texts_in("noise\n{\"lang\": \"\", \"text\": \" привет \", \"tokens\":[]}\n"), ["привет"]);
+        assert!(texts_in("Elapsed: 1\n").is_empty());
+        // Two files in one run: one result each, in order (journal#1733).
+        assert_eq!(texts_in("a.wav\n{\"text\": \"один\"}\nb.wav\n{\"text\": \"два\"}\n"), ["один", "два"]);
     }
 
     #[test]
@@ -733,6 +783,38 @@ mod tests {
         }
     }
 
+    /// journal#1733: a recording of any length is cut into pieces of at most 28 s, at its quiet
+    /// moments, every sample in one piece, in order.
+    #[test]
+    fn a_long_recording_is_cut_at_its_quiet_moments() {
+        assert_eq!(pieces(&vec![0.5; 10 * 16_000]), vec![0..160_000], "a short note is one piece");
+        assert_eq!(pieces(&[]), vec![0..0]);
+        // 170 s of tone, silent for 200 ms every 25 s: the last 20 s need no cut.
+        let mut samples = vec![0.5f32; 170 * 16_000];
+        let quiet: Vec<usize> = (1..7).map(|k| k * 25 * 16_000).collect();
+        for q in &quiet {
+            samples[*q..*q + 3_200].iter_mut().for_each(|x| *x = 0.0);
+        }
+        let cut = pieces(&samples);
+        assert_eq!(cut.first().unwrap().start, 0);
+        assert_eq!(cut.last().unwrap().end, samples.len());
+        for pair in cut.windows(2) {
+            assert_eq!(pair[0].end, pair[1].start, "no gap, no overlap");
+        }
+        for piece in &cut {
+            assert!(piece.len() <= PIECE, "{piece:?} is over 28 s");
+        }
+        for piece in &cut[..cut.len() - 1] {
+            assert!(quiet.iter().any(|q| piece.end > *q && piece.end < q + 3_200), "{piece:?} is not cut in the silence");
+        }
+        // An hour of steady sound, no silence at all: still cut, still whole. Length is no limit;
+        // an hour keeps the test's memory small.
+        let hour = vec![0.1f32; 3600 * 16_000];
+        let cut = pieces(&hour);
+        assert!(cut.iter().all(|p| p.len() <= PIECE) && cut.last().unwrap().end == hour.len());
+        assert!(cut.len() >= 3600 / 28);
+    }
+
     #[test]
     fn a_wav_says_what_it_holds() {
         let dir = tempfile::tempdir().unwrap();
@@ -742,6 +824,25 @@ mod tests {
         assert_eq!(bytes.len(), 44 + 6);
         assert_eq!(&bytes[..4], b"RIFF");
         assert_eq!(u32::from_le_bytes(bytes[24..28].try_into().unwrap()), 16_000);
+    }
+
+    /// journal#1733: a note longer than Whisper's 30 s is heard whole. With MULTITOOL_TEST_SPEECH_DIR
+    /// holding the runtime and MULTITOOL_TEST_MODELS' first model, MULTITOOL_TEST_LONG_WAV (16 kHz, 16
+    /// bits, mono, over 30 s) must give a text with MULTITOOL_TEST_EXPECT, words said after 30 s.
+    #[test]
+    #[ignore]
+    fn a_long_note_is_heard_whole() {
+        let dir = std::env::var("MULTITOOL_TEST_SPEECH_DIR").unwrap();
+        let wav = std::fs::read(std::env::var("MULTITOOL_TEST_LONG_WAV").unwrap()).unwrap();
+        let samples: Vec<f32> = wav[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b) as f32 / 32768.0).collect();
+        assert!(samples.len() > 30 * 16_000, "the recording is over 30 s");
+        let name = std::env::var("MULTITOOL_TEST_MODELS").unwrap();
+        let wanted = model(name.split(',').next().unwrap()).unwrap();
+        let start = std::time::Instant::now();
+        let words = transcribe_samples(Path::new(&dir), wanted, &samples).unwrap();
+        eprintln!("{} s of speech in {:?}: {words}", samples.len() / 16_000, start.elapsed());
+        let expect = std::env::var("MULTITOOL_TEST_EXPECT").unwrap();
+        assert!(words.contains(&expect), "the words after 30 s are missing: {words}");
     }
 
     /// The real thing: fetches what MULTITOOL_TEST_MODELS need that is not in MULTITOOL_TEST_SPEECH_DIR, and runs

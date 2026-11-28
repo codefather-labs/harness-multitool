@@ -27,7 +27,7 @@ A message from Telegram reaches the agent as `[telegram_message]: <text>` (CON-1
 
 The agent treats it as a message typed in its window: it counts as the user's words, for example for approving a plan. Callbacks and other agents' messages stay data, and a permission prompt is still answered in the window.
 
-- **Voice notes** are transcribed on this machine by the engine chosen in Settings > Speech to text (whisper or parakeet), and arrive as `[telegram_voice_message]: <text>` (CON-89). With no engine set up, you are told in the window and in the chat; the agent is not.
+- **Voice notes** are transcribed on this machine by the engine chosen in Settings > Speech to text (whisper or parakeet), and arrive as `[telegram_voice_message]: <text>` (CON-89). A note of any length is heard whole: Whisper hears 30 s at a time, so a longer recording is cut at its quiet moments into pieces of at most 28 s, all of them read in one run of the engine and their words joined (journal#1733). With no engine set up, you are told in the window and in the chat; the agent is not.
 - **Pictures and files** are fetched by the daemon, up to Telegram's 20 MB, and saved to `<data dir>/telegram/files/` (readable only by you, removed after 30 days). The agent gets the caption with an `attached: <path> (<type>, <size>)` line per file, for its file tools (CON-160).
 
 A message for a session that is not open waits for it and goes by itself when it opens, marked `(sent <local time>, held until now)`. A message that waited more than 24 hours is dropped and said, never delivered as new (CON-168).
