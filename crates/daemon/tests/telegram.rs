@@ -114,7 +114,7 @@ fn update(id: i64, user: i64, text: &str) -> Value {
 }
 
 fn config(url: &str, allowed: &[i64]) -> Config {
-    Config { base_url: url.into(), token: Secret::new(TOKEN), allowed_users: allowed.to_vec(), chat: None, poll_timeout_s: 0, transcriber: None, terminal: None }
+    Config { base_url: url.into(), token: Secret::new(TOKEN), allowed_users: allowed.to_vec(), chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None }
 }
 
 struct World {

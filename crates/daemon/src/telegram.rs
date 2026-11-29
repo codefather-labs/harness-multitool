@@ -42,6 +42,8 @@ pub struct Config {
     /// The command that opens a terminal window for /open and /new (CON-167); none: the first
     /// one found.
     pub terminal: Option<String>,
+    /// A local Bot API server to run and poll instead of the cloud one (CON-207); none: the cloud.
+    pub local_server: Option<crate::bot_server::LocalServer>,
 }
 
 /// A voice note's bytes to its words.
@@ -64,6 +66,9 @@ struct Kept {
     /// The chats that have the Service button (CON-169).
     #[serde(default)]
     shown_keyboard: Vec<Key>,
+    /// "local" once the bot was logged out of the cloud server to run on a local one (CON-207).
+    #[serde(default)]
+    server: Option<String>,
 }
 
 /// The persistent button's text, and what pressing it sends (CON-169).
@@ -129,6 +134,8 @@ pub(crate) struct Channel {
     reloading: Option<(Key, std::time::Instant, Vec<String>)>,
     /// Windows asked to leave from Telegram (CON-192): the chat, when, the window, its label.
     exiting: Vec<(Key, std::time::Instant, String, String)>,
+    /// The local Bot API server it runs and polls (CON-207); stopped with the channel.
+    server: Option<crate::bot_server::Running>,
 }
 
 /// One thing a button of /open or /new stands for.
@@ -163,11 +170,11 @@ impl Channel {
     pub(crate) fn new(config: Config) -> Channel {
         let timeout = Duration::from_secs(config.poll_timeout_s + 10);
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout)).build().into();
-        Channel { config, agent, kept: Kept::default(), reply_to: None, delivered: 0, ignored: 0, last_error: None, say_error: None, plans: Default::default(), picks: Default::default(), reloading: None, exiting: Vec::new() }
+        Channel { config, agent, kept: Kept::default(), reply_to: None, delivered: 0, ignored: 0, last_error: None, say_error: None, plans: Default::default(), picks: Default::default(), reloading: None, exiting: Vec::new(), server: None }
     }
 
     pub(crate) fn status(&self) -> Value {
-        json!({"on": true, "delivered": self.delivered, "ignored": self.ignored, "can_reply": self.reply_target().is_some(), "bound": self.kept.bindings.len(), "held": self.kept.held.len(), "last_error": self.last_error.as_ref().or(self.say_error.as_ref())})
+        json!({"on": true, "server": if self.server.is_some() { "local" } else { "cloud" }, "delivered": self.delivered, "ignored": self.ignored, "can_reply": self.reply_target().is_some(), "bound": self.kept.bindings.len(), "held": self.kept.held.len(), "last_error": self.last_error.as_ref().or(self.say_error.as_ref())})
     }
 
     fn reply_target(&self) -> Option<Key> {
@@ -205,7 +212,20 @@ impl Channel {
     }
 
     fn request(&self) -> Requester {
-        Requester { agent: self.agent.clone(), base_url: self.config.base_url.trim_end_matches('/').to_string(), token: self.config.token.clone() }
+        match &self.server {
+            Some(server) => Requester { agent: self.agent.clone(), base_url: server.base_url.clone(), token: self.config.token.clone(), local: true },
+            None => Requester { agent: self.agent.clone(), base_url: self.config.base_url.trim_end_matches('/').to_string(), token: self.config.token.clone(), local: false },
+        }
+    }
+
+    /// Stops the local Bot API server, if one runs (CON-207).
+    pub(crate) fn stop_server(&mut self) {
+        self.server = None;
+    }
+
+    /// The cloud server's address, whichever server is polled.
+    fn cloud(&self) -> Requester {
+        Requester { agent: self.agent.clone(), base_url: self.config.base_url.trim_end_matches('/').to_string(), token: self.config.token.clone(), local: false }
     }
 }
 
@@ -214,6 +234,8 @@ struct Requester {
     agent: ureq::Agent,
     base_url: String,
     token: Secret,
+    /// A local Bot API server in its local mode (CON-207): files are paths on this machine.
+    local: bool,
 }
 
 impl Requester {
@@ -266,19 +288,56 @@ impl Requester {
 }
 
 impl Requester {
-    /// A file a message has, by its id. The address holds the token: errors are cleaned.
+    /// Where a message's file is, by its id: a path on this machine from a local server, else a
+    /// path on the cloud server's file address.
+    fn file_path(&self, id: &str) -> Result<String, String> {
+        match self.call("getFile", &json!({"file_id": id})) {
+            Answer::Result(file) => file["file_path"].as_str().map(str::to_string).ok_or("Telegram gave no file path".to_string()),
+            Answer::Wait(seconds) => Err(format!("Telegram asks to wait {seconds} s")),
+            Answer::Failed(message) => Err(message),
+        }
+    }
+
+    /// A file a message has, by its id, in memory: for a voice note. The address holds the token:
+    /// errors are cleaned.
     fn fetch_file(&self, id: &str) -> Result<Vec<u8>, String> {
-        let path = match self.call("getFile", &json!({"file_id": id})) {
-            Answer::Result(file) => file["file_path"].as_str().map(str::to_string).ok_or("Telegram gave no file path")?,
-            Answer::Wait(seconds) => return Err(format!("Telegram asks to wait {seconds} s")),
-            Answer::Failed(message) => return Err(message),
-        };
+        let path = self.file_path(id)?;
+        if self.local {
+            let bytes = std::fs::read(&path).map_err(|e| format!("reading the file the server got: {e}"))?;
+            let _ = std::fs::remove_file(&path);
+            return Ok(bytes);
+        }
         let url = format!("{}/file/bot{}/{path}", self.base_url, self.token.expose());
         let mut response = self.agent.get(&url).call().map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
         if !response.status().is_success() {
             return Err(format!("fetching the file: Telegram answered {}", response.status().as_u16()));
         }
         response.body_mut().with_config().limit(MAX_FILE).read_to_vec().map_err(|e| self.clean(&format!("fetching the file: {e}")))
+    }
+
+    /// A file a message has, by its id, put at `to` without being held in memory (CON-207): moved
+    /// from a local server's folder, else streamed from the cloud server. Answers its size.
+    fn fetch_to(&self, id: &str, to: &Path) -> Result<u64, String> {
+        let path = self.file_path(id)?;
+        if self.local {
+            if std::fs::rename(&path, to).is_err() {
+                // Another file system: copied, then the server's copy goes.
+                std::fs::copy(&path, to).map_err(|e| format!("taking the file the server got: {e}"))?;
+                let _ = std::fs::remove_file(&path);
+            }
+            return std::fs::metadata(to).map(|m| m.len()).map_err(|e| e.to_string());
+        }
+        let url = format!("{}/file/bot{}/{path}", self.base_url, self.token.expose());
+        let mut response = self.agent.get(&url).call().map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
+        if !response.status().is_success() {
+            return Err(format!("fetching the file: Telegram answered {}", response.status().as_u16()));
+        }
+        let mut file = std::fs::File::create(to).map_err(|e| format!("creating {}: {e}", to.display()))?;
+        let mut reader = response.body_mut().with_config().limit(MAX_FILE).reader();
+        std::io::copy(&mut reader, &mut file).map_err(|e| {
+            let _ = std::fs::remove_file(to);
+            self.clean(&format!("fetching the file: {e}"))
+        })
     }
 }
 
@@ -317,12 +376,18 @@ pub fn check_files(files: &[PathBuf]) -> Result<Vec<(PathBuf, u64)>, String> {
             if !meta.is_file() {
                 return Err(format!("{} is not a file", path.display()));
             }
-            if meta.len() > MAX_DOCUMENT {
-                return Err(format!("{} is {} MB: Telegram takes at most {} MB", path.display(), meta.len() / (1024 * 1024), MAX_DOCUMENT / (1024 * 1024)));
+            // The cloud server's 50 MB is checked by the daemon, which knows which server it uses.
+            if meta.len() > crate::bot_server::MAX_LOCAL_DOCUMENT {
+                return Err(format!("{} is {} MB: Telegram takes at most {} MB", path.display(), meta.len() / (1024 * 1024), crate::bot_server::MAX_LOCAL_DOCUMENT / (1024 * 1024)));
             }
             Ok((path.clone(), meta.len()))
         })
         .collect()
+}
+
+/// A size as a person reads it: KB up to a megabyte, then MB.
+fn human_size(bytes: u64) -> String {
+    if bytes < 1024 * 1024 { format!("{} KB", bytes.div_ceil(1024)) } else { format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0)) }
 }
 
 /// Where the files the user sends are kept (CON-160).
@@ -343,21 +408,21 @@ fn sweep_received(data_dir: &Path) {
 
 /// A file the user sent, fetched and kept: the line the agent reads for it.
 fn receive(daemon: &Daemon, requester: &Requester, id: i64, file_id: &str, name: &str, kind: &str) -> String {
-    let fetched = requester.fetch_file(file_id).and_then(|bytes| {
+    let fetched = (|| {
         let dir = received_dir(&daemon.data_dir);
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let safe: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, '.' | '-' | '_') { c } else { '_' }).collect();
         let path = dir.join(format!("{id}-{safe}"));
-        std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+        let size = requester.fetch_to(file_id, &path)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
-        Ok((path, bytes.len()))
-    });
+        Ok::<_, String>((path, size))
+    })();
     match fetched {
-        Ok((path, size)) => format!("attached: {} ({kind}, {} KB)", path.display(), size.div_ceil(1024)),
+        Ok((path, size)) => format!("attached: {} ({kind}, {})", path.display(), human_size(size)),
         Err(reason) => format!("attached: {name} could not be fetched: {reason}"),
     }
 }
@@ -390,9 +455,35 @@ fn save_kept(daemon: &Daemon) {
 
 pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
     let current = || daemon.telegram_generation.load(Ordering::SeqCst) == generation;
-    let Some(requester) = daemon.telegram.lock().expect("telegram").as_ref().map(Channel::request) else { return };
+    let Some((cloud, local_server)) = daemon.telegram.lock().expect("telegram").as_ref().map(|c| (c.cloud(), c.config.local_server.clone())) else { return };
     sweep_received(&daemon.data_dir);
     let mut kept = load_kept(&daemon.data_dir);
+    // A local Bot API server, when one is set up (CON-207): started here, polled from now on.
+    if let Some(server) = local_server {
+        match crate::bot_server::start(&server, &cloud.token, Duration::from_secs(30)) {
+            Ok(running) => {
+                // Telegram asks it: 'You must log out the bot before running it locally'. Once.
+                if kept.server.as_deref() != Some("local") {
+                    match cloud.call("logOut", &json!({})) {
+                        Answer::Result(_) => kept.server = Some("local".to_string()),
+                        // Already logged out (an earlier start that did not save it): go on.
+                        Answer::Failed(why) if why.to_lowercase().contains("logged out") => kept.server = Some("local".to_string()),
+                        Answer::Failed(why) => daemon.with_channel(|c| c.last_error = Some(format!("logging the bot out of the cloud Bot API server: {why}"))),
+                        Answer::Wait(seconds) => daemon.with_channel(|c| c.last_error = Some(format!("the cloud Bot API server asks to wait {seconds} s before the log-out"))),
+                    }
+                }
+                if !current() {
+                    return; // Replaced meanwhile: the server stops with `running`.
+                }
+                daemon.with_channel(|c| c.server = Some(running));
+            }
+            Err(why) => daemon.with_channel(|c| c.last_error = Some(format!("the local Bot API server: {why}; polling the cloud server"))),
+        }
+    } else if kept.server.as_deref() == Some("local") {
+        // Back on the cloud server: it takes the bot again 10 minutes after the log-out.
+        kept.server = None;
+    }
+    let Some(requester) = daemon.telegram.lock().expect("telegram").as_ref().map(Channel::request) else { return };
     // Update numbers are a bot's own: another bot starts from its beginning. The id is public.
     let bot = requester.token.expose().split(':').next().unwrap_or_default().to_string();
     if kept.bot.as_deref().is_some_and(|known| known != bot) {
@@ -502,9 +593,10 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
         if let Some(file) = document {
             let name = message["document"]["file_name"].as_str().unwrap_or("file");
             let kind = message["document"]["mime_type"].as_str().unwrap_or("document");
-            if message["document"]["file_size"].as_u64().is_some_and(|size| size > MAX_FILE) {
-                say(daemon, requester, key, &format!("{name} is over {} MB, which a bot cannot fetch: send it another way.", MAX_FILE / (1024 * 1024)), None);
-                lines.push(format!("attached: {name} could not be fetched: over {} MB", MAX_FILE / (1024 * 1024)));
+            // Telegram's cloud server gives a bot 20 MB at most; a local one has no limit (CON-207).
+            if !requester.local && message["document"]["file_size"].as_u64().is_some_and(|size| size > MAX_FILE) {
+                say(daemon, requester, key, &format!("{name} is over {} MB: Telegram's cloud Bot API gives a bot no bigger file. A local Bot API server lifts the limit: `multitool telegram server setup` (docs/telegram.md, 'Big files').", MAX_FILE / (1024 * 1024)), None);
+                lines.push(format!("attached: {name} could not be fetched: over Telegram's cloud limit of {} MB", MAX_FILE / (1024 * 1024)));
             } else {
                 lines.push(receive(daemon, requester, id, file, name, kind));
             }
@@ -1201,8 +1293,19 @@ pub(crate) fn send(daemon: &Daemon, text: &str, files: &[PathBuf], session: Opti
         (channel.request(), session.and_then(|id| channel.key_of(id)).or(channel.reply_target()))
     };
     let (chat, thread) = target.ok_or("no chat to reply to yet: nobody allowed has written and no chat is configured")?;
-    // Every file is checked before anything goes (CON-159).
+    // Every file is checked before anything goes (CON-159), against the server in use (CON-207).
     let files = check_files(files)?;
+    if !requester.local
+        && let Some((path, size)) = files.iter().find(|(_, size)| *size > MAX_DOCUMENT)
+    {
+        return Err(format!(
+            "{} is {} MB: Telegram's cloud Bot API takes at most {} MB from a bot; a local Bot API server takes up to {} MB (`multitool telegram server setup`)",
+            path.display(),
+            size / (1024 * 1024),
+            MAX_DOCUMENT / (1024 * 1024),
+            crate::bot_server::MAX_LOCAL_DOCUMENT / (1024 * 1024)
+        ));
+    }
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() && files.is_empty() {
         return Err("nothing to send".to_string());
@@ -1231,7 +1334,15 @@ pub(crate) fn send(daemon: &Daemon, text: &str, files: &[PathBuf], session: Opti
         {
             fields.push(("caption", caption.clone()));
         }
-        waited(|| requester.upload(method, &fields, field, path))?;
+        if requester.local {
+            // A local server reads the file itself, by its path: nothing is held in memory.
+            let mut body: serde_json::Map<String, Value> = fields.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+            let absolute = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            body.insert(field.to_string(), json!(format!("file://{}", absolute.display())));
+            waited(|| requester.call(method, &Value::Object(body.clone())))?;
+        } else {
+            waited(|| requester.upload(method, &fields, field, path))?;
+        }
         sent += 1;
     }
     Ok(sent)

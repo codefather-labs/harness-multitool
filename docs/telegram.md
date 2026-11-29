@@ -28,7 +28,7 @@ A message from Telegram reaches the agent as `[telegram_message]: <text>` (CON-1
 The agent treats it as a message typed in its window: it counts as the user's words, for example for approving a plan. Callbacks and other agents' messages stay data, and a permission prompt is still answered in the window.
 
 - **Voice notes** are transcribed on this machine by the engine chosen in Settings > Speech to text (whisper or parakeet), and arrive as `[telegram_voice_message]: <text>` (CON-89). A note of any length is heard whole: Whisper hears 30 s at a time, so a longer recording is cut at its quiet moments into pieces of at most 28 s, all of them read in one run of the engine and their words joined (journal#1733). With no engine set up, you are told in the window and in the chat; the agent is not.
-- **Pictures and files** are fetched by the daemon, up to Telegram's 20 MB, and saved to `<data dir>/telegram/files/` (readable only by you, removed after 30 days). The agent gets the caption with an `attached: <path> (<type>, <size>)` line per file, for its file tools (CON-160).
+- **Pictures and files** are fetched by the daemon and saved to `<data dir>/telegram/files/` (readable only by you, removed after 30 days). On Telegram's cloud server a bot can fetch files of at most 20 MB; with a local Bot API server there is no limit (below, CON-207). The agent gets the caption with an `attached: <path> (<type>, <size>)` line per file, for its file tools (CON-160).
 
 A message for a session that is not open waits for it and goes by itself when it opens, marked `(sent <local time>, held until now)`. A message that waited more than 24 hours is dropped and said, never delivered as new (CON-168).
 
@@ -122,3 +122,14 @@ The chat is told when the window has gone (`✅ Окно закрыто`), or th
 - [ADR 0026](decisions/0026-profiles.md): Telegram and voice are shared by every profile.
 - [Terminal UI: Telegram](tui.md#telegram), and [The daemon](daemon.md), which carries the channel.
 - [Tools and modes](tools.md): `telegram_send`.
+
+## Big files: a local Bot API server
+
+Telegram's cloud Bot API lets a bot fetch files of at most 20 MB and send files of at most 50 MB, whatever people can send each other. Telegram's own Bot API server, run on this machine in its local mode, has no download limit and takes uploads up to 2000 MB (CON-207).
+
+1. `multitool telegram server build` builds it from the official source (github.com/tdlib/telegram-bot-api) into `<data dir>/telegram-bot-api`. It needs cmake, a C++17 compiler, gperf and the OpenSSL and zlib headers; it says what is missing and the command to install it, and installs nothing itself. The build takes a while and a few GB of memory.
+2. Get an api_id and api_hash for your Telegram account at https://my.telegram.org (API development tools), then run `multitool telegram server setup`. They are kept in the config file, readable only by you, and given to the server in its environment, never on its command line.
+3. Restart the daemon (`multitool daemon restart`). It starts the server on 127.0.0.1, logs the bot out of Telegram's cloud server once, as Telegram asks before a bot runs locally, and polls the local server from then on. Going back to the cloud server is possible only 10 minutes after that log-out.
+
+`multitool telegram server status` says what is built, configured and running. Without the server, or its credentials, everything stays on the cloud server, and a file over 20 MB is answered with what to do.
+

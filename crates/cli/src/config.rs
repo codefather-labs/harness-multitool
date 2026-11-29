@@ -105,6 +105,12 @@ pub struct Telegram {
     /// none: the first of xdg-terminal-exec, ptyxis, gnome-terminal, x-terminal-emulator.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal: Option<String>,
+    /// The owner's api_id and api_hash from my.telegram.org, for a local Bot API server
+    /// (CON-207). Kept in this file, readable only by its user; never printed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub api_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -921,16 +927,29 @@ fn transcriber() -> Option<harness_daemon::telegram::Transcriber> {
 /// The Telegram channel's settings, if it has a token: the environment wins over the file.
 pub fn telegram() -> Option<harness_daemon::telegram::Config> {
     let file = load().map(|c| c.telegram).unwrap_or_default();
-    let token = std::env::var("MULTITOOL_TELEGRAM_TOKEN").ok().filter(|t| !t.is_empty()).or(file.token)?;
+    let token = std::env::var("MULTITOOL_TELEGRAM_TOKEN").ok().filter(|t| !t.is_empty()).or(file.token.clone())?;
+    let local_server = local_server(&file);
     Some(harness_daemon::telegram::Config {
         base_url: file.base_url.unwrap_or_else(|| "https://api.telegram.org".to_string()),
         token: harness_api::Secret::new(token),
-        allowed_users: file.allowed_users,
+        allowed_users: file.allowed_users.clone(),
         chat: file.chat,
         poll_timeout_s: 25,
         transcriber: transcriber(),
-        terminal: file.terminal,
+        terminal: file.terminal.clone(),
+        local_server,
     })
+}
+
+/// The local Bot API server to run (CON-207): when it is built and the owner's api_id and
+/// api_hash are set, from the environment or the file.
+pub fn local_server(file: &Telegram) -> Option<harness_daemon::bot_server::LocalServer> {
+    let data = data_dir().ok()?;
+    let binary = harness_daemon::bot_server::binary(&data);
+    let from_env = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
+    let api_id = from_env("MULTITOOL_TELEGRAM_API_ID").or_else(|| file.api_id.clone())?;
+    let api_hash = from_env("MULTITOOL_TELEGRAM_API_HASH").or_else(|| file.api_hash.clone())?;
+    binary.is_file().then(|| harness_daemon::bot_server::LocalServer { binary, api_id, api_hash: harness_api::Secret::new(api_hash), dir: harness_daemon::bot_server::home(&data) })
 }
 
 /// The graphics mode in effect: MULTITOOL_GRAPHICS (sixel|kitty|iterm2|auto|off, also 1=auto

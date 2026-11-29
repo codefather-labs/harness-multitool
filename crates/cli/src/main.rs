@@ -14,6 +14,7 @@ mod config;
 mod file_picker;
 mod plugins;
 mod reload;
+mod telegram_server;
 
 #[derive(Parser)]
 #[command(name = "multitool", version, about = "harness-multitool")]
@@ -114,6 +115,26 @@ enum CallbackAction {
     Build { name: String },
     /// This project's callbacks, their types and what keeps one from running.
     List,
+}
+
+#[derive(Subcommand)]
+enum TelegramAction {
+    /// A local Bot API server: Telegram's own, built from source, run by the daemon (CON-207).
+    Server {
+        #[command(subcommand)]
+        action: TelegramServerAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TelegramServerAction {
+    /// Build github.com/tdlib/telegram-bot-api (a pinned commit) into the data dir, after checking
+    /// what the build needs; it installs nothing on the system.
+    Build,
+    /// Keep your api_id and api_hash from my.telegram.org for the server.
+    Setup,
+    /// What is built, configured and running, and which server the bot is on.
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -220,6 +241,11 @@ enum Command {
         /// `claude-code`
         source: String,
         id: Option<String>,
+    },
+    /// The Telegram channel's own Bot API server, for files past the cloud's 20 MB (CON-207).
+    Telegram {
+        #[command(subcommand)]
+        action: TelegramAction,
     },
     /// This project's custom callbacks: Rust programs in .harness/callbacks (CON-183).
     Callback {
@@ -439,6 +465,11 @@ fn main() -> Result<()> {
             println!("Open it in a browser on this machine. The token lets whoever has it see and start games: keep it to yourself.");
             Ok(())
         }
+        Command::Telegram { action: TelegramAction::Server { action } } => match action {
+            TelegramServerAction::Build => telegram_server::build(),
+            TelegramServerAction::Setup => telegram_server::setup(),
+            TelegramServerAction::Status => telegram_server::status(),
+        },
         Command::Callback { action } => callback(action),
         Command::Chat { action } => chat(action),
         Command::Journal { action } => {

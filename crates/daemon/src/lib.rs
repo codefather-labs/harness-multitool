@@ -31,6 +31,7 @@ pub mod trackers;
 pub mod games;
 pub mod hand_db;
 pub mod ws;
+pub mod bot_server;
 pub mod project_dash;
 
 /// A window that polled within this long is still there.
@@ -612,6 +613,8 @@ impl Daemon {
     /// Channels stop taking messages; a restart picks up where they stopped.
     pub fn stop_channels(&self) {
         self.channels_stopped.store(true, std::sync::atomic::Ordering::Relaxed);
+        // The local Bot API server goes with the channel (CON-207).
+        self.with_channel(|c| c.stop_server());
     }
 
     fn conversations(&self) -> Option<Arc<dyn ConversationHost>> {
@@ -1070,6 +1073,8 @@ impl Daemon {
                 if host.is_none_or(|host| host.close(only_if_idle)) {
                     self.state.lock().expect("daemon state").shutting_down = true;
                     self.wake.notify_all();
+                    // The local Bot API server stops with the daemon, on every system (CON-207).
+                    self.with_channel(|c| c.stop_server());
                     (200, json!({"ok": true}))
                 } else {
                     (409, json!({"busy": true}))
