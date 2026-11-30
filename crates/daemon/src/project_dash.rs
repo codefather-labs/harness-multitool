@@ -279,7 +279,9 @@ impl Feed {
         for file in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             let name = file.file_name().to_string_lossy().into_owned();
             let Some(id) = name.strip_suffix(".jsonl") else { continue };
-            let Ok(meta) = file.metadata() else { continue };
+            // The file's own metadata, not the directory listing's: on Windows a listing does not
+            // see a log grow while its writer holds it open.
+            let Ok(meta) = std::fs::metadata(file.path()) else { continue };
             stats.insert(id.to_string(), (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
         }
         if stats == self.stats && online == self.online && !self.sent.keys().all(|k| !k.starts_with("s:")) {
