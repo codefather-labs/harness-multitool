@@ -145,3 +145,76 @@ fn a_tunnel_opens_by_the_agents_tool_and_relays_only_what_the_launch_data_opens(
     assert!(!tunnels::load(data.path()).contains_key(&project));
     wait_for("the relay to be let go", || matches!(again.read(), Err(_) | Ok(tungstenite::Message::Close(_))));
 }
+
+/// The site's relay for real (CON-215 D, journal#1865), against a site-server of
+/// codefather-labs/harness-multitool.dev run on this machine:
+/// `MT_SITE=127.0.0.1:<port> cargo test -p harness-daemon --test tunnels through_the_sites_relay`,
+/// the site started with `SITE_URL=http://127.0.0.1:<port>` and its pages built from this checkout.
+/// The site serves the page this daemon would, with the same CSP, and relays the sockets that the
+/// daemon's launch-data check opens. With MT_SITE_HOLD=<seconds> and MT_SITE_URL=<file>, the
+/// tunnel stays up, its page address and launch data written there for a browser.
+#[test]
+fn through_the_sites_relay() {
+    let Ok(site) = std::env::var("MT_SITE") else { return };
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    unsafe { std::env::set_var("MULTITOOL_RELAY_URL", format!("ws://{site}/relay")) };
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    daemon.start_telegram(Config { base_url: "http://127.0.0.1:1".into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None });
+    let client = client::Client::find(data.path()).unwrap();
+    client.request("POST", "/memory", "", &json!({"root": root, "owner": "t", "call": {"op": "journal_add", "entry": {"body": "through the relay", "category": "finding", "tags": ["t"], "flags": [], "salience": null, "feature": null}}}).to_string()).unwrap();
+    let (status, opened) = daemon.tunnel_op("dashboard_tunnel_open", &root, &json!({"kind": "site"}));
+    assert_eq!(status, 200, "{opened}");
+    let url = opened["url"].as_str().unwrap().to_string();
+    let path = url.split_once(&site).expect("the site's URL").1.to_string();
+    assert!(path.starts_with("/d/") && path.ends_with('/'), "{url}");
+
+    // The page: byte for byte the daemon's own public page, with the same CSP.
+    let mut s = std::net::TcpStream::connect(&site).unwrap();
+    use std::io::{Read, Write};
+    write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    s.read_to_string(&mut raw).unwrap();
+    let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    let (page, csp) = public_page();
+    assert!(body == page.as_str(), "the site's page is the daemon's");
+    assert!(head.lines().any(|l| l.to_lowercase() == format!("content-security-policy: {}", csp.to_lowercase())), "{head}");
+
+    // A socket with the owner's launch data: the project's feed, through the site.
+    let (mut ws, _) = tungstenite::connect(format!("ws://{site}{path}ws?{}", launch(42))).unwrap();
+    let hello = read_json_any(&mut ws);
+    assert_eq!(hello["t"], "hello", "{hello}");
+    let state = read_json_any(&mut ws);
+    assert!(state["t"] == "state" && state.to_string().contains("through the relay"), "{state}");
+    let (mut games, _) = tungstenite::connect(format!("ws://{site}{path}games/ws?{}", launch(42))).unwrap();
+    assert_eq!(read_json_any(&mut games)["type"], "hello");
+    // Someone else's: closed with the daemon's 401.
+    let (mut other, _) = tungstenite::connect(format!("ws://{site}{path}ws?{}", launch(7))).unwrap();
+    let closed = loop {
+        match other.read() {
+            Ok(tungstenite::Message::Close(c)) => break c.map(|c| u16::from(c.code)),
+            Ok(_) => continue,
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert_eq!(closed, Some(4401));
+
+    if let (Ok(hold), Ok(out)) = (std::env::var("MT_SITE_HOLD"), std::env::var("MT_SITE_URL")) {
+        let init = launch(42);
+        let init = webapp::url_decode(init.trim_start_matches("init="));
+        std::fs::write(&out, format!("{url}\n{init}\n")).unwrap();
+        std::thread::sleep(Duration::from_secs(hold.parse().unwrap()));
+    }
+    daemon.tunnel_op("dashboard_tunnel_close", &root, &json!({}));
+}
+
+fn read_json_any(ws: &mut tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<std::net::TcpStream>>) -> Value {
+    loop {
+        match ws.read().unwrap() {
+            tungstenite::Message::Text(t) => return serde_json::from_str(t.as_str()).unwrap(),
+            _ => continue,
+        }
+    }
+}
