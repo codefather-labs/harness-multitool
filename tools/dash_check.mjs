@@ -5,7 +5,7 @@
 //   node tools/dash_check.mjs /tmp/u <proof dir>
 // It takes screenshots of every tab, counts with a MutationObserver what one change touches,
 // clicks into the 3D graph, zooms and pans a flowchart, and counts HTTP requests while idle.
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, existsSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -98,6 +98,29 @@ results.maps_debug = await js(`({ maps: store.maps.size, edges: [...store.maps.v
 results.edge_panel = await js(`(() => { for (const m of store.maps.values()) for (const x of m.edges) { const a = graph.nodes.get("m" + m.id + ":" + x.from), b = graph.nodes.get("m" + m.id + ":" + x.to); if (a && b) { showPanel({ edge: { a, b, kind: "edge", label: x.label, refs: x.refs, map: m.id } }); return document.querySelectorAll("#panel .entry").length; } } return -1; })()`);
 await shot("mindmaps-edge-panel.png");
 await js(`document.getElementById("closepanel")?.click(); true`);
+// Mind maps as mind maps (CON-210): every root named; a map opened as a tree; a node's refs; Back.
+results.mm_root_labels = await js(`[graph.rootLabels, store.maps.size]`);
+const camBefore = await js(`JSON.stringify({ px: graph.cam.px, py: graph.cam.py, dist: graph.cam.dist })`);
+const firstMap = await js(`Math.min(...store.maps.keys())`);
+await js(`[...document.querySelectorAll("#maprows .maprow")].find((r) => r.querySelector(".mid").textContent === "#${firstMap}").click(); true`);
+await sleep(1100);
+results.mm_view_open = await js(`!$("mapview").hidden`);
+results.mm_nodes = await js(`[document.querySelectorAll("#mv-body svg g.node[data-id]").length, store.maps.get(${firstMap}).nodes.length]`);
+results.mm_texts = await js(`(() => { const t = document.querySelector("#mv-body svg").textContent; return store.maps.get(${firstMap}).nodes.every((n) => t.includes(n.text.split(" ")[0])); })()`);
+await shot("mindmap-view.png");
+const withRefs = await js(`store.maps.get(${firstMap}).nodes.find((n) => (n.refs || []).length)?.id`);
+await js(`document.querySelector('#mv-body svg g.node[data-id="${withRefs}"]').dispatchEvent(new MouseEvent("click", { bubbles: true })); true`);
+await sleep(300);
+results.mm_node_sheet = await js(`[document.querySelectorAll("#mv-sheet .entry").length, store.maps.get(${firstMap}).nodes.find((n) => n.id === ${withRefs}).refs.length]`);
+await shot("mindmap-node.png");
+await js(`$("mv-back").click(); true`);
+await sleep(300);
+results.mm_back = await js(`$("mapview").hidden && JSON.stringify({ px: graph.cam.px, py: graph.cam.py, dist: graph.cam.dist }) === ${JSON.stringify(camBefore)}`);
+// Map 4, which the demo changes at 28 s, is left open to see it redrawn in place.
+await js(`openMap(4); true`);
+await sleep(900);
+await js(`$("mv-body").querySelector(".viewport").zoom.by(1.25); true`);
+results.mm_live_zoom_before = await js(`mapZoom.k`);
 
 // Flowcharts.
 await js(`showTab("flowcharts"); true`);
@@ -177,10 +200,35 @@ await js(`document.getElementById("u-916").click(); document.getElementById("u-p
 await sleep(300);
 results.u_commits_before_live = await js(`updates.order.length`);
 
+// Export (CON-210): SVG, then each video preset and a GIF, each 3 s, read back with ffprobe.
+const downloads = join(proofDir, "exports");
+mkdirSync(downloads, { recursive: true });
+await send("Page.setDownloadBehavior", { behavior: "allow", downloadPath: downloads });
+const svgText = await js(`updates.svg(projectWeb)`);
+writeFileSync(join(downloads, "updates.svg"), svgText);
+results.svg_check = await js(`(() => { const d = new DOMParser().parseFromString(${JSON.stringify(svgText)}, "image/svg+xml"); const links = [...d.querySelectorAll("a")]; return { error: !!d.querySelector("parsererror"), circles: d.querySelectorAll("circle").length, visible: [...updates.lastProjection.keys()].length, titled: [...d.querySelectorAll("circle")].every((c) => c.querySelector("title")), commitLinks: links.filter((a) => (a.getAttribute("href") || "").includes("/commit/")).length, githubLinks: links.filter((a) => (a.getAttribute("href") || "").startsWith("https://github.com/demo-owner/demo-project/commit/")).length, web: projectWeb }; })()`);
+results.svg_bytes = svgText.length;
+await js(`$("u-len").insertAdjacentHTML("afterbegin", '<option value="3">3 s</option>'); $("u-len").value = "3"; true`);
+const probe = (file) => {
+  const out = spawnSync("ffprobe", ["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=codec_name,width,height,r_frame_rate:format=duration", "-of", "json", file], { encoding: "utf8" });
+  try { const j = JSON.parse(out.stdout); const st = j.streams[0]; return { codec: st.codec_name, w: st.width, h: st.height, fps: st.r_frame_rate, duration: Math.round(+j.format.duration * 10) / 10 }; } catch { return { error: out.stderr }; }
+};
+results.exports = {};
+for (const kind of ["1080x1920", "1080x1350", "1080x1080", "1920x1080", "gif"]) {
+  await js(`window.lastExport = null; exportAs(${JSON.stringify(kind)}); true`);
+  let done = null;
+  for (let i = 0; i < 120 && !done; i++) { await sleep(250); done = await js(`window.lastExport`); }
+  await sleep(800);
+  const file = done && join(downloads, done.name);
+  results.exports[kind] = done ? { name: done.name, bytes: done.size, ...(existsSync(file) ? probe(file) : { missing: true }) } : { timeout: true };
+}
+
 for (let i = 0; i < 120; i++) { if (existsSync(changes) && readFileSync(changes, "utf8").includes("commit live")) break; await sleep(500); }
 await sleep(3000);
 results.u_commits_after_live = await js(`updates.order.length`);
 results.u_live_commit = await js(`updates.order[updates.order.length - 1]?.subject`);
+results.mm_live_redrawn = await js(`[!$("mapview").hidden, $("mv-body").querySelector("svg").textContent.includes("A node added live"), mapZoom.k]`);
+await js(`closeMap(); true`);
 say("changes made: " + readFileSync(changes, "utf8").trim().replace(/\n/g, "; "));
 results.touched = await js(`touched`);
 const madeAt = +(/entry \d+ at (\d+)/.exec(readFileSync(changes, "utf8")) || [])[1];
@@ -257,6 +305,27 @@ await send("Emulation.setTouchEmulationEnabled", { enabled: false });
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 await sleep(300);
 
+// Mind maps on the phone: the list is a drawer, a map opens full screen, a tap on a node works.
+await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+await js(`showTab("mindmaps"); true`);
+await sleep(800);
+{ const [x, y] = await center("#maps-toggle"); await tapAt(x, y); }
+await sleep(300);
+results.phone_maps_drawer = await js(`getComputedStyle($("maplist")).display !== "none"`);
+{ const [x, y] = await center("#maprows .maprow"); await tapAt(x, y); }
+await sleep(1100);
+results.phone_map_open = await js(`!$("mapview").hidden && $("mapview").getBoundingClientRect().width >= 389`);
+const gnode = await js(`(() => { const g = document.querySelector("#mv-body svg g.node[data-id]"); const r = g.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+await tapAt(gnode[0], gnode[1]);
+await sleep(300);
+results.phone_map_node = await js(`!$("mv-sheet").hidden`);
+await shot("phone-mindmap.png");
+await js(`closeMap(); true`);
+await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+await sleep(300);
+
 // The light theme: every tab once.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
 for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) { await js(`showTab("${t}"); true`); await sleep(t === "updates" || t === "mindmaps" ? 1500 : 300); await shot(`light-${t}.png`); }
@@ -272,5 +341,16 @@ results.console_errors = consoleErrors;
 say(JSON.stringify(results, null, 2));
 writeFileSync(join(proofDir, "results.json"), JSON.stringify(results, null, 2));
 writeFileSync(join(proofDir, "steps.txt"), log.join("\n") + "\n");
+// The exported SVG opened as a file: a click on a node shows its card, by its own script.
+await send("Page.navigate", { url: "file://" + join(downloads, "updates.svg") });
+await sleep(1500);
+const svgDot = await js(`(() => { const a = [...document.querySelectorAll("a")].find((x) => !x.getAttribute("target")); const r = a.querySelector("circle").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+await mouse("mousePressed", svgDot[0], svgDot[1]); await mouse("mouseReleased", svgDot[0], svgDot[1]);
+await sleep(300);
+results.svg_file_card = await js(`document.getElementById("card").getAttribute("visibility") === "visible" && document.getElementById("cardtext").textContent.length > 0`);
+await shot("svg-file-card.png");
+results.console_errors = consoleErrors;
+writeFileSync(join(proofDir, "results.json"), JSON.stringify(results, null, 2));
+say(JSON.stringify({ svg_file_card: results.svg_file_card }));
 ws.close(); chrome.kill(); await sleep(500);
 rmSync(profile, { recursive: true, force: true });

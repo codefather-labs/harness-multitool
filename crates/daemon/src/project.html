@@ -171,6 +171,46 @@
   .keys { position: absolute; left: 16px; bottom: 76px; display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted);
     background: var(--glass); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 11px; pointer-events: none; }
   .keys i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
+  /* Mind maps: the list and a map's own view (CON-210) */
+  .maplist { position: absolute; right: 16px; top: 14px; bottom: 16px; width: 270px; display: flex; flex-direction: column; gap: 6px; background: var(--glass); backdrop-filter: blur(8px);
+    border: 1px solid var(--border); border-radius: 12px; padding: 10px; z-index: 3; }
+  .maplist input { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; outline: none; }
+  #maprows { overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+  .maprow { text-align: left; background: transparent; border: 0; border-radius: 8px; padding: 7px 9px; cursor: pointer; display: flex; gap: 8px; align-items: baseline; }
+  .maprow:hover { background: var(--raised); color: var(--accent); }
+  .maprow .mid { color: var(--accent); font-size: 11px; } .maprow .mcount { margin-left: auto; color: var(--muted); font-size: 11px; }
+  .maprow.closedmap { opacity: .55; }
+  .maps-toggle { display: none; }
+  .mapview { position: absolute; inset: 0; z-index: 5; background: var(--bg); display: flex; flex-direction: column; animation: appear .25s ease-out; }
+  .mv-head { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  .mv-head button { background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 4px 12px; cursor: pointer; }
+  .mv-head .mv-zoom { margin-left: auto; display: flex; gap: 4px; }
+  .mv-head .mv-zoom button { border-radius: 6px; padding: 3px 9px; }
+  #mv-body { flex: 1; overflow: hidden; display: flex; }
+  #mv-body .viewport { flex: 1; max-height: none; }
+  #mv-body svg g.node { cursor: pointer; }
+  #mv-body svg g.node:hover { filter: brightness(1.25); }
+  #mv-body svg g.node.hl > * { stroke: var(--accent); stroke-width: 3px; }
+  @media (max-width: 719px) {
+    .maplist { display: none; left: 8px; right: 8px; width: auto; top: 54px; bottom: 8px; }
+    body.show-maps .maplist { display: flex; }
+    .maps-toggle { display: block; position: absolute; right: 12px; top: 12px; z-index: 4; background: var(--glass); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; }
+    .mv-head { padding: 8px 10px; } .mv-head strong { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  }
+
+  /* Export (CON-210) */
+  .menu { position: absolute; right: 50%; bottom: 76px; transform: translateX(50%); z-index: 6; min-width: 300px; background: var(--glass); backdrop-filter: blur(12px);
+    border: 1px solid var(--border); border-radius: 12px; padding: 8px; box-shadow: var(--shadow); display: flex; flex-direction: column; gap: 2px; animation: rise .15s ease-out; }
+  .menu .menu-head { display: flex; justify-content: space-between; align-items: center; color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; padding: 8px 10px 4px; }
+  .menu .menu-head select { background: var(--raised); border: 1px solid var(--border); border-radius: 6px; padding: 2px 6px; text-transform: none; }
+  .menu button { display: flex; justify-content: space-between; gap: 16px; text-align: left; background: transparent; border: 0; border-radius: 8px; padding: 8px 10px; cursor: pointer; }
+  .menu button:hover { background: var(--raised); color: var(--accent); }
+  .menu small { color: var(--muted); }
+  .progress { position: absolute; left: 50%; top: 18px; transform: translateX(-50%); z-index: 7; display: flex; gap: 12px; align-items: center; background: var(--glass); backdrop-filter: blur(10px);
+    border: 1px solid var(--accent); border-radius: 999px; padding: 8px 10px 8px 16px; box-shadow: var(--shadow); min-width: min(520px, 90vw); }
+  .progress .track { flex: 1; height: 6px; border-radius: 6px; background: var(--raised); overflow: hidden; }
+  .progress #u-progress-bar { height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
+  .progress button { background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; cursor: pointer; }
   /* The presentation: nothing but the graph and its time, for a recording. */
   body.present { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
   body.present header, body.present nav, body.present .legend, body.present .keys, body.present .bar.auto-hide { visibility: hidden; }
@@ -293,10 +333,22 @@
       <button class="primary" id="u-play">▶ Play</button>
       <select id="u-speed" title="Commits a second"><option value="1">1×</option><option value="2">2×</option><option value="4" selected>4×</option><option value="8">8×</option><option value="16">16×</option><option value="32">32×</option><option value="64">64×</option></select>
       <input type="range" id="u-scrub" min="0" max="0" step="0.01" value="0" title="Time">
+      <button id="u-export" title="SVG, GIF, or video for Instagram and LinkedIn">Export ▾</button>
       <button id="u-present" title="Only the graph, for a recording">Present</button>
       <button id="u-916" title="A 9:16 frame for a reel">9:16</button>
       <button id="u-keys-toggle" class="keys-toggle" title="Legend">?</button>
     </div>
+    <div class="menu" id="u-menu" hidden>
+      <div class="menu-head">Export</div>
+      <button data-x="svg">SVG <small>this view · clickable</small></button>
+      <button data-x="gif">GIF <small>the growth · 600 px · ≤ 12 s</small></button>
+      <div class="menu-head">Video <select id="u-len" title="Length"><option value="15">15 s</option><option value="20" selected>20 s</option><option value="30">30 s</option><option value="60">60 s</option></select></div>
+      <button data-x="1080x1920">Instagram Reel <small>9:16 · 1080×1920</small></button>
+      <button data-x="1080x1350">Instagram post <small>4:5 · 1080×1350</small></button>
+      <button data-x="1080x1080">Square <small>1:1 · Instagram, LinkedIn</small></button>
+      <button data-x="1920x1080">LinkedIn <small>16:9 · 1920×1080</small></button>
+    </div>
+    <div class="progress" id="u-progress" hidden><span id="u-progress-text"></span><div class="track"><div id="u-progress-bar"></div></div><button id="u-cancel">Cancel</button></div>
     <div id="upanel" class="sheet" hidden></div>
   </section>
   <section id="journal" hidden>
@@ -310,7 +362,14 @@
   </section>
   <section id="mindmaps" class="stage" hidden>
     <canvas id="graph"></canvas>
-    <div class="legend">Drag to rotate · wheel to zoom · Shift+drag or right drag to pan · click a node or an edge</div>
+    <div class="legend">Drag to rotate · wheel to zoom · Shift+drag to pan · click a map to open it</div>
+    <button class="maps-toggle" id="maps-toggle">Maps</button>
+    <div class="maplist" id="maplist"><input id="mapq" type="search" placeholder="Find a map"><div id="maprows"></div></div>
+    <div class="mapview" id="mapview" hidden>
+      <div class="mv-head"><button id="mv-back">← All maps</button><strong id="mv-title"></strong><span class="mv-zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button><button data-z="1">1:1</button></span></div>
+      <div id="mv-body"></div>
+      <div id="mv-sheet" class="sheet" hidden></div>
+    </div>
     <div class="tip" id="tip" hidden></div>
     <div id="panel" class="sheet" hidden></div>
   </section>
@@ -721,8 +780,11 @@ const graph = (() => {
     cx.globalAlpha = 1;
     // Names: the project, the maps' roots when near, and the node under the pointer.
     cx.font = "12px system-ui, sans-serif"; cx.textAlign = "center";
+    let rootLabels = 0;
     for (const [n, p] of order) {
-      if (!(n.kind === "project" || (n.root && (store.maps.size <= 24 || p.s > 0.9)) || n === hover || (selected && selected.node === n))) continue;
+      // Every map's root is named (CON-210); a node only under the pointer.
+      if (!(n.kind === "project" || n.root || n === hover || (selected && selected.node === n))) continue;
+      if (n.root) rootLabels++;
       const label = n.kind === "project" ? $("project").textContent : (n.root ? `#${n.map} ${n.title}` : n.text);
       const text = label.length > 60 ? label.slice(0, 60) + "…" : label;
       cx.fillStyle = "rgba(15,17,21,.8)"; const tw = cx.measureText(text).width;
@@ -730,6 +792,7 @@ const graph = (() => {
       cx.fillStyle = n.kind === "project" ? "#fff" : "#e6e9ef"; cx.fillText(text, p.x, p.y + p.r + 15);
     }
     graph.lastProjection = at;
+    graph.rootLabels = rootLabels;
   }
   function tick() {
     frame = 0;
@@ -784,7 +847,9 @@ const graph = (() => {
     if (was.moved || ev.target !== canvas) return;
     const r = canvas.getBoundingClientRect();
     const hit = pick(ev.clientX - r.left, ev.clientY - r.top);
-    selected = hit; showPanel(hit); wake();
+    selected = hit;
+    if (hit && hit.node && hit.node.map) openMap(hit.node.map, hit.node.id); else showPanel(hit);
+    wake();
   });
   canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); cam.dist = Math.max(150, Math.min(9000, cam.dist * (ev.deltaY < 0 ? 0.88 : 1.14))); wake(); }, { passive: false });
   window.addEventListener("resize", () => tab === "mindmaps" && resize());
@@ -792,7 +857,7 @@ const graph = (() => {
     rotate: (dx, dy) => { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.006)); wake(); },
     pan: (dx, dy) => { cam.px += dx; cam.py += dy; wake(); },
     zoom: (f) => { cam.dist = Math.max(150, Math.min(9000, cam.dist / f)); wake(); },
-    tap: (x, y) => { selected = pick(x, y); showPanel(selected); wake(); },
+    tap: (x, y) => { selected = pick(x, y); if (selected && selected.node && selected.node.map) openMap(selected.node.map, selected.node.id); else showPanel(selected); wake(); },
   });
   return { cam, setMap, dropMap, wake, resize, reheat, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null };
 })();
@@ -857,8 +922,104 @@ function showPanel(hit) {
 }
 $("panel").addEventListener("click", (ev) => { const ref = ev.target.closest("a.ref"); if (ref) openEntry(+ref.dataset.ref); });
 
-function putMap(map) { store.maps.set(map.id, map); graph.setMap(map); counts(); }
-function dropMap(id) { store.maps.delete(id); graph.dropMap(id); counts(); }
+function putMap(map, svgText) {
+  store.maps.set(map.id, map);
+  if (svgText) mapSvgs.set(map.id, svgText);
+  graph.setMap(map); counts(); mapRow(map);
+  // The open map, redrawn in place at its zoom.
+  if (openMapId === map.id && svgText) drawMapView();
+}
+function dropMap(id) {
+  store.maps.delete(id); mapSvgs.delete(id); graph.dropMap(id); counts();
+  mapRows.get(id)?.remove(); mapRows.delete(id);
+  if (openMapId === id) closeMap();
+}
+
+// ---- A map's own view (CON-210): the overview's list, and a map drawn as a tree ----
+const mapSvgs = new Map(), mapRows = new Map();
+let openMapId = null, mapZoom = { k: 1 }, savedCam = null, highlight = null;
+function mapRow(map) {
+  let row = mapRows.get(map.id);
+  if (!row) { row = el("button", "maprow"); row.onclick = () => { document.body.classList.remove("show-maps"); openMap(map.id); }; mapRows.set(map.id, row); }
+  row.className = "maprow" + (map.state !== "open" ? " closedmap" : "");
+  row.innerHTML = `<span class="mid">#${map.id}</span><span>${esc(map.title)}</span><span class="mcount">${map.nodes.length}</span>`;
+  row.dataset.title = (map.title || "").toLowerCase();
+  const list = $("maprows");
+  const before = [...list.children].find((r) => +r.querySelector(".mid").textContent.slice(1) < map.id) || null;
+  if (row.parentNode !== list) list.insertBefore(row, before);
+  row.hidden = !row.dataset.title.includes($("mapq").value.toLowerCase());
+}
+$("mapq").addEventListener("input", () => { const q = $("mapq").value.toLowerCase(); for (const r of mapRows.values()) r.hidden = !r.dataset.title.includes(q); });
+$("maps-toggle").onclick = () => document.body.classList.toggle("show-maps");
+function openMap(id, node) {
+  if (!store.maps.has(id)) return;
+  const root = graph.nodes.get(`m${id}:${store.maps.get(id).root}`);
+  savedCam = { ...graph.cam };
+  highlight = node ?? null;
+  // The camera flies to the map's root, then the map opens.
+  const from = { ...graph.cam }, started = performance.now();
+  const p = root && graph.lastProjection?.get(root);
+  const r = $("graph").getBoundingClientRect();
+  const to = p ? { px: from.px + (r.width / 2 - p.x), py: from.py + (r.height / 2 - p.y), dist: from.dist * 0.45 } : from;
+  const fly = (now) => {
+    const t = Math.min(1, (now - started) / 600), e = t * (2 - t);
+    graph.cam.px = from.px + (to.px - from.px) * e; graph.cam.py = from.py + (to.py - from.py) * e; graph.cam.dist = from.dist + (to.dist - from.dist) * e;
+    graph.wake();
+    if (t < 1) requestAnimationFrame(fly); else { openMapId = id; mapZoom = { k: 1 }; drawMapView(true); }
+  };
+  requestAnimationFrame(fly);
+}
+function drawMapView(first) {
+  const map = store.maps.get(openMapId), text = mapSvgs.get(openMapId);
+  if (!map || !text) return;
+  $("mv-title").textContent = `#${map.id} ${map.title}`;
+  const body = $("mv-body");
+  const viewport = chartViewport(text, mapZoom);
+  body.replaceChildren(viewport);
+  $("mapview").hidden = false;
+  if (first) viewport.zoom.fit();
+  for (const g of viewport.querySelectorAll("g.node[data-id]")) if (+g.dataset.id === highlight) g.classList.add("hl");
+  viewport.addEventListener("click", (ev) => {
+    const g = ev.target.closest("g.node[data-id]");
+    if (!g) return;
+    highlight = +g.dataset.id;
+    for (const o of viewport.querySelectorAll("g.node.hl")) o.classList.remove("hl");
+    g.classList.add("hl");
+    mapNodeSheet(map, +g.dataset.id);
+  });
+}
+function mapNodeSheet(map, id) {
+  const n = map.nodes.find((x) => x.id === id);
+  if (!n) return;
+  let html = `<button class="close" id="mv-close">Close</button><h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)}</div>`;
+  for (const l of map.links || []) {
+    const mine = l.from_map === map.id && l.from_node === id, theirs = l.to_map === map.id && l.to_node === id;
+    if (!mine && !theirs) continue;
+    const other = mine ? l.to_map : l.from_map, m = store.maps.get(other) || store.flows.get(other)?.map;
+    if (m) html += `<div class="sub">${esc(l.label || "linked")} ${mine ? "→" : "←"} <a class="ref" data-map="${other}">#${other} ${esc(m.title)}</a></div>`;
+  }
+  html += entriesHtml(n.refs || []);
+  const sheet = $("mv-sheet");
+  sheet.innerHTML = html; sheet.hidden = false;
+  $("mv-close").onclick = () => { sheet.hidden = true; };
+}
+$("mv-sheet").addEventListener("click", (ev) => {
+  const a = ev.target.closest("a.ref");
+  if (!a) return;
+  if (a.dataset.map) { const id = +a.dataset.map; if (store.maps.has(id)) { $("mv-sheet").hidden = true; openMapId = id; highlight = null; mapZoom = { k: 1 }; drawMapView(true); } else { closeMap(); showTab("flowcharts"); } }
+  else openEntry(+a.dataset.ref);
+});
+function closeMap() {
+  $("mapview").hidden = true; $("mv-sheet").hidden = true; openMapId = null;
+  if (savedCam) { Object.assign(graph.cam, savedCam); savedCam = null; graph.wake(); }
+}
+$("mv-back").onclick = closeMap;
+$("mapview").querySelector(".mv-zoom").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-z]");
+  const z = $("mv-body").querySelector(".viewport")?.zoom;
+  if (!b || !z) return;
+  ({ in: () => z.by(1.25), out: () => z.by(0.8), fit: z.fit, 1: z.reset })[b.dataset.z]();
+});
 
 // ---- Agents ----
 const sessionRows = new Map();
@@ -940,7 +1101,10 @@ function openConversation(id) {
 // The git commits are the spine, on a slow helix along time; from each grow the journal's updates
 // that name it, and from those the entries they link. Drawn here, with no outside library.
 const updates = (() => {
-  const canvas = $("ugraph"), cx = canvas.getContext("2d");
+  const canvas = $("ugraph");
+  let cx = canvas.getContext("2d");
+  // Set while a frame is drawn for an export (CON-210): its canvas, always dark, with its labels.
+  let exporting = null;
   const commits = new Map();
   let order = [], N = 0, edges = [];
   const nodes = new Map();
@@ -1097,7 +1261,12 @@ const updates = (() => {
     if (!w || !h) return;
     cx.setTransform(dpr, 0, 0, dpr, 0, 0);
     cx.clearRect(0, 0, w, h);
-    const glow = !light();
+    const glow = exporting ? true : !light();
+    if (exporting) {
+      const bg = cx.createRadialGradient(w / 2, h * 0.4, 0, w / 2, h * 0.4, Math.max(w, h) * 0.75);
+      bg.addColorStop(0, "#141A28"); bg.addColorStop(1, "#0B0E14");
+      cx.fillStyle = bg; cx.fillRect(0, 0, w, h);
+    }
     const at = new Map();
     for (const n of nodes.values()) { if (!shown(n)) continue; const p = project(n); if (p) at.set(n, p); }
     const fog = (depth) => Math.max(0.12, Math.min(1, 2200 / depth));
@@ -1137,16 +1306,34 @@ const updates = (() => {
     }
     cx.globalAlpha = 1; cx.globalCompositeOperation = "source-over";
     // The commit growing now, named beside it while playing.
-    if (play.on && N) {
+    const k = exporting ? Math.max(1, Math.min(w, h) / 600) : 1;
+    if ((play.on || exporting) && N && play.p !== Infinity) {
       const c = order[Math.max(0, Math.min(N - 1, Math.floor(play.p)))];
       const p = at.get(nodes.get("c:" + c.hash));
-      if (p) { cx.font = "12px ui-monospace, monospace"; cx.fillStyle = glow ? "#F2F2ED" : "#20242A"; cx.fillText(short(c.subject, 54), p.x + 12, p.y - 10); }
+      if (p) { cx.font = `${Math.round(12 * k)}px ui-monospace, monospace`; cx.fillStyle = glow ? "#F2F2ED" : "#20242A"; cx.fillText(short(c.subject, 54), p.x + 12 * k, p.y - 10 * k); }
     }
-    updates.lastProjection = at;
+    if (exporting) {
+      // The clock and the project's name, drawn into the frame itself.
+      const c = order[Math.max(0, Math.min(N - 1, visibleUpTo()))];
+      const pad = 28 * k;
+      cx.textAlign = "right";
+      cx.fillStyle = "#F2F2ED"; cx.font = `700 ${Math.round(30 * k)}px ui-monospace, monospace`;
+      if (c) cx.fillText(day(c.at), w - pad, pad + 26 * k);
+      cx.fillStyle = "#AEB8C5"; cx.font = `${Math.round(14 * k)}px ui-monospace, monospace`;
+      if (c) cx.fillText(short(`${c.hash.slice(0, 7)} · ${c.subject}`, Math.floor(w / (8.4 * k))), w - pad, pad + 50 * k);
+      cx.fillStyle = "#F5A623"; cx.font = `${Math.round(13 * k)}px ui-monospace, monospace`;
+      cx.fillText(exporting.stats(), w - pad, pad + 72 * k);
+      cx.textAlign = "left";
+      cx.fillStyle = "#F5A623"; cx.font = `700 ${Math.round(20 * k)}px ui-monospace, monospace`;
+      cx.fillText($("project").textContent, pad, h - pad - 22 * k);
+      cx.fillStyle = "#AEB8C5"; cx.font = `${Math.round(12 * k)}px ui-monospace, monospace`;
+      cx.fillText("harness-multitool · how the project grew", pad, h - pad);
+      exporting.at = at;
+    } else updates.lastProjection = at;
   }
   function tick(ts) {
     frame = 0;
-    if (tab !== "updates") { play.last = 0; return; }
+    if (tab !== "updates" || recording) { play.last = 0; return; }
     const dt = play.last ? Math.min(0.1, (ts - play.last) / 1000) : 0;
     play.last = ts;
     if (play.on && N) {
@@ -1174,6 +1361,11 @@ const updates = (() => {
     w = canvas.clientWidth; h = canvas.clientHeight;
     canvas.width = Math.max(1, w * dpr); canvas.height = Math.max(1, h * dpr);
     const want = !$("u-frame").hidden || h > w ? "y" : "x";
+    setAxis(want);
+    fit();
+    draw();
+  }
+  function setAxis(want) {
     if (want !== axis) {
       axis = want;
       // A pan made in the other layout means nothing in this one.
@@ -1182,8 +1374,6 @@ const updates = (() => {
       for (const n of nodes.values()) if (!n.fixed) [n.x, n.y] = [n.y, n.x];
       if (N) rebuild();
     }
-    fit();
-    draw();
   }
   function pick(mx, my) {
     let best = null, bd = 14;
@@ -1265,7 +1455,131 @@ const updates = (() => {
   $("u-keys-toggle").onclick = () => document.body.classList.toggle("show-keys");
   $("u-916").onclick = () => { $("u-frame").hidden = !$("u-frame").hidden; $("u-916").classList.toggle("on"); resize(); };
   window.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && document.body.classList.contains("present")) $("u-present").click(); });
+  // ---- Export (CON-210) ----
+  let recording = null;
+  const statsLine = () => {
+    let ups = 0, rest = 0;
+    for (const n of nodes.values()) if (n.kind !== "commit" && shown(n) && growth(n) > 0) { if (n.kind === "update") ups++; else rest++; }
+    return `${Math.min(N, visibleUpTo() + 1)} commits · ${ups} updates · ${rest} linked`;
+  };
+  // One frame onto another canvas of W x H, dark, with its clock and name drawn in.
+  function frameOn(ctx, W, H) {
+    const saved = { cx, w, h, dpr };
+    cx = ctx; w = W; h = H; dpr = 1;
+    exporting = { stats: statsLine, at: null };
+    try { draw(); return exporting.at; } finally { ({ cx, w, h, dpr } = saved); exporting = null; }
+  }
+  // The whole history played on a W x H canvas in `seconds`, recorded; answers a Blob.
+  function record(W, H, seconds, progress) {
+    if (!N) return Promise.reject(new Error("no git history to play"));
+    const mime = ["video/mp4;codecs=avc1.640028", "video/mp4;codecs=avc1", "video/mp4", "video/webm;codecs=vp9", "video/webm"].find((m) => window.MediaRecorder && MediaRecorder.isTypeSupported(m));
+    if (!mime) return Promise.reject(new Error("this browser cannot record a canvas"));
+    const surface = document.createElement("canvas");
+    surface.width = W; surface.height = H;
+    surface.style.cssText = "position:fixed;left:-100000px;top:0;";
+    document.body.append(surface);
+    const ctx = surface.getContext("2d");
+    const saved = { axis, cam: { ...cam }, p: play.p, on: play.on, w, h };
+    play.on = false;
+    // Laid out for the frame's shape: time runs up a tall frame and across a wide one.
+    setAxis(H > W ? "y" : "x");
+    const oldW = w, oldH = h; w = W; h = H; fit(); w = oldW; h = oldH;
+    const far = cam.fit;
+    cam.px = 0; cam.py = 0; cam.spin = 0; cam.dist = far * 0.5;
+    cam.along = alongOf(nodes.get("c:" + order[0].hash));
+    const stream = surface.captureStream(30);
+    const recorder = new MediaRecorder(stream, { mimeType: mime, videoBitsPerSecond: Math.round(W * H * 30 * 0.12) });
+    const chunks = [];
+    recorder.ondataavailable = (ev) => ev.data.size && chunks.push(ev.data);
+    const grow = Math.max(1, seconds - 2), hold = seconds - grow;
+    return new Promise((resolve, reject) => {
+      let last = 0, cancelled = false, failed = null;
+      recording = { cancel: () => { cancelled = true; } };
+      const finish = () => {
+        surface.remove(); recording = null;
+        setAxis(saved.axis);
+        Object.assign(cam, saved.cam); play.p = saved.p; play.on = saved.on;
+        resize(); wake();
+      };
+      recorder.onstop = () => { finish(); failed ? reject(failed) : cancelled ? reject(new Error("cancelled")) : resolve(new Blob(chunks, { type: mime.split(";")[0] })); };
+      const started = performance.now();
+      // A frame that throws ends the recording with its error, rather than leaving it hung.
+      const onFrame = (now) => {
+        try { frameStep(now); } catch (e) { failed = e; if (recorder.state !== "inactive") recorder.stop(); }
+      };
+      const frameStep = (now) => {
+        // A frame's time can be a little before `started` (rAF stamps the frame's start).
+        const t = Math.max(0, (now - started) / 1000), dt = last ? Math.max(0, (now - last) / 1000) : 0;
+        last = now;
+        play.p = Math.min(N, t / grow * N);
+        const tip = nodes.get("c:" + order[Math.min(N - 1, Math.floor(play.p))].hash);
+        cam.spin += dt * 0.35;
+        if (t < grow) {
+          cam.along += (alongOf(tip) - cam.along) * Math.min(1, dt * 1.6);
+        } else {
+          // The end: the whole graph comes into view.
+          play.p = Infinity;
+          cam.along += (0 - cam.along) * Math.min(1, dt * 2.5);
+          cam.dist += (far - cam.dist) * Math.min(1, dt * 2.5);
+        }
+        if (alpha > 0) step();
+        frameOn(ctx, W, H);
+        progress(Math.min(1, t / seconds));
+        if (cancelled || t >= seconds) { if (recorder.state !== "inactive") recorder.stop(); return; }
+        requestAnimationFrame(onFrame);
+      };
+      recorder.start(500);
+      requestAnimationFrame(onFrame);
+    });
+  }
+  // The current view as a standalone SVG: every node a link with a title; opened as a file, a
+  // click shows its card (CON-210).
+  function svg(web) {
+    const W = Math.round(w), H = Math.round(h);
+    const at = updates.lastProjection || new Map();
+    const x = (v) => Math.round(v * 10) / 10;
+    const cards = {};
+    let lines = "", dots = "";
+    for (const e of edges) {
+      const a = at.get(e.a), b = at.get(e.b);
+      if (!a || !b) continue;
+      const col = e.kind === "spine" ? "#F5A623" : e.kind === "link" ? "#B89CF5" : "#6FD6E8";
+      const op = e.kind === "spine" ? 0.8 : e.kind === "loose" ? 0.22 : 0.5;
+      lines += `<line x1="${x(a.x)}" y1="${x(a.y)}" x2="${x(b.x)}" y2="${x(b.y)}" stroke="${col}" stroke-opacity="${op}" stroke-width="${e.kind === "spine" ? 2 : 1}"/>`;
+    }
+    const list = [...at.entries()].sort((p, q) => q[1].depth - p[1].depth);
+    for (const [n, p] of list) {
+      const r = Math.max(1.5, p.r || 3), color = COLOR[n.kind] || COLOR.other, id = n.key.replace(/[^\w-]/g, "_");
+      let title, href, card;
+      if (n.kind === "commit") {
+        const c = n.ref;
+        title = `${c.hash.slice(0, 7)} · ${day(c.at)} · ${c.subject}`;
+        href = web ? `${web}/commit/${c.hash}` : `#${id}`;
+        card = [c.subject, `commit ${c.hash}`, `${day(c.at)} · ${c.author}`, `${c.files} files · +${c.added} −${c.removed}`];
+      } else {
+        const e = n.ref;
+        title = `#${e.id} ${e.category}: ${entryTitle(e)}`;
+        href = `#${id}`;
+        card = [`#${e.id} ${e.category} · ${(e.created || "").slice(0, 10)}`, ...(e.body || "").split("\n")];
+      }
+      cards[id] = card.flatMap((l) => (l.match(/.{1,70}(\s|$)|.{1,70}/g) || [""]).map((s) => s.trim())).slice(0, 16);
+      dots += `<a href="${esc(href)}"${web && n.kind === "commit" ? ' target="_blank"' : ""} id="${id}"><circle cx="${x(p.x)}" cy="${x(p.y)}" r="${x(r)}" fill="${color}"><title>${esc(title)}</title></circle></a>`;
+    }
+    const c = order[Math.max(0, Math.min(N - 1, visibleUpTo()))];
+    const head = c ? `<text x="${W - 24}" y="44" text-anchor="end" font-size="24" font-weight="700" fill="#F2F2ED">${esc(day(c.at))}</text><text x="${W - 24}" y="66" text-anchor="end" font-size="12" fill="#AEB8C5">${esc(short(c.hash.slice(0, 7) + " · " + c.subject, 90))}</text><text x="${W - 24}" y="86" text-anchor="end" font-size="11" fill="#F5A623">${esc(statsLine())}</text>` : "";
+    const script = `const C=${JSON.stringify(cards).replace(/]]>/g, "]]]]><![CDATA[>")};const g=document.getElementById("card"),t=document.getElementById("cardtext");document.addEventListener("click",(e)=>{const a=e.target.closest&&e.target.closest("a");if(!a||!C[a.id])return;if(a.getAttribute("target")&&!e.altKey){}else e.preventDefault();while(t.firstChild)t.firstChild.remove();C[a.id].forEach((l,i)=>{const s=document.createElementNS("http://www.w3.org/2000/svg","tspan");s.setAttribute("x","36");s.setAttribute("dy",i?"17":"0");if(!i)s.setAttribute("font-weight","700");s.textContent=l;t.append(s);});document.getElementById("cardbg").setAttribute("height",String(C[a.id].length*17+30));g.setAttribute("visibility","visible");});document.getElementById("cardclose").addEventListener("click",(e)=>{e.stopPropagation();g.setAttribute("visibility","hidden");});`;
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" font-family="ui-monospace, Menlo, Consolas, monospace">` +
+      `<title>${esc($("project").textContent)} · how the project grew</title>` +
+      `<defs><radialGradient id="bg" cx="50%" cy="40%" r="75%"><stop offset="0" stop-color="#141A28"/><stop offset="1" stop-color="#0B0E14"/></radialGradient>` +
+      `<filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter></defs>` +
+      `<rect width="100%" height="100%" fill="url(#bg)"/><g stroke-linecap="round">${lines}</g><g filter="url(#glow)">${dots}</g>${head}` +
+      `<text x="24" y="${H - 40}" font-size="18" font-weight="700" fill="#F5A623">${esc($("project").textContent)}</text><text x="24" y="${H - 20}" font-size="11" fill="#AEB8C5">harness-multitool · click a node</text>` +
+      `<g id="card" visibility="hidden"><rect id="cardbg" x="20" y="20" width="${Math.min(620, W - 40)}" height="60" rx="10" fill="#171B23" fill-opacity="0.95" stroke="#343B47"/><text id="cardtext" x="36" y="46" font-size="12" fill="#F2F2ED"></text><text id="cardclose" x="${Math.min(620, W - 40) + 6}" y="40" font-size="14" fill="#AEB8C5" style="cursor:pointer">✕</text></g>` +
+      // `<\/script>`: a literal end tag here would end the page's own script.
+      `<script><![CDATA[${script}]]><\/script></svg>`;
+  }
   return {
+    record, svg, cancelRecording: () => recording && recording.cancel(), get recording() { return !!recording; },
     putCommit(c) { commits.set(c.hash, c); schedule(); },
     dropCommit(hash) { if (commits.delete(hash)) schedule(); },
     entryChanged() { if (commits.size) schedule(); },
@@ -1277,12 +1591,59 @@ const updates = (() => {
   };
 })();
 
+// ---- Export, the page's side (CON-210) ----
+let projectWeb = null;
+function download(blob, name) {
+  const a = el("a"); a.href = URL.createObjectURL(blob); a.download = name;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  window.lastExport = { name, size: blob.size, type: blob.type };
+}
+const stamp = () => new Date().toISOString().slice(0, 10);
+const fileName = (what, ext) => `${($("project").textContent || "project").replace(/[^\w.-]+/g, "_")}-${what}-${stamp()}.${ext}`;
+async function encodeOnDaemon(blob, to) {
+  const r = await fetch(`${base}/encode${query}&to=${to}`, { method: "POST", body: blob });
+  if (r.status === 501) throw new Error("ffmpeg is not installed on this machine: install it to make GIFs (and MP4s where the browser cannot)");
+  if (!r.ok) throw new Error(`encoding failed: ${await r.text()}`);
+  return r.blob();
+}
+function showProgress(text, part) {
+  $("u-progress").hidden = text === null;
+  if (text !== null) { $("u-progress-text").textContent = text; $("u-progress-bar").style.width = `${Math.round(part * 100)}%`; }
+}
+async function exportAs(kind) {
+  $("u-menu").hidden = true;
+  try {
+    if (kind === "svg") {
+      download(new Blob([updates.svg(projectWeb)], { type: "image/svg+xml" }), fileName("updates", "svg"));
+      return;
+    }
+    if (updates.recording) return;
+    const gif = kind === "gif";
+    const [W, H] = gif ? [600, Math.round(600 * Math.min(1, $("ugraph").clientHeight / Math.max(1, $("ugraph").clientWidth)) / 2) * 2] : kind.split("x").map(Number);
+    const seconds = gif ? Math.min(12, +$("u-len").value) : +$("u-len").value;
+    const label = gif ? "GIF" : `${W}×${H}`;
+    const blob = await updates.record(W, H, seconds, (part) => showProgress(`Recording ${label}… ${Math.round(part * 100)}%`, part));
+    let out = blob, ext = blob.type.includes("mp4") ? "mp4" : "webm";
+    if (gif) { showProgress("Making the GIF…", 1); out = await encodeOnDaemon(blob, "gif"); ext = "gif"; }
+    else if (ext !== "mp4") { showProgress("Making the MP4…", 1); out = await encodeOnDaemon(blob, "mp4"); ext = "mp4"; }
+    download(out, fileName(gif ? "updates" : `updates-${W}x${H}`, ext));
+  } catch (e) {
+    if (e.message !== "cancelled") { $("banner").textContent = e.message; $("banner").hidden = false; setTimeout(() => { $("banner").hidden = true; }, 8000); }
+  } finally {
+    showProgress(null);
+  }
+}
+$("u-export").onclick = () => { $("u-menu").hidden = !$("u-menu").hidden; };
+for (const b of $("u-menu").querySelectorAll("button[data-x]")) b.onclick = () => exportAs(b.dataset.x);
+$("u-cancel").onclick = () => updates.cancelRecording();
+
 // ---- The feed ----
 function apply(item) {
   switch (item.t) {
     case "entry": return putEntry(item.entry, applying);
     case "entry_gone": return dropEntry(+item.id);
-    case "map": return putMap(item.map);
+    case "map": return putMap(item.map, item.svg);
     case "map_gone": return dropMap(+item.id);
     case "flowchart": return putFlow(item);
     case "flowchart_gone": return dropFlow(+item.id);
@@ -1300,6 +1661,7 @@ function connect() {
     const m = JSON.parse(ev.data);
     if (m.t === "hello") {
       $("project").textContent = m.project.name; $("root").textContent = m.project.root;
+      projectWeb = m.project.web || null;
       document.title = `${m.project.name} · multitool`;
     } else if (m.t === "state") {
       // The whole project, after a connect: what is no longer there goes, the rest is drawn once.

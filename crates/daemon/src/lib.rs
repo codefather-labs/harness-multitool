@@ -891,6 +891,10 @@ impl Daemon {
         let Some(project) = self.project_by_id(pid) else {
             return respond(request, 404, "text/plain", "no such project here: open the dashboard from a window of it".to_string());
         };
+        // A recording, encoded by ffmpeg into a GIF or an MP4 (CON-210).
+        if tail == "encode" && method == "POST" {
+            return self.encode_recording(request);
+        }
         if method != "GET" {
             return respond(request, 405, "text/plain", "only GET".to_string());
         }
@@ -917,6 +921,30 @@ impl Daemon {
         }
     }
 
+    /// `POST …/encode?to=gif|mp4`: the body, a recording of the page (at most 500 MB), answered
+    /// encoded. 501 without ffmpeg.
+    fn encode_recording(&self, mut request: tiny_http::Request) {
+        const MOST: u64 = 500 * 1024 * 1024;
+        let to = request.url().split('?').nth(1).and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("to="))).unwrap_or("mp4").to_string();
+        let respond = |request: tiny_http::Request, status: u16, kind: &str, body: Vec<u8>| {
+            // A whole file with its length, not chunks: the browser shows the download's size.
+            let response = tiny_http::Response::from_data(body).with_status_code(status).with_chunked_threshold(usize::MAX).with_header(tiny_http::Header::from_bytes(&b"content-type"[..], kind.as_bytes()).expect("a valid header"));
+            let _ = request.respond(response);
+        };
+        let mut input = Vec::new();
+        if std::io::Read::read_to_end(&mut std::io::Read::take(request.as_reader(), MOST + 1), &mut input).is_err() || input.is_empty() {
+            return respond(request, 400, "text/plain", b"no recording".to_vec());
+        }
+        if input.len() as u64 > MOST {
+            return respond(request, 413, "text/plain", b"a recording is at most 500 MB".to_vec());
+        }
+        match project_dash::encode(&input, &to) {
+            Ok(out) => respond(request, 200, if to == "gif" { "image/gif" } else { "video/mp4" }, out),
+            Err(None) => respond(request, 501, "text/plain", b"ffmpeg is not installed: install it to make GIFs and MP4s".to_vec()),
+            Err(Some(why)) => respond(request, 500, "text/plain", why.into_bytes()),
+        }
+    }
+
     /// A project's feed on one socket (CON-206): the whole project once, then only what changed.
     /// Woken at once by the daemon's journal calls; every second it also looks whether anyone else
     /// wrote the journal or a session's log grew. It ends when the page goes or the daemon stops.
@@ -926,7 +954,9 @@ impl Daemon {
             open.sort();
             open
         };
-        let hello = json!({"t": "hello", "project": {"name": project.name(), "root": project.root}});
+        // Its GitHub page, for the links of an SVG export (CON-210).
+        let web = git_origin(&project.root).and_then(|o| project_dash::github_page(&o));
+        let hello = json!({"t": "hello", "project": {"name": project.name(), "root": project.root, "web": web}});
         let root = project.root.clone();
         let mut feed = project_dash::Feed::new(project);
         // Commits first: the entries name them (CON-209).
@@ -998,7 +1028,9 @@ impl Daemon {
         let mut body = String::new();
         // An upgrade has no body: its reader would wait for the connection to close.
         let upgrade = request.headers().iter().any(|h| h.field.equiv("upgrade"));
-        if !upgrade && std::io::Read::read_to_string(request.as_reader(), &mut body).is_err() {
+        // A recording to encode is binary: its route reads it itself (CON-210).
+        let binary = path.starts_with("/dashboard/project/") && path.ends_with("/encode");
+        if !upgrade && !binary && std::io::Read::read_to_string(request.as_reader(), &mut body).is_err() {
             body.clear();
         }
         // The dashboard (ADR 0029): a page and its API, for whoever has the daemon's token.

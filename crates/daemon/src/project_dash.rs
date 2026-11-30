@@ -274,14 +274,26 @@ impl Feed {
                 let svg = match self.svgs.get(&id) {
                     Some((old, svg)) if *old == h => svg.clone(),
                     _ => {
-                        let svg = mindmap_flow::render_svg(&map, mindmap_svg::Theme::Dark);
+                        // Auto: light or dark as the page's system is (CON-209).
+                        let svg = mindmap_flow::render_svg(&map, mindmap_svg::Theme::Auto);
                         self.svgs.insert(id, (h, svg.clone()));
                         svg
                     }
                 };
                 flows.push((id.to_string(), json!({"t": "flowchart", "map": value, "svg": svg})));
             } else {
-                minds.push((id.to_string(), json!({"t": "map", "map": value})));
+                // Each mind map's own drawing, a tree with every node's text, for the map view
+                // (CON-210); drawn again only when the map changed.
+                let h = hash_of(&value);
+                let svg = match self.svgs.get(&id) {
+                    Some((old, svg)) if *old == h => svg.clone(),
+                    _ => {
+                        let svg = mindmap_svg::render_svg(&map, mindmap_svg::Theme::Auto);
+                        self.svgs.insert(id, (h, svg.clone()));
+                        svg
+                    }
+                };
+                minds.push((id.to_string(), json!({"t": "map", "map": value, "svg": svg})));
             }
         }
         self.diff("e:", entries, "entry_gone", &mut out);
@@ -404,6 +416,65 @@ pub fn commits(root: &Path) -> Vec<Value> {
             }))
         })
         .collect()
+}
+
+/// The web page of a repository on GitHub, from its origin's URL (CON-210): commits link to
+/// `<page>/commit/<hash>`. None for another host or no remote.
+pub fn github_page(origin: &str) -> Option<String> {
+    let origin = origin.trim();
+    let path = origin
+        .strip_prefix("git@github.com:")
+        .or_else(|| origin.strip_prefix("https://github.com/"))
+        .or_else(|| origin.strip_prefix("http://github.com/"))
+        .or_else(|| origin.strip_prefix("ssh://git@github.com/"))?;
+    let path = path.trim_end_matches('/').trim_end_matches(".git");
+    let mut parts = path.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    (parts.next().is_none() && !owner.is_empty() && !repo.is_empty()).then(|| format!("https://github.com/{owner}/{repo}"))
+}
+
+/// Encodes a recording of the dashboard (CON-210) with ffmpeg: `to` is "gif" (15 fps, a palette of
+/// its own, looping) or "mp4" (H.264, yuv420p, faststart). The program is MULTITOOL_FFMPEG, else
+/// `ffmpeg` on the PATH. Err(None) when there is no ffmpeg; Err(Some(reason)) when it failed.
+pub fn encode(input: &[u8], to: &str) -> Result<Vec<u8>, Option<String>> {
+    let program = std::env::var("MULTITOOL_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string());
+    let dir = tempfile_dir().map_err(Some)?;
+    let source = dir.join("in.media");
+    let target = dir.join(if to == "gif" { "out.gif" } else { "out.mp4" });
+    let result = (|| {
+        std::fs::write(&source, input).map_err(|e| Some(e.to_string()))?;
+        let mut command = std::process::Command::new(&program);
+        command.args(["-loglevel", "error", "-y", "-i"]).arg(&source);
+        match to {
+            "gif" => command.args(["-vf", "fps=15,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a", "-loop", "0"]),
+            "mp4" => command.args(["-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "medium", "-crf", "20", "-movflags", "+faststart", "-an"]),
+            _ => return Err(Some(format!("no such format: {to}"))),
+        };
+        let out = command.arg(&target).stdin(std::process::Stdio::null()).output();
+        let out = match out {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(None),
+            Err(e) => return Err(Some(e.to_string())),
+            Ok(out) => out,
+        };
+        if !out.status.success() {
+            return Err(Some(String::from_utf8_lossy(&out.stderr).lines().last().unwrap_or("ffmpeg failed").to_string()));
+        }
+        std::fs::read(&target).map_err(|e| Some(e.to_string()))
+    })();
+    let _ = std::fs::remove_dir_all(&dir);
+    result
+}
+
+/// A private temporary folder for one encoding.
+fn tempfile_dir() -> Result<PathBuf, String> {
+    let dir = std::env::temp_dir().join(format!("multitool-encode-{}-{}", std::process::id(), std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    }
+    Ok(dir)
 }
 
 /// What the refs of the repository at `root` look like: HEAD, packed-refs and every file under
@@ -543,6 +614,15 @@ mod tests {
         git(root, &["add", "c.txt"]);
         git(root, &["commit", "-q", "-m", "third"]);
         assert_ne!(before, refs_fingerprint(root), "a commit moves the refs");
+    }
+
+    #[test]
+    fn a_github_origin_gives_its_page() {
+        for origin in ["git@github.com:o/r.git", "https://github.com/o/r", "https://github.com/o/r.git", "ssh://git@github.com/o/r.git", "https://github.com/o/r/"] {
+            assert_eq!(github_page(origin).as_deref(), Some("https://github.com/o/r"), "{origin}");
+        }
+        assert_eq!(github_page("git@gitlab.com:o/r.git"), None);
+        assert_eq!(github_page("https://github.com/o"), None);
     }
 
     #[test]

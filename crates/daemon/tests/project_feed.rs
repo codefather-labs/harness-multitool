@@ -75,7 +75,8 @@ fn newest(map: &Value, text: &str) -> u64 {
 }
 
 fn project_path(data: &Path, root: &str) -> String {
-    let place = harness_memory_journal::project::place(data, Path::new(root), None);
+    // The project's key follows its remote, as the daemon's does.
+    let place = harness_memory_journal::project::place(data, Path::new(root), git_origin(root).as_deref());
     format!("/dashboard/project/{}", project_dash::project_id(&place.key))
 }
 
@@ -228,6 +229,8 @@ fn project_dashboard_live_demo() {
         }
         None => {
             fixture_git(&["init", "-q", "-b", "main"], None);
+            // A GitHub origin, for the SVG export's commit links (CON-210).
+            fixture_git(&["remote", "add", "origin", "https://github.com/demo-owner/demo-project.git"], None);
         }
     }
     let mut ids = Vec::new();
@@ -270,7 +273,7 @@ fn project_dashboard_live_demo() {
         after2 = Some(newest(&answer, text));
     }
     // Links: two mind maps, and a mind map's decision to the flowchart.
-    let place = harness_memory_journal::project::place(d, Path::new(&root), None);
+    let place = harness_memory_journal::project::place(d, Path::new(&root), git_origin(&root).as_deref());
     let mut conn = harness_memory_journal::journal::open_at(&place.file, &place.key, false).unwrap().unwrap();
     let flow_nodes = harness_memory_journal::mindmap::load(&conn, flow_id as i64).unwrap().unwrap();
     harness_memory_journal::mindmap::add_cross_link(&mut conn, maps[0].0 as i64, maps[0].3 as i64, maps[1].0 as i64, maps[1].2 as i64, "depends on", 1).unwrap();
