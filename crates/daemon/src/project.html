@@ -424,7 +424,12 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
 // changed; every change touches only its own part of the page. Nothing here polls.
 
 const base = location.pathname.replace(/\/$/, "");
-const query = location.search;
+// Opened in Telegram through a tunnel (CON-215): the launch data Telegram signed goes with every
+// socket, and the daemon opens them only for its own bot's allowed user.
+const tgApp = window.Telegram && window.Telegram.WebApp;
+const tgInit = (tgApp && tgApp.initData) || "";
+if (tgApp) { try { tgApp.ready(); tgApp.expand(); } catch (e) {} }
+const query = location.search + (tgInit ? `${location.search ? "&" : "?"}init=${encodeURIComponent(tgInit)}` : "");
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };

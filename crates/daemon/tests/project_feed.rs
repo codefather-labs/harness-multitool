@@ -464,3 +464,82 @@ fn commits_come_with_the_project_and_as_they_are_made() {
     assert_eq!(items.len(), 1, "{delta}");
     assert_eq!((items[0]["t"].as_str(), items[0]["commit"]["subject"].as_str()), (Some("commit"), Some("second")));
 }
+
+/// CON-215 (journal#1866): hostile data everywhere the page shows data, for tools/dash_xss.mjs:
+/// `MT_PROJECT_DASH_HOSTILE=<seconds> MT_PROJECT_DASH_URL=<file>`. Every payload, if it ever ran,
+/// would set window.__pwned. Skipped otherwise.
+#[test]
+fn project_dashboard_hostile_demo() {
+    let (Some(secs), Some(out)) = (std::env::var("MT_PROJECT_DASH_HOSTILE").ok().and_then(|s| s.parse::<u64>().ok()), std::env::var_os("MT_PROJECT_DASH_URL")) else { return };
+    const P: [&str; 5] = [
+        "<img src=x onerror=\"window.__pwned='img'\">",
+        "<script>window.__pwned='script'</script>",
+        "\"><svg onload=\"window.__pwned='svg'\">",
+        "javascript:window.__pwned='href'",
+        "'};window.__pwned='js';//</b><iframe srcdoc=\"<script>parent.__pwned='iframe'</script>\">",
+    ];
+    let all = P.join(" ");
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::Builder::new().prefix("hostile").tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let d = data.path();
+    let daemon = Daemon::start(d, 0).unwrap();
+    git(folder.path(), &["init", "-q", "-b", "main"]);
+    git(folder.path(), &["remote", "add", "origin", "https://github.com/demo-owner/hostile.git"]);
+    let mut ids = Vec::new();
+    for (i, p) in P.iter().enumerate() {
+        let category = ["decision", "finding", "todo", "bug", "update"][i];
+        let flags: Vec<&str> = if i == 2 { vec!["todo"] } else { vec![] };
+        let answer = memory(d, &root, json!({"op": "journal_add", "entry": {"body": format!("Entry {i} {p}\nsecond line {all}"), "category": category, "tags": [format!("t{i}<b>x</b>"), p.to_string()], "flags": flags, "salience": null, "feature": p.to_string()}}));
+        ids.push(answer["id"].as_u64().unwrap());
+    }
+    let made = memory(d, &root, json!({"op": "map_new", "kind": "mindmap", "title": format!("Map {}", P[0]), "direction": null}));
+    let map = made["id"].as_u64().unwrap();
+    let mut parent: Option<u64> = None;
+    for p in P {
+        let answer = memory(d, &root, json!({"op": "map_add", "map": map, "node": {"text": format!("node {p}"), "kind": "decision", "parent": parent, "after": null, "label": "", "refs": [ids[0]]}}));
+        parent = Some(newest(&answer, &format!("node {p}")));
+    }
+    let flow = memory(d, &root, json!({"op": "map_new", "kind": "flowchart", "title": format!("Flow {}", P[1]), "direction": "down"}));
+    let flow_id = flow["id"].as_u64().unwrap();
+    let mut after: Option<u64> = None;
+    for (k, p) in P.iter().enumerate() {
+        let text = format!("step {p}");
+        let kind = if k == 0 { "start" } else if k == 1 { "decision" } else { "process" };
+        let label = P[(k + 2) % 5];
+        let answer = memory(d, &root, json!({"op": "map_add", "map": flow_id, "node": {"text": text, "kind": kind, "parent": null, "after": after, "label": label, "refs": [ids[1]]}}));
+        after = Some(newest(&answer, &text));
+    }
+    for (i, p) in P.iter().enumerate() {
+        std::fs::write(folder.path().join(format!("f{i}.txt")), "x").unwrap();
+        git(folder.path(), &["add", &format!("f{i}.txt")]);
+        git(folder.path(), &["commit", "-q", "-m", &format!("commit {p}")]);
+        let hash = String::from_utf8(std::process::Command::new("git").arg("-C").arg(folder.path()).args(["rev-parse", "--short", "HEAD"]).output().unwrap().stdout).unwrap();
+        memory(d, &root, json!({"op": "journal_add", "entry": {"body": format!("Implements journal#{}: {p}, commit {}.", ids[2], hash.trim()), "category": "update", "tags": ["x"], "flags": [], "salience": null, "feature": null}}));
+    }
+    let sessions = project_dash::sessions_dir(d, &root);
+    std::fs::create_dir_all(&sessions).unwrap();
+    let mut lines = String::new();
+    for (seq, event) in [
+        json!({"event": "user_message", "text": format!("user says {all}")}),
+        json!({"event": "turn_started", "turn": 1, "provider": P[0], "model": P[1]}),
+        json!({"event": "thinking_delta", "text": format!("thinks {}", P[2])}),
+        json!({"event": "text_delta", "text": format!("answers {all}")}),
+        json!({"event": "model_tool_call", "call": {"id": "c1", "name": P[3], "input": {"path": P[4]}}}),
+        json!({"event": "tool_result", "id": "c1", "output": all, "is_error": false}),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        lines.push_str(&log_line(seq as u64, event));
+    }
+    std::fs::write(sessions.join(format!("s-{}.jsonl", "evil")), &lines).unwrap();
+    harness_daemon::games::write_settings(d, &harness_daemon::games::GameSettings { enabled: true, ..Default::default() }).unwrap();
+    let players: Vec<harness_daemon::games::Player> = P.iter().take(3).enumerate().map(|(i, p)| harness_daemon::games::Player { session: format!("s-{i}"), nick: p.to_string() }).collect();
+    let table = daemon.games().create("texas_holdem", players.clone(), &|_: &str, _: &str| true).unwrap();
+    for p in &players {
+        daemon.games().op(&p.session, "game_join", &json!({"table": table}), &|_: &str, _: &str| true).unwrap();
+    }
+    std::fs::write(&out, format!("http://127.0.0.1:{}{}?token={}", daemon.port(), project_path(d, &root), daemon.admin_token())).unwrap();
+    std::thread::sleep(Duration::from_secs(secs));
+}

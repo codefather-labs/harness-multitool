@@ -33,6 +33,7 @@ pub mod hand_db;
 pub mod ws;
 pub mod bot_server;
 pub mod project_dash;
+pub mod webapp;
 
 /// A window that polled within this long is still there.
 const LISTENING: std::time::Duration = std::time::Duration::from_secs(60);
@@ -254,6 +255,10 @@ pub struct Daemon {
     data_dir: PathBuf,
     log: Mutex<std::fs::File>,
     port: u16,
+    /// The public listener's port (CON-215), and the listener, freed when the daemon stops.
+    public_port: u16,
+    /// Weak: the listener closes its port once its own thread lets it go, as the main one does.
+    public_server: std::sync::Weak<tiny_http::Server>,
     /// Memory calls served, for `multitool daemon --status`.
     memory_ops: std::sync::atomic::AtomicU64,
     telegram: Mutex<Option<telegram::Channel>>,
@@ -309,6 +314,10 @@ pub struct Address {
     /// The protocol spoken on that socket.
     #[serde(default)]
     pub protocol: u32,
+    /// The public listener a tunnel reaches (CON-215): the project dashboards only, each socket
+    /// opened by a Telegram Mini App's signed launch data.
+    #[serde(default)]
+    pub public_port: u16,
 }
 
 /// How often a daemon checks that its folder still publishes it (CON-155).
@@ -386,6 +395,23 @@ impl Daemon {
         std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
         let server = Arc::new(tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| format!("binding a port: {e}"))?);
         let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("the server has no port")?;
+        // The public listener a tunnel reaches (CON-215), on the port it had, so a tunnel set up
+        // before a restart still points at it; any free one when that is taken.
+        let kept = std::fs::read_to_string(address_path(data_dir)).ok().and_then(|text| serde_json::from_str::<Address>(&text).ok()).map_or(0, |a| a.public_port);
+        // The daemon before may still be letting it go: a short wait for it before another port.
+        let mut bound = None;
+        for _ in 0..if kept == 0 { 0 } else { 20 } {
+            if let Ok(server) = tiny_http::Server::http(("127.0.0.1", kept)) {
+                bound = Some(server);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let public = Arc::new(match bound {
+            Some(server) => server,
+            None => tiny_http::Server::http(("127.0.0.1", 0)).map_err(|e| format!("binding the public port: {e}"))?,
+        });
+        let public_port = public.server_addr().to_ip().map(|a| a.port()).ok_or("the public listener has no port")?;
 
         let sessions = session_callbacks::Store::load(&dir);
         let log_path = dir.join("triggers.jsonl");
@@ -404,7 +430,7 @@ impl Daemon {
         let admin = uuid::Uuid::new_v4().to_string();
         let view = dashboard_token(data_dir)?;
         let view_written = std::fs::metadata(dashboard_token_path(data_dir)).and_then(|m| m.modified()).ok();
-        let address = serde_json::to_string(&Address { port, admin: admin.clone(), pid: std::process::id(), socket: Some(local.path().to_path_buf()), protocol: socket::PROTOCOL }).expect("an address serialises");
+        let address = serde_json::to_string(&Address { port, admin: admin.clone(), pid: std::process::id(), socket: Some(local.path().to_path_buf()), protocol: socket::PROTOCOL, public_port }).expect("an address serialises");
         write_private(&address_path(data_dir), &address).map_err(|e| format!("publishing the address: {e}"))?;
 
         let daemon = Arc::new(Daemon {
@@ -425,6 +451,8 @@ impl Daemon {
             data_dir: data_dir.to_path_buf(),
             log: Mutex::new(log),
             port,
+            public_port,
+            public_server: Arc::downgrade(&public),
             memory_ops: std::sync::atomic::AtomicU64::new(0),
             telegram: Mutex::new(None),
             telegram_generation: Default::default(),
@@ -505,6 +533,25 @@ impl Daemon {
                         // The request that stopped it wakes the accepting thread, so it leaves at once.
                         if daemon.state.lock().expect("daemon state").shutting_down {
                             server.unblock();
+                        }
+                    });
+                }
+            });
+        }
+        // The public listener: each request on a thread of its own, as the main one's.
+        {
+            let daemon = daemon.clone();
+            std::thread::spawn(move || {
+                while let Ok(request) = public.recv() {
+                    if daemon.stopping() {
+                        let _ = request.respond(tiny_http::Response::from_string("the daemon is stopping").with_status_code(503));
+                        break;
+                    }
+                    let (public, daemon) = (public.clone(), daemon.clone());
+                    std::thread::spawn(move || {
+                        daemon.serve_public(request);
+                        if daemon.stopping() {
+                            public.unblock();
                         }
                     });
                 }
@@ -744,6 +791,49 @@ impl Daemon {
         self.port
     }
 
+    /// The public listener's port, for a tunnel to point at (CON-215).
+    pub fn public_port(&self) -> u16 {
+        self.public_port
+    }
+
+    /// The Telegram user a Mini App's launch data was signed for by this daemon's bot, when that
+    /// user is allowed (CON-215, webapp::check_init_data).
+    fn web_app_user(&self, init: &str) -> Result<i64, String> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+        match self.telegram.lock().expect("telegram").as_ref() {
+            Some(channel) => channel.check_web_app(init, now),
+            None => Err("Telegram is not set up on this daemon".into()),
+        }
+    }
+
+    /// The public listener (CON-215): what a tunnel reaches. Only the project dashboards' page and
+    /// sockets, never the admin, callback, memory or encoder routes; every socket opened only with
+    /// launch data Telegram signed for this daemon's bot, for an allowed user.
+    fn serve_public(&self, request: tiny_http::Request) {
+        let url = request.url().to_string();
+        let (path, query) = url.split_once('?').unwrap_or((&url, ""));
+        let refuse = |request: tiny_http::Request, status: u16, text: &str| {
+            let _ = request.respond(tiny_http::Response::from_string(text).with_status_code(status).with_header(tiny_http::Header::from_bytes(&b"content-type"[..], &b"text/plain"[..]).expect("a valid header")));
+        };
+        if request.method() != &tiny_http::Method::Get {
+            return refuse(request, 405, "only GET");
+        }
+        let Some(rest) = path.strip_prefix("/dashboard/project/") else { return refuse(request, 404, "not here") };
+        let (pid, tail) = rest.split_once('/').unwrap_or((rest, ""));
+        let socket = tail == "ws" || tail == "games/ws" || (tail.starts_with("log/") && tail.ends_with("/ws") && !tail["log/".len()..tail.len() - 3].contains('/'));
+        if pid.is_empty() || pid.contains("..") || !(tail.is_empty() || socket) {
+            return refuse(request, 404, "not here");
+        }
+        if socket {
+            let init = query.split('&').find_map(|kv| kv.strip_prefix("init=")).map(webapp::url_decode).unwrap_or_default();
+            if let Err(why) = self.web_app_user(&init) {
+                return refuse(request, 401, &why);
+            }
+        }
+        // The page itself holds no data; its sockets are what the launch data opens.
+        self.serve_project_as(request, "GET", rest, "", true);
+    }
+
     /// Blocks until a client asks the daemon to stop; the hot reload does, to replace it.
     pub fn wait_for_shutdown(&self) {
         let mut state = self.state.lock().expect("daemon state");
@@ -774,6 +864,11 @@ impl Daemon {
     pub(crate) fn stop_local(&self) {
         if let Some(local) = self.local.lock().expect("socket").take() {
             local.stop();
+        }
+        // The public listener's thread waits for a request: woken, it sees the stop and leaves,
+        // and its port is free for the next daemon (CON-215).
+        if let Some(public) = self.public_server.upgrade() {
+            public.unblock();
         }
     }
 
@@ -922,19 +1017,36 @@ impl Daemon {
     /// `/dashboard/project/<pid>…` (CON-206): the page, its feed of the project, and a feed per
     /// conversation the page opened.
     fn serve_project(&self, request: tiny_http::Request, method: &str, rest: &str, token: &str) {
+        self.serve_project_as(request, method, rest, token, false);
+    }
+
+    /// `public`: reached through the public listener (CON-215), whose caller checked the launch
+    /// data: no token asked, no encoder, and the page served with its tunnel's headers.
+    fn serve_project_as(&self, request: tiny_http::Request, method: &str, rest: &str, token: &str, public: bool) {
         let respond = |request: tiny_http::Request, status: u16, kind: &str, text: String| {
             let response = tiny_http::Response::from_string(text).with_status_code(status).with_header(tiny_http::Header::from_bytes(&b"content-type"[..], kind.as_bytes()).expect("a valid header"));
             let _ = request.respond(response);
         };
-        if !self.opens_project_dashboard(token) {
+        if !public && !self.opens_project_dashboard(token) {
             return respond(request, 401, "text/plain", "this dashboard address's token was replaced: `multitool dashboard` in the project's folder, or a window's Dashboard button, gives the address now".to_string());
         }
         let (pid, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let Some(project) = self.project_by_id(pid) else {
             return respond(request, 404, "text/plain", "no such project here: open the dashboard from a window of it".to_string());
         };
+        // Through a tunnel: the page with the tunnel's headers, and no encoder (CON-215).
+        if public && tail.is_empty() {
+            let (page, csp) = public_page();
+            // Whole, not in chunks: its scripts are hashed in the CSP, and a page is small.
+            let mut response = tiny_http::Response::from_string(page.as_str()).with_status_code(200).with_chunked_threshold(usize::MAX);
+            for (name, value) in [("content-type", "text/html; charset=utf-8"), ("content-security-policy", csp.as_str()), ("x-content-type-options", "nosniff"), ("referrer-policy", "no-referrer"), ("x-robots-tag", "noindex")] {
+                response = response.with_header(tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("a valid header"));
+            }
+            let _ = request.respond(response);
+            return;
+        }
         // A recording, encoded by ffmpeg into a GIF or an MP4 (CON-210).
-        if tail == "encode" && method == "POST" {
+        if tail == "encode" && method == "POST" && !public {
             return self.encode_recording(request);
         }
         if method != "GET" {
@@ -1904,6 +2016,43 @@ fn off_types(root: &str) -> HashSet<String> {
 
 /// The project dashboard's page: one file, no build step, no outside library (CON-206).
 const PROJECT_PAGE: &str = include_str!("project.html");
+
+/// Telegram's Mini App script: where the page gets its launch data (core.telegram.org/bots/webapps).
+pub const TELEGRAM_WEB_APP_JS: &str = "https://telegram.org/js/telegram-web-app.js";
+
+/// The project page as a tunnel serves it (CON-215): with Telegram's Mini App script, and the
+/// Content-Security-Policy that lets only the page's own scripts (by their hashes) and that script
+/// run, so a datum shown unescaped by mistake still cannot run anything.
+pub fn public_page() -> &'static (String, String) {
+    static PAGE: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+    PAGE.get_or_init(|| {
+        use base64::Engine;
+        use sha2::Digest;
+        let page = PROJECT_PAGE.replacen("<head>\n", &format!("<head>\n<script src=\"{TELEGRAM_WEB_APP_JS}\"></script>\n"), 1);
+        let hashes: Vec<String> = inline_scripts(&page)
+            .iter()
+            .map(|script| format!("'sha256-{}'", base64::engine::general_purpose::STANDARD.encode(sha2::Sha256::digest(script.as_bytes()))))
+            .collect();
+        let csp = format!(
+            "default-src 'none'; script-src {} https://telegram.org; style-src 'unsafe-inline'; img-src data: blob:; media-src blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'; frame-ancestors https://web.telegram.org https://*.telegram.org",
+            hashes.join(" ")
+        );
+        (page, csp)
+    })
+}
+
+/// The text of every inline script of a page, as a browser takes it: from a `<script>` line to the
+/// first `</script>` after it.
+pub fn inline_scripts(page: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(start) = page[at..].find("\n<script>\n").map(|i| at + i + "\n<script>".len()) {
+        let Some(end) = page[start..].find("</script>").map(|i| start + i) else { break };
+        found.push(&page[start..end]);
+        at = end;
+    }
+    found
+}
 
 /// A project's journal as the tracker worker reads it.
 struct TrackerJournal(JournalMemory);

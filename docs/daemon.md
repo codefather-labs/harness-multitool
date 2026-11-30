@@ -97,6 +97,8 @@ Each project has its dashboard (below); since CON-213 the daemon's old page with
 
 ### The project dashboard
 
+**Through a tunnel (CON-215).** Besides its main port, the daemon listens on a public port of its own (127.0.0.1, kept across restarts, `public_port` in `address.json`), which a tunnel (the site's or the user's ngrok) points at. It answers only the project dashboards' page and sockets: never the admin, callback, memory or encoder routes. The page comes with Telegram's Mini App script and a strict Content-Security-Policy that lets only its own scripts (by their hashes) run; every socket opens only with the launch data Telegram signed for this daemon's bot, at most a day old, for a user in `allowed_users`. `tools/dash_xss.mjs` checks that hostile data in every field the page shows stays text.
+
 Its address is `http://127.0.0.1:<port>/dashboard/project/<id>?token=<dashboard token>`. The port and the dashboard token are both kept from one daemon start to the next (CON-212), so an open page or a bookmark keeps working after a restart, an install or a reboot: the page reconnects by itself. The window's ▦ Dashboard button opens it; `multitool dashboard` in the project's folder prints it (`--open` opens it, `--rotate` makes a new token and ends every earlier address). The dashboard token, in `<data dir>/daemon/dashboard-token` (readable only by you), opens the project dashboards and nothing else.
 
 `▦ Dashboard` in a session, above `⚙ Settings`, or `/dashboard`, opens the daemon's page of the window's project in the browser: `/dashboard/project/<pid>?token=…`, where `<pid>` is a hash of the project's key, so no folder name is in the address (CON-206). The page is one file with no build and no outside library, in English, with a sidebar:

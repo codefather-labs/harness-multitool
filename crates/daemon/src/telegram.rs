@@ -167,6 +167,11 @@ pub enum Answer {
 }
 
 impl Channel {
+    /// The allowed Telegram user a Mini App's launch data was signed for by this bot (CON-215).
+    pub(crate) fn check_web_app(&self, init: &str, now_s: u64) -> Result<i64, String> {
+        crate::webapp::check_init_data(init, self.config.token.expose(), &self.config.allowed_users, now_s)
+    }
+
     pub(crate) fn new(config: Config) -> Channel {
         let timeout = Duration::from_secs(config.poll_timeout_s + 10);
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout)).build().into();
