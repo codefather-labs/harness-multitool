@@ -470,8 +470,33 @@ await send("Emulation.setTouchEmulationEnabled", { enabled: false });
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 await sleep(300);
 
+// The header's theme switch (CON-214), with the system still dark.
+{
+  await js(`localStorage.removeItem("mt-theme"); delete document.documentElement.dataset.theme; showThemeSwitch(); showTab("flowcharts"); true`);
+  await sleep(400);
+  const look = `(() => { const tx = document.querySelector("#charts .viewport.chart svg text.tx"); return { theme: document.documentElement.dataset.theme || null, bg: getComputedStyle(document.documentElement).getPropertyValue("--bg").trim(), chartText: tx ? getComputedStyle(tx).fill : null, gamesCard: getComputedStyle(games.root.querySelector(".card")).backgroundColor, icon: document.getElementById("theme").textContent }; })()`;
+  const start = await js(look);
+  const [tx, ty] = await center("#theme");
+  await mouse("mousePressed", tx, ty); await mouse("mouseReleased", tx, ty);
+  await sleep(400);
+  const switched = await js(look);
+  await shot("theme-switched-light.png");
+  await send("Page.reload", {}); await sleep(4000);
+  await js(`showTab("flowcharts"); true`); await sleep(400);
+  const reloaded = await js(look);
+  await js(`document.getElementById("theme").click(); true`); await sleep(400);
+  const back = await js(look);
+  await shot("theme-switched-dark.png");
+  results.theme_switch = { start, switched, reloaded, back };
+  results.theme_ok = start.icon === "☀" && switched.theme === "light" && switched.bg === "#FBFAF8" && switched.chartText !== start.chartText && switched.gamesCard !== start.gamesCard
+    && reloaded.theme === "light" && back.theme === "dark" && back.bg === "#0B0E14" && back.chartText === start.chartText;
+  await js(`localStorage.removeItem("mt-theme"); true`);
+  await send("Page.reload", {}); await sleep(3000);
+}
 // The light theme: every tab once.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+await sleep(500);
+results.theme_follows_system = await js(`!document.documentElement.dataset.theme && getComputedStyle(document.documentElement).getPropertyValue("--bg").trim() === "#FBFAF8" && document.getElementById("theme").textContent === "☾"`);
 for (const t of ["updates", "journal", "mindmaps", "flowcharts", "games", "agents"]) { await js(`showTab("${t}"); true`); await sleep(t === "updates" || t === "mindmaps" ? 1500 : 300); await shot(`light-${t}.png`); }
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
 await js(`showTab("journal"); true`);

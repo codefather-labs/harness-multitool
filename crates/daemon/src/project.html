@@ -1,6 +1,10 @@
 <!doctype html>
 <html lang="en">
 <head>
+<script>
+// The theme the header's switch chose, applied before the first paint (CON-214).
+try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kept === "dark") document.documentElement.dataset.theme = kept; } catch (e) {}
+</script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Project dashboard</title>
@@ -15,8 +19,9 @@
     --radius: 8px; --shadow: 0 8px 28px rgba(0,0,0,.35);
     --canvas-bg: radial-gradient(ellipse at 50% 40%, #131826 0%, #0B0E14 70%);
   }
+  /* Light by the system, unless the header's switch chose (CON-214): its choice is html[data-theme]. */
   @media (prefers-color-scheme: light) {
-    :root {
+    :root:not([data-theme=dark]) {
       --bg: #FBFAF8; --surface: #F1F0EE; --raised: #E5E4E1; --border: #D2D0CB;
       --text: #20242A; --muted: #535C68; --accent: #A65900; --accent-text: #FFFFFF;
       --success: #1E7549; --danger: #B3261E; --info: #1F5FA8; --violet: #6A3FB8; --cyan: #0E7C8C;
@@ -24,6 +29,15 @@
       --canvas-bg: radial-gradient(ellipse at 50% 40%, #FFFFFF 0%, #F1F0EE 75%);
     }
   }
+  :root[data-theme=light] {
+      --bg: #FBFAF8; --surface: #F1F0EE; --raised: #E5E4E1; --border: #D2D0CB;
+      --text: #20242A; --muted: #535C68; --accent: #A65900; --accent-text: #FFFFFF;
+      --success: #1E7549; --danger: #B3261E; --info: #1F5FA8; --violet: #6A3FB8; --cyan: #0E7C8C;
+      --selection: #FBE0B8; --glass: rgba(241,240,238,.9); --shadow: 0 8px 24px rgba(0,0,0,.10);
+      --canvas-bg: radial-gradient(ellipse at 50% 40%, #FFFFFF 0%, #F1F0EE 75%);
+  }
+  .theme-switch { margin-left: 10px; width: 30px; height: 30px; border-radius: 999px; border: 1px solid var(--border); background: var(--raised); color: var(--text); cursor: pointer; font-size: 15px; line-height: 1; display: grid; place-items: center; }
+  .theme-switch:hover { color: var(--accent); }
   * { box-sizing: border-box; }
   ::selection { background: var(--selection); }
   [hidden] { display: none !important; }
@@ -325,6 +339,7 @@
   <span class="root" id="root"></span>
   <span class="head-commit" id="head-commit" hidden></span>
   <span class="conn"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span>
+  <button class="theme-switch" id="theme" title="Switch the theme"></button>
 </header>
 <nav>
   <div class="group">Project</div>
@@ -551,9 +566,18 @@ function openEntry(id) {
 
 // ---- Flowcharts ----
 const cards = new Map();
+// The theme shown: the switch's choice, else the system's (CON-214).
+function theme() {
+  return document.documentElement.dataset.theme || (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+}
+// A daemon drawing's own dark rules follow the system; with a chosen theme they follow the choice.
+function themed(svgText) {
+  const chosen = document.documentElement.dataset.theme;
+  return chosen ? svgText.replaceAll("@media (prefers-color-scheme: dark){", chosen === "dark" ? "@media all{" : "@media not all{") : svgText;
+}
 function chartViewport(svgText, zoomState) {
   const viewport = el("div", "viewport");
-  viewport.innerHTML = svgText;
+  viewport.innerHTML = themed(svgText);
   const svg = viewport.querySelector("svg");
   const w = +svg.getAttribute("width"), h = +svg.getAttribute("height");
   const z = zoomState || { k: 1 };
@@ -1369,7 +1393,7 @@ const updates = (() => {
   let w = 0, h = 0, dpr = 1, frame = 0, alpha = 0, hover = null, selected = null, dirty = false, fitted = false, drag = null;
   const play = { on: false, p: Infinity, speed: 4, last: 0 };
   const COLOR = { commit: "#F5A623", update: "#6FD6E8", todo: "#B89CF5", verification: "#70DB9B", bug: "#FF7A7A", other: "#F2F2ED" };
-  const light = () => window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches;
+  const light = () => theme() === "light";
   const kindOf = (e) => e.category === "update" ? "update" : e.category === "verification" ? "verification" : e.category === "bug" ? "bug"
     : (e.category === "todo" || (e.flags || []).some((f) => f.flag === "todo")) ? "todo" : "other";
   const short = (t, n) => (t || "").length > n ? t.slice(0, n) + "…" : (t || "");
@@ -2304,6 +2328,22 @@ connect();
 return { get tables() { return tables; }, get agents() { return agents; }, get current() { return current; }, select, root, table };
 
 })();
+
+// The header's switch (CON-214): the theme it goes to, kept for the next visits.
+function showThemeSwitch() { const next = theme() === "light" ? "dark" : "light"; $("theme").textContent = next === "light" ? "☀" : "☾"; $("theme").title = `Switch to the ${next} theme`; }
+$("theme").onclick = () => {
+  const next = theme() === "light" ? "dark" : "light";
+  document.documentElement.dataset.theme = next;
+  try { localStorage.setItem("mt-theme", next); } catch (e) {}
+  showThemeSwitch();
+  // The daemon's drawings are drawn again with their dark rules on or off.
+  for (const item of store.flows.values()) putFlow(item);
+  if (flowOpen !== null) drawFlowView(false);
+  graph.wake(); updates.wake();
+};
+showThemeSwitch();
+// With no choice made, the page follows the system as it changes; the switch says where it goes.
+if (window.matchMedia) matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { showThemeSwitch(); if (!document.documentElement.dataset.theme) { graph.wake(); updates.wake(); } });
 
 showTab(tab);
 connect();
