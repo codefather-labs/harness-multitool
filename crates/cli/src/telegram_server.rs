@@ -45,8 +45,8 @@ fn needs(found: &dyn Fn(&str) -> bool, has_header: &dyn Fn(&[&str]) -> bool) -> 
 }
 
 /// The command that installs what is missing, for this system's package manager.
-fn install_command(missing: &[&Need], found: &dyn Fn(&str) -> bool) -> String {
-    let (index, prefix) = if cfg!(target_os = "macos") {
+fn install_command(missing: &[&Need], found: &dyn Fn(&str) -> bool, macos: bool) -> String {
+    let (index, prefix) = if macos {
         (2, "brew install")
     } else if found("apt-get") {
         (0, "sudo apt install")
@@ -83,7 +83,7 @@ pub fn build() -> Result<()> {
     let missing: Vec<&Need> = all.iter().filter(|n| !n.found).collect();
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|n| n.what).collect();
-        bail!("the build needs {}. Install {} with:\n  {}\nthen run `multitool telegram server build` again.", names.join(", "), if names.len() == 1 { "it" } else { "them" }, install_command(&missing, &found));
+        bail!("the build needs {}. Install {} with:\n  {}\nthen run `multitool telegram server build` again.", names.join(", "), if names.len() == 1 { "it" } else { "them" }, install_command(&missing, &found, cfg!(target_os = "macos")));
     }
     let data = config::data_dir()?;
     let home = bot_server::home(&data);
@@ -188,8 +188,12 @@ mod tests {
         let all = needs(&found, &has);
         let missing: Vec<&Need> = all.iter().filter(|n| !n.found).collect();
         assert_eq!(missing.iter().map(|n| n.what).collect::<Vec<_>>(), ["gperf"]);
+        // Each system's own command, on any system the test runs on (journal#1782).
         let apt = |p: &str| p == "apt-get";
-        assert_eq!(install_command(&missing, &apt), "sudo apt install gperf");
+        assert_eq!(install_command(&missing, &apt, false), "sudo apt install gperf");
+        let dnf = |p: &str| p == "dnf";
+        assert_eq!(install_command(&missing, &dnf, false), "sudo dnf install gperf");
+        assert_eq!(install_command(&missing, &apt, true), "brew install gperf");
     }
 
     #[test]
