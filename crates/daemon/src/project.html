@@ -178,6 +178,61 @@
   body.present .bar:hover { opacity: 1; }
   .frame916 { position: absolute; top: 0; bottom: 0; left: 50%; transform: translateX(-50%); aspect-ratio: 9 / 16; height: 100%; max-width: 100%;
     box-shadow: 0 0 0 100vmax rgba(0,0,0,.72); border: 1px solid var(--accent); pointer-events: none; }
+
+  /* Responsive (CON-209 point 6): a rail of icons, then a bottom tab bar; touch on the graphs. */
+  .stage canvas { touch-action: none; }
+  .back, .keys-toggle { display: none; }
+  #conversation-pane { position: relative; overflow: hidden; display: flex; flex-direction: column; }
+  #conversation-pane #conversation { flex: 1; }
+  @media (max-width: 1023px) {
+    body { grid-template-columns: 64px 1fr; }
+    nav { padding: 12px 8px; align-items: center; }
+    nav .group, nav .foot, nav .label { display: none; }
+    nav button { justify-content: center; padding: 10px; position: relative; }
+    nav .count { position: absolute; top: 2px; right: 0; margin: 0; font-size: 9.5px; padding: 0 4px; }
+    nav button.active::before { left: -8px; }
+    header .root { display: none; }
+    #agents { grid-template-columns: 260px 1fr; }
+    .clock .what { max-width: 60vw; }
+  }
+  @media (max-width: 719px) {
+    body { grid-template-columns: 1fr; grid-template-rows: 52px 1fr 62px; }
+    header { padding: 0 12px; gap: 10px; }
+    header .brand svg { height: 16px; }
+    header .sep, header .head-commit { display: none; }
+    header .project { font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    header .conn { padding: 3px 8px; }
+    nav { grid-row: 3; grid-column: 1; flex-direction: row; justify-content: space-around; padding: 4px 6px calc(4px + env(safe-area-inset-bottom));
+      border-right: 0; border-top: 1px solid var(--border); }
+    nav button { flex: 1; flex-direction: column; gap: 2px; padding: 8px 4px; }
+    nav button.active::before { left: 25%; right: 25%; top: -5px; bottom: auto; width: auto; height: 3px; }
+    nav .count { top: 2px; right: 18%; }
+    main { grid-row: 2; }
+    .toolbar { flex-wrap: wrap; padding: 10px 12px; }
+    .toolbar input { flex-basis: 100%; }
+    .toolbar select { flex: 1; min-width: 0; }
+    #entries, #charts { padding: 10px 12px 32px; }
+    .entry > .head { padding: 9px 11px; }
+    .sheet { left: 0; right: 0; bottom: 0; max-height: 70%; border-radius: 14px 14px 0 0; padding: 14px; }
+    .kv { grid-template-columns: 1fr; gap: 0; } .kv span:nth-child(odd) { margin-top: 6px; }
+    #agents { grid-template-columns: 1fr; }
+    #agents #conversation-pane { display: none; }
+    #agents.chat-open #sessions { display: none; }
+    #agents.chat-open #conversation-pane { display: flex; }
+    .back { display: block; margin: 8px 12px 0; align-self: flex-start; background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; cursor: pointer; }
+    #conversation { padding: 10px 12px 32px; }
+    .msg { max-width: 100%; }
+    .legend { display: none; }
+    .keys { display: none; bottom: 128px; }
+    body.show-keys .keys { display: flex; }
+    .keys-toggle { display: inline-block; }
+    .bar { flex-wrap: wrap; border-radius: 16px; bottom: 10px; gap: 8px; padding: 8px; }
+    .bar input[type=range] { order: 9; flex-basis: 100%; }
+    .clock { right: 12px; top: 10px; }
+    .clock .date { font-size: 16px; }
+    .clock .what { max-width: 70vw; font-size: 11px; }
+    #u-916 { display: none; }
+  }
 </style>
 </head>
 <body>
@@ -217,11 +272,11 @@
 </header>
 <nav>
   <div class="group">Project</div>
-  <button data-tab="updates"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 8.5v7M8.3 7l7.4 3.8M8.3 17l7.4-3.8"/></svg>Updates <span class="count" id="n-updates"></span></button>
-  <button data-tab="journal"><svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>Journal <span class="count" id="n-journal"></span></button>
-  <button data-tab="mindmaps"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="4.5" cy="5" r="2"/><circle cx="19.5" cy="5" r="2"/><circle cx="4.5" cy="19" r="2"/><circle cx="19.5" cy="19" r="2"/><path d="M6 6.5l4 3.5M18 6.5l-4 3.5M6 17.5l4-3.5M18 17.5l-4-3.5"/></svg>Mind maps <span class="count" id="n-mindmaps"></span></button>
-  <button data-tab="flowcharts"><svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="1"/><path d="M12 8v3M12 11l-5 3M12 11l5 3"/><rect x="3" y="14" width="8" height="5" rx="1"/><rect x="13" y="14" width="8" height="5" rx="1"/></svg>Flowcharts <span class="count" id="n-flowcharts"></span></button>
-  <button data-tab="agents"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg>Agents <span class="count" id="n-agents"></span></button>
+  <button data-tab="updates" title="Updates"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 8.5v7M8.3 7l7.4 3.8M8.3 17l7.4-3.8"/></svg><span class="label">Updates</span><span class="count" id="n-updates"></span></button>
+  <button data-tab="journal" title="Journal"><svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg><span class="label">Journal</span><span class="count" id="n-journal"></span></button>
+  <button data-tab="mindmaps" title="Mind maps"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="4.5" cy="5" r="2"/><circle cx="19.5" cy="5" r="2"/><circle cx="4.5" cy="19" r="2"/><circle cx="19.5" cy="19" r="2"/><path d="M6 6.5l4 3.5M18 6.5l-4 3.5M6 17.5l4-3.5M18 17.5l-4-3.5"/></svg><span class="label">Mind maps</span><span class="count" id="n-mindmaps"></span></button>
+  <button data-tab="flowcharts" title="Flowcharts"><svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="1"/><path d="M12 8v3M12 11l-5 3M12 11l5 3"/><rect x="3" y="14" width="8" height="5" rx="1"/><rect x="13" y="14" width="8" height="5" rx="1"/></svg><span class="label">Flowcharts</span><span class="count" id="n-flowcharts"></span></button>
+  <button data-tab="agents" title="Agents"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg><span class="label">Agents</span><span class="count" id="n-agents"></span></button>
   <div class="foot">Live from the daemon: nothing here polls.<br><a href="https://harness-multitool.dev/docs/daemon" target="_blank" rel="noopener">How the dashboard works</a></div>
 </nav>
 <main>
@@ -240,6 +295,7 @@
       <input type="range" id="u-scrub" min="0" max="0" step="0.01" value="0" title="Time">
       <button id="u-present" title="Only the graph, for a recording">Present</button>
       <button id="u-916" title="A 9:16 frame for a reel">9:16</button>
+      <button id="u-keys-toggle" class="keys-toggle" title="Legend">?</button>
     </div>
     <div id="upanel" class="sheet" hidden></div>
   </section>
@@ -261,7 +317,7 @@
   <section id="flowcharts" hidden><div id="charts"></div></section>
   <section id="agents" hidden>
     <div id="sessions"></div>
-    <div id="conversation"><div class="empty">Choose a session to read its conversation.</div></div>
+    <div id="conversation-pane"><button id="back" class="back">← Sessions</button><div id="conversation"><div class="empty">Choose a session to read its conversation.</div></div></div>
   </section>
 </main>
 <script>
@@ -471,6 +527,48 @@ $("charts").addEventListener("click", (ev) => {
   const z = b.closest(".card").children[1].zoom;
   ({ in: () => z.by(1.25), out: () => z.by(0.8), fit: z.fit, 1: z.reset })[b.dataset.z]();
 });
+
+
+// Touch on a graph (CON-209 point 6): one finger rotates, two pinch to zoom and move to pan, a tap
+// selects. The mouse keeps its own handlers; only touch pointers come here.
+function touchGestures(canvas, act) {
+  const pts = new Map();
+  let start = null, last = null, moved = false;
+  const pair = () => { const [a, b] = [...pts.values()]; return { d: Math.hypot(a.x - b.x, a.y - b.y), x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }; };
+  canvas.addEventListener("pointerdown", (ev) => {
+    if (ev.pointerType !== "touch") return;
+    canvas.setPointerCapture(ev.pointerId);
+    pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    moved = pts.size > 1 ? true : false;
+    start = { x: ev.clientX, y: ev.clientY, t: performance.now() };
+    last = pts.size === 2 ? pair() : { x: ev.clientX, y: ev.clientY };
+  });
+  canvas.addEventListener("pointermove", (ev) => {
+    if (ev.pointerType !== "touch" || !pts.has(ev.pointerId)) return;
+    pts.set(ev.pointerId, { x: ev.clientX, y: ev.clientY });
+    if (pts.size === 1) {
+      const dx = ev.clientX - last.x, dy = ev.clientY - last.y;
+      if (Math.abs(ev.clientX - start.x) + Math.abs(ev.clientY - start.y) > 6) moved = true;
+      if (moved) act.rotate(dx, dy);
+      last = { x: ev.clientX, y: ev.clientY };
+    } else if (pts.size === 2) {
+      const now = pair();
+      if (last.d) { act.zoom(now.d / last.d); act.pan(now.x - last.x, now.y - last.y); }
+      last = now;
+    }
+  });
+  const up = (ev) => {
+    if (ev.pointerType !== "touch" || !pts.has(ev.pointerId)) return;
+    pts.delete(ev.pointerId);
+    if (pts.size === 0 && !moved && performance.now() - start.t < 400) {
+      const r = canvas.getBoundingClientRect();
+      act.tap(ev.clientX - r.left, ev.clientY - r.top);
+    }
+    if (pts.size === 1) { const [p] = pts.values(); last = { x: p.x, y: p.y }; }
+  };
+  canvas.addEventListener("pointerup", up);
+  canvas.addEventListener("pointercancel", (ev) => { pts.delete(ev.pointerId); });
+}
 
 // ---- Mind maps: a 3D graph drawn here ----
 const KIND_COLOR = { topic: "#7aa2f7", goal: "#51cf66", decision: "#fcc419", task: "#4dabf7", fact: "#c0c5ce", hypothesis: "#da77f2",
@@ -690,6 +788,12 @@ const graph = (() => {
   });
   canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); cam.dist = Math.max(150, Math.min(9000, cam.dist * (ev.deltaY < 0 ? 0.88 : 1.14))); wake(); }, { passive: false });
   window.addEventListener("resize", () => tab === "mindmaps" && resize());
+  touchGestures(canvas, {
+    rotate: (dx, dy) => { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.006)); wake(); },
+    pan: (dx, dy) => { cam.px += dx; cam.py += dy; wake(); },
+    zoom: (f) => { cam.dist = Math.max(150, Math.min(9000, cam.dist / f)); wake(); },
+    tap: (x, y) => { selected = pick(x, y); showPanel(selected); wake(); },
+  });
   return { cam, setMap, dropMap, wake, resize, reheat, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null };
 })();
 
@@ -804,7 +908,9 @@ function addItems(box, items) {
     box.append(node);
   }
 }
+$("back").onclick = () => $("agents").classList.remove("chat-open");
 function openConversation(id) {
+  $("agents").classList.add("chat-open");
   if (logSocket) { logSocket.onclose = null; logSocket.close(); logSocket = null; }
   openSession = id;
   for (const [sid, row] of sessionRows) row.classList.toggle("active", sid === id);
@@ -1070,6 +1176,8 @@ const updates = (() => {
     const want = !$("u-frame").hidden || h > w ? "y" : "x";
     if (want !== axis) {
       axis = want;
+      // A pan made in the other layout means nothing in this one.
+      cam.px = 0; cam.py = 0; cam.along = 0;
       // Laid out anew along the other axis: entries swap their coordinates with it.
       for (const n of nodes.values()) if (!n.fixed) [n.x, n.y] = [n.y, n.x];
       if (N) rebuild();
@@ -1132,6 +1240,12 @@ const updates = (() => {
   });
   canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); cam.dist = Math.max(200, Math.min(20000, cam.dist * (ev.deltaY < 0 ? 0.88 : 1.14))); draw(); }, { passive: false });
   window.addEventListener("resize", () => tab === "updates" && resize());
+  touchGestures(canvas, {
+    rotate: (dx, dy) => { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.4, Math.min(1.4, cam.pitch + dy * 0.006)); draw(); },
+    pan: (dx, dy) => { cam.px += dx; cam.py += dy; draw(); },
+    zoom: (f) => { cam.dist = Math.max(200, Math.min(20000, cam.dist / f)); draw(); },
+    tap: (x, y) => { selected = pick(x, y); card(selected); draw(); },
+  });
   $("u-play").onclick = () => {
     if (!N) return;
     if (play.on) { play.on = false; $("u-play").textContent = "▶ Play"; return; }
@@ -1148,6 +1262,7 @@ const updates = (() => {
     label(); draw();
   };
   $("u-present").onclick = () => { document.body.classList.toggle("present"); $("u-present").classList.toggle("on"); setTimeout(resize, 50); };
+  $("u-keys-toggle").onclick = () => document.body.classList.toggle("show-keys");
   $("u-916").onclick = () => { $("u-frame").hidden = !$("u-frame").hidden; $("u-916").classList.toggle("on"); resize(); };
   window.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && document.body.classList.contains("present")) $("u-present").click(); });
   return {

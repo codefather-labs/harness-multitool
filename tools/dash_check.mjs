@@ -197,6 +197,66 @@ await js(`showTab("mindmaps"); true`);
 await sleep(2500);
 await shot("mindmaps-after-live-node.png");
 
+// Responsive (CON-209 point 6): a medium width, then a phone with touch.
+const tapAt = async (x, y) => {
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+};
+const center = async (sel) => js(`(() => { const r = document.querySelector(${JSON.stringify(sel)}).getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+await send("Emulation.setDeviceMetricsOverride", { width: 900, height: 1000, deviceScaleFactor: 1, mobile: false });
+for (const t of ["updates", "journal", "agents"]) { await js(`showTab("${t}"); true`); await sleep(t === "updates" ? 1500 : 300); await shot(`w900-${t}.png`); }
+results.w900_rail = await js(`document.querySelector("nav").getBoundingClientRect().width < 100 && getComputedStyle(document.querySelector("nav .label")).display === "none"`);
+await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 2, mobile: true });
+await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
+await sleep(500);
+results.phone_overflow = {};
+for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) {
+  const [x, y] = await center(`nav button[data-tab="${t}"]`);
+  await tapAt(x, y);
+  await sleep(t === "updates" || t === "mindmaps" ? 1500 : 400);
+  results.phone_overflow[t] = { tab: await js(`tab`), scroll: await js(`document.documentElement.scrollWidth`), view: await js(`window.innerWidth`) };
+  await shot(`phone-${t}.png`);
+}
+results.phone_tabbar = await js(`(() => { const r = document.querySelector("nav").getBoundingClientRect(); return r.top > 700 && r.height < 90; })()`);
+results.phone_tabs_reached = Object.entries(results.phone_overflow).every(([t, v]) => v.tab === t && v.scroll <= v.view);
+// Agents: a tap opens the conversation full screen; Back returns.
+const [sx, sy] = await center("#sessions .session");
+await tapAt(sx, sy);
+await sleep(900);
+results.phone_chat_open = await js(`$("agents").classList.contains("chat-open") && getComputedStyle($("sessions")).display === "none" && document.querySelectorAll("#conversation > *").length > 1`);
+await shot("phone-agents-chat.png");
+const [bx, by] = await center("#back");
+await tapAt(bx, by);
+await sleep(300);
+results.phone_back = await js(`!$("agents").classList.contains("chat-open") && getComputedStyle($("sessions")).display !== "none"`);
+// Touch on the Updates graph.
+{ const [x, y] = await center(`nav button[data-tab="updates"]`); await tapAt(x, y); }
+await sleep(1500);
+const cam0 = await js(`JSON.stringify({ yaw: updates.cam.yaw, dist: updates.cam.dist, px: updates.cam.px })`);
+await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 150, y: 400, id: 1 }] });
+for (let i = 1; i <= 6; i++) await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 150 + i * 15, y: 400, id: 1 }] });
+await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+const cam1 = await js(`JSON.stringify({ yaw: updates.cam.yaw, dist: updates.cam.dist, px: updates.cam.px })`);
+await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: 160, y: 400, id: 1 }, { x: 230, y: 400, id: 2 }] });
+for (let i = 1; i <= 6; i++) await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: 160 - i * 10 + i * 4, y: 400, id: 1 }, { x: 230 + i * 10 + i * 4, y: 400, id: 2 }] });
+await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+const cam2 = await js(`JSON.stringify({ yaw: updates.cam.yaw, dist: updates.cam.dist, px: updates.cam.px })`);
+const [c0, c1, c2] = [cam0, cam1, cam2].map((t) => JSON.parse(t));
+results.touch_rotate = c1.yaw !== c0.yaw;
+results.touch_pinch_zoom = c2.dist < c1.dist;
+results.touch_two_finger_pan = c2.px !== c1.px;
+// The newest commit brought to the middle of the phone's canvas, then tapped.
+await js(`(() => { const n = updates.nodes.get("c:" + updates.order[updates.order.length - 1].hash); const p = updates.lastProjection.get(n); const r = document.getElementById("ugraph").getBoundingClientRect(); if (p) { updates.cam.px += r.width / 2 - p.x; updates.cam.py += r.height / 3 - p.y; updates.wake(); } return true; })()`);
+await sleep(400);
+const ctap = await js(`(() => { const n = updates.nodes.get("c:" + updates.order[updates.order.length - 1].hash); const p = updates.lastProjection.get(n); const r = document.getElementById("ugraph").getBoundingClientRect(); return p ? [r.left + p.x, r.top + p.y] : null; })()`);
+results.touch_tap_at = ctap;
+if (ctap) { await tapAt(ctap[0], ctap[1]); await sleep(400); }
+results.touch_tap_card = await js(`!document.getElementById("upanel").hidden && !!document.querySelector("#upanel h3")`);
+await shot("phone-updates-card.png");
+await send("Emulation.setTouchEmulationEnabled", { enabled: false });
+await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+await sleep(300);
+
 // The light theme: every tab once.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
 for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) { await js(`showTab("${t}"); true`); await sleep(t === "updates" || t === "mindmaps" ? 1500 : 300); await shot(`light-${t}.png`); }
