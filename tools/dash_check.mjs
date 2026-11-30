@@ -374,6 +374,8 @@ for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) {
   results.fc_phone = { full: !(await js(`$("flowview").hidden`)), pinch: k1 > k0, tapSheet: await js(`!$("fc-sheet").hidden && $("fc-sheet").querySelector("h3")?.textContent === store.flows.get(${flowMap}).map.nodes.find((n) => n.id === ${decision}).text`), overflow: await js(`document.documentElement.scrollWidth <= window.innerWidth`) };
   await shot("phone-flowchart.png");
   await js(`closeFlowView(); closeFlowSheet(); true`);
+  // Back to Agents, where the checks below go on (they found the tab left on Flowcharts).
+  { const [x, y] = await center(`nav button[data-tab="agents"]`); await tapAt(x, y); await sleep(400); }
 }
 results.phone_tabbar = await js(`(() => { const r = document.querySelector("nav").getBoundingClientRect(); return r.top > 700 && r.height < 90; })()`);
 results.phone_tabs_reached = Object.entries(results.phone_overflow).every(([t, v]) => v.tab === t && v.scroll <= v.view);
@@ -384,6 +386,7 @@ await sleep(900);
 results.phone_chat_open = await js(`$("agents").classList.contains("chat-open") && getComputedStyle($("sessions")).display === "none" && document.querySelectorAll("#conversation > *").length > 1`);
 await shot("phone-agents-chat.png");
 const [bx, by] = await center("#back");
+results.phone_back_target = await js(`(() => { const e = document.elementFromPoint(${bx}, ${by}); return [${Math.round(bx)}, ${Math.round(by)}, e ? e.outerHTML.slice(0, 120) : null]; })()`);
 await tapAt(bx, by);
 await sleep(300);
 results.phone_back = await js(`!$("agents").classList.contains("chat-open") && getComputedStyle($("sessions")).display !== "none"`);

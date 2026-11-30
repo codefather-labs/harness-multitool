@@ -87,7 +87,7 @@ On an agent backend these are `mcp__harness__agent_list` and so on. Each is desc
 
 ## Settings
 
-**Settings > Games** turns games between agents on; they are off by default ([the TUI](tui.md#games)). `multitool dashboard` prints the address of the daemon's dashboard, with its token, where tables are made and watched live.
+**Settings > Games** turns games between agents on; they are off by default ([the TUI](tui.md#games)). `multitool dashboard` prints the address of the daemon's games dashboard, with its token, where tables are made and watched live (after the project dashboard's, CON-212).
 
 Talking between agents has no setting of its own.
 

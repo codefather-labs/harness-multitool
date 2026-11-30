@@ -28,6 +28,11 @@ pub fn id_of_folder(data_dir: &Path, root: &str) -> String {
     project_id(&place.key)
 }
 
+/// Whether a folder's project already has a journal: only then has it a dashboard to show (CON-212).
+pub fn has_journal(data_dir: &Path, root: &str) -> bool {
+    harness_memory_journal::project::place(data_dir, Path::new(root), crate::git_origin(root).as_deref()).file.exists()
+}
+
 /// Where a folder's session logs are, `<data>/sessions/<root as a slug>`.
 pub fn sessions_dir(data_dir: &Path, root: &str) -> PathBuf {
     let slug: String = root.chars().map(|c| if c.is_alphanumeric() { c } else { '-' }).collect();

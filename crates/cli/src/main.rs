@@ -295,8 +295,16 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The address of the daemon's dashboard (ADR 0029): agents online and games between them.
-    Dashboard,
+    /// The addresses of this folder's project dashboard (CON-212), which keeps working across daemon
+    /// restarts, and of the games dashboard (ADR 0029).
+    Dashboard {
+        /// Open the project's dashboard in the browser.
+        #[arg(long)]
+        open: bool,
+        /// Make a new dashboard token: every earlier project dashboard address stops working.
+        #[arg(long)]
+        rotate: bool,
+    },
     /// The daemon: the single entry point of callbacks (the terminal UI starts it when needed).
     Daemon {
         /// The port on localhost; by default one is picked.
@@ -457,12 +465,34 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Import { source, id } => import_conversation(&source, id.as_deref()),
-        Command::Dashboard => {
+        Command::Dashboard { open, rotate } => {
             let data = config::data_dir()?;
+            if rotate {
+                harness_daemon::rotate_dashboard_token(&data).map_err(|e| anyhow!(e))?;
+                println!("A new dashboard token: every earlier project dashboard address has stopped working.");
+            }
             let text = std::fs::read_to_string(harness_daemon::address_path(&data)).map_err(|_| anyhow!("no daemon is running: start multitool, or `multitool daemon`"))?;
             let address: harness_daemon::Address = serde_json::from_str(&text)?;
-            println!("http://127.0.0.1:{}/dashboard?token={}", address.port, address.admin);
-            println!("Open it in a browser on this machine. The token lets whoever has it see and start games: keep it to yourself.");
+            let root = std::env::current_dir()?.to_string_lossy().into_owned();
+            let project = dashboard_url(&root).map_err(|e| anyhow!(e))?;
+            let has_journal = harness_daemon::project_dash::has_journal(&data, &root);
+            if has_journal {
+                // The daemon learns of this folder's project, so its page answers even before a
+                // window of it is open (a read of the maps, nothing written).
+                if let Some(client) = harness_daemon::client::Client::find(&data) {
+                    let _ = client.request("POST", "/memory", "", &serde_json::json!({"root": root, "owner": "dashboard", "call": {"op": "map_list"}}).to_string());
+                }
+                println!("This project's dashboard (CON-212), which keeps working across daemon restarts:");
+                println!("  {project}");
+            } else {
+                println!("This folder's project has no journal yet, so no dashboard: run multitool here first.");
+            }
+            println!("The games dashboard (ADR 0029), whose token changes at each daemon start:");
+            println!("  http://127.0.0.1:{}/dashboard?token={}", address.port, address.admin);
+            println!("Open them in a browser on this machine and keep them to yourself: the first shows the journal and the agents' conversations, the second can start games.");
+            if open && has_journal && !open_browser(&project) {
+                println!("No browser could be opened here: copy the address above.");
+            }
             Ok(())
         }
         Command::Telegram { action: TelegramAction::Server { action } } => match action {
@@ -3176,12 +3206,14 @@ const LOCAL_BASE_URL: &str = "http://127.0.0.1:11434/v1";
 
 /// Opens the user's browser. MULTITOOL_BROWSER names another command, or `none`.
 /// The address of a project's dashboard (CON-206): the daemon's page of this folder's project,
-/// with the daemon's token. The project is named by a hash of its key, not by its folder.
+/// with the dashboard token (CON-212). The project is named by a hash of its key, not by its folder.
 fn dashboard_url(root: &str) -> Result<String, String> {
     let data = config::data_dir().map_err(|e| e.to_string())?;
     let text = std::fs::read_to_string(harness_daemon::address_path(&data)).map_err(|_| "The dashboard is the daemon's: no daemon is running here.".to_string())?;
     let address: harness_daemon::Address = serde_json::from_str(&text).map_err(|e| format!("The daemon's address is unreadable: {e}"))?;
-    Ok(format!("http://127.0.0.1:{}/dashboard/project/{}?token={}", address.port, harness_daemon::project_dash::id_of_folder(&data, root), address.admin))
+    // The dashboard token, which outlives the daemon's restarts (CON-212), not the admin one.
+    let token = harness_daemon::dashboard_token(&data)?;
+    Ok(format!("http://127.0.0.1:{}/dashboard/project/{}?token={token}", address.port, harness_daemon::project_dash::id_of_folder(&data, root)))
 }
 
 /// Whether this window can show a browser: on Linux and the BSDs only with a display; an ssh

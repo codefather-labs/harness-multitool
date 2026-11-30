@@ -81,7 +81,9 @@ multitool daemon --status       # what it counts: conversations, Telegram, its r
 multitool daemon restart        # stop it, its runs included, and start this build's on the same port
 multitool daemon stop           # stop it and start none
 multitool daemon reap           # stop delegate scopes whose daemon is gone
-multitool dashboard             # print the dashboard's address with its token
+multitool dashboard             # this folder's project dashboard (lasting) and the games dashboard, with their tokens
+multitool dashboard --open      # ...and open the project's in the browser
+multitool dashboard --rotate    # a new project dashboard token: every earlier address stops
 systemd-cgtop multitool.slice   # each delegate's memory, apart from the daemon's
 ```
 
@@ -99,6 +101,8 @@ The daemon serves a page on its HTTP port, `/dashboard`, local only, opened with
 The token lets whoever has it see and start games, so keep it to yourself.
 
 ### The project dashboard
+
+Its address is `http://127.0.0.1:<port>/dashboard/project/<id>?token=<dashboard token>`. The port and the dashboard token are both kept from one daemon start to the next (CON-212), so an open page or a bookmark keeps working after a restart, an install or a reboot: the page reconnects by itself. The window's ▦ Dashboard button opens it; `multitool dashboard` in the project's folder prints it (`--open` opens it, `--rotate` makes a new token and ends every earlier address). The dashboard token, in `<data dir>/daemon/dashboard-token` (readable only by you), opens the project dashboards and nothing else.
 
 `▦ Dashboard` in a session, above `⚙ Settings`, or `/dashboard`, opens the daemon's page of the window's project in the browser: `/dashboard/project/<pid>?token=…`, where `<pid>` is a hash of the project's key, so no folder name is in the address (CON-206). The page is one file with no build and no outside library, in English, with a sidebar:
 

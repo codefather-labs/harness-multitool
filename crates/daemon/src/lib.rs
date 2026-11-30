@@ -249,6 +249,8 @@ pub struct Daemon {
     state: Mutex<State>,
     wake: Condvar,
     admin: String,
+    /// The project dashboards' token and the time its file was written (CON-212).
+    view: Mutex<(String, Option<std::time::SystemTime>)>,
     data_dir: PathBuf,
     log: Mutex<std::fs::File>,
     port: u16,
@@ -316,6 +318,46 @@ pub fn address_path(data_dir: &Path) -> PathBuf {
     data_dir.join("daemon").join("address.json")
 }
 
+/// Where the project dashboards' own token is kept (CON-212): it outlives a daemon's restart, so an
+/// open page or a bookmark keeps working; it opens the project dashboards and nothing else.
+pub fn dashboard_token_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("daemon").join("dashboard-token")
+}
+
+/// The dashboard token, made the first time it is asked for (CON-212).
+pub fn dashboard_token(data_dir: &Path) -> Result<String, String> {
+    let path = dashboard_token_path(data_dir);
+    if let Ok(text) = std::fs::read_to_string(&path) {
+        let token = text.trim();
+        if token.len() >= 32 {
+            return Ok(token.to_string());
+        }
+    }
+    rotate_dashboard_token(data_dir)
+}
+
+/// A new dashboard token: every address made with the old one stops working, at once in a running
+/// daemon (it reads the file again when it changes).
+pub fn rotate_dashboard_token(data_dir: &Path) -> Result<String, String> {
+    let path = dashboard_token_path(data_dir);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
+    let token = uuid::Uuid::new_v4().simple().to_string();
+    // Written beside it and moved in, so a daemon reading it never sees half a token.
+    let fresh = path.with_extension("new");
+    let _ = std::fs::remove_file(&fresh);
+    // Made readable only by the user from its first byte, not opened up and then closed.
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let written = options.open(&fresh).and_then(|mut f| std::io::Write::write_all(&mut f, token.as_bytes()));
+    written.map_err(|e| format!("writing the dashboard token: {e}"))?;
+    std::fs::rename(&fresh, &path).map_err(|e| format!("keeping the dashboard token: {e}"))?;
+    Ok(token)
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
 }
@@ -360,6 +402,8 @@ impl Daemon {
         let _ = build_id();
         let (local, listener) = socket::Server::bind(data_dir)?;
         let admin = uuid::Uuid::new_v4().to_string();
+        let view = dashboard_token(data_dir)?;
+        let view_written = std::fs::metadata(dashboard_token_path(data_dir)).and_then(|m| m.modified()).ok();
         let address = serde_json::to_string(&Address { port, admin: admin.clone(), pid: std::process::id(), socket: Some(local.path().to_path_buf()), protocol: socket::PROTOCOL }).expect("an address serialises");
         write_private(&address_path(data_dir), &address).map_err(|e| format!("publishing the address: {e}"))?;
 
@@ -377,6 +421,7 @@ impl Daemon {
             dash_projects: Mutex::new(HashMap::new()),
             wake: Condvar::new(),
             admin,
+            view: Mutex::new((view, view_written)),
             data_dir: data_dir.to_path_buf(),
             log: Mutex::new(log),
             port,
@@ -884,8 +929,8 @@ impl Daemon {
             let response = tiny_http::Response::from_string(text).with_status_code(status).with_header(tiny_http::Header::from_bytes(&b"content-type"[..], kind.as_bytes()).expect("a valid header"));
             let _ = request.respond(response);
         };
-        if token != self.admin {
-            return respond(request, 401, "text/plain", "the dashboard needs the daemon's token: open it from a window's Dashboard button".to_string());
+        if !self.opens_project_dashboard(token) {
+            return respond(request, 401, "text/plain", "this dashboard address's token was replaced: `multitool dashboard` in the project's folder, or a window's Dashboard button, gives the address now".to_string());
         }
         let (pid, tail) = rest.split_once('/').unwrap_or((rest, ""));
         let Some(project) = self.project_by_id(pid) else {
@@ -1017,6 +1062,26 @@ impl Daemon {
 
     pub fn admin_token(&self) -> &str {
         &self.admin
+    }
+
+    /// Whether `token` opens the project dashboards: the dashboard token, read again when its
+    /// file has changed (a rotation), or the admin token (CON-212).
+    fn opens_project_dashboard(&self, token: &str) -> bool {
+        if token.is_empty() {
+            return false;
+        }
+        if token == self.admin {
+            return true;
+        }
+        let path = dashboard_token_path(&self.data_dir);
+        let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mut view = self.view.lock().expect("dashboard token");
+        if written != view.1
+            && let Ok(fresh) = dashboard_token(&self.data_dir)
+        {
+            *view = (fresh, std::fs::metadata(&path).and_then(|m| m.modified()).ok());
+        }
+        token == view.0
     }
 
     fn serve(self: &Arc<Self>, mut request: tiny_http::Request) {

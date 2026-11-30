@@ -217,10 +217,12 @@ fn project_dashboard_of_an_imported_journal() {
         return;
     };
     let data = Path::new(&data);
-    let daemon = Daemon::start(data, 0).unwrap();
+    // On the port it had before, as the real daemon keeps it (journal#1054), so an open page
+    // reconnects across a restart of this one (CON-212).
+    let daemon = Daemon::start(data, last_port(data).unwrap_or(0)).unwrap();
     // A read makes the project known to the daemon.
     memory(data, &root, json!({"op": "map_list"}));
-    std::fs::write(&out, format!("http://127.0.0.1:{}{}?token={}", daemon.port(), project_path(data, &root), daemon.admin_token())).unwrap();
+    std::fs::write(&out, format!("http://127.0.0.1:{}{}?token={}", daemon.port(), project_path(data, &root), dashboard_token(data).unwrap())).unwrap();
     std::thread::sleep(Duration::from_secs(secs));
 }
 

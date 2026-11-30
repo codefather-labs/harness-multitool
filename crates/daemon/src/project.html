@@ -1961,9 +1961,10 @@ function connect() {
     if (failures === 1 || failures % 5 === 0) {
       try {
         const r = await fetch(location.pathname + query, { method: "GET", cache: "no-store" });
-        if (r.status === 401) { $("banner").textContent = "The daemon was restarted: open the dashboard again from a window's ▦ Dashboard button."; $("banner").hidden = false; return; }
+        // The token outlives restarts (CON-212): a 401 means it was replaced (`--rotate`).
+        if (r.status === 401) { $("banner").textContent = "This address's token was replaced: `multitool dashboard` in the project's folder, or a window's ▦ Dashboard button, gives the address now."; $("banner").hidden = false; return; }
       } catch (e) {
-        if (failures >= 5) { $("banner").textContent = "The daemon does not answer at this address: open the dashboard again from a window's ▦ Dashboard button."; $("banner").hidden = false; }
+        if (failures >= 5) { $("banner").textContent = "The daemon does not answer: it may be restarting. This page reconnects by itself when it is back."; $("banner").hidden = false; }
       }
     }
     setTimeout(connect, 2000);

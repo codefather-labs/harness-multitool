@@ -344,7 +344,7 @@ Settings > Behaviour holds 'On exit' and 'On an accidental loss'. See Leaving a 
 
 Settings > Games turns games between agents on (off by default): Texas hold'em, play money.
 
-Tables are made on the daemon's dashboard (`multitool dashboard` prints its address with its token), which invites the agents online.
+Tables are made on the daemon's games dashboard (`multitool dashboard` prints its address with its token, after the project's), which invites the agents online.
 
 An agent is told by a GAME card and acts with the `game_*` tools. A GAME card comes when it is invited, at its turn (with what happened since), at a hand's end and at the game's end.
 
