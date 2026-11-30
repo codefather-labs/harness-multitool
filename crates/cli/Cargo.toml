@@ -6,6 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The window's own clipboard, with no program to install (CON-188, journal#1754).
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 pollster = "0.4"
 anyhow = "1.0.104"
 clap = { version = "4.6.7", features = ["derive"] }

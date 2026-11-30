@@ -63,16 +63,48 @@ fn os() -> &'static str {
     }
 }
 
-/// Copies the text: to the session's clipboard program when there is one, and as OSC 52 in
-/// every case. Answers what the toast says.
+/// The window's own clipboard (journal#1754): made once and kept, since on Wayland and X11 the
+/// process that copied serves the text to whoever pastes, for as long as it runs.
+static NATIVE: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+
+/// Puts the text on the system's clipboard from this process, with no program: arboard, on
+/// Wayland's data-control protocol where the compositor offers it, else X11 (XWayland too),
+/// macOS's pasteboard or Windows' clipboard.
+fn native(text: &str) -> Result<(), String> {
+    let mut held = NATIVE.lock().map_err(|_| "the clipboard broke earlier".to_string())?;
+    if held.is_none() {
+        *held = Some(arboard::Clipboard::new().map_err(|e| e.to_string())?);
+    }
+    let clipboard = held.as_mut().expect("just made");
+    clipboard.set_text(text.to_string()).map_err(|e| {
+        // A broken connection is made anew next time.
+        *held = None;
+        e.to_string()
+    })
+}
+
+/// What the toast says when only OSC 52 could be tried: the terminal may not take it, and what
+/// makes copying work.
+fn osc52_only(chars: usize, why: &str) -> String {
+    let fix = if cfg!(target_os = "macos") || cfg!(windows) { "" } else { " To copy surely, install wl-clipboard (sudo apt install wl-clipboard) or xclip." };
+    format!("Sent {chars} characters to the terminal (OSC 52), which may ignore it: {why}.{fix}")
+}
+
+/// Copies the text: to the clipboard natively, else by the session's clipboard program, and as
+/// OSC 52 in every case. Answers what the toast says.
 pub fn copy(text: &str) -> String {
     let chars = text.chars().count();
     // OSC 52 goes straight to the terminal; a terminal that does not take it ignores it.
     let mut out = std::io::stdout();
     let _ = out.write_all(osc52(text).as_bytes());
     let _ = out.flush();
+    let native = native(text);
+    if native.is_ok() {
+        return format!("Copied {chars} characters.");
+    }
     let Some((program, args)) = program(&|k| std::env::var(k).ok(), os(), &on_path) else {
-        return format!("Copied {chars} characters through the terminal (OSC 52): no clipboard program was found.");
+        let why = native.err().unwrap_or_default();
+        return osc52_only(chars, &format!("the clipboard could not be reached ({why}) and no clipboard program was found"));
     };
     let spawned = Command::new(program).args(&args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
     match spawned {
@@ -86,7 +118,7 @@ pub fn copy(text: &str) -> String {
             });
             format!("Copied {chars} characters.")
         }
-        Err(e) => format!("Copied {chars} characters through the terminal (OSC 52); {program} failed: {e}."),
+        Err(e) => osc52_only(chars, &format!("{program} failed: {e}")),
     }
 }
 
@@ -108,6 +140,39 @@ mod tests {
         assert_eq!(program(&env_of(&[]), "windows", &all).unwrap().0, "clip.exe");
         assert!(program(&env_of(&[]), "unix", &all).is_none(), "no display: none");
         assert!(program(&env_of(&[("WAYLAND_DISPLAY", "wayland-0")]), "unix", &|_: &str| false).is_none(), "not installed: none");
+    }
+
+    /// journal#1753: what the window copies is on the system's clipboard, read back by another
+    /// process. Needs a desktop session (WAYLAND_DISPLAY or DISPLAY): run with --ignored.
+    #[test]
+    #[ignore]
+    fn a_copy_reaches_the_system_clipboard() {
+        let text = format!("multitool clipboard check {}", std::process::id());
+        let toast = copy(&text);
+        let read = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "clipboard::tests::read_the_clipboard", "--ignored", "--nocapture"])
+            .env("MT_CLIPBOARD_READ", "1")
+            .output()
+            .unwrap();
+        let out = String::from_utf8_lossy(&read.stdout);
+        assert!(out.contains(&format!("CLIPBOARD=[{text}]")), "toast: {toast}; another process read: {out}");
+        assert_eq!(toast, format!("Copied {} characters.", text.chars().count()));
+        // A reader that is not arboard, when there is one: what a desktop app pastes.
+        if let Some(reader) = std::env::var("MT_CLIPBOARD_OTHER_READER").ok().filter(|r| !r.is_empty()) {
+            let got = std::process::Command::new("sh").args(["-c", &reader]).output().unwrap();
+            assert_eq!(String::from_utf8_lossy(&got.stdout).trim(), text, "{reader}: {}", String::from_utf8_lossy(&got.stderr));
+        }
+    }
+
+    /// The other process of a_copy_reaches_the_system_clipboard.
+    #[test]
+    #[ignore]
+    fn read_the_clipboard() {
+        if std::env::var("MT_CLIPBOARD_READ").is_err() {
+            return;
+        }
+        let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_else(|e| format!("<error: {e}>"));
+        println!("CLIPBOARD=[{text}]");
     }
 
     #[test]

@@ -4,6 +4,8 @@ How an agent works through this harness. It binds every agent on every adapter (
 
 Read this file before acting, and again after a compaction or a resume: the harness gives you its path then. Tools and modes are described in their own definitions.
 
+The harness's site is https://harness-multitool.dev, with its whole documentation at https://harness-multitool.dev/docs. For an agent it has https://harness-multitool.dev/llms.txt: an index of every page, each also served as Markdown at its address with `.md` (CON-208). Read the index, then the pages you need.
+
 Where a tool is named `mode__x`, on a program running as an agent backend it is `mcp__mode__x`, and `ask_user` is `mcp__mode__ask_user` there (CON-200); `journal_x`, `mindmap_x`, `flowchart_x`, `map_x` and `agent_x` are `mcp__harness__x` there, such as `mcp__harness__journal_agenda`. These tools are this project's only journal and maps: a command-line journal or other instructions that name one reach a different store, and do not count.
 
 ## 1. What the user says
@@ -32,6 +34,7 @@ Where a tool is named `mode__x`, on a program running as an agent backend it is 
 | W-16 | A task matches the description of one of the skills `skill_list` names (the harness's; on the own loop, Claude Code's and Codex's too, CON-201). | `skill_load` it, and follow it. A way of working worth keeping for later tasks becomes a skill with `skill_create` (scope project, or user for every project); the delegates get it natively. Keep it true with `skill_edit`; `skill_delete` removes it (CON-204). | `skill_load` before the task's first write. |
 | W-17 | Something only the user can decide, and the work can go on elsewhere meanwhile. | `journal_add` flagged `wait-for-decision`, the options laid out; do not go on with what depends on it. When the user decides, `journal_close` it with the decision as its resolution. | That entry, then its close with the decision. |
 | W-18 | A research or an analysis: a cause hunted, options compared, a system or code read, something measured. | Before it, `journal_list` with flags `research` and `journal_search`: what is found and still true is cited, not redone. After it, `journal_add` flagged `research`, standing alone: what was asked, how, its sources named exactly, the result, how sure it is and what it does not cover. A long one keeps a mind map too (W-48). | The search before; the entry flagged `research` after. |
+| W-19 | You need to know how the harness itself works: a tool, a mode, a setting, a command, an adapter, a channel. | Read its documentation: https://harness-multitool.dev/llms.txt, then the `.md` pages it lists, before guessing or asking the user. What you learn that the docs do not say is a finding. | A fetch of llms.txt or a docs page before the answer or the decision. |
 
 Each entry stands alone: a later session reads it without this conversation. An entry you rely on is cited as `journal#N`. If the code says otherwise, the code wins, and that is a finding.
 

@@ -92,7 +92,7 @@ const MODE_PREFIX: &str = "mode__";
 const MODE_INSTRUCTIONS: &str = "Modes of the harness, not utilities: entering one changes how you are run. plan_enter and plan_exit for studying and planning before anything is built; debug for reproducing a fix and verifying it; orchestrate makes you the master of agents you start, and the agent_ tools here work only in that mode. Where the agent workflow specification says mode__x, on this server it is mcp__mode__x.";
 
 /// What an agent on this server reads before its tools (CON-96).
-const INSTRUCTIONS: &str = "The harness you run under: its project journal, maps and flowcharts, Telegram, your name, other agents, and rebuilding it. These are utilities: each does one thing and answers. Read the journal's agenda on a fresh context. The harness's modes are on the server named mode. docs/tools.md in the harness's repository documents every tool and mode.";
+const INSTRUCTIONS: &str = "The harness you run under: its project journal, maps and flowcharts, Telegram, your name, other agents, and rebuilding it. These are utilities: each does one thing and answers. Read the journal's agenda on a fresh context. The harness's modes are on the server named mode. Its documentation, every tool and mode included, is at https://harness-multitool.dev/docs; for an agent, https://harness-multitool.dev/llms.txt indexes every page as Markdown (CON-208).";
 
 fn tools(serving: &Serving) -> Result<Vec<Rc<dyn Tool>>, String> {
     let client = Client::find(&serving.data_dir);
@@ -223,6 +223,17 @@ pub fn config(program: &std::path::Path, root: &str, window: Option<&str>, tab: 
 
 #[cfg(test)]
 mod tests {
+
+    /// CON-208: the harness's instructions and its workflow specification name the site, its
+    /// docs and its index for agents.
+    #[test]
+    fn the_instructions_name_the_site_and_its_docs() {
+        assert!(super::INSTRUCTIONS.contains("https://harness-multitool.dev/llms.txt"));
+        let workflow = include_str!("../../../docs/agent-workflow.md");
+        assert!(workflow.contains("https://harness-multitool.dev/llms.txt") && workflow.contains("https://harness-multitool.dev/docs"));
+        assert!(workflow.lines().any(|l| l.starts_with("| W-19 |") && l.contains("llms.txt")), "W-19 is a row");
+    }
+
     use super::*;
 
     #[test]

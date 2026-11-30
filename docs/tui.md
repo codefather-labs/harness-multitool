@@ -192,7 +192,7 @@ The system prompt carries the project's specifications and constraints from the 
 
 The window takes the mouse for its clicks, tabs and maps, so it selects text itself (CON-188). Press the left button and drag over messages, cards or the composer. The selection is drawn inverted and runs row by row, as a terminal's does. On release the text is copied, with each row's trailing spaces dropped. A selection of several rows leaves out the window's own drawing at each row's edges: a message's bar, a card's border, a toast beside it.
 
-The copy goes to the system's clipboard: wl-copy on Wayland; xclip or xsel under X11; pbcopy on macOS; clip.exe on Windows. It is also sent as OSC 52, which many terminals take, over SSH too. A toast says how many characters were copied.
+The copy goes to the system's clipboard from the window itself, with nothing to install: on Linux through Wayland (when the compositor lets a program set the clipboard) or X11, which on a Wayland desktop is XWayland; on macOS and Windows their own clipboard. Where that fails, the window tries wl-copy, xclip or xsel, pbcopy, or clip.exe. It is also sent as OSC 52, which many terminals take, over SSH too. A toast says how many characters were copied; when only OSC 52 could be tried, it says the terminal may ignore it and what to install (CON-188).
 
 A click without a drag acts as before, and a drag that starts on a map still pans it. Esc, typing or a new press clears the selection. Shift+drag stays the terminal's own selection.
 
