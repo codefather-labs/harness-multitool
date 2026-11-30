@@ -86,6 +86,8 @@ fn fake_api() -> (String, Arc<Mutex<Fake>>) {
                 json!({"ok": false, "error_code": 401, "description": format!("Unauthorized for {TOKEN}")})
             } else if std::mem::take(&mut s.flood_once) {
                 json!({"ok": false, "error_code": 429, "description": "Too Many Requests", "parameters": {"retry_after": 1}})
+            } else if path.ends_with("/getMe") {
+                json!({"ok": true, "result": {"id": 123456, "is_bot": true, "username": "test_multitool_bot"}})
             } else if path.ends_with("/getFile") {
                 s.files_asked += 1;
                 json!({"ok": true, "result": {"file_path": "voice/note.oga"}})
@@ -856,7 +858,7 @@ fn the_service_button_opens_the_controls() {
     until("the menu", || said(&w.fake).iter().any(|t| t == "What should the harness do?"));
     let menu = w.fake.lock().unwrap().sent.iter().find(|b| b["text"] == "What should the harness do?").cloned().unwrap();
     let names: Vec<String> = menu["reply_markup"]["inline_keyboard"].as_array().unwrap().iter().flat_map(|row| row.as_array().unwrap().iter().map(|b| b["callback_data"].as_str().unwrap().to_string())).collect();
-    assert_eq!(names, ["svc:open", "svc:new", "svc:reload", "svc:restart", "svc:agents", "svc:whoami", "svc:exit"], "Exit is the last (CON-192)");
+    assert_eq!(names, ["svc:dashboard", "svc:open", "svc:new", "svc:reload", "svc:restart", "svc:agents", "svc:whoami", "svc:exit"], "Dashboard first (CON-215), Exit the last (CON-192)");
     assert_eq!(w.host.got.lock().unwrap().len(), 1, "the button's text reached no session");
     // Its buttons.
     w.fake.lock().unwrap().updates.extend([tap(3, 666, -100, "svc:reload"), tap(4, 42, -100, "svc:reload"), tap(5, 42, -100, "svc:restart"), tap(6, 42, -100, "svc:whoami")]);
@@ -924,4 +926,43 @@ fn a_window_that_does_not_leave_is_said_late() {
     let (gone, late) = exits_settled(&asked, &["conv-1-1".to_string(), "conv-2-1".to_string()], Duration::from_secs(30));
     assert_eq!(gone, [2], "conv-3-1 has gone");
     assert_eq!(late, [0], "conv-1-1 waited too long; conv-2-1 is still within the wait");
+}
+
+/// CON-215 C: 📊 Dashboard opens the bound session's project dashboard through its tunnel: with
+/// none, how to get one; in the private chat a web_app button; in a topic the bot's Mini App link,
+/// or the one-time BotFather steps until /miniapp names it.
+#[test]
+fn the_dashboard_button_opens_the_project_through_its_tunnel() {
+    let project_root = tempfile::tempdir().unwrap();
+    let root = project_root.path().to_string_lossy().into_owned();
+    // One session holds one chat (CON-87): the group first, then the private chat.
+    let w = bound_world(vec![OpenSession { root: root.clone(), ..session("s1", "alpha") }], vec![message(1, -100, Some(7), "hello")]);
+    until("bound", || w.host.got.lock().unwrap().len() == 1);
+    // No tunnel: ask the agent.
+    // (A tap carries no topic here, so the topic's own command: the menu sends the same.)
+    w.fake.lock().unwrap().updates.push(message(2, -100, Some(7), "/dashboard"));
+    until("no tunnel", || said(&w.fake).iter().any(|t| t.contains("has no tunnel yet") && t.contains("Ask your agent")));
+    // A site tunnel, as the agent's tool keeps it.
+    let project = project_dash::id_of_folder(w.data.path(), &root);
+    let mut all = std::collections::BTreeMap::new();
+    all.insert(project.clone(), tunnels::Tunnel { kind: "site".into(), project: project.clone(), url: "https://site.test/d/abc/".into(), id: "abc".into(), secret: "s".into(), ..Default::default() });
+    tunnels::save(w.data.path(), &all).unwrap();
+    // A group, before the Mini App is made: the BotFather steps with the site's entry.
+    w.fake.lock().unwrap().updates.push(message(3, -100, Some(7), "/dashboard"));
+    until("steps", || said(&w.fake).iter().any(|t| t.contains("/newapp") && t.contains("https://harness-multitool.dev/tg") && t.contains("/miniapp")));
+    // Named: a link to the Mini App with the tunnel as its start parameter.
+    w.fake.lock().unwrap().updates.push(message(4, -100, Some(7), "/miniapp dashboard"));
+    until("named", || said(&w.fake).iter().any(|t| t.contains("Mini App is dashboard")));
+    w.fake.lock().unwrap().updates.push(message(5, -100, Some(7), "/dashboard"));
+    until("link", || w.fake.lock().unwrap().sent.iter().any(|b| b["reply_markup"]["inline_keyboard"][0][0]["url"] == "https://t.me/test_multitool_bot/dashboard?startapp=abc"));
+    // A stranger's press does nothing.
+    let before = w.fake.lock().unwrap().sent.len();
+    w.fake.lock().unwrap().updates.push(tap(6, 666, -100, "svc:dashboard"));
+    std::thread::sleep(Duration::from_millis(400));
+    assert_eq!(w.fake.lock().unwrap().sent.len(), before);
+    // The private chat, now bound: a web_app button to the tunnel.
+    w.fake.lock().unwrap().updates.push(message(7, 42, None, "hi"));
+    until("moved", || w.host.got.lock().unwrap().len() == 2);
+    w.fake.lock().unwrap().updates.push(message(8, 42, None, "/dashboard"));
+    until("web_app", || w.fake.lock().unwrap().sent.iter().any(|b| b["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == "https://site.test/d/abc/"));
 }

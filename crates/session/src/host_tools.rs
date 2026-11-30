@@ -347,6 +347,50 @@ impl Tool for RoomTool {
     }
 }
 
+/// The dashboard's tunnel tools (CON-215): each a word to the daemon, for this session's project.
+pub const TUNNEL_TOOLS: [&str; 3] = ["dashboard_tunnel_status", "dashboard_tunnel_open", "dashboard_tunnel_close"];
+
+/// The two kinds and the asking, said in every tunnel tool's description (CON-215 point 2).
+const TUNNEL_HOW: &str = "The project dashboard opens in Telegram (the Service menu's 📊 Dashboard) only through a tunnel, of one of two kinds: 'site', through harness-multitool.dev (nothing to install; the site serves the dashboard page itself and only relays its data), or 'ngrok', the user's own ngrok (install it with the user's permission; ask the user for the ngrok authtoken and the free domain from ngrok's dashboard, Domains; run `ngrok config add-authtoken <token>`; then open with url set to the domain). Before opening one, ask the user which kind with ask_user. After it is open, tell the user the Telegram dashboard should work now. Either way only the user's own Telegram account opens it: the daemon checks Telegram's signature.";
+
+pub struct TunnelTool {
+    pub name: &'static str,
+    pub client: harness_daemon::client::Client,
+    pub window: String,
+    pub tab: u64,
+}
+
+impl Tool for TunnelTool {
+    fn spec(&self) -> ToolSpec {
+        let (what, schema) = match self.name {
+            "dashboard_tunnel_status" => ("Whether this project's dashboard has a tunnel, of which kind, its address, and any problem with it; with none, the two kinds to offer.", json!({"type": "object", "properties": {}})),
+            "dashboard_tunnel_open" => (
+                "Open this project's dashboard tunnel, of the kind the user chose: 'site', or 'ngrok' with url, the user's ngrok domain. Replaces a tunnel already open. Answers its address, or the problem.",
+                json!({"type": "object", "properties": {"kind": {"type": "string", "enum": ["site", "ngrok"]}, "url": {"type": "string", "description": "For ngrok: the domain, such as your-name.ngrok-free.dev."}}, "required": ["kind"]}),
+            ),
+            _ => ("Close this project's dashboard tunnel: the Telegram dashboard stops opening until one is open again.", json!({"type": "object", "properties": {}})),
+        };
+        ToolSpec { name: self.name.into(), description: format!("{what} {TUNNEL_HOW}"), schema }
+    }
+
+    fn capabilities(&self, _input: &Value) -> Result<Vec<Capability>, String> {
+        Ok(vec![])
+    }
+
+    fn execute<'a>(&'a self, input: &'a Value, cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let mut op = if input.is_object() { input.clone() } else { json!({}) };
+        op["window"] = json!(self.window);
+        op["op"] = json!(self.name);
+        op["tab"] = json!(self.tab);
+        op["root"] = json!(cx.root);
+        let answer = match self.client.conversation_op(&op) {
+            Ok(reply) => ToolOutput::ok(reply.to_string()),
+            Err(error) => ToolOutput::error(error),
+        };
+        Box::pin(std::future::ready(answer))
+    }
+}
+
 /// The game tools (ADR 0029): each a word to the daemon, which holds the tables.
 pub const GAME_TOOLS: [&str; 8] = ["game_invite", "game_tables", "game_join", "game_decline", "game_state", "game_history", "game_act", "game_leave"];
 
@@ -581,5 +625,21 @@ mod ask_user_tests {
         assert!(!asked.is_error && asked.text.contains("End your turn now"), "{asked:?}");
         let bad = pollster::block_on(tool.execute(&json!({"options": []}), &cx));
         assert!(bad.is_error, "a question is required");
+    }
+}
+
+#[cfg(test)]
+mod tunnel_tool_tests {
+    use super::*;
+
+    #[test]
+    fn every_tunnel_tool_names_both_kinds_and_says_to_ask_the_user() {
+        let client = harness_daemon::client::Client::new(&harness_daemon::Address::default());
+        for name in TUNNEL_TOOLS {
+            let spec = TunnelTool { name, client: client.clone(), window: "w".into(), tab: 1 }.spec();
+            for word in ["'site'", "'ngrok'", "ask_user", "harness-multitool.dev", "authtoken", "should work now"] {
+                assert!(spec.description.contains(word), "{name}: {word}");
+            }
+        }
     }
 }

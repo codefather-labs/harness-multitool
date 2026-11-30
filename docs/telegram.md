@@ -84,6 +84,8 @@ terminal = "gnome-terminal --"  # optional: the command /open and /new put multi
 | `/reload` | reload every open window |
 | `/restart` | restart the daemon through its service, after a ✅; it ends the runs going on |
 | `/service` | bring back the Service button |
+| `/dashboard` | the project's dashboard here, through its tunnel (CON-215) |
+| `/miniapp <short name>` | the Direct Link Mini App made in @BotFather for the dashboard, for a group or a topic |
 
 These commands reach no agent. An unknown command goes to the bound session like a message. `/open`, `/new`, `/reload` and `/restart` say in the chat when they are done.
 
@@ -91,7 +93,9 @@ A message with no binding goes to the only open session, and says so. With sever
 
 ### The Service button
 
-A `🛠 Service` button stays at the bottom of each chat (CON-169). It reaches no agent, and opens these controls as buttons: Open, New, Reload windows, Restart daemon, Sessions, Which session and Exit.
+A `🛠 Service` button stays at the bottom of each chat (CON-169). It reaches no agent, and opens these controls as buttons: 📊 Dashboard, Open, New, Reload windows, Restart daemon, Sessions, Which session and Exit.
+
+**📊 Dashboard (CON-215)** opens the bound session's project dashboard inside Telegram, through the tunnel the agent opened for it (`dashboard_tunnel_open`). With no tunnel it says to ask the agent for one. In the private chat with the bot it is a button that opens the dashboard at once. In a group or a topic Telegram allows such a button only as the bot's Direct Link Mini App: made once in @BotFather (`/newapp`, its URL `https://harness-multitool.dev/tg` for a site tunnel, or the project's ngrok address), then named to the bot with `/miniapp <short name>`. Only the user's own Telegram account opens it: the daemon checks the launch data Telegram signs with the bot's token.
 
 **Exit** (CON-192) closes a multitool window from the phone, as `/exit` in the window does. It lists the open windows, each with its agents and project. A pick asks how:
 - ⛔ close at once: every run stops, the delegate's process ends, and the window quits;

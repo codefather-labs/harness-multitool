@@ -34,6 +34,7 @@ pub mod ws;
 pub mod bot_server;
 pub mod project_dash;
 pub mod webapp;
+pub mod tunnels;
 
 /// A window that polled within this long is still there.
 const LISTENING: std::time::Duration = std::time::Duration::from_secs(60);
@@ -259,6 +260,8 @@ pub struct Daemon {
     public_port: u16,
     /// Weak: the listener closes its port once its own thread lets it go, as the main one does.
     public_server: std::sync::Weak<tiny_http::Server>,
+    /// The dashboards' tunnels running now, by project (CON-215).
+    tunnels: Mutex<HashMap<String, tunnels::Running>>,
     /// Memory calls served, for `multitool daemon --status`.
     memory_ops: std::sync::atomic::AtomicU64,
     telegram: Mutex<Option<telegram::Channel>>,
@@ -453,6 +456,7 @@ impl Daemon {
             port,
             public_port,
             public_server: Arc::downgrade(&public),
+            tunnels: Mutex::new(HashMap::new()),
             memory_ops: std::sync::atomic::AtomicU64::new(0),
             telegram: Mutex::new(None),
             telegram_generation: Default::default(),
@@ -538,6 +542,10 @@ impl Daemon {
                 }
             });
         }
+        // The dashboards' tunnels kept from before, open again (CON-215).
+        for tunnel in tunnels::load(&daemon.data_dir).into_values() {
+            daemon.run_tunnel(&tunnel);
+        }
         // The public listener: each request on a thread of its own, as the main one's.
         {
             let daemon = daemon.clone();
@@ -593,6 +601,11 @@ impl Daemon {
             let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
             let url = self.session_url(&session, root);
             return (200, json!({"url": url, "session": session, "usage": session_callback_usage(&url)}));
+        }
+        // The dashboard's tunnel, for the agent's project (CON-215).
+        if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("dashboard_tunnel_")) {
+            let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
+            return self.tunnel_op(op, root, &input);
         }
         // An agent checks its own callbacks (CON-165).
         if input["op"] == "callback_check" {
@@ -806,6 +819,88 @@ impl Daemon {
         }
     }
 
+    /// Starts what keeps a tunnel open; what it learns (its URL, a problem) goes to tunnels.json.
+    fn run_tunnel(&self, tunnel: &tunnels::Tunnel) {
+        let data = self.data_dir.clone();
+        let report: tunnels::Report = Arc::new(move |project: &str, what: Result<String, String>| {
+            static WRITING: Mutex<()> = Mutex::new(());
+            let _held = WRITING.lock();
+            let mut all = tunnels::load(&data);
+            if let Some(t) = all.get_mut(project) {
+                match what {
+                    Ok(url) => {
+                        if !url.is_empty() {
+                            t.url = url;
+                        }
+                        t.problem = None;
+                    }
+                    Err(why) => t.problem = Some(why),
+                }
+                let _ = tunnels::save(&data, &all);
+            }
+        });
+        let running = tunnels::start(tunnel, self.public_port, report);
+        self.tunnels.lock().expect("tunnels").insert(tunnel.project.clone(), running);
+    }
+
+    /// The project's tunnel, if one is set (CON-215): for the Telegram button.
+    pub fn tunnel_of(&self, project: &str) -> Option<tunnels::Tunnel> {
+        tunnels::load(&self.data_dir).remove(project)
+    }
+
+    /// The agent's tunnel tools (CON-215): status, open {kind, url?}, close, for its project.
+    pub fn tunnel_op(&self, op: &str, root: &str, input: &Value) -> (u16, Value) {
+        let project = project_dash::id_of_folder(&self.data_dir, root);
+        let options = "Two kinds: 'site' (through harness-multitool.dev, nothing to install; the site serves the dashboard page itself and only relays its data) or 'ngrok' (the user's own ngrok: install it with the user's permission, ask the user for the authtoken and the free domain shown in ngrok's dashboard under Domains, run `ngrok config add-authtoken <token>`, then open with url set to that domain). Ask the user which with ask_user before opening one.";
+        let mut all = tunnels::load(&self.data_dir);
+        match op {
+            "dashboard_tunnel_status" => match all.get(&project) {
+                Some(t) => (200, json!({"tunnel": t.kind, "url": t.url, "problem": t.problem, "since_ms": t.since_ms, "public_port": self.public_port, "next": "The Telegram dashboard opens from the Service menu's 📊 Dashboard."})),
+                None => (200, json!({"tunnel": null, "options": options, "public_port": self.public_port})),
+            },
+            "dashboard_tunnel_open" => {
+                let tunnel = match input["kind"].as_str() {
+                    Some("site") => tunnels::new_site(&project),
+                    Some("ngrok") => match tunnels::new_ngrok(&project, input["url"].as_str().unwrap_or_default()) {
+                        Ok(t) => t,
+                        Err(why) => return (400, json!({"error": why, "options": options})),
+                    },
+                    _ => return (400, json!({"error": "kind must be 'site' or 'ngrok'", "options": options})),
+                };
+                if let Some(old) = self.tunnels.lock().expect("tunnels").remove(&project) {
+                    old.stop();
+                }
+                all.insert(project.clone(), tunnel.clone());
+                if let Err(e) = tunnels::save(&self.data_dir, &all) {
+                    return (500, json!({"error": format!("keeping the tunnel: {e}")}));
+                }
+                self.run_tunnel(&tunnel);
+                // A moment for the site to answer with the address, or ngrok to start.
+                let until = std::time::Instant::now() + Duration::from_secs(8);
+                let mut now = tunnel.clone();
+                while std::time::Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if let Some(t) = tunnels::load(&self.data_dir).remove(&project) {
+                        now = t;
+                        if (!now.url.is_empty() && now.problem.is_none()) || now.problem.is_some() {
+                            break;
+                        }
+                    }
+                }
+                (200, json!({"tunnel": now.kind, "url": now.url, "problem": now.problem, "next": "Tell the user the Telegram dashboard should work now: the Service menu's 📊 Dashboard opens it. In a group or a topic the bot gives the one-time BotFather steps if they are not done."}))
+            }
+            "dashboard_tunnel_close" => {
+                if let Some(old) = self.tunnels.lock().expect("tunnels").remove(&project) {
+                    old.stop();
+                }
+                let had = all.remove(&project).is_some();
+                let _ = tunnels::save(&self.data_dir, &all);
+                (200, json!({"closed": had}))
+            }
+            _ => (404, json!({"error": "no such tunnel op"})),
+        }
+    }
+
     /// The public listener (CON-215): what a tunnel reaches. Only the project dashboards' page and
     /// sockets, never the admin, callback, memory or encoder routes; every socket opened only with
     /// launch data Telegram signed for this daemon's bot, for an allowed user.
@@ -869,6 +964,10 @@ impl Daemon {
         // and its port is free for the next daemon (CON-215).
         if let Some(public) = self.public_server.upgrade() {
             public.unblock();
+        }
+        // Its tunnels end with it; the next daemon opens them again from tunnels.json.
+        for running in self.tunnels.lock().expect("tunnels").values() {
+            running.stop();
         }
     }
 
@@ -2016,6 +2115,17 @@ fn off_types(root: &str) -> HashSet<String> {
 
 /// The project dashboard's page: one file, no build step, no outside library (CON-206).
 const PROJECT_PAGE: &str = include_str!("project.html");
+
+/// The project page's SHA-256, hex: what the site's tunnel serves its own copy by (CON-215).
+pub fn page_hash() -> String {
+    use sha2::Digest;
+    sha2::Sha256::digest(PROJECT_PAGE.as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The project page as it is built in, for the site to keep by its hash (CON-215).
+pub fn project_page() -> &'static str {
+    PROJECT_PAGE
+}
 
 /// Telegram's Mini App script: where the page gets its launch data (core.telegram.org/bots/webapps).
 pub const TELEGRAM_WEB_APP_JS: &str = "https://telegram.org/js/telegram-web-app.js";

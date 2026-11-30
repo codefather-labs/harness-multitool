@@ -69,13 +69,20 @@ struct Kept {
     /// "local" once the bot was logged out of the cloud server to run on a local one (CON-207).
     #[serde(default)]
     server: Option<String>,
+    /// The Direct Link Mini Apps made in BotFather for the dashboard (CON-215): their short names,
+    /// by project, and under "site" the one for every site tunnel.
+    #[serde(default)]
+    mini_apps: std::collections::BTreeMap<String, String>,
+    /// The bot's username, from getMe, for its t.me links.
+    #[serde(default)]
+    username: Option<String>,
 }
 
 /// The persistent button's text, and what pressing it sends (CON-169).
 pub const SERVICE: &str = "🛠 Service";
 
 /// What the Service button opens: each a command the channel already has.
-const SERVICE_MENU: &[&[(&str, &str)]] = &[&[("📂 Open", "open"), ("➕ New", "new")], &[("🔄 Reload windows", "reload"), ("♻️ Restart daemon", "restart")], &[("💬 Sessions", "agents"), ("❓ Which session", "whoami")], &[("🚪 Exit", "exit")]];
+const SERVICE_MENU: &[&[(&str, &str)]] = &[&[("📊 Dashboard", "dashboard")], &[("📂 Open", "open"), ("➕ New", "new")], &[("🔄 Reload windows", "reload"), ("♻️ Restart daemon", "restart")], &[("💬 Sessions", "agents"), ("❓ Which session", "whoami")], &[("🚪 Exit", "exit")]];
 
 /// How long a window asked to leave from Telegram is waited for (CON-192).
 const EXIT_WAIT: Duration = Duration::from_secs(30);
@@ -738,6 +745,25 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
             service_button(daemon, requester, key);
         }
         "/agents" => say(daemon, requester, key, &list(), keyboard(&open)),
+        "/dashboard" => dashboard(daemon, requester, key, bound.as_deref(), &open),
+        "/miniapp" => {
+            let what = match project_of(daemon, bound.as_deref(), &open) {
+                None => "This chat goes to no session: /switch to one first.".to_string(),
+                Some(_) if rest.is_empty() || rest.contains(' ') || rest.contains('/') => "Say the Mini App's short name, as BotFather gave it: /miniapp name".to_string(),
+                Some(project) => {
+                    let site = daemon.tunnel_of(&project).is_some_and(|t| t.kind == "site");
+                    daemon.with_channel(|c| {
+                        c.kept.mini_apps.insert(project.clone(), rest.clone());
+                        if site {
+                            c.kept.mini_apps.insert("site".into(), rest.clone());
+                        }
+                    });
+                    save_kept(daemon);
+                    format!("The dashboard's Mini App is {rest} now: 📊 Dashboard opens it here.")
+                }
+            };
+            say(daemon, requester, key, &what, None);
+        }
         "/whoami" => {
             let what = match bound.as_deref().map(|id| open.iter().find(|s| s.id == id).map_or(format!("{id}, not open now"), |s| s.title.clone())) {
                 Some(title) => format!("This chat goes to {title}."),
@@ -1214,6 +1240,62 @@ fn say(daemon: &Daemon, requester: &Requester, key: Key, text: &str, keyboard: O
     if first {
         save_kept(daemon);
         service_button(daemon, requester, key);
+    }
+}
+
+/// The project of the session this chat goes to (CON-215): its dashboard id.
+fn project_of(daemon: &Daemon, bound: Option<&str>, open: &[crate::OpenSession]) -> Option<String> {
+    let id = bound?;
+    let root = open.iter().find(|s| s.id == id).map(|s| s.root.clone()).or_else(|| crate::known::load(&daemon.data_dir.join("daemon")).into_iter().find(|k| k.session == id).map(|k| k.root))?;
+    Some(crate::project_dash::id_of_folder(&daemon.data_dir, &root))
+}
+
+/// 📊 Dashboard (CON-215): the project's dashboard in Telegram, through its tunnel; with none, how
+/// to get one. In the private chat a web_app button; in a group or topic, where Telegram allows
+/// none, a link to the bot's Direct Link Mini App, or the one-time BotFather steps to make it.
+fn dashboard(daemon: &Daemon, requester: &Requester, key: Key, bound: Option<&str>, open: &[crate::OpenSession]) {
+    let Some(project) = project_of(daemon, bound, open) else {
+        return say(daemon, requester, key, "This chat goes to no session: /switch to one first, and 📊 Dashboard opens its project's dashboard.", None);
+    };
+    let Some(tunnel) = daemon.tunnel_of(&project) else {
+        return say(daemon, requester, key, "📊 This project's dashboard has no tunnel yet, so it cannot open in Telegram.\nAsk your agent: \"set up a tunnel for the dashboard\". It asks you which kind: through harness-multitool.dev, or your own ngrok.", None);
+    };
+    if let Some(problem) = &tunnel.problem {
+        return say(daemon, requester, key, &format!("📊 The dashboard's tunnel ({}) has a problem: {problem}\nAsk your agent to look at it (dashboard_tunnel_status).", tunnel.kind), None);
+    }
+    if tunnel.url.is_empty() {
+        return say(daemon, requester, key, "📊 The dashboard's tunnel is still being set up: try again in a moment.", None);
+    }
+    // A private chat with the bot: a web_app button, which Telegram allows only there.
+    if key.0 > 0 {
+        let keyboard = json!({"inline_keyboard": [[{"text": "📊 Open the dashboard", "web_app": {"url": tunnel.url}}]]});
+        return say(daemon, requester, key, "📊 The project's dashboard, here in Telegram:", Some(keyboard));
+    }
+    // A group or a topic: the bot's Direct Link Mini App.
+    let username = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.kept.username.clone()).or_else(|| match requester.call("getMe", &json!({})) {
+        Answer::Result(me) => me["username"].as_str().map(str::to_string),
+        _ => None,
+    });
+    if let Some(name) = &username {
+        daemon.with_channel(|c| c.kept.username = Some(name.clone()));
+    }
+    let site = tunnel.kind == "site";
+    let app = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.kept.mini_apps.get(&project).or_else(|| if site { c.kept.mini_apps.get("site") } else { None }).cloned());
+    match (username, app) {
+        (Some(bot), Some(app)) => {
+            let link = if site { format!("https://t.me/{bot}/{app}?startapp={}", tunnel.id) } else { format!("https://t.me/{bot}/{app}") };
+            say(daemon, requester, key, "📊 The project's dashboard, as a Mini App:", Some(json!({"inline_keyboard": [[{"text": "📊 Open the dashboard", "url": link}]]})));
+        }
+        _ => {
+            let app_url = if site { "https://harness-multitool.dev/tg".to_string() } else { tunnel.url.clone() };
+            say(
+                daemon,
+                requester,
+                key,
+                &format!("📊 In a group or a topic Telegram opens a dashboard only as the bot's Mini App, made once in @BotFather:\n1. /newapp, choose this bot;\n2. give a title, a description and a picture;\n3. as its URL give {app_url}\n4. give a short name, such as dashboard.\nThen tell me here: /miniapp <short name>. In the private chat with the bot 📊 Dashboard works with no setup."),
+                None,
+            );
+        }
     }
 }
 

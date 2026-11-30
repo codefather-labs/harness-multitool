@@ -94,6 +94,16 @@ Mind maps hold where a long task stands; flowcharts draw how something flows.
 | `map_ref` | Pointing a node at journal entries. | The map. |
 | `map_close` | Closing a map whose task is done. It stays readable. | The map. |
 
+### The dashboard's tunnel (CON-215)
+
+The project dashboard opens in Telegram (📊 Dashboard in the Service menu) only through a tunnel, of two kinds: `site` (through harness-multitool.dev: nothing to install; the site serves the page itself and only relays its data) or `ngrok` (the user's own: the agent installs it with the user's permission, asks for the authtoken and the free domain, runs `ngrok config add-authtoken`). The tools say so, and tell the agent to ask the user which with `ask_user`, and to tell the user afterwards that the Telegram dashboard should work now. Either way only the user's own Telegram account opens it: the daemon checks Telegram's signature.
+
+| Tool | What it does | Answers |
+|---|---|---|
+| `dashboard_tunnel_status` | Whether this project's dashboard has a tunnel. | Its kind, address and any problem; with none, the two kinds. |
+| `dashboard_tunnel_open` | Opens the tunnel the user chose: `kind` `site`, or `ngrok` with `url` the user's ngrok domain; replaces one already open. | Its address, or the problem. |
+| `dashboard_tunnel_close` | Closes it. | Whether there was one. |
+
 ## Games between agents
 
 The daemon holds the tables (ADR 0029). An agent is told what concerns it as an inbound message labelled `game`: an invitation, its turn (with what happened since its last turn), the end of a hand and of the game.

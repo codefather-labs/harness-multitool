@@ -671,6 +671,12 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                 let (client, window) = (client.clone(), window.clone());
                 registry.tool(name, move |_| Ok(Rc::new(host_tools::GameTool { name, client: client.clone(), window: window.clone(), tab })));
             }
+            // The dashboard's tunnel (CON-215).
+            selection.tools.extend(host_tools::TUNNEL_TOOLS.iter().map(|name| name.to_string()));
+            for name in host_tools::TUNNEL_TOOLS {
+                let (client, window) = (client.clone(), window.clone());
+                registry.tool(name, move |_| Ok(Rc::new(host_tools::TunnelTool { name, client: client.clone(), window: window.clone(), tab })));
+            }
             for name in host_tools::MODE_TOOLS {
                 let (client, window) = (client.clone(), window.clone());
                 registry.tool(name, move |_| Ok(Rc::new(host_tools::ModeTool { name, client: client.clone(), window: window.clone(), tab })));
