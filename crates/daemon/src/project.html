@@ -1457,10 +1457,25 @@ const updates = (() => {
     cx.globalAlpha = 1; cx.globalCompositeOperation = "source-over";
     // The commit growing now, named beside it while playing.
     const k = exporting ? Math.max(1, Math.min(w, h) / 600) : 1;
+    // Text cut by its drawn width, with an ellipsis, so it never runs out of the frame (the owner's
+    // report 2026-11-30: the line under the date left a tall video's frame).
+    const fitText = (text, max) => {
+      if (cx.measureText(text).width <= max) return text;
+      let lo = 0, hi = text.length;
+      while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (cx.measureText(text.slice(0, mid) + "…").width <= max) lo = mid; else hi = mid - 1; }
+      return text.slice(0, lo) + "…";
+    };
     if ((play.on || exporting) && N && play.p !== Infinity) {
       const c = order[Math.max(0, Math.min(N - 1, Math.floor(play.p)))];
       const p = at.get(nodes.get("c:" + c.hash));
-      if (p) { cx.font = `${Math.round(12 * k)}px ui-monospace, monospace`; cx.fillStyle = glow ? "#F2F2ED" : "#20242A"; cx.fillText(short(c.subject, 54), p.x + 12 * k, p.y - 10 * k); }
+      if (p) {
+        cx.font = `${Math.round(12 * k)}px ui-monospace, monospace`; cx.fillStyle = glow ? "#F2F2ED" : "#20242A";
+        // Beside the commit, on the side with more room, and no wider than that room.
+        const edge = 12 * k, right = w - p.x - edge - 8 * k, left = p.x - edge - 8 * k;
+        const text = fitText(short(c.subject, 54), Math.max(right, left));
+        if (right >= left || cx.measureText(text).width <= right) cx.fillText(text, p.x + edge, p.y - 10 * k);
+        else { cx.textAlign = "right"; cx.fillText(text, p.x - edge, p.y - 10 * k); cx.textAlign = "left"; }
+      }
     }
     if (exporting) {
       // The clock and the project's name, drawn into the frame itself.
@@ -1468,16 +1483,17 @@ const updates = (() => {
       const pad = 28 * k;
       cx.textAlign = "right";
       cx.fillStyle = "#F2F2ED"; cx.font = `700 ${Math.round(30 * k)}px ui-monospace, monospace`;
-      if (c) cx.fillText(day(c.at), w - pad, pad + 26 * k);
+      const room = w - 2 * pad;
+      if (c) cx.fillText(fitText(day(c.at), room), w - pad, pad + 26 * k);
       cx.fillStyle = "#AEB8C5"; cx.font = `${Math.round(14 * k)}px ui-monospace, monospace`;
-      if (c) cx.fillText(short(`${c.hash.slice(0, 7)} · ${c.subject}`, Math.floor(w / (8.4 * k))), w - pad, pad + 50 * k);
+      if (c) cx.fillText(fitText(`${c.hash.slice(0, 7)} · ${c.subject}`, room), w - pad, pad + 50 * k);
       cx.fillStyle = "#F5A623"; cx.font = `${Math.round(13 * k)}px ui-monospace, monospace`;
-      cx.fillText(exporting.stats(), w - pad, pad + 72 * k);
+      cx.fillText(fitText(exporting.stats(), room), w - pad, pad + 72 * k);
       cx.textAlign = "left";
       cx.fillStyle = "#F5A623"; cx.font = `700 ${Math.round(20 * k)}px ui-monospace, monospace`;
-      cx.fillText($("project").textContent, pad, h - pad - 22 * k);
+      cx.fillText(fitText($("project").textContent, room), pad, h - pad - 22 * k);
       cx.fillStyle = "#AEB8C5"; cx.font = `${Math.round(12 * k)}px ui-monospace, monospace`;
-      cx.fillText("harness-multitool · how the project grew", pad, h - pad);
+      cx.fillText(fitText("harness-multitool · how the project grew", room), pad, h - pad);
       exporting.at = at;
     } else updates.lastProjection = at;
   }
