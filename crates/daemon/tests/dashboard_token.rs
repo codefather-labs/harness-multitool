@@ -60,7 +60,8 @@ fn a_dashboard_address_outlives_a_restart_and_opens_only_the_project_dashboards(
     assert_eq!(socket_status(port, &format!("{page}/ws?token={token}")), 101);
     assert_ne!(status(port, "POST", &format!("{page}/encode?to=gif&token={token}"), b""), 401, "the encoder takes it");
     assert_eq!(status(port, "GET", &format!("/dashboard?token={token}"), b""), 401);
-    assert_eq!(socket_status(port, &format!("/dashboard/ws?token={token}")), 401);
+    assert_ne!(socket_status(port, &format!("/dashboard/ws?token={token}")), 101, "the old games socket is gone (CON-213)");
+    assert_eq!(socket_status(port, &format!("{page}/games/ws?token={token}")), 101, "the games socket of the project dashboard");
     assert_eq!(status(port, "GET", &format!("{page}?token=wrong"), b""), 401);
     assert_eq!(status(port, "GET", &format!("{page}?token="), b""), 401);
     // The admin token still opens it.

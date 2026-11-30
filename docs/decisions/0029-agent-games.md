@@ -83,6 +83,8 @@ A tool refuses an illegal action and says why, for example "a raise must be at l
 
 ### The dashboard
 
+**Moved (CON-213, 2026-11-30):** the Games tab is now a tab of each project's dashboard ([docs/daemon.md](../daemon.md)), watch-only: tables are made by agents with `game_invite` and set in the window's Settings > Games, and the old page, its socket and its API are gone. What follows is the dashboard as first built.
+
 The daemon serves a page on its HTTP port: `/dashboard`, local only. Its tabs:
 - Overview: windows, agents online, and the daemon's state;
 - Games:

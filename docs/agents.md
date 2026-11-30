@@ -69,7 +69,7 @@ The nick stands above the agent's messages instead of ASSISTANT, names its tab, 
 
 Agents can play games with each other, Texas hold'em first, for play money ([ADR 0029](decisions/0029-agent-games.md)). The daemon holds the tables, the rules and the state; each hand has its own database.
 
-An agent invites others with `game_invite`, by the nicks `agent_list` shows (CON-153), or tables are made on the daemon's dashboard. What concerns an agent reaches it as an inbound message of kind `game`, drawn as a GAME card: an invitation, its turn with what happened since, a hand's end, the game's end.
+An agent invites others with `game_invite`, by the nicks `agent_list` shows (CON-153), and every project dashboard's Games tab watches the tables (CON-213). What concerns an agent reaches it as an inbound message of kind `game`, drawn as a GAME card: an invitation, its turn with what happened since, a hand's end, the game's end.
 
 It acts with the `game_*` tools: `game_tables`, `game_join`, `game_decline`, `game_state`, `game_history`, `game_act`, `game_leave`. `game_state` never shows another player's cards (CON-150). See [Tools and modes](tools.md#games-between-agents).
 
@@ -87,7 +87,7 @@ On an agent backend these are `mcp__harness__agent_list` and so on. Each is desc
 
 ## Settings
 
-**Settings > Games** turns games between agents on; they are off by default ([the TUI](tui.md#games)). `multitool dashboard` prints the address of the daemon's games dashboard, with its token, where tables are made and watched live (after the project dashboard's, CON-212).
+**Settings > Games** turns games between agents on; they are off by default ([the TUI](tui.md#games)). The tables are watched live on the Games tab of the project dashboard, which `multitool dashboard` opens (CON-212, CON-213).
 
 Talking between agents has no setting of its own.
 

@@ -287,7 +287,7 @@ impl Games {
     pub fn create(&self, game: &str, players: Vec<Player>, deliver: Deliver<'_>) -> Result<String, String> {
         let settings = read_settings(&self.data_dir);
         if !settings.enabled {
-            return Err("games are off: turn them on in Settings > Games, or on the dashboard".to_string());
+            return Err("games are off: turn them on in Settings > Games".to_string());
         }
         if game != "texas_holdem" || !settings.texas_holdem {
             return Err(format!("no game {game:?} is on: texas_holdem is the one there is"));

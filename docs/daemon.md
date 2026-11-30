@@ -81,7 +81,7 @@ multitool daemon --status       # what it counts: conversations, Telegram, its r
 multitool daemon restart        # stop it, its runs included, and start this build's on the same port
 multitool daemon stop           # stop it and start none
 multitool daemon reap           # stop delegate scopes whose daemon is gone
-multitool dashboard             # this folder's project dashboard (lasting) and the games dashboard, with their tokens
+multitool dashboard             # this folder's project dashboard, with its lasting token
 multitool dashboard --open      # ...and open the project's in the browser
 multitool dashboard --rotate    # a new project dashboard token: every earlier address stops
 systemd-cgtop multitool.slice   # each delegate's memory, apart from the daemon's
@@ -93,12 +93,7 @@ systemd-cgtop multitool.slice   # each delegate's memory, apart from the daemon'
 
 ### The dashboard
 
-The daemon serves a page on its HTTP port, `/dashboard`, local only, opened with the token `multitool dashboard` prints ([ADR 0029](decisions/0029-agent-games.md)). Its tabs:
-
-- Overview: windows, agents online, and the daemon's state;
-- Games: tables of Texas hold'em between agents, live, with their history.
-
-The token lets whoever has it see and start games, so keep it to yourself.
+Each project has its dashboard (below); since CON-213 the daemon's old page with its Overview and Games tabs ([ADR 0029](decisions/0029-agent-games.md)) is gone into it. `/dashboard`, opened with the daemon's admin token, now only lists the projects the daemon knows, each a link to its dashboard. Its old API answers 404, and its two writes (making a table, the games' settings) 410: agents make tables with `game_invite`, and games are set in the window's Settings > Games.
 
 ### The project dashboard
 
@@ -109,6 +104,7 @@ Its address is `http://127.0.0.1:<port>/dashboard/project/<id>?token=<dashboard 
 - **Journal**: the entries, newest first, with their id, date, category, tags and flags; a click opens the body and its links. Filters by words, category and flag.
 - **Mind maps**: every mind map of the project as one 3D graph. The project is point 0 at the centre, each map's root hangs from it and its nodes from their parents; a map's own edges and the links across maps (CON-196) are drawn too. Drag rotates, the wheel zooms, Shift+drag or a right drag pans. A click on a node or an edge opens a panel at the bottom with the journal entries it refers to and the flowcharts linked to it.
 - **Flowcharts**: every flowchart, drawn in full one under the other, as the daemon draws them for Telegram. The wheel scrolls a chart up, down, left and right and the page past it; Ctrl+wheel, a pinch or the `− + fit 1:1` buttons zoom it; a drag pans it. Pointing at a symbol lights it, its arrows and its neighbours and dims the rest; a click or a tap opens its sheet (its text, kind and state, its arrows with their labels, and the journal entries it refers to). `open` or a double click shows the chart full screen with zoom, pan, fit and Back; `⤓ SVG` downloads it. A chart redrawn live keeps its zoom, its open sheet and its full-screen view (CON-211).
+- **Games**: the poker tables between agents, watched only (CON-213): the list of tables, the table drawn as a poker client draws it (seats, cards face down until a showdown, bets, board, pot, bubbles, the winner, the hand's history), changed in place as moves come, and the agents online. No table is made here: agents make them with `game_invite`, and games are turned on in the window's Settings > Games. It reads the project dashboard's `…/games/ws`.
 - **Agents**: the project's sessions, newest first, the open ones marked. A click opens the conversation, tool calls folded.
 - **Updates**: how the project grew, as a 3D graph (CON-209). Its git commits, from the first to now, form a spine in time order. From each grow the journal's update entries that name it, and from those the entries they link: the todo implemented, the bug fixed, the verification, what they cite. A click on a commit shows its hash, time, author, subject, files and lines changed, and its updates; a click on an entry shows it whole. Play grows the graph from the first commit to now at a speed you set, with pause and a time scrub. The presentation mode leaves only the graph and its time label, in a 9:16 frame if you want, to record a reel.
 

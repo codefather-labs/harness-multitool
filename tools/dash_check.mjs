@@ -219,6 +219,24 @@ const flow2 = await js(`[...store.flows.values()].find((f) => f.map.title === "A
 await js(`openFlowView(${flow2}); document.querySelector("#flowview button[data-z='in']").click(); flowSheet(${flow2}, store.flows.get(${flow2}).map.nodes.find((n) => n.text === "Read").id); true`);
 results.fc_live_zoom_before = await js(`$("fv-body").querySelector(".viewport").zoom.k()`);
 
+// Games (CON-213): the demo's table of three, watched only.
+await js(`showTab("games"); true`);
+for (let i = 0; i < 60 && !(await js(`(() => { const m = games.tables.values().next().value; return !!(m && m.table.view); })()`)); i++) await sleep(500);
+await sleep(800);
+results.g_table = await js(`(() => { const r = games.root, m = [...games.tables.values()][0]; const v = m.table.view;
+  return { seats: r.querySelectorAll(".seat").length, players: v.players.length, pot: v.pot, potShown: (r.querySelector(".pot")?.textContent || ""), board: r.querySelectorAll(".board .c").length, boardState: (v.board_cards || []).length }; })()`);
+results.g_no_hole_faces = await js(`(() => { const r = games.root; const showdown = !r.querySelector(".banner")?.hidden; const faces = r.querySelectorAll(".seat .hole .c:not(.down)").length; return showdown || faces === 0; })()`);
+results.g_watch_only = await js(`!games.root.querySelector("#create, #enabled, #pick, input, button.primary")`);
+results.g_state_note = await js(`games.root.getElementById("gstate").textContent`);
+// A move made while the tab is open changes the seats in place: the same nodes stay.
+{
+  const before = await js(`(() => { window.__seat = games.root.querySelector(".seat"); window.__stage = games.root.querySelector(".stage"); const m = [...games.tables.values()][0]; return m.feed.events.length + 1000 * m.table.view.hand; })()`);
+  for (let i = 0; i < 40 && (await js(`(() => { const m = [...games.tables.values()][0]; return m.feed.events.length + 1000 * m.table.view.hand; })()`)) === before; i++) await sleep(300);
+  await sleep(400);
+  results.g_in_place = await js(`(() => { const m = [...games.tables.values()][0]; return [m.feed.events.length + 1000 * m.table.view.hand !== ${before}, window.__seat.isConnected, window.__stage.isConnected]; })()`);
+}
+await shot("games.png");
+
 // Agents.
 await js(`showTab("agents"); true`);
 await sleep(200);
@@ -348,7 +366,7 @@ await send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, devi
 await send("Emulation.setTouchEmulationEnabled", { enabled: true, maxTouchPoints: 5 });
 await sleep(500);
 results.phone_overflow = {};
-for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) {
+for (const t of ["updates", "journal", "mindmaps", "flowcharts", "games", "agents"]) {
   const [x, y] = await center(`nav button[data-tab="${t}"]`);
   await tapAt(x, y);
   await sleep(t === "updates" || t === "mindmaps" ? 1500 : 400);
@@ -454,7 +472,7 @@ await sleep(300);
 
 // The light theme: every tab once.
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
-for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) { await js(`showTab("${t}"); true`); await sleep(t === "updates" || t === "mindmaps" ? 1500 : 300); await shot(`light-${t}.png`); }
+for (const t of ["updates", "journal", "mindmaps", "flowcharts", "games", "agents"]) { await js(`showTab("${t}"); true`); await sleep(t === "updates" || t === "mindmaps" ? 1500 : 300); await shot(`light-${t}.png`); }
 await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
 await js(`showTab("journal"); true`);
 

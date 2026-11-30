@@ -373,6 +373,13 @@ fn project_dashboard_live_demo() {
     }
     std::fs::write(sessions.join("s-builder.jsonl"), &lines).unwrap();
     std::fs::write(sessions.join("s-reviewer.jsonl"), log_line(0, json!({"event": "user_message", "text": "Review the dashboard's feed."}))).unwrap();
+    // Games on, and a table of three that the end of the demo plays (CON-213).
+    harness_daemon::games::write_settings(d, &harness_daemon::games::GameSettings { enabled: true, ..Default::default() }).unwrap();
+    let players: Vec<harness_daemon::games::Player> = ["north", "east", "south"].iter().map(|n| harness_daemon::games::Player { session: format!("s-{n}"), nick: n.to_string() }).collect();
+    let table = daemon.games().create("texas_holdem", players.clone(), &|_: &str, _: &str| true).unwrap();
+    for p in &players {
+        daemon.games().op(&p.session, "game_join", &json!({"table": table}), &|_: &str, _: &str| true).unwrap();
+    }
     std::fs::write(&out, format!("http://127.0.0.1:{}{}?token={}", daemon.port(), project_path(d, &root), daemon.admin_token())).unwrap();
     let changes = Path::new(&out).with_extension("changes");
     let say = |what: &str| {
@@ -398,9 +405,23 @@ fn project_dashboard_live_demo() {
     fixture_git(&["add", "live.rs"], None);
     fixture_git(&["commit", "-q", "-m", "A commit made live"], None);
     say("commit live");
+    // A poker table between three agents, playing on through the rest of the demo (CON-213).
+    let deliver = |_: &str, _: &str| true;
     let end = Instant::now() + Duration::from_secs(secs);
+    let mut n = 0u64;
     while Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(1500));
+        let t = daemon.games().table(&table).unwrap();
+        let Some(to) = t["view"]["to_act"].as_str() else { continue };
+        n += 1;
+        let state = daemon.games().op(&format!("s-{to}"), "game_state", &json!({"table": table}), &deliver).unwrap();
+        let legal: Vec<&str> = state["you"]["legal"].as_array().map(|a| a.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+        let min = state["you"]["min_raise_to"].as_u64().unwrap_or(40);
+        let mut what = if n % 7 == 3 && legal.contains(&"raise") { json!({"do": "raise", "amount": min}) }
+            else if n % 11 == 7 { json!({"do": "fold"}) }
+            else if legal.contains(&"check") { json!({"do": "check"}) } else { json!({"do": "call"}) };
+        what["table"] = json!(table);
+        let _ = daemon.games().op(&format!("s-{to}"), "game_act", &what, &deliver);
     }
 }
 

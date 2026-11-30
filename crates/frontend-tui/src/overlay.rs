@@ -839,7 +839,7 @@ fn pick_chat(p: &mut ChatsPage, outbox: &mut Vec<Outgoing>) {
     outbox.push(Outgoing::ChatPick);
 }
 
-/// Games between agents (ADR 0029): on or off, and which games. Tables are made on the dashboard.
+/// Games between agents (ADR 0029): on or off, and which games. Agents make the tables (CON-213).
 fn games_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     let p = &s.games;
     let focus = s.focus == SettingsPane::Page;
@@ -854,8 +854,8 @@ fn games_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
         p.status.as_str(),
         "",
         "Agents play each other on the daemon: Texas hold'em for now, play money.",
-        "Tables are made on the daemon's dashboard, which invites the agents online:",
-        "`multitool dashboard` prints its address. Each move of an agent is a model turn of its own.",
+        "Agents make the tables with game_invite; watch them on the dashboard's Games tab",
+        "(▦ Dashboard). Each move of an agent is a model turn of its own.",
         "An agent is told by a GAME card: invited, its turn, a hand's end, the game's end.",
         "Up and Down choose, Space turns on or off, Ctrl+S saves.",
     ];

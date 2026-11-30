@@ -295,8 +295,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// The addresses of this folder's project dashboard (CON-212), which keeps working across daemon
-    /// restarts, and of the games dashboard (ADR 0029).
+    /// The address of this folder's project dashboard (CON-212, CON-213): its journal, maps, flowcharts,
+    /// agents, updates and games; it keeps working across daemon restarts.
     Dashboard {
         /// Open the project's dashboard in the browser.
         #[arg(long)]
@@ -482,14 +482,13 @@ fn main() -> Result<()> {
                 if let Some(client) = harness_daemon::client::Client::find(&data) {
                     let _ = client.request("POST", "/memory", "", &serde_json::json!({"root": root, "owner": "dashboard", "call": {"op": "map_list"}}).to_string());
                 }
-                println!("This project's dashboard (CON-212), which keeps working across daemon restarts:");
-                println!("  {project}");
+                println!("{project}");
+                println!("This project's dashboard: it keeps working across daemon restarts. Open it in a browser on this machine and keep it to yourself: it shows the journal and the agents' conversations.");
             } else {
+                // Every project the daemon knows is listed on its /dashboard page (CON-213).
                 println!("This folder's project has no journal yet, so no dashboard: run multitool here first.");
+                println!("The projects' dashboards: http://127.0.0.1:{}/dashboard?token={}", address.port, address.admin);
             }
-            println!("The games dashboard (ADR 0029), whose token changes at each daemon start:");
-            println!("  http://127.0.0.1:{}/dashboard?token={}", address.port, address.admin);
-            println!("Open them in a browser on this machine and keep them to yourself: the first shows the journal and the agents' conversations, the second can start games.");
             if open && has_journal && !open_browser(&project) {
                 println!("No browser could be opened here: copy the address above.");
             }

@@ -1,5 +1,6 @@
-//! journal#1039: the dashboard's feed is a WebSocket the daemon pushes on, at once on a change,
-//! with no polling; a wrong token gets no socket.
+//! journal#1039, CON-213: the games' feed is a WebSocket of the project dashboard the daemon pushes
+//! on, at once on a change, with no polling; a wrong token gets no socket. The old dashboard's
+//! routes are gone.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -9,10 +10,20 @@ use harness_daemon::games::{self, GameSettings, Player};
 use harness_daemon::*;
 use serde_json::{Value, json};
 
-fn handshake(port: u16, token: &str) -> (TcpStream, String) {
+/// A project the daemon knows (a journal call made in its folder), and its dashboard's path.
+fn project(data: &std::path::Path) -> (tempfile::TempDir, String) {
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let client = client::Client::find(data).unwrap();
+    client.request("POST", "/memory", "", &json!({"root": root, "owner": "t", "call": {"op": "journal_add", "entry": {"body": "x", "category": "finding", "tags": ["t"], "flags": [], "salience": null, "feature": null}}}).to_string()).unwrap();
+    let path = format!("/dashboard/project/{}", project_dash::id_of_folder(data, &root));
+    (folder, path)
+}
+
+fn handshake(port: u16, path: &str, token: &str) -> (TcpStream, String) {
     let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
     s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
-    write!(s, "GET /dashboard/ws?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
+    write!(s, "GET {path}?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
     let mut head = Vec::new();
     let mut b = [0u8; 1];
     while !head.ends_with(b"\r\n\r\n") {
@@ -53,10 +64,16 @@ fn the_dashboard_feed_pushes_tables_as_they_change() {
     let data = tempfile::tempdir().unwrap();
     games::write_settings(data.path(), &GameSettings { enabled: true, ..Default::default() }).unwrap();
     let daemon = Daemon::start(data.path(), 0).unwrap();
-    let (_, refused) = handshake(daemon.port(), "wrong");
+    let (_folder, page) = project(data.path());
+    let socket = format!("{page}/games/ws");
+    let (_, refused) = handshake(daemon.port(), &socket, "wrong");
     assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+    // The old dashboard's socket is gone, whatever the token.
+    let (_, gone) = handshake(daemon.port(), "/dashboard/ws", daemon.admin_token());
+    assert!(!gone.starts_with("HTTP/1.1 101"), "{gone}");
 
-    let (mut s, head) = handshake(daemon.port(), daemon.admin_token());
+    // The lasting dashboard token opens it (CON-212, CON-213).
+    let (mut s, head) = handshake(daemon.port(), &socket, &dashboard_token(data.path()).unwrap());
     assert!(head.starts_with("HTTP/1.1 101"), "{head}");
     assert!(head.to_lowercase().contains("sec-websocket-accept: s3pplmbitxaq9kygzzhzrbk+xoo="), "{head}");
     assert!(head.to_lowercase().contains("upgrade: websocket"), "{head}");
@@ -94,7 +111,8 @@ fn dashboard_live_demo() {
     let data = tempfile::tempdir().unwrap();
     games::write_settings(data.path(), &GameSettings { enabled: true, ..Default::default() }).unwrap();
     let daemon = Daemon::start(data.path(), 0).unwrap();
-    std::fs::write(&out, format!("http://127.0.0.1:{}/dashboard?token={}#T1", daemon.port(), daemon.admin_token())).unwrap();
+    let (_folder, page) = project(data.path());
+    std::fs::write(&out, format!("http://127.0.0.1:{}{page}?token={}#games", daemon.port(), dashboard_token(data.path()).unwrap())).unwrap();
     let deliver = |_: &str, _: &str| true;
     let names = ["north", "east", "south", "west"];
     let players: Vec<Player> = names.iter().map(|n| Player { session: format!("s-{n}"), nick: n.to_string() }).collect();
@@ -122,4 +140,39 @@ fn dashboard_live_demo() {
         args["table"] = json!(id);
         let _ = daemon.games().op(&format!("s-{to}"), "game_act", &args, &deliver);
     }
+}
+
+fn http(port: u16, method: &str, path: &str) -> (u16, String) {
+    let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    write!(s, "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}").unwrap();
+    let mut raw = String::new();
+    let _ = s.read_to_string(&mut raw);
+    (raw.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0), raw)
+}
+
+/// CON-213: the old dashboard is a list of the projects; its API is gone, and its two writes say
+/// where they went.
+#[test]
+fn the_old_dashboard_lists_the_projects_and_its_api_is_gone() {
+    let data = tempfile::tempdir().unwrap();
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    let (folder, page) = project(data.path());
+    let admin = daemon.admin_token().to_string();
+    let (status, body) = http(daemon.port(), "GET", &format!("/dashboard?token={admin}"));
+    assert_eq!(status, 200);
+    let token = dashboard_token(data.path()).unwrap();
+    assert!(body.contains(&format!("{page}?token={token}")), "a link to the project's dashboard: {body}");
+    assert!(body.contains(&*folder.path().to_string_lossy()));
+    assert_eq!(http(daemon.port(), "GET", &format!("/dashboard?token={token}")).0, 401, "the dashboard token is not the admin's");
+    for route in ["tables", "settings"] {
+        let (status, body) = http(daemon.port(), "POST", &format!("/dashboard/api/{route}?token={admin}"));
+        assert_eq!(status, 410, "{body}");
+        assert!(body.contains("game_invite") && body.contains("Settings > Games"), "{body}");
+    }
+    for route in ["/dashboard/api/tables", "/dashboard/api/agents", "/dashboard/api/settings"] {
+        assert_eq!(http(daemon.port(), "GET", &format!("{route}?token={admin}")).0, 404, "{route}");
+    }
+    // The project's own page answers with the link's token.
+    assert_eq!(http(daemon.port(), "GET", &format!("{page}?token={token}")).0, 200);
 }

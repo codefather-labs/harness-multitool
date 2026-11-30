@@ -782,50 +782,40 @@ impl Daemon {
         self.local.lock().ok().and_then(|l| l.as_ref().map(|s| s.connections())).unwrap_or(0)
     }
 
-    /// The dashboard's page and API (ADR 0029): agents online, the game tables, the games' settings.
-    fn dashboard(&self, method: &str, path: &str, body: &str) -> (u16, &'static str, String) {
-        const JSON: &str = "application/json";
-        let host = self.conversations.lock().expect("conversations").clone();
-        let deliver = |s: &str, text: &str| host.as_ref().is_some_and(|h| h.deliver_to(s, games::GAME_LABEL, text));
-        let json = |status: u16, v: Value| (status, JSON, v.to_string());
+    /// What is left of the old daemon dashboard (ADR 0029) once its Games tab moved into the project
+    /// dashboard (CON-213): a list of the projects known, each a link to its dashboard. Its API is
+    /// gone; the two writes say where they went.
+    fn dashboard(&self, method: &str, path: &str) -> (u16, &'static str, String) {
+        let json = |status: u16, v: Value| (status, "application/json", v.to_string());
         match (method, path) {
-            ("GET", "/dashboard") | ("GET", "/dashboard/") => (200, "text/html; charset=utf-8", DASHBOARD.to_string()),
-            ("GET", "/dashboard/api/agents") => {
-                let agents: Vec<Value> = host.as_ref().map(|h| h.open_sessions()).unwrap_or_default().into_iter().map(|s| json!({"id": s.id, "title": s.title, "nick": s.nick})).collect();
-                json(200, json!({"agents": agents}))
-            }
-            ("GET", "/dashboard/api/tables") => json(200, json!({"tables": self.games.list()})),
-            ("GET", p) if p.starts_with("/dashboard/api/tables/") && p.ends_with("/hand") => match self.games.hand_feed(&p["/dashboard/api/tables/".len()..p.len() - "/hand".len()]) {
-                Some(feed) => json(200, feed),
-                None => json(404, json!({"error": "no such table"})),
-            },
-            ("GET", p) if p.starts_with("/dashboard/api/tables/") => match self.games.table(&p["/dashboard/api/tables/".len()..]) {
-                Some(table) => json(200, table),
-                None => json(404, json!({"error": "no such table"})),
-            },
-            ("POST", "/dashboard/api/tables") => {
-                let Ok(input) = serde_json::from_str::<Value>(body) else { return json(400, json!({"error": "not JSON"})) };
-                let open = host.as_ref().map(|h| h.open_sessions()).unwrap_or_default();
-                let mut players = Vec::new();
-                for id in input["players"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-                    let Some(s) = open.iter().find(|s| s.id == id) else { return json(400, json!({"error": format!("{id} is not online")})) };
-                    players.push(games::Player { session: s.id.clone(), nick: s.nick.clone().unwrap_or_else(|| s.title.clone()) });
-                }
-                match self.games.create(input["game"].as_str().unwrap_or("texas_holdem"), players, &deliver) {
-                    Ok(id) => json(200, json!({"table": id})),
-                    Err(e) => json(400, json!({"error": e})),
-                }
-            }
-            ("GET", "/dashboard/api/settings") => json(200, serde_json::to_value(games::read_settings(&self.data_dir)).unwrap_or_default()),
-            ("POST", "/dashboard/api/settings") => match serde_json::from_str::<games::GameSettings>(body) {
-                Ok(settings) => match games::write_settings(&self.data_dir, &settings) {
-                    Ok(()) => json(200, json!({"ok": true})),
-                    Err(e) => json(500, json!({"error": e.to_string()})),
-                },
-                Err(e) => json(400, json!({"error": e.to_string()})),
-            },
-            _ => json(404, json!({"error": "no such route"})),
+            ("GET", "/dashboard") | ("GET", "/dashboard/") => (200, "text/html; charset=utf-8", self.projects_page()),
+            ("POST", "/dashboard/api/tables") | ("POST", "/dashboard/api/settings") => json(
+                410,
+                json!({"error": "no dashboard makes tables or changes the games' settings any more (CON-213): agents make tables with game_invite, and games are set in the window's Settings > Games"}),
+            ),
+            _ => json(404, json!({"error": "no such route: the dashboard is each project's now, `multitool dashboard` in its folder"})),
         }
+    }
+
+    /// The projects this daemon knows, each linked to its dashboard with the dashboard token (CON-213).
+    fn projects_page(&self) -> String {
+        let token = self.view.lock().expect("dashboard token").0.clone();
+        let mut projects = self.known_projects();
+        projects.sort_by(|a, b| a.1.root.cmp(&b.1.root));
+        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;");
+        let rows: String = projects
+            .iter()
+            .map(|(id, p)| {
+                let name = Path::new(&p.root).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.root.clone());
+                format!("<li><a href=\"/dashboard/project/{id}?token={token}\">{}</a><span>{}</span></li>", esc(&name), esc(&p.root))
+            })
+            .collect();
+        format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>multitool · dashboards</title>\
+<style>body{{margin:0;font:15px/1.5 system-ui,sans-serif;background:#0B0E14;color:#F2F2ED}}main{{max-width:760px;margin:48px auto;padding:0 20px}}h1{{font-size:20px}}p{{color:#AEB8C5}}ul{{list-style:none;padding:0}}li{{padding:12px 14px;border:1px solid #343B47;border-radius:10px;margin:8px 0;background:#171B23;display:flex;flex-direction:column}}a{{color:#F5A623;font-weight:600;text-decoration:none}}span{{color:#AEB8C5;font-size:12px}}@media (prefers-color-scheme: light){{body{{background:#FBFAF8;color:#20242A}}li{{background:#F1F0EE;border-color:#D2D0CB}}a{{color:#A65900}}p,span{{color:#535C68}}}}</style></head>\
+<body><main><h1>Each project has its dashboard</h1><p>Its journal, mind maps, flowcharts, agents, updates and games. `multitool dashboard` in a project's folder opens it.</p><ul>{}</ul></main></body></html>",
+            if rows.is_empty() { "<li><span>No project is known to this daemon yet: open multitool in one.</span></li>".to_string() } else { rows }
+        )
     }
 
     /// The dashboard's feed on one socket (journal#1039, journal#1040): every table at once, then
@@ -898,6 +888,13 @@ impl Daemon {
 
     /// The project with this dashboard id, among the folders of the open windows and those the
     /// daemon served a journal for (CON-206).
+    /// Every project this daemon has known: those of the open windows, of the journal calls served
+    /// and of the conversations hosted before, by their dashboard id.
+    pub fn known_projects(&self) -> Vec<(String, project_dash::Project)> {
+        self.project_by_id("");
+        self.dash_projects.lock().expect("dashboard projects").iter().map(|(id, p)| (id.clone(), p.clone())).collect()
+    }
+
     pub fn project_by_id(&self, pid: &str) -> Option<project_dash::Project> {
         if let Some(project) = self.dash_projects.lock().expect("dashboard projects").get(pid) {
             return Some(project.clone());
@@ -953,6 +950,13 @@ impl Daemon {
             "ws" => {
                 if let Some(stream) = socket(request) {
                     self.project_feed(stream, project);
+                }
+            }
+            // The games, watched (CON-213): the tables and the agents online, as the old dashboard's
+            // feed sent them (journal#1039).
+            "games/ws" => {
+                if let Some(stream) = socket(request) {
+                    self.dashboard_feed(stream);
                 }
             }
             _ => match tail.strip_prefix("log/").and_then(|s| s.strip_suffix("/ws")).and_then(|s| project_dash::LogFeed::new(&project, s)) {
@@ -1106,18 +1110,7 @@ impl Daemon {
                 self.serve_project(request, &method, rest, token);
                 return;
             }
-            // Its feed: a WebSocket the daemon pushes on (journal#1039).
-            if path == "/dashboard/ws" && method == "GET" && token == self.admin {
-                let Some(key) = request.headers().iter().find(|h| h.field.equiv("sec-websocket-key")).map(|h| h.value.as_str().to_string()) else {
-                    let _ = request.respond(tiny_http::Response::from_string("a WebSocket is asked for here").with_status_code(400));
-                    return;
-                };
-                let response = tiny_http::Response::empty(101).with_header(tiny_http::Header::from_bytes(&b"Sec-WebSocket-Accept"[..], ws::accept(&key).as_bytes()).expect("a valid header"));
-                let stream = request.upgrade("websocket", response);
-                self.dashboard_feed(stream);
-                return;
-            }
-            let (status, kind, text) = if token == self.admin { self.dashboard(&method, path, &body) } else { (401, "text/plain", "the dashboard needs the daemon's token: `multitool dashboard` prints its address".to_string()) };
+            let (status, kind, text) = if token == self.admin { self.dashboard(&method, path) } else { (401, "text/plain", "the dashboard is each project's: `multitool dashboard` in its folder prints its address".to_string()) };
             let response = tiny_http::Response::from_string(text).with_status_code(status).with_header(tiny_http::Header::from_bytes(&b"content-type"[..], kind.as_bytes()).expect("a valid header"));
             let _ = request.respond(response);
             return;
@@ -1908,9 +1901,6 @@ fn off_types(root: &str) -> HashSet<String> {
     let handlers = conditions::read_project(root).map(|p| p.handlers).unwrap_or_default();
     handlers.into_iter().filter(|(_, implementation)| implementation == "off").map(|(kind, _)| kind).collect()
 }
-
-/// The dashboard's page: one file, no build step (ADR 0029).
-const DASHBOARD: &str = include_str!("dashboard.html");
 
 /// The project dashboard's page: one file, no build step, no outside library (CON-206).
 const PROJECT_PAGE: &str = include_str!("project.html");
