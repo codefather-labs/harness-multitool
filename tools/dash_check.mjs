@@ -46,6 +46,8 @@ const shot = async (name) => { const r = await send("Page.captureScreenshot", { 
 const mouse = (type, x, y, extra = {}) => send("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1, ...extra });
 
 await send("Runtime.enable"); await send("Network.enable"); await send("Page.enable");
+// Dark first, as the site and the window are; the light theme is shot at the end.
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
 await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
 await send("Page.navigate", { url: url + "#journal" });
 await sleep(2500);
@@ -92,9 +94,10 @@ results.panel_charts = await js(`document.querySelectorAll("#panel .charts svg")
 results.panel_title = await js(`document.querySelector("#panel h3")?.textContent || ""`);
 await shot("mindmaps-panel.png");
 // A click on an edge with refs (the arrow 'leads to').
-results.edge_panel = await js(`(() => { const e = [...graph.nodes.values()].length; showPanel({ edge: (function () { for (const m of store.maps.values()) for (const x of m.edges) { const a = graph.nodes.get("m" + m.id + ":" + x.from), b = graph.nodes.get("m" + m.id + ":" + x.to); if (a && b) return { a, b, kind: "edge", label: x.label, refs: x.refs, map: m.id }; } })() }); return document.querySelectorAll("#panel .entry").length; })()`);
+results.maps_debug = await js(`({ maps: store.maps.size, edges: [...store.maps.values()].reduce((a, m) => a + m.edges.length, 0), graphNodes: graph.nodes.size })`);
+results.edge_panel = await js(`(() => { for (const m of store.maps.values()) for (const x of m.edges) { const a = graph.nodes.get("m" + m.id + ":" + x.from), b = graph.nodes.get("m" + m.id + ":" + x.to); if (a && b) { showPanel({ edge: { a, b, kind: "edge", label: x.label, refs: x.refs, map: m.id } }); return document.querySelectorAll("#panel .entry").length; } } return -1; })()`);
 await shot("mindmaps-edge-panel.png");
-await js(`document.getElementById("closepanel").click(); true`);
+await js(`document.getElementById("closepanel")?.click(); true`);
 
 // Flowcharts.
 await js(`showTab("flowcharts"); true`);
@@ -127,8 +130,57 @@ results.conversation_items = await js(`document.querySelectorAll("#conversation 
 await shot("agents.png");
 
 // Wait for the demo's four changes.
-for (let i = 0; i < 80; i++) { if (existsSync(changes) && readFileSync(changes, "utf8").includes("log")) break; await sleep(500); }
-await sleep(2500);
+// Updates (CON-209), before the live changes.
+await js(`showTab("updates"); true`);
+await sleep(5000);
+results.u_commits = await js(`updates.order.length`);
+results.u_nodes = await js(`updates.nodes.size`);
+results.u_updates_named = await js(`[...updates.nodes.values()].filter((n) => n.kind === "update" && (n.ref.commits || []).length).length`);
+await shot("updates.png");
+// A click on the newest commit: its card with its update.
+await js(`(() => { const n = updates.nodes.get("c:" + updates.order[updates.order.length - 1].hash); const p = updates.lastProjection.get(n); const r = document.getElementById("ugraph").getBoundingClientRect(); updates.cam.px += r.width / 2 - p.x; updates.cam.py += r.height / 2 - p.y; updates.wake(); return true; })()`);
+await sleep(400);
+const ctarget = await js(`(() => { const n = updates.nodes.get("c:" + updates.order[updates.order.length - 1].hash); const p = updates.lastProjection.get(n); const r = document.getElementById("ugraph").getBoundingClientRect(); return [r.left + p.x, r.top + p.y]; })()`);
+await mouse("mousePressed", ctarget[0], ctarget[1]); await mouse("mouseReleased", ctarget[0], ctarget[1]);
+await sleep(400);
+results.u_card_title = await js(`document.querySelector("#upanel h3")?.textContent || ""`);
+results.u_card_updates = await js(`document.querySelectorAll("#upanel .entry").length`);
+await shot("updates-commit-card.png");
+await js(`document.getElementById("uclose")?.click(); true`);
+// Play: the visible count rises to the whole; frames kept for a video.
+await js(`document.getElementById("u-speed").value = "8"; document.getElementById("u-speed").onchange(); document.getElementById("u-play").click(); true`);
+const counts = [];
+mkdirSync(join(proofDir, "play"), { recursive: true });
+for (let i = 0; i < 24; i++) {
+  await sleep(120);
+  counts.push(await js(`updates.visible()`));
+  const r = await send("Page.captureScreenshot", { format: "png" });
+  writeFileSync(join(proofDir, "play", `frame-${String(i).padStart(3, "0")}.png`), Buffer.from(r.result.data, "base64"));
+}
+for (let i = 0; i < 60 && await js(`updates.play.on`); i++) await sleep(100);
+counts.push(await js(`updates.visible()`));
+results.u_play_counts = counts;
+results.u_play_monotonic = counts.every((c, i) => i === 0 || c >= counts[i - 1]);
+results.u_play_reached_all = counts[counts.length - 1] === await js(`updates.nodes.size`);
+results.u_play_first_date = await js(`document.getElementById("u-date").textContent`);
+// Scrub to the middle: about half.
+results.u_scrub_half = await js(`(() => { const s = document.getElementById("u-scrub"); s.value = String(Math.floor(updates.order.length / 2)); s.oninput(); return [updates.visible(), updates.nodes.size]; })()`);
+await shot("updates-scrubbed.png");
+await js(`(() => { const s = document.getElementById("u-scrub"); s.value = s.max; s.oninput(); return true; })()`);
+// Presentation and the 9:16 frame.
+await js(`document.getElementById("u-present").click(); document.getElementById("u-916").click(); true`);
+await sleep(300);
+results.u_present_hides = await js(`getComputedStyle(document.querySelector("nav")).visibility === "hidden" && getComputedStyle(document.querySelector("header")).visibility === "hidden"`);
+results.u_frame_aspect = await js(`(() => { const r = document.getElementById("u-frame").getBoundingClientRect(); return Math.round(r.width / r.height * 1000) / 1000; })()`);
+await shot("updates-present-916.png");
+await js(`document.getElementById("u-916").click(); document.getElementById("u-present").click(); true`);
+await sleep(300);
+results.u_commits_before_live = await js(`updates.order.length`);
+
+for (let i = 0; i < 120; i++) { if (existsSync(changes) && readFileSync(changes, "utf8").includes("commit live")) break; await sleep(500); }
+await sleep(3000);
+results.u_commits_after_live = await js(`updates.order.length`);
+results.u_live_commit = await js(`updates.order[updates.order.length - 1]?.subject`);
 say("changes made: " + readFileSync(changes, "utf8").trim().replace(/\n/g, "; "));
 results.touched = await js(`touched`);
 const madeAt = +(/entry \d+ at (\d+)/.exec(readFileSync(changes, "utf8")) || [])[1];
@@ -144,6 +196,12 @@ await shot("journal-after-live-entry.png");
 await js(`showTab("mindmaps"); true`);
 await sleep(2500);
 await shot("mindmaps-after-live-node.png");
+
+// The light theme: every tab once.
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "light" }] });
+for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) { await js(`showTab("${t}"); true`); await sleep(t === "updates" || t === "mindmaps" ? 1500 : 300); await shot(`light-${t}.png`); }
+await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+await js(`showTab("journal"); true`);
 
 // Idle: no request but the sockets.
 const idleFrom = Date.now();

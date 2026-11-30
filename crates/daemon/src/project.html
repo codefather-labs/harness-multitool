@@ -5,131 +5,244 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Project dashboard</title>
 <style>
+  /* harness-multitool.dev's look (CON-209): its tokens, dark by default, light by the system. */
   :root {
-    --bg: #0f1115; --panel: #161a21; --panel2: #1c212a; --line: #2a303b; --text: #e6e9ef;
-    --muted: #8b93a3; --accent: #7aa2f7; --good: #51cf66; --warn: #fcc419; --bad: #ff6b6b;
-    --chip: #232937; --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --bg: #0B0E14; --surface: #171B23; --raised: #232833; --border: #343B47;
+    --text: #F2F2ED; --muted: #AEB8C5; --accent: #F5A623; --accent-text: #201400;
+    --success: #70DB9B; --danger: #FF7A7A; --info: #7AB8F5; --violet: #B89CF5; --cyan: #6FD6E8;
+    --selection: #46371F; --glass: rgba(23,27,35,.82);
+    --mono: ui-monospace, "JetBrains Mono", "Cascadia Code", "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+    --radius: 8px; --shadow: 0 8px 28px rgba(0,0,0,.35);
+    --canvas-bg: radial-gradient(ellipse at 50% 40%, #131826 0%, #0B0E14 70%);
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg: #FBFAF8; --surface: #F1F0EE; --raised: #E5E4E1; --border: #D2D0CB;
+      --text: #20242A; --muted: #535C68; --accent: #A65900; --accent-text: #FFFFFF;
+      --success: #1E7549; --danger: #B3261E; --info: #1F5FA8; --violet: #6A3FB8; --cyan: #0E7C8C;
+      --selection: #FBE0B8; --glass: rgba(241,240,238,.9); --shadow: 0 8px 24px rgba(0,0,0,.10);
+      --canvas-bg: radial-gradient(ellipse at 50% 40%, #FFFFFF 0%, #F1F0EE 75%);
+    }
   }
   * { box-sizing: border-box; }
+  ::selection { background: var(--selection); }
   [hidden] { display: none !important; }
-  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text);
-    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-  body { display: grid; grid-template-columns: 210px 1fr; grid-template-rows: 48px 1fr; height: 100vh; }
-  header { grid-column: 1 / 3; display: flex; align-items: center; gap: 14px; padding: 0 18px;
-    background: var(--panel); border-bottom: 1px solid var(--line); }
-  header .logo { font-weight: 700; letter-spacing: .02em; }
-  header .project { color: var(--accent); font-weight: 600; }
-  header .root { color: var(--muted); font-family: var(--mono); font-size: 12px; }
-  header .conn { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 13px; }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: var(--muted); display: inline-block; }
-  .dot.on { background: var(--good); } .dot.off { background: var(--bad); }
-  nav { background: var(--panel); border-right: 1px solid var(--line); padding: 12px 8px; }
-  nav button { display: flex; width: 100%; align-items: center; justify-content: space-between; gap: 8px;
-    padding: 9px 12px; margin-bottom: 4px; border: 0; border-radius: 8px; background: transparent;
-    color: var(--text); font: inherit; cursor: pointer; text-align: left; }
-  nav button:hover { background: var(--panel2); }
-  nav button.active { background: var(--chip); color: var(--accent); }
-  nav .count { color: var(--muted); font-size: 12px; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13.5px/1.55 var(--mono); }
+  body { display: grid; grid-template-columns: 232px 1fr; grid-template-rows: 58px 1fr; height: 100vh; }
+  button, input, select { font: inherit; color: inherit; }
+
+  /* Header */
+  header { grid-column: 1 / 3; display: flex; align-items: center; gap: 16px; padding: 0 20px;
+    background: var(--surface); border-bottom: 1px solid var(--border); }
+  header .brand { display: flex; align-items: center; gap: 10px; color: var(--text); text-decoration: none; font-weight: 700; }
+  header .brand svg { height: 22px; width: auto; color: var(--text); }
+  header .sep { width: 1px; height: 24px; background: var(--border); }
+  header .project { font-weight: 700; color: var(--accent); font-size: 15px; }
+  header .root { color: var(--muted); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40vw; }
+  header .head-commit { color: var(--muted); font-size: 12px; padding: 3px 8px; border: 1px solid var(--border); border-radius: 999px; }
+  header .head-commit b { color: var(--text); font-weight: 600; }
+  header .conn { margin-left: auto; display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px;
+    padding: 4px 10px; border-radius: 999px; background: var(--raised); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); display: inline-block; }
+  .dot.on { background: var(--success); box-shadow: 0 0 8px var(--success); } .dot.off { background: var(--danger); }
+
+  /* Sidebar */
+  nav { background: var(--surface); border-right: 1px solid var(--border); padding: 16px 10px; display: flex; flex-direction: column; gap: 4px; }
+  nav .group { color: var(--muted); font-size: 11px; text-transform: uppercase; letter-spacing: .08em; padding: 8px 12px 6px; }
+  nav button { position: relative; display: flex; width: 100%; align-items: center; gap: 10px; padding: 9px 12px;
+    border: 0; border-radius: var(--radius); background: transparent; cursor: pointer; text-align: left; transition: background .15s, color .15s; }
+  nav button svg { width: 17px; height: 17px; flex: none; stroke: currentColor; fill: none; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; opacity: .85; }
+  nav button:hover { background: var(--raised); }
+  nav button.active { background: var(--raised); color: var(--accent); }
+  nav button.active::before { content: ""; position: absolute; left: -10px; top: 8px; bottom: 8px; width: 3px; border-radius: 3px; background: var(--accent); }
+  nav .count { margin-left: auto; color: var(--muted); font-size: 11px; padding: 0 7px; border-radius: 999px; background: var(--bg); }
+  nav .foot { margin-top: auto; color: var(--muted); font-size: 11px; padding: 10px 12px; line-height: 1.5; }
+  nav .foot a { color: var(--accent); text-decoration: none; }
+
   main { position: relative; overflow: hidden; }
-  section { position: absolute; inset: 0; overflow: auto; }
-  .banner { position: absolute; z-index: 5; top: 10px; left: 50%; transform: translateX(-50%);
-    background: #3b2a12; border: 1px solid var(--warn); color: var(--warn); padding: 8px 14px; border-radius: 8px; }
+  section { position: absolute; inset: 0; overflow: auto; animation: appear .18s ease-out; }
+  @keyframes appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+  .banner { position: absolute; z-index: 9; top: 12px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow);
+    background: var(--surface); border: 1px solid var(--accent); color: var(--accent); padding: 9px 16px; border-radius: var(--radius); }
+  .pane-title { display: flex; align-items: baseline; gap: 12px; margin: 0 0 4px; font-size: 18px; }
+  .pane-title small { color: var(--muted); font-size: 12px; font-weight: 400; }
 
   /* Journal */
-  .toolbar { position: sticky; top: 0; z-index: 2; display: flex; gap: 8px; padding: 12px 18px;
-    background: var(--bg); border-bottom: 1px solid var(--line); }
-  .toolbar input, .toolbar select { background: var(--panel2); color: var(--text); border: 1px solid var(--line);
-    border-radius: 6px; padding: 6px 10px; font: inherit; }
+  .toolbar { position: sticky; top: 0; z-index: 2; display: flex; gap: 8px; align-items: center; padding: 14px 24px;
+    background: color-mix(in srgb, var(--bg) 92%, transparent); backdrop-filter: blur(6px); border-bottom: 1px solid var(--border); }
+  .toolbar input, .toolbar select { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 7px 11px; outline: none; }
+  .toolbar input:focus, .toolbar select:focus { border-color: var(--accent); }
   .toolbar input { flex: 1; }
-  .toolbar .shown { color: var(--muted); align-self: center; font-size: 12px; }
-  #entries { padding: 8px 18px 40px; }
-  .entry { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; margin: 6px 0; }
-  .entry > .head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: baseline; padding: 8px 12px; cursor: pointer; }
-  .entry .id { color: var(--accent); font-family: var(--mono); }
-  .entry .date { color: var(--muted); font-size: 12px; font-family: var(--mono); }
-  .entry .cat { font-size: 12px; padding: 1px 7px; border-radius: 10px; background: var(--chip); }
-  .entry .title { flex-basis: 100%; }
-  .chip { font-size: 11px; padding: 1px 6px; border-radius: 9px; background: var(--chip); color: var(--muted); }
-  .flag { font-size: 11px; padding: 1px 6px; border-radius: 9px; border: 1px solid var(--line); }
-  .flag.open { border-color: var(--warn); color: var(--warn); }
-  .flag.closed { color: var(--muted); text-decoration: line-through; }
-  .flag.binding { border-color: var(--accent); color: var(--accent); }
-  .flag.verified { border-color: var(--good); color: var(--good); }
-  .flag.deprecated { border-color: var(--bad); color: var(--bad); }
-  .entry .body { display: none; padding: 0 12px 12px; }
+  .toolbar .shown { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  #entries { padding: 14px 24px 48px; max-width: 1200px; }
+  .entry { border: 1px solid var(--border); background: var(--surface); border-radius: var(--radius); margin: 8px 0;
+    border-left: 3px solid var(--cat, var(--border)); transition: border-color .15s, box-shadow .15s; }
+  .entry:hover { box-shadow: var(--shadow); }
+  .entry > .head { display: flex; flex-wrap: wrap; gap: 6px 10px; align-items: center; padding: 10px 14px; cursor: pointer; }
+  .entry .id { color: var(--accent); font-weight: 700; }
+  .entry .date { color: var(--muted); font-size: 11.5px; }
+  .entry .cat { font-size: 11px; padding: 1px 8px; border-radius: 999px; color: var(--cat, var(--text)); border: 1px solid var(--cat, var(--border)); }
+  .entry .title { flex-basis: 100%; color: var(--text); }
+  .chip { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--raised); color: var(--muted); }
+  .flag { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
+  .flag.open { border-color: var(--accent); color: var(--accent); }
+  .flag.closed { text-decoration: line-through; opacity: .7; }
+  .flag.binding { border-color: var(--info); color: var(--info); }
+  .flag.verified { border-color: var(--success); color: var(--success); }
+  .flag.deprecated { border-color: var(--danger); color: var(--danger); }
+  .entry .body { display: none; padding: 0 14px 14px; }
   .entry.expanded .body { display: block; }
   .entry.expanded > .head .title { display: none; }
   .body pre, .text { white-space: pre-wrap; word-wrap: break-word; margin: 0; font: inherit; }
-  .links { margin-top: 8px; color: var(--muted); font-size: 12px; }
+  .links { margin-top: 10px; color: var(--muted); font-size: 12px; }
   a.ref { color: var(--accent); cursor: pointer; text-decoration: none; }
   a.ref:hover { text-decoration: underline; }
   .entry.flash { outline: 2px solid var(--accent); }
+  .cat-decision { --cat: #F5A623; } .cat-finding { --cat: #7AB8F5; } .cat-update { --cat: #6FD6E8; } .cat-bug { --cat: #FF7A7A; }
+  .cat-todo { --cat: #B89CF5; } .cat-verification { --cat: #70DB9B; } .cat-lesson { --cat: #F59BD0; } .cat-question { --cat: #F5D76E; }
 
-  /* Mind maps */
-  #mindmaps { overflow: hidden; }
-  #graph { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; display: block; }
-  #graph.dragging { cursor: grabbing; }
-  .legend { position: absolute; left: 14px; top: 12px; color: var(--muted); font-size: 12px;
-    background: rgba(15,17,21,.75); padding: 8px 10px; border-radius: 8px; pointer-events: none; }
-  .tip { position: absolute; pointer-events: none; background: var(--panel2); border: 1px solid var(--line);
-    border-radius: 6px; padding: 4px 8px; font-size: 12px; max-width: 360px; }
-  #panel { position: absolute; left: 0; right: 0; bottom: 0; height: 42%; background: var(--panel);
-    border-top: 1px solid var(--line); overflow: auto; padding: 12px 18px; }
-  #panel .close { position: sticky; top: 0; float: right; background: var(--chip); color: var(--text);
-    border: 0; border-radius: 6px; padding: 4px 10px; cursor: pointer; }
-  #panel h3 { margin: 0 0 4px; font-size: 15px; }
-  #panel .sub { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
-  #panel .charts .viewport { max-height: 420px; }
+  /* Canvases: Mind maps and Updates */
+  .stage { overflow: hidden; background: var(--canvas-bg); }
+  .stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; display: block; }
+  .stage canvas.dragging { cursor: grabbing; }
+  .legend { position: absolute; left: 16px; top: 14px; color: var(--muted); font-size: 11.5px; background: var(--glass);
+    border: 1px solid var(--border); padding: 7px 11px; border-radius: var(--radius); pointer-events: none; backdrop-filter: blur(6px); }
+  .tip { position: absolute; pointer-events: none; background: var(--glass); border: 1px solid var(--border); backdrop-filter: blur(6px);
+    border-radius: 6px; padding: 5px 9px; font-size: 12px; max-width: 380px; box-shadow: var(--shadow); }
+  .sheet { position: absolute; left: 16px; right: 16px; bottom: 16px; max-height: 46%; background: var(--glass); backdrop-filter: blur(10px);
+    border: 1px solid var(--border); border-radius: 12px; overflow: auto; padding: 16px 20px; box-shadow: var(--shadow); animation: rise .2s ease-out; }
+  @keyframes rise { from { opacity: 0; transform: translateY(12px); } to { opacity: 1; transform: none; } }
+  .sheet .close { position: sticky; top: 0; float: right; background: var(--raised); border: 1px solid var(--border); border-radius: 6px; padding: 3px 10px; cursor: pointer; }
+  .sheet h3 { margin: 0 0 4px; font-size: 15px; }
+  .sheet .sub { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  .sheet .charts .viewport { max-height: 420px; }
+  .kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px 14px; font-size: 12.5px; margin: 8px 0 12px; }
+  .kv span:nth-child(odd) { color: var(--muted); }
+  .plus { color: var(--success); } .minus { color: var(--danger); }
 
   /* Flowcharts */
-  #charts { padding: 12px 18px 40px; }
-  .card { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; margin: 0 0 16px; }
-  .card > .head { display: flex; gap: 10px; align-items: baseline; padding: 8px 12px; border-bottom: 1px solid var(--line); }
-  .card .zoom { margin-left: auto; display: flex; gap: 4px; }
-  .card .zoom button { background: var(--chip); color: var(--text); border: 0; border-radius: 5px; padding: 2px 9px; cursor: pointer; font: inherit; }
-  .viewport { overflow: auto; max-height: 75vh; cursor: grab; background: #12161c; }
+  #charts { padding: 18px 24px 48px; }
+  .card { border: 1px solid var(--border); background: var(--surface); border-radius: 12px; margin: 0 0 18px; overflow: hidden; }
+  .card > .head { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--border); }
+  .card .zoom { margin-left: auto; display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
+  .card .zoom button { background: var(--raised); border: 0; border-left: 1px solid var(--border); padding: 3px 10px; cursor: pointer; }
+  .card .zoom button:first-child { border-left: 0; }
+  .card .zoom button:hover { color: var(--accent); }
+  .viewport { overflow: auto; max-height: 75vh; cursor: grab; background: var(--bg); }
   .viewport.dragging { cursor: grabbing; }
   .viewport svg { display: block; }
   .closedmap { opacity: .6; }
 
   /* Agents */
   #agents { display: grid; grid-template-columns: 340px 1fr; }
-  #sessions { border-right: 1px solid var(--line); overflow: auto; }
-  .session { padding: 10px 14px; border-bottom: 1px solid var(--line); cursor: pointer; }
-  .session:hover { background: var(--panel2); }
-  .session.active { background: var(--chip); }
-  .session .name { font-weight: 600; display: flex; gap: 8px; align-items: center; }
-  .session .meta { color: var(--muted); font-size: 12px; }
-  #conversation { overflow: auto; padding: 14px 22px 40px; }
-  #conversation .empty, .empty { color: var(--muted); padding: 30px; }
-  .msg { margin: 10px 0; padding: 10px 14px; border-radius: 10px; max-width: 900px; }
-  .msg.user { background: #1f2b44; border: 1px solid #2c3d61; }
-  .msg.text { background: var(--panel); border: 1px solid var(--line); }
-  .msg.inbound, .msg.notice { background: #2a2414; border: 1px solid #4a3d1c; font-size: 13px; }
-  .msg.error { background: #3a1717; border: 1px solid #6b2a2a; color: #ffb3b3; }
-  .msg .who { font-size: 11px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .05em; }
-  details.tool, details.thinking { margin: 6px 0; max-width: 900px; font-size: 13px; }
+  #sessions { border-right: 1px solid var(--border); overflow: auto; background: var(--surface); }
+  .session { padding: 12px 16px; border-bottom: 1px solid var(--border); cursor: pointer; transition: background .12s; }
+  .session:hover { background: var(--raised); }
+  .session.active { background: var(--raised); box-shadow: inset 3px 0 var(--accent); }
+  .session .name { font-weight: 700; display: flex; gap: 8px; align-items: center; }
+  .session .meta { color: var(--muted); font-size: 11.5px; margin-top: 2px; }
+  #conversation { overflow: auto; padding: 18px 28px 48px; }
+  .empty { color: var(--muted); padding: 30px; }
+  .msg { margin: 12px 0; padding: 11px 15px; border-radius: 12px; max-width: 920px; }
+  .msg.user { background: color-mix(in srgb, var(--accent) 14%, var(--surface)); border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border)); margin-left: auto; }
+  .msg.text { background: var(--surface); border: 1px solid var(--border); }
+  .msg.inbound, .msg.notice { background: color-mix(in srgb, var(--info) 10%, var(--surface)); border: 1px solid var(--border); font-size: 12.5px; }
+  .msg.error { background: color-mix(in srgb, var(--danger) 12%, var(--surface)); border: 1px solid var(--danger); }
+  .msg .who { font-size: 10.5px; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .08em; }
+  details.tool, details.thinking { margin: 6px 0; max-width: 920px; font-size: 12.5px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--surface); padding: 6px 10px; }
   details.tool summary, details.thinking summary { cursor: pointer; color: var(--muted); }
-  details pre { white-space: pre-wrap; word-wrap: break-word; background: #12161c; border: 1px solid var(--line);
-    border-radius: 6px; padding: 8px; font-family: var(--mono); font-size: 12px; max-height: 400px; overflow: auto; }
-  .turn { color: var(--muted); font-size: 11px; margin: 14px 0 4px; border-top: 1px dashed var(--line); padding-top: 4px; }
+  details pre { white-space: pre-wrap; word-wrap: break-word; background: var(--bg); border: 1px solid var(--border);
+    border-radius: 6px; padding: 8px; font-size: 12px; max-height: 400px; overflow: auto; }
+  .turn { color: var(--muted); font-size: 11px; margin: 16px 0 4px; display: flex; gap: 8px; align-items: center; }
+  .turn::after { content: ""; flex: 1; border-top: 1px dashed var(--border); }
+
+  /* Updates (CON-209) */
+  .bar { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); display: flex; gap: 10px; align-items: center;
+    background: var(--glass); backdrop-filter: blur(10px); border: 1px solid var(--border); border-radius: 999px; padding: 7px 10px 7px 8px; box-shadow: var(--shadow); width: min(860px, calc(100% - 40px)); }
+  .bar button { background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; cursor: pointer; white-space: nowrap; }
+  .bar button.primary { background: var(--accent); color: var(--accent-text); border-color: var(--accent); font-weight: 700; min-width: 74px; }
+  .bar button.on { color: var(--accent); border-color: var(--accent); }
+  .bar select { background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 5px 8px; }
+  .bar input[type=range] { flex: 1; accent-color: var(--accent); }
+  .clock { position: absolute; right: 22px; top: 18px; text-align: right; pointer-events: none; }
+  .clock .date { font-size: 22px; font-weight: 700; color: var(--text); letter-spacing: .02em; }
+  .clock .what { font-size: 12px; color: var(--muted); max-width: 46vw; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .clock .stats { font-size: 11px; color: var(--accent); margin-top: 2px; }
+  .keys { position: absolute; left: 16px; bottom: 76px; display: flex; flex-direction: column; gap: 4px; font-size: 11px; color: var(--muted);
+    background: var(--glass); border: 1px solid var(--border); border-radius: var(--radius); padding: 8px 11px; pointer-events: none; }
+  .keys i { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 7px; vertical-align: middle; }
+  /* The presentation: nothing but the graph and its time, for a recording. */
+  body.present { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
+  body.present header, body.present nav, body.present .legend, body.present .keys, body.present .bar.auto-hide { visibility: hidden; }
+  body.present .bar { opacity: 0; transition: opacity .3s; }
+  body.present .bar:hover { opacity: 1; }
+  .frame916 { position: absolute; top: 0; bottom: 0; left: 50%; transform: translateX(-50%); aspect-ratio: 9 / 16; height: 100%; max-width: 100%;
+    box-shadow: 0 0 0 100vmax rgba(0,0,0,.72); border: 1px solid var(--accent); pointer-events: none; }
 </style>
 </head>
 <body>
 <header>
-  <span class="logo">multitool</span>
+  <a class="brand" href="https://harness-multitool.dev" target="_blank" rel="noopener"><svg aria-label="harness-multitool" xmlns="http://www.w3.org/2000/svg" viewBox="8 6 530 82">
+  <defs>
+    <mask id="slots" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="100">
+      <rect x="0" y="0" width="200" height="100" fill="#fff"/>
+      <rect x="2" y="23" width="88" height="8" rx="4" fill="#000"/>
+      <rect x="2" y="41" width="88" height="8" rx="4" fill="#000"/>
+      <rect x="2" y="59" width="88" height="8" rx="4" fill="#000"/>
+    </mask>
+  </defs>
+  <path fill="currentColor" mask="url(#slots)"
+        d="M20 13 L92 12 C104 11 108 17 114 24 C118 29 122 32 132 32 L132 62
+           C122 62 118 65 114 70 C108 77 104 79 92 78 L20 77
+           A5 5 0 0 1 20 67 L22 67 L22 23 L20 23 A5 5 0 0 1 20 13 Z"/>
+  <g fill="currentColor">
+    <rect x="15" y="31" width="20" height="10" rx="5"/>
+    <rect x="15" y="49" width="20" height="10" rx="5"/>
+  </g>
+  <path fill="currentColor"
+        d="M370 37 L400 37 L415 19 Q419 14 422 18 L418 26 L430 40 L445 26 L462 40 L478 26 L493 40 L508 26
+           L528 46 Q535 54 526 62 L370 63 Z"/>
+  <rect x="127" y="23" width="260" height="60" rx="30" fill="#F5A623" stroke="#0B0E14" stroke-width="3"/>
+  <rect x="183" y="35" width="147" height="6" rx="3" fill="#FFE3B0" opacity="0.85"/>
+  <circle cx="155" cy="53" r="11" fill="#0B0E14"/>
+  <circle cx="360" cy="53" r="11" fill="#0B0E14"/>
+  <circle cx="151" cy="49" r="3.5" fill="#FFFFFF"/>
+  <circle cx="356" cy="49" r="3.5" fill="#FFFFFF"/>
+</svg></a>
+  <span class="sep"></span>
   <span class="project" id="project">…</span>
   <span class="root" id="root"></span>
+  <span class="head-commit" id="head-commit" hidden></span>
   <span class="conn"><span class="dot" id="dot"></span><span id="conn">connecting…</span></span>
 </header>
 <nav>
-  <button data-tab="journal">Journal <span class="count" id="n-journal"></span></button>
-  <button data-tab="mindmaps">Mind maps <span class="count" id="n-mindmaps"></span></button>
-  <button data-tab="flowcharts">Flowcharts <span class="count" id="n-flowcharts"></span></button>
-  <button data-tab="agents">Agents <span class="count" id="n-agents"></span></button>
+  <div class="group">Project</div>
+  <button data-tab="updates"><svg viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M6 8.5v7M8.3 7l7.4 3.8M8.3 17l7.4-3.8"/></svg>Updates <span class="count" id="n-updates"></span></button>
+  <button data-tab="journal"><svg viewBox="0 0 24 24"><path d="M5 4h11l3 3v13H5z"/><path d="M8 9h8M8 13h8M8 17h5"/></svg>Journal <span class="count" id="n-journal"></span></button>
+  <button data-tab="mindmaps"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><circle cx="4.5" cy="5" r="2"/><circle cx="19.5" cy="5" r="2"/><circle cx="4.5" cy="19" r="2"/><circle cx="19.5" cy="19" r="2"/><path d="M6 6.5l4 3.5M18 6.5l-4 3.5M6 17.5l4-3.5M18 17.5l-4-3.5"/></svg>Mind maps <span class="count" id="n-mindmaps"></span></button>
+  <button data-tab="flowcharts"><svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="1"/><path d="M12 8v3M12 11l-5 3M12 11l5 3"/><rect x="3" y="14" width="8" height="5" rx="1"/><rect x="13" y="14" width="8" height="5" rx="1"/></svg>Flowcharts <span class="count" id="n-flowcharts"></span></button>
+  <button data-tab="agents"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg>Agents <span class="count" id="n-agents"></span></button>
+  <div class="foot">Live from the daemon: nothing here polls.<br><a href="https://harness-multitool.dev/docs/daemon" target="_blank" rel="noopener">How the dashboard works</a></div>
 </nav>
 <main>
   <div class="banner" id="banner" hidden></div>
+  <section id="updates" class="stage" hidden>
+    <canvas id="ugraph"></canvas>
+    <div class="legend">Drag to rotate · wheel to zoom · Shift+drag to pan · click a node</div>
+    <div class="clock"><div class="date" id="u-date"></div><div class="what" id="u-what"></div><div class="stats" id="u-stats"></div></div>
+    <div class="keys" id="u-keys"><span><i style="background:#F5A623"></i>commit</span><span><i style="background:#6FD6E8"></i>update</span><span><i style="background:#B89CF5"></i>todo</span><span><i style="background:#70DB9B"></i>verification</span><span><i style="background:#FF7A7A"></i>bug</span><span><i style="background:#F2F2ED"></i>decision · finding</span></div>
+    <div class="tip" id="u-tip" hidden></div>
+    <div class="empty" id="u-empty" hidden style="position:absolute;inset:0;display:grid;place-items:center">This project has no git history here.</div>
+    <div class="frame916" id="u-frame" hidden></div>
+    <div class="bar" id="u-bar">
+      <button class="primary" id="u-play">▶ Play</button>
+      <select id="u-speed" title="Commits a second"><option value="1">1×</option><option value="2">2×</option><option value="4" selected>4×</option><option value="8">8×</option><option value="16">16×</option><option value="32">32×</option><option value="64">64×</option></select>
+      <input type="range" id="u-scrub" min="0" max="0" step="0.01" value="0" title="Time">
+      <button id="u-present" title="Only the graph, for a recording">Present</button>
+      <button id="u-916" title="A 9:16 frame for a reel">9:16</button>
+    </div>
+    <div id="upanel" class="sheet" hidden></div>
+  </section>
   <section id="journal" hidden>
     <div class="toolbar">
       <input id="q" type="search" placeholder="Filter by words">
@@ -139,11 +252,11 @@
     </div>
     <div id="entries"></div>
   </section>
-  <section id="mindmaps" hidden>
+  <section id="mindmaps" class="stage" hidden>
     <canvas id="graph"></canvas>
     <div class="legend">Drag to rotate · wheel to zoom · Shift+drag or right drag to pan · click a node or an edge</div>
     <div class="tip" id="tip" hidden></div>
-    <div id="panel" hidden></div>
+    <div id="panel" class="sheet" hidden></div>
   </section>
   <section id="flowcharts" hidden><div id="charts"></div></section>
   <section id="agents" hidden>
@@ -168,14 +281,15 @@ const store = { entries: new Map(), maps: new Map(), flows: new Map(), sessions:
 const shown = { entries: new Map() }; // the JSON each row was drawn from
 
 // ---- Tabs ----
-let tab = (location.hash || "#journal").slice(1);
+let tab = (location.hash || "#updates").slice(1);
 function showTab(name) {
-  if (!["journal", "mindmaps", "flowcharts", "agents"].includes(name)) name = "journal";
+  if (!["updates", "journal", "mindmaps", "flowcharts", "agents"].includes(name)) name = "updates";
   tab = name;
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
   for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== name;
   history.replaceState(null, "", "#" + name);
   if (name === "mindmaps") { graph.resize(); graph.wake(); }
+  if (name === "updates") { updates.resize(); updates.wake(); }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => showTab(b.dataset.tab);
 function counts() {
@@ -234,6 +348,7 @@ function putEntry(e, bulk) {
     row.append(el("div", "head"), el("div", "body"));
     rows.set(e.id, row);
   }
+  row.style.setProperty("--cat", CAT_COLOR[e.category] || "var(--border)");
   row.firstChild.innerHTML = entryHead(e);
   row.lastChild.innerHTML = row.classList.contains("expanded") ? entryBody(e) : "";
   if (bulk && isNew) $("entries").append(row); else placeRow(row, e);
@@ -241,8 +356,11 @@ function putEntry(e, bulk) {
   for (const f of e.flags || []) addOption($("flag"), f.flag);
   filterRow(row);
   if (!bulk) updateShown();
+  updates.entryChanged();
 }
+const CAT_COLOR = { decision: "#F5A623", finding: "#7AB8F5", update: "#6FD6E8", bug: "#FF7A7A", todo: "#B89CF5", verification: "#70DB9B", lesson: "#F59BD0", question: "#F5D76E" };
 function dropEntry(id) {
+  updates.entryChanged();
   const row = rows.get(id);
   if (row) row.remove();
   rows.delete(id); store.entries.delete(id); shown.entries.delete(id);
@@ -711,6 +829,339 @@ function openConversation(id) {
   sock.onclose = () => { if (openSession === id && logSocket === sock) setTimeout(() => openSession === id && openConversation(id), 2000); };
 }
 
+
+// ---- Updates: how the project grew (CON-209) ----
+// The git commits are the spine, on a slow helix along time; from each grow the journal's updates
+// that name it, and from those the entries they link. Drawn here, with no outside library.
+const updates = (() => {
+  const canvas = $("ugraph"), cx = canvas.getContext("2d");
+  const commits = new Map();
+  let order = [], N = 0, edges = [];
+  const nodes = new Map();
+  // The camera: yaw and pitch, the distance, a pan in pixels, the point of the time axis it looks
+  // at (along), and a spin of the whole graph about the time axis.
+  const cam = { yaw: 0.35, pitch: 0.18, dist: 1800, px: 0, py: 0, along: 0, spin: 0, fit: 1800 };
+  // Time runs across a wide frame and up a tall one (9:16).
+  let axis = "x";
+  let w = 0, h = 0, dpr = 1, frame = 0, alpha = 0, hover = null, selected = null, dirty = false, fitted = false, drag = null;
+  const play = { on: false, p: Infinity, speed: 4, last: 0 };
+  const COLOR = { commit: "#F5A623", update: "#6FD6E8", todo: "#B89CF5", verification: "#70DB9B", bug: "#FF7A7A", other: "#F2F2ED" };
+  const light = () => window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches;
+  const kindOf = (e) => e.category === "update" ? "update" : e.category === "verification" ? "verification" : e.category === "bug" ? "bug"
+    : (e.category === "todo" || (e.flags || []).some((f) => f.flag === "todo")) ? "todo" : "other";
+  const short = (t, n) => (t || "").length > n ? t.slice(0, n) + "…" : (t || "");
+  const day = (at) => new Date(at * 1000).toISOString().slice(0, 16).replace("T", " ");
+
+  function schedule() { if (!dirty) { dirty = true; setTimeout(rebuild, 120); } }
+  const span = () => Math.max(900, N * 10);
+  function helix(i) {
+    const along = (i / Math.max(1, N - 1) - 0.5) * span(), turn = i * 0.21, r = Math.max(160, span() * 0.12);
+    const a = Math.cos(turn) * r, b = Math.sin(turn) * r;
+    return axis === "x" ? [along, a, b] : [a, along, b];
+  }
+  const alongOf = (n) => axis === "x" ? n.x : n.y;
+  function rebuild() {
+    dirty = false;
+    order = [...commits.values()].sort((a, b) => a.at - b.at || 0);
+    N = order.length;
+    $("u-empty").hidden = N > 0;
+    $("n-updates").textContent = N || "";
+    const index = new Map(order.map((c, i) => [c.hash, i]));
+    const keep = new Set();
+    edges = [];
+    order.forEach((c, i) => {
+      const key = "c:" + c.hash; keep.add(key);
+      let n = nodes.get(key);
+      if (!n) { n = { key, vx: 0, vy: 0, vz: 0 }; nodes.set(key, n); }
+      const [x, y, z] = helix(i);
+      Object.assign(n, { kind: "commit", x, y, z, fixed: true, idx: i, ref: c });
+    });
+    for (const c of order) for (const parent of c.parents || []) if (index.has(parent)) edges.push({ a: nodes.get("c:" + parent), b: nodes.get("c:" + c.hash), kind: "spine" });
+    const times = order.map((c) => c.at);
+    const firstAfter = (t) => { let lo = 0, hi = N; while (lo < hi) { const m = (lo + hi) >> 1; if (times[m] < t) lo = m + 1; else hi = m; } return Math.min(lo, N - 1); };
+    const near = (home, spread) => ({ x: home.x + (Math.random() - .5) * spread, y: home.y + (Math.random() - .5) * spread, z: home.z + (Math.random() - .5) * spread });
+    const ups = N ? [...store.entries.values()].filter((e) => e.category === "update") : [];
+    for (const e of ups) {
+      const named = (e.commits || []).filter((hash) => index.has(hash)).map((hash) => index.get(hash));
+      const homes = named.length ? named : [firstAfter(e.created_at)];
+      const key = "e:" + e.id; keep.add(key);
+      const home = nodes.get("c:" + order[homes[0]].hash);
+      let n = nodes.get(key);
+      if (!n) { n = { key, ...near(home, 80), vx: 0, vy: 0, vz: 0 }; nodes.set(key, n); }
+      Object.assign(n, { kind: "update", fixed: false, idx: Math.min(...homes), ref: e });
+      for (const i of homes) edges.push({ a: nodes.get("c:" + order[i].hash), b: n, kind: named.length ? "update" : "loose" });
+    }
+    for (const e of ups) {
+      const u = nodes.get("e:" + e.id);
+      for (const l of e.links || []) {
+        const o = store.entries.get(l.id);
+        if (!o || o.category === "update") continue;
+        const key = "e:" + o.id;
+        let n = nodes.get(key);
+        if (!n) { n = { key, ...near(u, 50), vx: 0, vy: 0, vz: 0, idx: u.idx }; nodes.set(key, n); }
+        if (!keep.has(key)) n.idx = u.idx; else n.idx = Math.min(n.idx, u.idx);
+        keep.add(key);
+        Object.assign(n, { kind: kindOf(o), fixed: false, ref: o });
+        edges.push({ a: u, b: n, kind: "link" });
+      }
+    }
+    for (const key of [...nodes.keys()]) if (!keep.has(key)) nodes.delete(key);
+    $("u-scrub").max = Math.max(0, N - 1);
+    if (play.p === Infinity) $("u-scrub").value = Math.max(0, N - 1);
+    head(); label();
+    alpha = Math.max(alpha, 0.6);
+    wake();
+  }
+  function head() {
+    const last = order[N - 1];
+    $("head-commit").hidden = !last;
+    if (last) $("head-commit").innerHTML = `<b>${esc(last.hash.slice(0, 7))}</b> ${esc(short(last.subject, 48))}`;
+  }
+  function visibleUpTo() { return play.p === Infinity ? N - 1 : Math.floor(play.p); }
+  function label() {
+    if (!N) { $("u-date").textContent = ""; $("u-what").textContent = ""; $("u-stats").textContent = ""; return; }
+    const c = order[Math.max(0, Math.min(N - 1, visibleUpTo()))];
+    $("u-date").textContent = day(c.at);
+    $("u-what").textContent = `${c.hash.slice(0, 7)} · ${c.subject}`;
+    let ups = 0, rest = 0;
+    for (const n of nodes.values()) if (n.kind !== "commit" && shown(n)) { if (n.kind === "update") ups++; else rest++; }
+    $("u-stats").textContent = `${Math.min(N, visibleUpTo() + 1)} commits · ${ups} updates · ${rest} linked`;
+  }
+  const shown = (n) => play.p === Infinity || n.idx <= play.p;
+  const growth = (n) => play.p === Infinity ? 1 : Math.max(0, Math.min(1, (play.p - n.idx - (n.kind === "commit" ? 0 : 0.25)) * 1.7));
+
+  function step() {
+    const free = [...nodes.values()].filter((n) => !n.fixed);
+    for (let i = 0; i < free.length; i++) {
+      const a = free[i];
+      for (let j = i + 1; j < free.length; j++) {
+        const b = free[j];
+        const dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z, d2 = dx * dx + dy * dy + dz * dz;
+        if (d2 > 14400 || d2 < 0.01) continue;
+        const f = 260 / d2 * alpha;
+        a.vx += dx * f; a.vy += dy * f; a.vz += dz * f; b.vx -= dx * f; b.vy -= dy * f; b.vz -= dz * f;
+      }
+    }
+    for (const e of edges) {
+      if (e.kind === "spine") continue;
+      const len = e.kind === "link" ? 46 : e.kind === "loose" ? 120 : 86;
+      const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, dz = e.b.z - e.a.z, d = Math.hypot(dx, dy, dz) || 1, f = (d - len) / d * 0.06 * alpha;
+      if (!e.a.fixed) { e.a.vx += dx * f; e.a.vy += dy * f; e.a.vz += dz * f; }
+      if (!e.b.fixed) { e.b.vx -= dx * f; e.b.vy -= dy * f; e.b.vz -= dz * f; }
+    }
+    // Pushed outward from the spine's axis, so branches fan out like dendrites.
+    for (const n of free) {
+      if (axis === "x") { const r = Math.hypot(n.y, n.z) || 1; n.vy += n.y / r * 1.1 * alpha; n.vz += n.z / r * 1.1 * alpha; }
+      else { const r = Math.hypot(n.x, n.z) || 1; n.vx += n.x / r * 1.1 * alpha; n.vz += n.z / r * 1.1 * alpha; }
+      n.vx *= 0.62; n.vy *= 0.62; n.vz *= 0.62;
+      n.x += n.vx; n.y += n.vy; n.z += n.vz;
+    }
+    alpha *= 0.985;
+    if (alpha < 0.01) { alpha = 0; if (!fitted) { fitted = true; fit(); } }
+  }
+  // The distance at which the whole graph fills the frame along its time axis.
+  function fit() {
+    let long = 1, wide = 1;
+    for (const n of nodes.values()) {
+      long = Math.max(long, Math.abs(alongOf(n)));
+      wide = Math.max(wide, axis === "x" ? Math.hypot(n.y, n.z) : Math.hypot(n.x, n.z));
+    }
+    // Inside the 9:16 frame when it is shown.
+    const fw = $("u-frame").hidden ? w : Math.min(w, h * 9 / 16);
+    const longSide = (axis === "x" ? fw : h) / 2 * 0.88, shortSide = (axis === "x" ? h : fw) / 2 * 0.8;
+    cam.fit = Math.max(400, Math.min(20000, Math.max(long * 900 / longSide, wide * 900 / shortSide) + wide));
+    if (!play.on) cam.dist = cam.fit;
+  }
+  function project(p) {
+    // The spin about the time axis, then the look at `along`, then yaw and pitch.
+    const cs = Math.cos(cam.spin), ss = Math.sin(cam.spin);
+    let px = p.x, py = p.y, pz = p.z;
+    if (axis === "x") { const y = py * cs - pz * ss, z = py * ss + pz * cs; py = y; pz = z; px -= cam.along; }
+    else { const x = px * cs - pz * ss, z = px * ss + pz * cs; px = x; pz = z; py -= cam.along; }
+    const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
+    const y0 = py;
+    const x1 = px * cy - pz * sy, z1 = px * sy + pz * cy;
+    const y2 = y0 * cp - z1 * sp, z2 = y0 * sp + z1 * cp;
+    const depth = z2 + cam.dist;
+    if (depth < 30) return null;
+    const s = 900 / depth;
+    return { x: w / 2 + cam.px + x1 * s, y: h / 2 + cam.py - y2 * s, s, depth };
+  }
+  function draw() {
+    if (!w || !h) return;
+    cx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    cx.clearRect(0, 0, w, h);
+    const glow = !light();
+    const at = new Map();
+    for (const n of nodes.values()) { if (!shown(n)) continue; const p = project(n); if (p) at.set(n, p); }
+    const fog = (depth) => Math.max(0.12, Math.min(1, 2200 / depth));
+    cx.globalCompositeOperation = glow ? "lighter" : "source-over";
+    for (const e of edges) {
+      const a = at.get(e.a), b = at.get(e.b);
+      if (!a || !b) continue;
+      const g = Math.min(growth(e.a), growth(e.b));
+      if (g <= 0) continue;
+      const f = fog((a.depth + b.depth) / 2) * g;
+      const on = selected && (selected === e.a || selected === e.b);
+      const col = e.kind === "spine" ? "245,166,35" : e.kind === "link" ? "184,156,245" : "111,214,232";
+      cx.strokeStyle = `rgba(${col},${Math.min(1, (e.kind === "spine" ? 0.8 : e.kind === "loose" ? 0.22 : 0.5) * f * (on ? 2 : 1) * (glow ? 1 : 1.4))})`;
+      cx.lineWidth = e.kind === "spine" ? 2.2 * Math.max(0.6, a.s) : 1;
+      // The newest growth is drawn reaching out from its parent.
+      const bx = a.x + (b.x - a.x) * g, by = a.y + (b.y - a.y) * g;
+      cx.beginPath(); cx.moveTo(a.x, a.y); cx.lineTo(bx, by); cx.stroke();
+    }
+    const list = [...at.entries()].sort((p, q) => q[1].depth - p[1].depth);
+    for (const [n, p] of list) {
+      const g = growth(n);
+      if (g <= 0) continue;
+      const base = n.kind === "commit" ? 7 : n.kind === "update" ? 4.6 : 3.4;
+      const r = Math.max(1.2, base * p.s * g);
+      const f = fog(p.depth);
+      const color = COLOR[n.kind] || COLOR.other;
+      if (glow) {
+        const halo = cx.createRadialGradient(p.x, p.y, 0, p.x, p.y, r * 5);
+        halo.addColorStop(0, color + "88"); halo.addColorStop(1, color + "00");
+        cx.globalAlpha = f * (n.kind === "commit" ? 0.9 : 0.6);
+        cx.fillStyle = halo; cx.beginPath(); cx.arc(p.x, p.y, r * 5, 0, Math.PI * 2); cx.fill();
+      }
+      cx.globalAlpha = Math.min(1, f + 0.15);
+      cx.fillStyle = color; cx.beginPath(); cx.arc(p.x, p.y, r, 0, Math.PI * 2); cx.fill();
+      if (n === hover || n === selected) { cx.globalAlpha = 1; cx.strokeStyle = glow ? "#fff" : "#000"; cx.lineWidth = 1.5; cx.beginPath(); cx.arc(p.x, p.y, r + 4, 0, Math.PI * 2); cx.stroke(); }
+      p.r = r;
+    }
+    cx.globalAlpha = 1; cx.globalCompositeOperation = "source-over";
+    // The commit growing now, named beside it while playing.
+    if (play.on && N) {
+      const c = order[Math.max(0, Math.min(N - 1, Math.floor(play.p)))];
+      const p = at.get(nodes.get("c:" + c.hash));
+      if (p) { cx.font = "12px ui-monospace, monospace"; cx.fillStyle = glow ? "#F2F2ED" : "#20242A"; cx.fillText(short(c.subject, 54), p.x + 12, p.y - 10); }
+    }
+    updates.lastProjection = at;
+  }
+  function tick(ts) {
+    frame = 0;
+    if (tab !== "updates") { play.last = 0; return; }
+    const dt = play.last ? Math.min(0.1, (ts - play.last) / 1000) : 0;
+    play.last = ts;
+    if (play.on && N) {
+      play.p = Math.min(N, (play.p === Infinity ? 0 : play.p) + dt * play.speed);
+      cam.spin += dt * 0.35;
+      const tip = nodes.get("c:" + order[Math.min(N - 1, Math.floor(play.p))].hash);
+      // Close to the growing end, which it follows; the whole comes back into view at the end.
+      if (tip) cam.along += (alongOf(tip) - cam.along) * Math.min(1, dt * 1.6);
+      cam.dist += (cam.fit * 0.5 - cam.dist) * Math.min(1, dt * 0.8);
+      $("u-scrub").value = Math.min(play.p, N - 1);
+      label();
+      if (play.p >= N) { play.on = false; play.p = Infinity; $("u-play").textContent = "▶ Play"; label(); }
+    } else if (play.p === Infinity && !drag && (Math.abs(cam.along) > 1 || Math.abs(cam.dist - cam.fit) > 2)) {
+      cam.along *= 0.9; cam.dist += (cam.fit - cam.dist) * 0.08;
+    }
+    const began = performance.now();
+    if (alpha > 0) { step(); step(); }
+    draw();
+    updates.frameMs = performance.now() - began;
+    if (play.on || alpha > 0 || (play.p === Infinity && (Math.abs(cam.along) > 1 || Math.abs(cam.dist - cam.fit) > 2))) wake(); else play.last = 0;
+  }
+  function wake() { if (!frame && tab === "updates") frame = requestAnimationFrame(tick); }
+  function resize() {
+    dpr = window.devicePixelRatio || 1;
+    w = canvas.clientWidth; h = canvas.clientHeight;
+    canvas.width = Math.max(1, w * dpr); canvas.height = Math.max(1, h * dpr);
+    const want = !$("u-frame").hidden || h > w ? "y" : "x";
+    if (want !== axis) {
+      axis = want;
+      // Laid out anew along the other axis: entries swap their coordinates with it.
+      for (const n of nodes.values()) if (!n.fixed) [n.x, n.y] = [n.y, n.x];
+      if (N) rebuild();
+    }
+    fit();
+    draw();
+  }
+  function pick(mx, my) {
+    let best = null, bd = 14;
+    for (const [n, p] of updates.lastProjection || []) { const d = Math.hypot(p.x - mx, p.y - my) - (p.r || 3); if (d < bd) { bd = d; best = n; } }
+    return best;
+  }
+  function card(n) {
+    const panel = $("upanel");
+    if (!n) { panel.hidden = true; return; }
+    let html = '<button class="close" id="uclose">Close</button>';
+    if (n.kind === "commit") {
+      const c = n.ref;
+      html += `<h3>${esc(c.subject)}</h3><div class="kv"><span>commit</span><span>${esc(c.hash)}</span><span>time</span><span>${esc(day(c.at))}</span>` +
+        `<span>author</span><span>${esc(c.author)}</span><span>changed</span><span>${c.files} files · <span class="plus">+${c.added}</span> <span class="minus">−${c.removed}</span></span></div>`;
+      const ups = edges.filter((e) => e.a === n && e.b.kind === "update").map((e) => e.b.ref);
+      html += ups.length ? `<div class="sub">${ups.length} update${ups.length === 1 ? "" : "s"} recorded for it</div>` + ups.map((e) => `<div class="entry expanded" style="--cat:${CAT_COLOR[e.category] || "var(--border)"}"><div class="head">${entryHead(e)}</div><div class="body">${entryBody(e)}</div></div>`).join("")
+        : '<div class="sub">No journal update names this commit.</div>';
+    } else {
+      const e = n.ref;
+      html += `<div class="entry expanded" style="--cat:${CAT_COLOR[e.category] || "var(--border)"}"><div class="head">${entryHead(e)}</div><div class="body">${entryBody(e)}</div></div>`;
+    }
+    panel.innerHTML = html;
+    panel.hidden = false;
+    $("uclose").onclick = () => { panel.hidden = true; selected = null; wake(); draw(); };
+  }
+  $("upanel").addEventListener("click", (ev) => { const ref = ev.target.closest("a.ref"); if (ref) openEntry(+ref.dataset.ref); });
+  canvas.addEventListener("contextmenu", (ev) => ev.preventDefault());
+  canvas.addEventListener("mousedown", (ev) => { drag = { x: ev.clientX, y: ev.clientY, pan: ev.button === 2 || ev.shiftKey, moved: false }; canvas.classList.add("dragging"); });
+  window.addEventListener("mousemove", (ev) => {
+    const r = canvas.getBoundingClientRect();
+    if (drag) {
+      const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
+      if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+      if (drag.pan) { cam.px += dx; cam.py += dy; } else { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.4, Math.min(1.4, cam.pitch + dy * 0.006)); }
+      drag.x = ev.clientX; drag.y = ev.clientY;
+      draw(); return;
+    }
+    if (tab !== "updates" || ev.target !== canvas) return;
+    const n = pick(ev.clientX - r.left, ev.clientY - r.top);
+    const tip = $("u-tip");
+    if (n) {
+      tip.hidden = false; tip.style.left = (ev.clientX - r.left + 14) + "px"; tip.style.top = (ev.clientY - r.top + 10) + "px";
+      tip.textContent = n.kind === "commit" ? `${n.ref.hash.slice(0, 7)} · ${n.ref.subject}` : `#${n.ref.id} ${n.ref.category}: ${entryTitle(n.ref)}`;
+    } else tip.hidden = true;
+    if (n !== hover) { hover = n; draw(); }
+  });
+  window.addEventListener("mouseup", (ev) => {
+    if (!drag) return;
+    const was = drag; drag = null; canvas.classList.remove("dragging");
+    if (was.moved || ev.target !== canvas) return;
+    const r = canvas.getBoundingClientRect();
+    selected = pick(ev.clientX - r.left, ev.clientY - r.top);
+    card(selected); draw();
+  });
+  canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); cam.dist = Math.max(200, Math.min(20000, cam.dist * (ev.deltaY < 0 ? 0.88 : 1.14))); draw(); }, { passive: false });
+  window.addEventListener("resize", () => tab === "updates" && resize());
+  $("u-play").onclick = () => {
+    if (!N) return;
+    if (play.on) { play.on = false; $("u-play").textContent = "▶ Play"; return; }
+    if (play.p === Infinity || play.p >= N - 0.01) { play.p = 0; cam.along = alongOf(nodes.get("c:" + order[0].hash)); cam.dist = cam.fit * 0.5; }
+    play.on = true; play.last = 0; $("u-play").textContent = "❚❚ Pause"; selected = null; $("upanel").hidden = true; wake();
+  };
+  $("u-speed").onchange = () => { play.speed = +$("u-speed").value; };
+  $("u-scrub").oninput = () => {
+    play.on = false; $("u-play").textContent = "▶ Play";
+    const v = +$("u-scrub").value;
+    play.p = v >= N - 1 ? Infinity : v;
+    const tip = nodes.get("c:" + order[Math.min(N - 1, Math.floor(v))]?.hash);
+    if (tip && play.p !== Infinity) cam.along = alongOf(tip);
+    label(); draw();
+  };
+  $("u-present").onclick = () => { document.body.classList.toggle("present"); $("u-present").classList.toggle("on"); setTimeout(resize, 50); };
+  $("u-916").onclick = () => { $("u-frame").hidden = !$("u-frame").hidden; $("u-916").classList.toggle("on"); resize(); };
+  window.addEventListener("keydown", (ev) => { if (ev.key === "Escape" && document.body.classList.contains("present")) $("u-present").click(); });
+  return {
+    putCommit(c) { commits.set(c.hash, c); schedule(); },
+    dropCommit(hash) { if (commits.delete(hash)) schedule(); },
+    entryChanged() { if (commits.size) schedule(); },
+    hashes: () => [...commits.keys()],
+    resize, wake, nodes, play, cam,
+    get order() { return order; },
+    visible() { let n = 0; for (const x of nodes.values()) if (shown(x) && growth(x) > 0) n++; return n; },
+    lastProjection: null,
+  };
+})();
+
 // ---- The feed ----
 function apply(item) {
   switch (item.t) {
@@ -722,6 +1173,8 @@ function apply(item) {
     case "flowchart_gone": return dropFlow(+item.id);
     case "session": return putSession(item.session);
     case "session_gone": return dropSession(item.id);
+    case "commit": return updates.putCommit(item.commit);
+    case "commit_gone": return updates.dropCommit(item.id);
   }
 }
 let applying = false, failures = 0;
@@ -735,8 +1188,9 @@ function connect() {
       document.title = `${m.project.name} · multitool`;
     } else if (m.t === "state") {
       // The whole project, after a connect: what is no longer there goes, the rest is drawn once.
-      const has = { entry: new Set(), map: new Set(), flowchart: new Set(), session: new Set() };
-      for (const it of m.items) has[it.t]?.add(String(it.entry?.id ?? it.map?.id ?? it.session?.id));
+      const has = { entry: new Set(), map: new Set(), flowchart: new Set(), session: new Set(), commit: new Set() };
+      for (const it of m.items) has[it.t]?.add(String(it.entry?.id ?? it.map?.id ?? it.session?.id ?? it.commit?.hash));
+      for (const h of updates.hashes()) if (!has.commit.has(h)) updates.dropCommit(h);
       for (const id of [...store.entries.keys()]) if (!has.entry.has(String(id))) dropEntry(id);
       for (const id of [...store.maps.keys()]) if (!has.map.has(String(id))) dropMap(id);
       for (const id of [...store.flows.keys()]) if (!has.flowchart.has(String(id))) dropFlow(id);

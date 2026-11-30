@@ -188,6 +188,12 @@ pub const LOG_ITEMS: usize = 1500;
 /// What a page was sent of one project, and the project's state, to find what changed.
 pub struct Feed {
     pub project: Project,
+    /// The project's git commits, full hashes sorted, to find the ones an entry names (CON-209).
+    hashes: Vec<String>,
+    /// What the refs looked like at the last read of the history.
+    refs: Option<Vec<(PathBuf, u64, std::time::SystemTime)>>,
+    /// The commits moved since the journal was last read: its entries' links may have too.
+    relink: bool,
     conn: Option<Connection>,
     version: Option<i64>,
     sent: BTreeMap<String, u64>,
@@ -200,7 +206,7 @@ pub struct Feed {
 impl Feed {
     pub fn new(project: Project) -> Feed {
         let conn = journal::open_at(&project.file, &project.key, false).ok().flatten();
-        Feed { project, conn, version: None, sent: BTreeMap::new(), scans: HashMap::new(), stats: HashMap::new(), online: Vec::new(), svgs: HashMap::new() }
+        Feed { project, hashes: Vec::new(), refs: None, relink: false, conn, version: None, sent: BTreeMap::new(), scans: HashMap::new(), stats: HashMap::new(), online: Vec::new(), svgs: HashMap::new() }
     }
 
     /// Whether anyone committed to the journal since the last look.
@@ -238,11 +244,23 @@ impl Feed {
     /// The journal's entries, mind maps and flowcharts that changed: everything, the first time.
     pub fn journal_changes(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
-        if !self.journal_moved() && !self.sent.is_empty() {
+        let relink = std::mem::take(&mut self.relink);
+        if !self.journal_moved() && !self.sent.is_empty() && !relink {
             return out;
         }
         let Some(conn) = &self.conn else { return out };
-        let entries: Vec<(String, Value)> = all_entries(conn).into_iter().map(|e| (e["id"].to_string(), json!({"t": "entry", "entry": e}))).collect();
+        let hashes = &self.hashes;
+        let entries: Vec<(String, Value)> = all_entries(conn)
+            .into_iter()
+            .map(|mut e| {
+                // The commits it names (CON-209): for the Updates graph.
+                let named = named_commits(e["body"].as_str().unwrap_or_default(), hashes);
+                if !named.is_empty() {
+                    e["commits"] = json!(named);
+                }
+                (e["id"].to_string(), json!({"t": "entry", "entry": e}))
+            })
+            .collect();
         let summaries = mindmap::list(conn, None, true).unwrap_or_default();
         let maps: Vec<mindmap::Map> = summaries.iter().filter_map(|s| mindmap::load(conn, s.id).ok().flatten()).collect();
         let mut minds = Vec::new();
@@ -269,6 +287,27 @@ impl Feed {
         self.diff("e:", entries, "entry_gone", &mut out);
         self.diff("m:", minds, "map_gone", &mut out);
         self.diff("f:", flows, "flowchart_gone", &mut out);
+        out
+    }
+
+    /// The project's commits that changed (CON-209): read again only when its refs moved. A history
+    /// rewritten sends the commits gone.
+    pub fn commit_changes(&mut self) -> Vec<Value> {
+        let refs = refs_fingerprint(Path::new(&self.project.root));
+        if self.refs.is_some() && self.refs == refs {
+            return Vec::new();
+        }
+        self.refs = refs;
+        let commits = commits(Path::new(&self.project.root));
+        let mut hashes: Vec<String> = commits.iter().filter_map(|c| c["hash"].as_str().map(str::to_string)).collect();
+        hashes.sort();
+        if hashes != self.hashes {
+            self.hashes = hashes;
+            self.relink = true;
+        }
+        let now: Vec<(String, Value)> = commits.into_iter().map(|c| (c["hash"].as_str().unwrap_or_default().to_string(), json!({"t": "commit", "commit": c}))).collect();
+        let mut out = Vec::new();
+        self.diff("c:", now, "commit_gone", &mut out);
         out
     }
 
@@ -326,6 +365,98 @@ impl Feed {
     }
 }
 
+/// The commits of the repository at `root`, oldest first (CON-209): hash, parents, time, author,
+/// subject, and the files and lines it changed. None when it is no repository or git is missing.
+pub fn commits(root: &Path) -> Vec<Value> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["log", "--all", "--reverse", "--date-order", "--format=%x1e%H%x1f%P%x1f%at%x1f%an%x1f%s", "--shortstat"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let Ok(output) = output else { return Vec::new() };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    let number = |line: &str, word: &str| -> u64 {
+        line.split(',').find(|part| part.contains(word)).and_then(|part| part.split_whitespace().next()).and_then(|n| n.parse().ok()).unwrap_or(0)
+    };
+    text.split('\x1e')
+        .filter(|r| !r.trim().is_empty())
+        .filter_map(|record| {
+            let mut lines = record.lines();
+            let head: Vec<&str> = lines.next()?.split('\x1f').collect();
+            if head.len() < 5 {
+                return None;
+            }
+            let stat = lines.find(|l| l.contains("changed")).unwrap_or_default();
+            Some(json!({
+                "hash": head[0],
+                "parents": head[1].split_whitespace().collect::<Vec<_>>(),
+                "at": head[2].parse::<i64>().unwrap_or(0),
+                "author": head[3],
+                "subject": head[4],
+                "files": number(stat, "changed"),
+                "added": number(stat, "insertion"),
+                "removed": number(stat, "deletion"),
+            }))
+        })
+        .collect()
+}
+
+/// What the refs of the repository at `root` look like: HEAD, packed-refs and every file under
+/// refs/, each by size and time. It moves when a commit is made, fetched or rewritten.
+fn refs_fingerprint(root: &Path) -> Option<Vec<(PathBuf, u64, std::time::SystemTime)>> {
+    let mut git = root.join(".git");
+    // A worktree's .git is a file naming its git dir.
+    if git.is_file() {
+        let text = std::fs::read_to_string(&git).ok()?;
+        git = PathBuf::from(text.trim().strip_prefix("gitdir:")?.trim());
+    }
+    if !git.is_dir() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut add = |path: PathBuf| {
+        if let Ok(meta) = std::fs::metadata(&path) {
+            out.push((path, meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+        }
+    };
+    add(git.join("HEAD"));
+    add(git.join("packed-refs"));
+    let mut stack = vec![git.join("refs")];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let path = entry.path();
+            if path.is_dir() { stack.push(path) } else { add(path) }
+        }
+    }
+    out.sort();
+    Some(out)
+}
+
+/// The commits a text names: every run of 7 to 40 hex digits that begins a commit's hash, as
+/// 'commit 0b6370d' (CON-209). `hashes` is sorted.
+pub fn named_commits(text: &str, hashes: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for word in text.split(|c: char| !c.is_ascii_alphanumeric()) {
+        // A short hash can be all digits ('3268361'): a number only links when it begins a commit.
+        if !(7..=40).contains(&word.len()) || !word.chars().all(|c| c.is_ascii_hexdigit()) {
+            continue;
+        }
+        let word = word.to_ascii_lowercase();
+        let at = hashes.partition_point(|h| h.as_str() < word.as_str());
+        // Only a prefix that names one commit.
+        let hits: Vec<&String> = hashes[at..].iter().take_while(|h| h.starts_with(&word)).take(2).collect();
+        if hits.len() == 1 && !out.contains(hits[0]) {
+            out.push(hits[0].clone());
+        }
+    }
+    out
+}
+
 /// One conversation followed for a page: its items from the start, then what its log grows by.
 pub struct LogFeed {
     path: PathBuf,
@@ -371,6 +502,48 @@ impl LogFeed {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).env("GIT_AUTHOR_NAME", "Ann").env("GIT_AUTHOR_EMAIL", "a@x").env("GIT_COMMITTER_NAME", "Ann").env("GIT_COMMITTER_EMAIL", "a@x").output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn commits_are_read_with_their_stats_and_named_by_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        git(root, &["init", "-q", "-b", "main"]);
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        git(root, &["add", "a.txt"]);
+        git(root, &["commit", "-q", "-m", "first"]);
+        std::fs::write(root.join("a.txt"), "one\n").unwrap();
+        std::fs::write(root.join("b.txt"), "b\nb\nb\n").unwrap();
+        git(root, &["add", "a.txt", "b.txt"]);
+        git(root, &["commit", "-q", "-m", "second"]);
+        let list = commits(root);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["subject"], "first");
+        assert_eq!((list[0]["files"].as_u64(), list[0]["added"].as_u64(), list[0]["removed"].as_u64()), (Some(1), Some(2), Some(0)));
+        assert_eq!((list[1]["files"].as_u64(), list[1]["added"].as_u64(), list[1]["removed"].as_u64()), (Some(2), Some(3), Some(1)));
+        assert_eq!(list[1]["parents"][0], list[0]["hash"]);
+        assert_eq!(list[1]["author"], "Ann");
+        let mut hashes: Vec<String> = list.iter().map(|c| c["hash"].as_str().unwrap().to_string()).collect();
+        hashes.sort();
+        let first = list[0]["hash"].as_str().unwrap();
+        let named = named_commits(&format!("Implements it, commit {}. Not a commit: deadbee, 1234567.", &first[..7]), &hashes);
+        assert_eq!(named, [first.to_string()]);
+        // A hash of digits only is still a hash.
+        let digits = vec!["3268361aa".to_string(), "ffff".to_string()];
+        assert_eq!(named_commits("commit 3268361.", &digits), ["3268361aa".to_string()]);
+        assert!(commits(&root.join("nowhere")).is_empty(), "no repository, no commits");
+        let before = refs_fingerprint(root);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(root.join("c.txt"), "c").unwrap();
+        git(root, &["add", "c.txt"]);
+        git(root, &["commit", "-q", "-m", "third"]);
+        assert_ne!(before, refs_fingerprint(root), "a commit moves the refs");
+    }
 
     #[test]
     fn a_project_id_is_stable_and_names_no_folder() {

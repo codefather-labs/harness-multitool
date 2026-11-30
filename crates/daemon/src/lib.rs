@@ -929,7 +929,9 @@ impl Daemon {
         let hello = json!({"t": "hello", "project": {"name": project.name(), "root": project.root}});
         let root = project.root.clone();
         let mut feed = project_dash::Feed::new(project);
-        let mut items = feed.journal_changes();
+        // Commits first: the entries name them (CON-209).
+        let mut items = feed.commit_changes();
+        items.extend(feed.journal_changes());
         items.extend(feed.session_changes(online(&root)));
         if ws::send_text(&mut *stream, &hello.to_string()).and_then(|_| ws::send_text(&mut *stream, &json!({"t": "state", "items": items}).to_string())).is_err() {
             return;
@@ -942,7 +944,8 @@ impl Daemon {
                 return;
             }
             seen = self.wait_dashboards(seen, std::time::Duration::from_secs(1));
-            let mut items = feed.journal_changes();
+            let mut items = feed.commit_changes();
+            items.extend(feed.journal_changes());
             items.extend(feed.session_changes(online(&root)));
             if !items.is_empty() && ws::send_text(&mut *stream, &json!({"t": "delta", "items": items}).to_string()).is_err() {
                 return;

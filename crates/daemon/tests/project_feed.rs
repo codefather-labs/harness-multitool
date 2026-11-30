@@ -206,6 +206,30 @@ fn project_dashboard_live_demo() {
     let root = folder.path().to_string_lossy().into_owned();
     let daemon = Daemon::start(data.path(), 0).unwrap();
     let d = data.path();
+    // A repository from the start: its journal's place depends on it (CON-197).
+    let fixture_git = |args: &[&str], date: Option<&str>| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C").arg(&root).args(args).env("GIT_AUTHOR_NAME", "Demo").env("GIT_AUTHOR_EMAIL", "demo@example.com").env("GIT_COMMITTER_NAME", "Demo").env("GIT_COMMITTER_EMAIL", "demo@example.com");
+        if let Some(date) = date {
+            cmd.env("GIT_AUTHOR_DATE", date).env("GIT_COMMITTER_DATE", date);
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    // MT_PROJECT_DASH_GIT_FROM=<repository>: a real history instead of the fixture's, for a
+    // project's real size (CON-209).
+    let real_git = std::env::var("MT_PROJECT_DASH_GIT_FROM").ok();
+    match &real_git {
+        Some(from) => {
+            let out = std::process::Command::new("git").args(["clone", "-q", "--no-checkout", from]).arg(folder.path().join("clone")).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            std::fs::rename(folder.path().join("clone").join(".git"), folder.path().join(".git")).unwrap();
+        }
+        None => {
+            fixture_git(&["init", "-q", "-b", "main"], None);
+        }
+    }
     let mut ids = Vec::new();
     let categories = ["decision", "finding", "update", "bug", "todo", "lesson"];
     for i in 0..30u64 {
@@ -252,6 +276,29 @@ fn project_dashboard_live_demo() {
     harness_memory_journal::mindmap::add_cross_link(&mut conn, maps[0].0 as i64, maps[0].3 as i64, maps[1].0 as i64, maps[1].2 as i64, "depends on", 1).unwrap();
     harness_memory_journal::mindmap::add_cross_link(&mut conn, maps[0].0 as i64, maps[0].3 as i64, flow_id as i64, flow_nodes.nodes[1].id, "the flow", 1).unwrap();
     harness_memory_journal::mindmap::add_edge(&mut conn, maps[2].0 as i64, maps[2].2 as i64, maps[2].3 as i64, "leads to", &[ids[5] as i64], 1).unwrap();
+    // A git history of 14 commits over two weeks, each with an update entry that names it and
+    // implements a todo of the journal (CON-209).
+    let subjects = ["Initial commit", "The journal and its search", "Mind maps", "Flowcharts", "The daemon", "Telegram", "Voice notes", "Plan mode", "Orchestration", "Rooms", "Skills", "The dashboard", "The Updates graph", "A fix"];
+    if real_git.is_some() {
+        // One update per real commit, naming it, implementing one of the todos.
+        let log = fixture_git(&["log", "--reverse", "--format=%h %s"], None);
+        for (i, line) in log.lines().enumerate() {
+            let (hash, subject) = line.split_once(' ').unwrap_or((line, ""));
+            let todo = ids[(i * 2) % ids.len()];
+            memory(d, &root, json!({"op": "journal_add", "entry": {"body": format!("Implements journal#{todo}: {subject}, commit {hash}."), "category": "update", "tags": ["demo"], "flags": [], "salience": null, "feature": null}}));
+        }
+    }
+    for (i, subject) in subjects.iter().enumerate().filter(|_| real_git.is_none()) {
+        let file = format!("src/part{i}.rs");
+        std::fs::create_dir_all(folder.path().join("src")).unwrap();
+        std::fs::write(folder.path().join(&file), "fn x() {}\n".repeat(i + 1)).unwrap();
+        fixture_git(&["add", &file], None);
+        let date = format!("2026-11-{:02}T{:02}:00:00", 1 + i, 9 + i % 8);
+        fixture_git(&["commit", "-q", "-m", subject], Some(&date));
+        let hash = fixture_git(&["rev-parse", "HEAD"], None);
+        let todo = ids[(i * 2) % ids.len()];
+        memory(d, &root, json!({"op": "journal_add", "entry": {"body": format!("Implements journal#{todo}: {subject}, commit {}.", &hash[..7]), "category": "update", "tags": ["demo"], "flags": [], "salience": null, "feature": null}}));
+    }
     // MT_PROJECT_DASH_SCALE=<n>: n times as much again, written straight to the journal, to see the
     // page at a real project's size.
     let scale: usize = std::env::var("MT_PROJECT_DASH_SCALE").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
@@ -310,8 +357,53 @@ fn project_dashboard_live_demo() {
     let mut log = std::fs::OpenOptions::new().append(true).open(sessions.join("s-builder.jsonl")).unwrap();
     log.write_all(log_line(seq, json!({"event": "text_delta", "text": " And now a line came live."})).as_bytes()).unwrap();
     say("log s-builder");
+    std::thread::sleep(Duration::from_secs(3));
+    std::fs::write(folder.path().join("live.rs"), "fn live() {}\n").unwrap();
+    fixture_git(&["add", "live.rs"], None);
+    fixture_git(&["commit", "-q", "-m", "A commit made live"], None);
+    say("commit live");
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
         std::thread::sleep(Duration::from_millis(500));
     }
+}
+
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).env("GIT_AUTHOR_NAME", "Ann").env("GIT_AUTHOR_EMAIL", "a@x").env("GIT_COMMITTER_NAME", "Ann").env("GIT_COMMITTER_EMAIL", "a@x").output().unwrap();
+    assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// CON-209: the project's commits are in the first state, an entry names the commit it cites, and a
+/// commit made while the page is open arrives by itself.
+#[test]
+fn commits_come_with_the_project_and_as_they_are_made() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    git(folder.path(), &["init", "-q", "-b", "main"]);
+    std::fs::write(folder.path().join("a.txt"), "a").unwrap();
+    git(folder.path(), &["add", "a.txt"]);
+    git(folder.path(), &["commit", "-q", "-m", "first"]);
+    let first = String::from_utf8(std::process::Command::new("git").arg("-C").arg(folder.path()).args(["rev-parse", "HEAD"]).output().unwrap().stdout).unwrap().trim().to_string();
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    add_entry(data.path(), &root, &format!("Implements it, commit {}.", &first[..7]));
+    let path = project_path(data.path(), &root);
+    let (mut s, _) = handshake(daemon.port(), &format!("{path}/ws?token={}", daemon.admin_token()));
+    assert_eq!(next_text(&mut s)["t"], "hello");
+    let state = next_text(&mut s);
+    let items = state["items"].as_array().unwrap();
+    let commits: Vec<&Value> = items.iter().filter(|i| i["t"] == "commit").collect();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0]["commit"]["subject"], "first");
+    let entry = items.iter().find(|i| i["t"] == "entry").unwrap();
+    assert_eq!(entry["entry"]["commits"], json!([first]), "the entry names its commit");
+    std::fs::write(folder.path().join("b.txt"), "b").unwrap();
+    git(folder.path(), &["add", "b.txt"]);
+    let made = Instant::now();
+    git(folder.path(), &["commit", "-q", "-m", "second"]);
+    let delta = next_text(&mut s);
+    assert!(made.elapsed() < Duration::from_secs(3), "pushed in {:?}", made.elapsed());
+    let items = delta["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "{delta}");
+    assert_eq!((items[0]["t"].as_str(), items[0]["commit"]["subject"].as_str()), (Some("commit"), Some("second")));
 }
