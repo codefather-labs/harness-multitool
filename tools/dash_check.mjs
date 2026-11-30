@@ -142,6 +142,58 @@ const s1 = await js(`${tall}.scrollTop`);
 results.chart_panned = s1 !== s0;
 await shot("flowcharts.png");
 await js(`document.querySelector("#charts .card button[data-z='1']").click(); true`);
+// CON-211 (a)-(d): hover, the sheet, the full view, the plain wheel.
+const flowMap = await js(`[...store.flows.values()].find((f) => f.map.title.startsWith("How a change")).map.id`);
+const decision = await js(`store.flows.get(${flowMap}).map.nodes.find((n) => n.kind === "decision").id`);
+const card = `cards.get(${flowMap})`;
+await js(`${card}.scrollIntoView({ block: "start" }); ${card}.children[1].zoom.reset(); true`);
+await sleep(200);
+const nodeAt = (scope, id) => js(`(() => { const r = ${scope}.querySelector('svg g[data-id="${id}"]').getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+const [hx, hy] = await nodeAt(card, decision);
+await mouse("mouseMoved", hx, hy, { button: "none" });
+await sleep(250);
+results.fc_hover = await js(`(() => { const svg = ${card}.querySelector("svg"), m = store.flows.get(${flowMap}).map, id = ${decision};
+  const near = new Set([id]); const arrows = m.edges.filter((e) => e.from === id || e.to === id); for (const e of arrows) { near.add(e.from); near.add(e.to); }
+  return { dimmed: svg.classList.contains("dimmed"), litNodes: svg.querySelectorAll("g[data-id].lit").length, expectedNodes: near.size, litArrows: svg.querySelectorAll("path.arrow.lit").length, expectedArrows: arrows.length,
+    litRightNodes: [...svg.querySelectorAll("g[data-id].lit")].every((g) => near.has(+g.dataset.id)) }; })()`);
+await shot("flowchart-hover.png");
+await mouse("mousePressed", hx, hy); await mouse("mouseReleased", hx, hy);
+await sleep(250);
+results.fc_sheet = await js(`(() => { const m = store.flows.get(${flowMap}).map, id = ${decision}; const s = $("fc-sheet");
+  return { open: !s.hidden, arrows: s.querySelectorAll("a.ref[data-node]").length, expectedArrows: m.edges.filter((e) => e.from === id || e.to === id).length,
+    entries: s.querySelectorAll(".entry").length, refs: m.nodes.find((n) => n.id === id).refs.length, selected: !!${card}.querySelector('g[data-id="${decision}"].sel') }; })()`);
+await shot("flowchart-sheet.png");
+const refId = await js(`+$("fc-sheet").querySelector(".entry .id")?.textContent.slice(1) || +store.flows.get(${flowMap}).map.nodes.find((n) => n.id === ${decision}).refs[0]`);
+await js(`(() => { const a = $("fc-sheet").querySelector("a.ref[data-ref]"); if (a) a.click(); else openEntry(${refId}); return true; })()`);
+await sleep(300);
+results.fc_ref_opens_journal = await js(`tab === "journal" && !!document.querySelector('#entries .entry.expanded')`);
+await js(`showTab("flowcharts"); closeFlowSheet(); true`);
+const listScroll = await js(`$("charts").scrollTop`);
+await js(`${card}.querySelector("button[data-a='open']").click(); true`);
+await sleep(300);
+const fvw0 = await js(`+document.querySelector("#fv-body svg").getAttribute("width")`);
+await js(`document.querySelector("#flowview button[data-z='in']").click(); true`);
+const fvw1 = await js(`+document.querySelector("#fv-body svg").getAttribute("width")`);
+await js(`document.querySelector("#flowview button[data-z='fit']").click(); true`);
+results.fc_full = await js(`({ open: !$("flowview").hidden, svgs: document.querySelectorAll("#fv-body svg").length, zoomed: ${fvw1} > ${fvw0},
+  fits: +document.querySelector("#fv-body svg").getAttribute("width") <= document.querySelector("#fv-body .viewport").clientWidth && +document.querySelector("#fv-body svg").getAttribute("height") <= document.querySelector("#fv-body .viewport").clientHeight })`);
+await shot("flowchart-full.png");
+await js(`$("fv-back").click(); true`);
+results.fc_back = await js(`$("flowview").hidden && $("charts").scrollTop === ${listScroll}`);
+// Zoomed in, so the chart has room to scroll; the plain wheel must scroll it, not zoom it.
+await js(`${card}.children[1].zoom.by(2); ${card}.children[1].scrollTop = 0; true`);
+results.fc_wheel_room = await js(`[${card}.children[1].scrollHeight, ${card}.children[1].clientHeight, $("charts").scrollHeight, $("charts").clientHeight]`);
+const wBefore = await js(`+${card}.querySelector("svg").getAttribute("width")`);
+const scrollBefore = await js(`[$("charts").scrollTop, ${card}.children[1].scrollTop]`);
+const [wx, wy] = await js(`(() => { const r = ${card}.children[1].getBoundingClientRect(); return [r.left + 40, r.top + 40]; })()`);
+await send("Input.dispatchMouseEvent", { type: "mouseWheel", x: wx, y: wy, deltaX: 0, deltaY: 300 });
+await sleep(300);
+results.fc_plain_wheel_scrolls = await js(`({ scrolled: JSON.stringify([$("charts").scrollTop, ${card}.children[1].scrollTop]) !== ${JSON.stringify(JSON.stringify(scrollBefore))}, sameZoom: +${card}.querySelector("svg").getAttribute("width") === ${wBefore} })`);
+await js(`${card}.children[1].zoom.reset(); true`);
+// (f) set up: the second flow, which the demo changes at 34 s, open full screen, zoomed, a symbol's sheet open.
+const flow2 = await js(`[...store.flows.values()].find((f) => f.map.title === "A second flow").map.id`);
+await js(`openFlowView(${flow2}); document.querySelector("#flowview button[data-z='in']").click(); flowSheet(${flow2}, store.flows.get(${flow2}).map.nodes.find((n) => n.text === "Read").id); true`);
+results.fc_live_zoom_before = await js(`$("fv-body").querySelector(".viewport").zoom.k()`);
 
 // Agents.
 await js(`showTab("agents"); true`);
@@ -222,11 +274,23 @@ for (const kind of ["1080x1920", "1080x1350", "1080x1080", "1920x1080", "gif"]) 
   const file = done && join(downloads, done.name);
   results.exports[kind] = done ? { name: done.name, bytes: done.size, ...(existsSync(file) ? probe(file) : { missing: true }) } : { timeout: true };
 }
+// CON-211 (e): a chart's ⤓ SVG downloads a file that parses and holds its symbols.
+await js(`window.lastExport = null; ${card}.querySelector("button[data-a='svg']").click(); true`);
+await sleep(800);
+{
+  const done = await js(`window.lastExport`);
+  const file = done && join(downloads, done.name);
+  const text = file && existsSync(file) ? readFileSync(file, "utf8") : "";
+  results.fc_svg_download = { name: done?.name, ...(await js(`(() => { const d = new DOMParser().parseFromString(${JSON.stringify(text)}, "image/svg+xml"); const m = store.flows.get(${flowMap}).map;
+    return { error: !!d.querySelector("parsererror"), symbols: d.querySelectorAll("g[data-id]").length, expected: m.nodes.filter((n) => n.kind !== "topic").length }; })()`)) };
+}
 
 for (let i = 0; i < 120; i++) { if (existsSync(changes) && readFileSync(changes, "utf8").includes("commit live")) break; await sleep(500); }
 await sleep(3000);
 results.u_commits_after_live = await js(`updates.order.length`);
 results.u_live_commit = await js(`updates.order[updates.order.length - 1]?.subject`);
+results.fc_live_redrawn = await js(`({ full: !$("flowview").hidden, added: $("fv-body").querySelector("svg").textContent.includes("Added live"), zoom: $("fv-body").querySelector(".viewport").zoom.k(), sheet: !$("fc-sheet").hidden && $("fc-sheet").querySelector("h3").textContent === "Read" })`);
+await js(`closeFlowView(); closeFlowSheet(); true`);
 results.mm_live_redrawn = await js(`[!$("mapview").hidden, $("mv-body").querySelector("svg").textContent.includes("A node added live"), mapZoom.k]`);
 await js(`closeMap(); true`);
 say("changes made: " + readFileSync(changes, "utf8").trim().replace(/\n/g, "; "));
@@ -264,6 +328,26 @@ for (const t of ["updates", "journal", "mindmaps", "flowcharts", "agents"]) {
   await sleep(t === "updates" || t === "mindmaps" ? 1500 : 400);
   results.phone_overflow[t] = { tab: await js(`tab`), scroll: await js(`document.documentElement.scrollWidth`), view: await js(`window.innerWidth`) };
   await shot(`phone-${t}.png`);
+}
+// CON-211 (g): on the phone a chart opens full screen, two fingers pinch it, a tap opens a symbol's sheet.
+{
+  const [x, y] = await center(`nav button[data-tab="flowcharts"]`); await tapAt(x, y); await sleep(400);
+  await js(`${card}.scrollIntoView({ block: "start" }); true`);
+  const [ox, oy] = await js(`(() => { const r = ${card}.querySelector("button[data-a='open']").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+  await tapAt(ox, oy); await sleep(400);
+  const k0 = await js(`$("fv-body").querySelector(".viewport").zoom.k()`);
+  const [vx, vy] = await center("#fv-body .viewport");
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: vx - 30, y: vy, id: 1 }, { x: vx + 30, y: vy, id: 2 }] });
+  for (let i = 1; i <= 6; i++) await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: vx - 30 - i * 12, y: vy, id: 1 }, { x: vx + 30 + i * 12, y: vy, id: 2 }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  const k1 = await js(`$("fv-body").querySelector(".viewport").zoom.k()`);
+  await js(`$("fv-body").querySelector(".viewport").zoom.fit(); true`);
+  await sleep(200);
+  const [nx, ny] = await nodeAt(`$("fv-body")`, decision);
+  await tapAt(nx, ny); await sleep(400);
+  results.fc_phone = { full: !(await js(`$("flowview").hidden`)), pinch: k1 > k0, tapSheet: await js(`!$("fc-sheet").hidden && $("fc-sheet").querySelector("h3")?.textContent === store.flows.get(${flowMap}).map.nodes.find((n) => n.id === ${decision}).text`), overflow: await js(`document.documentElement.scrollWidth <= window.innerWidth`) };
+  await shot("phone-flowchart.png");
+  await js(`closeFlowView(); closeFlowSheet(); true`);
 }
 results.phone_tabbar = await js(`(() => { const r = document.querySelector("nav").getBoundingClientRect(); return r.top > 700 && r.height < 90; })()`);
 results.phone_tabs_reached = Object.entries(results.phone_overflow).every(([t, v]) => v.tab === t && v.scroll <= v.view);

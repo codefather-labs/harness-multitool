@@ -373,6 +373,28 @@ pub fn fallback(buf: &mut Buffer, p: &Placement, t: &Theme) {
 mod tests {
     use super::*;
 
+    /// The window's flowchart cards as pictures, before and after a change of their look (CON-211):
+    /// `FLOW_SAMPLE_DIR=/dir cargo test -p harness-frontend-tui --lib images::tests::flow_samples -- --ignored`
+    #[test]
+    #[ignore]
+    fn flow_samples() {
+        let dir = std::path::PathBuf::from(std::env::var("FLOW_SAMPLE_DIR").expect("FLOW_SAMPLE_DIR"));
+        let charts = [("gallery", crate::debug::sample_flow_gallery()), ("down", crate::debug::sample_flowchart_down())];
+        for theme in ["dark", "light", "paper"] {
+            let t = Theme::builtin(theme).unwrap();
+            for (name, chart) in &charts {
+                let (cols, rows) = (150u16, 44u16);
+                let src = crate::flowchart::svg(chart, &t, cols, rows, (0, 0));
+                let (w, h) = ((cols as f32 * crate::maps::CW) as u32, (rows as f32 * crate::maps::CH) as u32);
+                let mut img = RgbaImage::from_pixel(w, h, Rgba(match t.background { Color::Rgb(r, g, b) => [r, g, b, 255], _ => [0, 0, 0, 255] }));
+                image::imageops::overlay(&mut img, &render_svg(&src, w, h, 1.0), 0, 0);
+                // Opaque after the background, so already premultiplied as tiny-skia wants.
+                let png = tiny_skia::Pixmap::from_vec(img.into_raw(), tiny_skia::IntSize::from_wh(w, h).unwrap()).unwrap().encode_png().unwrap();
+                std::fs::write(dir.join(format!("cli-{name}-{theme}.png")), png).unwrap();
+            }
+        }
+    }
+
     #[test]
     fn the_logo_blinks_twice_on_launch_then_stays_open() {
         assert_eq!(eyes_at(0), (Eyes::Open, Some(700)));

@@ -261,10 +261,15 @@ fn project_dashboard_live_demo() {
     let flow = memory(d, &root, json!({"op": "map_new", "kind": "flowchart", "title": "How a change reaches the page", "direction": "down"}));
     let flow_id = flow["id"].as_u64().unwrap();
     let mut after: Option<u64> = None;
-    for (text, kind) in [("A change", "start"), ("Through the daemon?", "decision"), ("Wake at once", "process"), ("Send the delta", "io"), ("Patched", "end")] {
-        let answer = memory(d, &root, json!({"op": "map_add", "map": flow_id, "node": {"text": text, "kind": kind, "parent": null, "after": after, "label": "", "refs": []}}));
+    let mut flow_ids = Vec::new();
+    // A decision with two labelled branches, refs on a symbol, and a loop back (CON-211).
+    for (text, kind, label, refs) in [("A change", "start", "", vec![]), ("Through the daemon?", "decision", "", vec![ids[1]]), ("Wake at once", "process", "yes", vec![]), ("Send the delta", "io", "", vec![ids[4]]), ("Patched", "end", "", vec![])] {
+        let answer = memory(d, &root, json!({"op": "map_add", "map": flow_id, "node": {"text": text, "kind": kind, "parent": null, "after": after, "label": label, "refs": refs}}));
         after = Some(newest(&answer, text));
+        flow_ids.push(after.unwrap());
     }
+    let answer = memory(d, &root, json!({"op": "map_add", "map": flow_id, "node": {"text": "Poll data_version", "kind": "process", "parent": null, "after": flow_ids[1], "label": "no", "refs": [ids[2]]}}));
+    let poll = newest(&answer, "Poll data_version");
     let flow2 = memory(d, &root, json!({"op": "map_new", "kind": "flowchart", "title": "A second flow", "direction": "right"}));
     let flow2_id = flow2["id"].as_u64().unwrap();
     let mut after2: Option<u64> = None;
@@ -279,6 +284,7 @@ fn project_dashboard_live_demo() {
     harness_memory_journal::mindmap::add_cross_link(&mut conn, maps[0].0 as i64, maps[0].3 as i64, maps[1].0 as i64, maps[1].2 as i64, "depends on", 1).unwrap();
     harness_memory_journal::mindmap::add_cross_link(&mut conn, maps[0].0 as i64, maps[0].3 as i64, flow_id as i64, flow_nodes.nodes[1].id, "the flow", 1).unwrap();
     harness_memory_journal::mindmap::add_edge(&mut conn, maps[2].0 as i64, maps[2].2 as i64, maps[2].3 as i64, "leads to", &[ids[5] as i64], 1).unwrap();
+    harness_memory_journal::mindmap::add_edge(&mut conn, flow_id as i64, poll as i64, flow_ids[1] as i64, "again", &[], 1).unwrap();
     // A git history of 14 commits over two weeks, each with an update entry that names it and
     // implements a todo of the journal (CON-209).
     let subjects = ["Initial commit", "The journal and its search", "Mind maps", "Flowcharts", "The daemon", "Telegram", "Voice notes", "Plan mode", "Orchestration", "Rooms", "Skills", "The dashboard", "The Updates graph", "A fix"];

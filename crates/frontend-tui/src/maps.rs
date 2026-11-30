@@ -66,7 +66,7 @@ pub fn mix(a: Color, b: Color, alpha: f32) -> Color {
 pub fn svg_open(cols: u16, rows: u16, arrow: Color) -> String {
     let (w, h) = (cols as f32 * CW, rows as f32 * CH);
     format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" font-family="DejaVu Sans Mono, monospace" font-size="17"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0 0 L10 5 L0 10 z" fill="{}"/></marker></defs>"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {w} {h}" font-family="DejaVu Sans Mono, monospace" font-size="17"><defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="9" markerHeight="9" orient="auto"><path d="M0 1 L10 5 L0 9 L2.6 5 z" fill="{}"/></marker></defs>"#,
         hex(arrow)
     )
 }

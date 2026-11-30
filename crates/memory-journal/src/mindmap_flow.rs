@@ -49,6 +49,52 @@ fn kind_color(kind: &str, dark: bool) -> &'static str {
     }
 }
 
+/// `a` mixed into `b` by `t` (0 = b, 1 = a), both #rrggbb.
+fn mix(a: &str, b: &str, t: f64) -> String {
+    let ch = |s: &str, i: usize| i64::from_str_radix(&s[1 + 2 * i..3 + 2 * i], 16).unwrap_or(0) as f64;
+    let c: Vec<String> = (0..3).map(|i| format!("{:02x}", (ch(a, i) * t + ch(b, i) * (1.0 - t)).round() as i64)).collect();
+    format!("#{}", c.concat())
+}
+
+/// A symbol's fill: its kind's colour tinted into the surface (CON-211), stronger for start and end.
+fn kind_fill(kind: &str, dark: bool) -> String {
+    let pal = if dark { &DARK } else { &LIGHT };
+    let t = match kind {
+        "start" | "end" => if dark { 0.30 } else { 0.20 },
+        "note" => 0.0,
+        _ => if dark { 0.16 } else { 0.10 },
+    };
+    mix(kind_color(kind, dark), pal.surface, t)
+}
+
+/// The accent of the site and the dashboard (CON-209).
+fn accent(dark: bool) -> &'static str {
+    if dark { "#f5a623" } else { "#a65900" }
+}
+
+/// A polyline as a path with its corners rounded by up to `r` (CON-211).
+fn rounded(points: &[(f64, f64)], r: f64) -> String {
+    let mut d = format!("M{} {}", n(points[0].0), n(points[0].1));
+    for i in 1..points.len() {
+        let (p, c) = (points[i - 1], points[i]);
+        if i + 1 == points.len() {
+            d.push_str(&format!(" L{} {}", n(c.0), n(c.1)));
+            break;
+        }
+        let q = points[i + 1];
+        let (l1, l2) = (((c.0 - p.0).powi(2) + (c.1 - p.1).powi(2)).sqrt(), ((q.0 - c.0).powi(2) + (q.1 - c.1).powi(2)).sqrt());
+        let k = r.min(l1 / 2.0).min(l2 / 2.0);
+        if k < 0.5 {
+            d.push_str(&format!(" L{} {}", n(c.0), n(c.1)));
+            continue;
+        }
+        let a = (c.0 - (c.0 - p.0) / l1 * k, c.1 - (c.1 - p.1) / l1 * k);
+        let b = (c.0 + (q.0 - c.0) / l2 * k, c.1 + (q.1 - c.1) / l2 * k);
+        d.push_str(&format!(" L{} {} Q{} {} {} {}", n(a.0), n(a.1), n(c.0), n(c.1), n(b.0), n(b.1)));
+    }
+    d
+}
+
 /// One symbol placed. (cx, cy) is the centre of the symbol itself; the box
 /// (bx, by, bw, bh) also holds a gate's caption — what must not overlap.
 #[derive(Debug, Clone)]
@@ -390,7 +436,7 @@ fn gate_path(kind: &str) -> (String, bool) {
 /// The SVG of one symbol's shape.
 fn shape(node: &Node, p: &Placed, down: bool, stroke: &str, fill: &str, sw: &str, dash: &str) -> String {
     let (x, y, w, h, cx, cy) = (p.cx - p.sw / 2.0, p.cy - p.sh / 2.0, p.sw, p.sh, p.cx, p.cy);
-    let st = format!("class=\"shape surface\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"{dash}");
+    let st = format!("class=\"shape\" fill=\"{fill}\" stroke=\"{stroke}\" stroke-width=\"{sw}\" stroke-linejoin=\"round\"{dash}");
     let poly = |pts: &[(f64, f64)]| {
         format!(
             "<polygon {st} points=\"{}\"/>",
@@ -404,8 +450,8 @@ fn shape(node: &Node, p: &Placed, down: bool, stroke: &str, fill: &str, sw: &str
         "manual" => poly(&[(x, y + 10.0), (x + w, y), (x + w, y + h), (x, y + h)]),
         "prep" => poly(&[(x + 12.0, y), (x + w - 12.0, y), (x + w, cy), (x + w - 12.0, y + h), (x + 12.0, y + h), (x, cy)]),
         "subprocess" => format!(
-            "<rect {st} x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\"/><path class=\"edge-line\" d=\"M{} {} V{} M{} {} V{}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>",
-            n(x), n(y), n(w), n(h), n(x + 8.0), n(y), n(y + h), n(x + w - 8.0), n(y), n(y + h)
+            "<rect {st} x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"8\"/><path class=\"edge-line\" d=\"M{} {} V{} M{} {} V{}\" stroke=\"{stroke}\" stroke-width=\"{sw}\"/>",
+            n(x), n(y), n(w), n(h), n(x + 9.0), n(y), n(y + h), n(x + w - 9.0), n(y), n(y + h)
         ),
         "document" => format!(
             "<path {st} d=\"M{} {} H{} V{} Q{} {} {} {} T{} {} Z\"/>",
@@ -446,7 +492,7 @@ fn shape(node: &Node, p: &Placed, down: bool, stroke: &str, fill: &str, sw: &str
             g.push_str("</g>");
             g
         }
-        _ => format!("<rect {st} x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"3\"/>", n(x), n(y), n(w), n(h)),
+        _ => format!("<rect {st} x=\"{}\" y=\"{}\" width=\"{}\" height=\"{}\" rx=\"10\"/>", n(x), n(y), n(w), n(h)),
     }
 }
 
@@ -516,27 +562,37 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
     if theme == Theme::Auto {
         o.push_str("<style>@media (prefers-color-scheme: dark){");
         o.push_str(&format!(
-            ".bg{{fill:{}}} .surface{{fill:{}}} .tx{{fill:{}}} .mu{{fill:{}}} .lbg{{fill:{}}} .arrow{{stroke:{}}} .head{{fill:{}}} ",
-            DARK.bg, DARK.surface, DARK.text, DARK.muted, DARK.label_bg, DARK.link, DARK.link
+            ".bg{{fill:{}}} .surface{{fill:{}}} .tx{{fill:{}}} .mu{{fill:{}}} .lbg{{fill:{};stroke:{}}} .arrow{{stroke:{}}} .head{{fill:{}}} .dot{{fill:{}}} .acc{{stroke:{}}} .shade{{flood-color:#000;flood-opacity:.55}} ",
+            DARK.bg, DARK.surface, DARK.text, DARK.muted, DARK.surface, DARK.muted, DARK.muted, DARK.muted, DARK.muted, accent(true)
         ));
         for k in crate::mindmap::FLOW_KINDS {
             let c = kind_color(k, true);
-            o.push_str(&format!(".f-{k} .shape,.f-{k} .edge-line{{stroke:{c}}} "));
+            o.push_str(&format!(".f-{k} .shape,.f-{k} .edge-line{{stroke:{c}}} .f-{k} .shape{{fill:{}}} ", kind_fill(k, true)));
         }
         o.push_str("}</style>\n");
     }
+    // CON-211: a slim arrowhead, a soft shadow under the symbols, a faint dot grid.
     o.push_str(&format!(
-        "<defs><marker id=\"head\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"8\" markerHeight=\"8\" orient=\"auto-start-reverse\"><path class=\"head\" d=\"M0,0 L10,5 L0,10 z\" fill=\"{}\"/></marker></defs>\n",
-        pal.link
+        "<defs><marker id=\"head\" viewBox=\"0 0 10 10\" refX=\"9\" refY=\"5\" markerWidth=\"7\" markerHeight=\"7\" orient=\"auto-start-reverse\"><path class=\"head\" d=\"M0,1 L10,5 L0,9 L2.6,5 z\" fill=\"{muted}\"/></marker>\
+<filter id=\"shadow\" x=\"-20%\" y=\"-20%\" width=\"140%\" height=\"150%\"><feDropShadow class=\"shade\" dx=\"0\" dy=\"2\" stdDeviation=\"3\" flood-color=\"{shade}\" flood-opacity=\"{shade_a}\"/></filter>\
+<pattern id=\"dots\" width=\"18\" height=\"18\" patternUnits=\"userSpaceOnUse\"><circle class=\"dot\" cx=\"9\" cy=\"9\" r=\"0.9\" fill=\"{muted}\"/></pattern></defs>\n",
+        muted = pal.muted,
+        shade = if dark { "#000000" } else { "#0f172a" },
+        shade_a = if dark { "0.55" } else { "0.12" },
     ));
     o.push_str(&format!("<rect class=\"bg\" width=\"100%\" height=\"100%\" fill=\"{}\"/>\n", pal.bg));
+    o.push_str("<rect width=\"100%\" height=\"100%\" fill=\"url(#dots)\" opacity=\"0.35\"/>\n");
     o.push_str(&format!(
-        "<text class=\"tx\" x=\"{}\" y=\"{}\" font-size=\"18\" fill=\"{}\">{}</text>\n",
+        "<text class=\"tx\" x=\"{}\" y=\"{}\" font-size=\"18\" font-weight=\"600\" fill=\"{}\">{}</text>\n",
         n(MARGIN), n(MARGIN + 18.0), pal.text, esc(&title)
     ));
     o.push_str(&format!(
         "<text class=\"mu\" x=\"{}\" y=\"{}\" font-size=\"12\" fill=\"{}\">{}</text>\n",
         n(MARGIN), n(MARGIN + 38.0), pal.muted, esc(&subtitle)
+    ));
+    o.push_str(&format!(
+        "<path class=\"acc\" d=\"M{} {} h48\" stroke=\"{}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/>\n",
+        n(MARGIN), n(MARGIN + 50.0), accent(dark)
     ));
 
     // Ports: spread a symbol's arrows along its side by where the other end is.
@@ -643,7 +699,7 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
                 let (x2, y2) = (b.cx, b.cy - b.sh / 2.0);
                 let (g1, g2) = (y1 + LAYER_GAP * 0.35, y2 - LAYER_GAP * 0.35);
                 (
-                    format!("M{} V{} H{} V{} H{} V{}", pt(x1, y1), n(g1 + dy), n(x + dx), n(g2 + dy), n(x2 + dx), n(y2 + dy)),
+                    rounded(&[(x1, y1), (x1, g1), (x, g1), (x, g2), (x2, g2), (x2, y2)].map(|(a, b)| (a + dx, b + dy)), 10.0),
                     x + 6.0,
                     (g1 + g2) / 2.0,
                 )
@@ -653,7 +709,7 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
                 let (x2, y2) = (b.cx - b.sw / 2.0, b.cy);
                 let (g1, g2) = (x1 + LAYER_GAP * 0.35, x2 - LAYER_GAP * 0.35);
                 (
-                    format!("M{} H{} V{} H{} V{} H{}", pt(x1, y1), n(g1 + dx), n(y + dy), n(g2 + dx), n(y2 + dy), n(x2 + dx)),
+                    rounded(&[(x1, y1), (g1, y1), (g1, y), (g2, y), (g2, y2), (x2, y2)].map(|(a, b)| (a + dx, b + dy)), 10.0),
                     (g1 + g2) / 2.0,
                     y + 15.0,
                 )
@@ -663,9 +719,10 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
         // An annotation is tied to its symbol by a dashed line, not a flow.
         let note = nodes[&e.from].kind == "note" || nodes[&e.to].kind == "note";
         let tail = if note { " stroke-dasharray=\"4 3\"".to_string() } else { " marker-end=\"url(#head)\"".to_string() };
+        // Its ends named, so the dashboard can light a symbol's arrows (CON-211).
         o.push_str(&format!(
-            "<path class=\"arrow\" d=\"{path}\" stroke=\"{}\" stroke-width=\"1.6\"{tail}{dim}/>\n",
-            pal.link
+            "<path class=\"arrow\" data-id=\"{}\" data-from=\"{}\" data-to=\"{}\" d=\"{path}\" stroke=\"{}\" stroke-width=\"1.8\" stroke-linecap=\"round\"{tail}{dim}/>\n",
+            e.id, e.from, e.to, pal.muted
         ));
         let mut label = e.label.clone();
         if !e.refs.is_empty() {
@@ -673,10 +730,10 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
             label = if label.is_empty() { refs } else { format!("{label} {refs}") };
         }
         if !label.is_empty() {
-            let lw = text_width(&label, 11.0) + 8.0;
+            let lw = text_width(&label, 11.0) + 14.0;
             labels.push_str(&format!(
-                "<rect class=\"lbg\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"15\" rx=\"3\" fill=\"{}\" opacity=\"0.92\"/>\n<text class=\"mu\" x=\"{}\" y=\"{}\" font-size=\"11\" fill=\"{}\">{}</text>\n",
-                n(lx + dx - 4.0), n(ly + dy - 11.0), n(lw), pal.label_bg, n(lx + dx), n(ly + dy), pal.muted, esc(&label)
+                "<g class=\"label\" data-edge=\"{}\" data-from=\"{}\" data-to=\"{}\"><rect class=\"lbg\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"17\" rx=\"8.5\" fill=\"{}\" stroke=\"{}\" stroke-width=\"0.8\" stroke-opacity=\"0.5\"/><text class=\"mu\" x=\"{}\" y=\"{}\" font-size=\"11\" fill=\"{}\">{}</text></g>\n",
+                e.id, e.from, e.to, n(lx + dx - 7.0), n(ly + dy - 12.5), n(lw), pal.surface, pal.muted, n(lx + dx), n(ly + dy), pal.muted, esc(&label)
             ));
         }
     }
@@ -699,8 +756,23 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
         let mut moved = p.clone();
         moved.cx += dx;
         moved.cy += dy;
-        o.push_str(&shape(node, &moved, down, kc, pal.surface, sw, dash));
+        let fill = kind_fill(&node.kind, dark);
+        // The shape alone casts the shadow; a note is a bracket and casts none.
+        if node.kind == "note" {
+            o.push_str(&shape(node, &moved, down, kc, &fill, sw, dash));
+        } else {
+            o.push_str(&format!("<g filter=\"url(#shadow)\">{}</g>", shape(node, &moved, down, kc, &fill, sw, dash)));
+        }
         o.push('\n');
+        if node.state == "done" {
+            // A ✓ badge at the symbol's top right corner (CON-211).
+            let (bx, by) = (moved.cx + p.sw / 2.0 - 2.0, moved.cy - p.sh / 2.0 + 2.0);
+            let ok = kind_color("start", dark);
+            o.push_str(&format!(
+                "<g class=\"done\"><circle cx=\"{}\" cy=\"{}\" r=\"8\" fill=\"{ok}\"/><path d=\"M{} {} l2.6 2.6 l4.6 -5\" fill=\"none\" stroke=\"{}\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\"/></g>\n",
+                n(bx), n(by), n(bx - 3.6), n(by), pal.surface
+            ));
+        }
         let (size, line_h) = if gate { (11.0, 15.0) } else { (TEXT, LINE) };
         let block_h = p.lines.len() as f64 * line_h + if p.refs.is_empty() { 0.0 } else { SMALL_LINE };
         // Text centred in the symbol; a gate's caption beside it.
@@ -920,6 +992,44 @@ mod tests {
         parse(&big).unwrap();
     }
 
+    /// CON-211: the look's parts are there in every theme, and the page can find a symbol's arrows.
+    #[test]
+    fn the_drawing_marks_its_parts_and_renders_in_every_theme() {
+        for d in ["down", "right"] {
+            let mut map = every_symbol(d);
+            map.nodes.iter_mut().filter(|n| n.id == 5).for_each(|n| n.state = "done".into());
+            map.nodes.iter_mut().filter(|n| n.id == 9).for_each(|n| n.state = "dropped".into());
+            let ids: std::collections::HashSet<i64> = map.nodes.iter().map(|n| n.id).collect();
+            for theme in [Theme::Light, Theme::Dark, Theme::Auto] {
+                let svg = render_svg(&map, theme);
+                parse(&svg).unwrap();
+                crate::mindmap_svg::render_png(&map, theme).unwrap();
+                for id in ["head", "shadow", "dots"] {
+                    assert_eq!(svg.matches(&format!("id=\"{id}\"")).count(), 1, "{id} defined once");
+                }
+                let arrows: Vec<&str> = svg.split("<path class=\"arrow\"").skip(1).collect();
+                assert_eq!(arrows.len(), map.edges.len());
+                for a in &arrows {
+                    let attr = |k: &str| a.split(&format!("{k}=\"")).nth(1).and_then(|r| r.split('"').next()).and_then(|v| v.parse::<i64>().ok()).unwrap();
+                    assert!(ids.contains(&attr("data-from")) && ids.contains(&attr("data-to")));
+                }
+                for n in map.nodes.iter().filter(|n| n.kind != "topic") {
+                    assert!(svg.contains(&format!("data-id=\"{}\">", n.id)) || svg.contains(&format!("data-id=\"{}\" opacity", n.id)), "symbol {}", n.id);
+                }
+                assert_eq!(svg.matches("class=\"done\"").count(), 1, "one ✓ for the one done symbol");
+                let dropped = svg.split("data-id=\"9\"").nth(1).unwrap();
+                assert!(dropped.split("</g>").next().unwrap().contains("stroke-dasharray"));
+            }
+        }
+        // Real charts of this journal still go to Telegram as photos.
+        for (name, map) in real_charts() {
+            for theme in [Theme::Light, Theme::Dark] {
+                let png = crate::mindmap_svg::render_png(&map, theme).unwrap();
+                assert!(crate::mindmap_svg::fits_telegram_photo(&png), "{name}");
+            }
+        }
+    }
+
     /// `MINDMAP_SAMPLE_DIR=/dir cargo test --lib mindmap_flow::tests::sample -- --ignored`
     #[test]
     #[ignore]
@@ -931,5 +1041,69 @@ mod tests {
             std::fs::write(dir.join(format!("flow-{d}.png")), crate::mindmap_svg::render_png(&map, Theme::Light).unwrap()).unwrap();
         }
         std::fs::write(dir.join("flow-dark.png"), crate::mindmap_svg::render_png(&every_symbol("down"), Theme::Dark).unwrap()).unwrap();
+        // Done and dropped symbols, and real charts of this project's journal (CON-211).
+        let mut states = every_symbol("down");
+        states.nodes.iter_mut().filter(|n| [2, 10, 3].contains(&n.id)).for_each(|n| n.state = "done".into());
+        states.nodes.iter_mut().filter(|n| n.id == 13).for_each(|n| n.state = "dropped".into());
+        std::fs::write(dir.join("flow-states.png"), crate::mindmap_svg::render_png(&states, Theme::Light).unwrap()).unwrap();
+        for (name, map) in real_charts() {
+            for (theme, t) in [("light", Theme::Light), ("dark", Theme::Dark)] {
+                std::fs::write(dir.join(format!("{name}-{theme}.png")), crate::mindmap_svg::render_png(&map, t).unwrap()).unwrap();
+            }
+            std::fs::write(dir.join(format!("{name}.svg")), crate::mindmap_svg::render_svg(&map, Theme::Auto)).unwrap();
+        }
+    }
+
+    /// Flowcharts of this project's journal as flowchart_show gives them (testdata/), as maps.
+    fn real_charts() -> Vec<(String, Map)> {
+        ["flow-155", "flow-161", "flow-203"]
+            .iter()
+            .map(|name| {
+                let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("testdata").join(format!("{name}.json"));
+                let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+                let nodes: Vec<Node> = v["nodes"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|n| Node {
+                        id: n["id"].as_i64().unwrap(),
+                        parent: n["parent"].as_i64(),
+                        kind: n["kind"].as_str().unwrap().into(),
+                        text: n["text"].as_str().unwrap().into(),
+                        state: n["state"].as_str().unwrap().into(),
+                        refs: n["refs"].as_array().unwrap().iter().filter_map(|r| r.as_i64()).collect(),
+                        author: None,
+                    })
+                    .collect();
+                let edges = v["edges"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .enumerate()
+                    .map(|(i, e)| Edge {
+                        id: i as i64 + 1,
+                        from: e["from"].as_i64().unwrap(),
+                        to: e["to"].as_i64().unwrap(),
+                        label: e["label"].as_str().unwrap().into(),
+                        refs: e["refs"].as_array().unwrap().iter().filter_map(|r| r.as_i64()).collect(),
+                    })
+                    .collect();
+                let summary = MapSummary {
+                    id: v["id"].as_i64().unwrap(),
+                    title: v["title"].as_str().unwrap().into(),
+                    owner_nick: "multitool-arch".into(),
+                    owner_host: None,
+                    state: "open".into(),
+                    shared: false,
+                    layout: "flowchart".into(),
+                    direction: v["direction"].as_str().unwrap().into(),
+                    nodes: nodes.len() as i64,
+                    open_nodes: nodes.len() as i64,
+                    created_at: 0,
+                    updated_at: 0,
+                };
+                (name.to_string(), Map { summary, root: v["root"].as_i64().unwrap(), nodes, edges, chains: vec![], links: vec![] })
+            })
+            .collect()
     }
 }

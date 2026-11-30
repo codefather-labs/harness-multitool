@@ -122,6 +122,19 @@
 
   /* Flowcharts */
   #charts { padding: 18px 24px 48px; }
+  /* CON-211: the charts scroll inside the tab, so the full view and the sheet stay on screen. */
+  #flowcharts { overflow: hidden; }
+  #flowcharts #charts { position: absolute; inset: 0; overflow: auto; }
+  #fc-sheet { z-index: 7; }
+  #fv-body { flex: 1; overflow: hidden; display: flex; }
+  #fv-body .viewport { flex: 1; max-height: none; }
+  .chart svg g[data-id] { cursor: pointer; transition: opacity .15s; }
+  .chart svg path.arrow, .chart svg g.label { transition: opacity .15s, stroke .15s; }
+  .chart svg.dimmed g[data-id]:not(.lit), .chart svg.dimmed path.arrow:not(.lit), .chart svg.dimmed g.label:not(.lit) { opacity: .18; }
+  .chart svg g[data-id].lit .shape { filter: drop-shadow(0 0 5px var(--accent)); }
+  .chart svg g[data-id].sel .shape { stroke: var(--accent); stroke-width: 3px; }
+  .chart svg path.arrow.lit { stroke: var(--accent); }
+  .card .head .act { border-radius: 6px; padding: 3px 9px; background: var(--raised); border: 1px solid var(--border); cursor: pointer; color: var(--text); font: inherit; font-size: 12px; }
   .card { border: 1px solid var(--border); background: var(--surface); border-radius: 12px; margin: 0 0 18px; overflow: hidden; }
   .card > .head { display: flex; gap: 10px; align-items: center; padding: 10px 14px; border-bottom: 1px solid var(--border); }
   .card .zoom { margin-left: auto; display: flex; border: 1px solid var(--border); border-radius: 6px; overflow: hidden; }
@@ -373,7 +386,14 @@
     <div class="tip" id="tip" hidden></div>
     <div id="panel" class="sheet" hidden></div>
   </section>
-  <section id="flowcharts" hidden><div id="charts"></div></section>
+  <section id="flowcharts" hidden>
+    <div id="charts"></div>
+    <div class="mapview" id="flowview" hidden>
+      <div class="mv-head"><button id="fv-back">← All flowcharts</button><strong id="fv-title"></strong><span class="mv-zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button><button data-z="1">1:1</button></span></div>
+      <div id="fv-body"></div>
+    </div>
+    <div id="fc-sheet" class="sheet" hidden></div>
+  </section>
   <section id="agents" hidden>
     <div id="sessions"></div>
     <div id="conversation-pane"><button id="back" class="back">← Sessions</button><div id="conversation"><div class="empty">Choose a session to read its conversation.</div></div></div>
@@ -551,12 +571,24 @@ function chartViewport(svgText, zoomState) {
   viewport.addEventListener("mousedown", (ev) => { if (ev.button) return; drag = { x: ev.clientX, y: ev.clientY, l: viewport.scrollLeft, t: viewport.scrollTop }; viewport.classList.add("dragging"); ev.preventDefault(); });
   window.addEventListener("mousemove", (ev) => { if (!drag) return; viewport.scrollLeft = drag.l - (ev.clientX - drag.x); viewport.scrollTop = drag.t - (ev.clientY - drag.y); });
   window.addEventListener("mouseup", () => { drag = null; viewport.classList.remove("dragging"); });
-  viewport.zoom = { by: (f) => zoomAt(f), reset: () => { z.k = 1; apply(); }, fit: () => { z.k = Math.min(1, (viewport.clientWidth - 4) / w); apply(); } };
+  // Two fingers pinch (CON-211); one finger scrolls natively.
+  let pinch = null;
+  const span = (ts) => ({ d: Math.hypot(ts[0].clientX - ts[1].clientX, ts[0].clientY - ts[1].clientY), x: (ts[0].clientX + ts[1].clientX) / 2, y: (ts[0].clientY + ts[1].clientY) / 2 });
+  viewport.addEventListener("touchstart", (ev) => { if (ev.touches.length === 2) { pinch = span(ev.touches); ev.preventDefault(); } }, { passive: false });
+  viewport.addEventListener("touchmove", (ev) => {
+    if (!pinch || ev.touches.length !== 2) return;
+    ev.preventDefault();
+    const s = span(ev.touches);
+    zoomAt(s.d / pinch.d, s.x, s.y); pinch = s;
+  }, { passive: false });
+  viewport.addEventListener("touchend", (ev) => { if (ev.touches.length < 2) pinch = null; });
+  viewport.zoom = { by: (f) => zoomAt(f), reset: () => { z.k = 1; apply(); }, fit: () => { z.k = Math.min(1, (viewport.clientWidth - 4) / w, viewport.clientHeight > 40 ? (viewport.clientHeight - 4) / h : 1); apply(); }, k: () => z.k };
   return viewport;
 }
 function chartHead(map) {
   return `<span class="id">#${map.id}</span><strong>${esc(map.title)}</strong><span class="chip">${map.node_count} symbols</span>` +
-    `${map.state !== "open" ? '<span class="chip">closed</span>' : ""}<span class="zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button><button data-z="1">1:1</button></span>`;
+    `${map.state !== "open" ? '<span class="chip">closed</span>' : ""}<span class="zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button><button data-z="1">1:1</button></span>` +
+    `<button class="act" data-a="open" title="Full screen">open</button><button class="act" data-a="svg" title="Download the SVG">⤓ SVG</button>`;
 }
 function putFlow(item) {
   const map = item.map;
@@ -574,16 +606,128 @@ function putFlow(item) {
   }
   card.classList.toggle("closedmap", map.state !== "open");
   card.firstChild.innerHTML = chartHead(map);
-  // Only this chart's drawing is replaced, at the zoom it had.
-  const viewport = chartViewport(item.svg, card.zoomState);
+  // Only this chart's drawing is replaced, at the zoom it had, its selection kept (CON-211).
+  const viewport = flowViewport(map.id, card.zoomState);
   if (card.children[1]) card.replaceChild(viewport, card.children[1]); else card.append(viewport);
+  if (flowOpen === map.id) drawFlowView(false);
+  if (flowSel?.map === map.id) { if (map.nodes.some((n) => n.id === flowSel.node)) flowSheet(map.id, flowSel.node); else closeFlowSheet(); }
   counts();
 }
-function dropFlow(id) { const c = cards.get(id); if (c) c.remove(); cards.delete(id); store.flows.delete(id); counts(); }
+function dropFlow(id) {
+  const c = cards.get(id); if (c) c.remove(); cards.delete(id); store.flows.delete(id);
+  if (flowOpen === id) closeFlowView();
+  if (flowSel?.map === id) closeFlowSheet();
+  counts();
+}
+
+// CON-211: a chart is lit by its parts, which the daemon's drawing names: g[data-id] for a symbol,
+// data-from/data-to on an arrow and its label.
+let flowOpen = null, flowSel = null, flowZoom = { k: 1 };
+function flowViewport(id, zoomState) {
+  const item = store.flows.get(id);
+  const viewport = chartViewport(item.svg, zoomState);
+  viewport.classList.add("chart");
+  viewport.dataset.map = id;
+  const svg = viewport.querySelector("svg");
+  const parts = (pred) => [...svg.querySelectorAll("path.arrow, g.label")].filter(pred);
+  const light = (nodes, arrows) => {
+    svg.classList.add("dimmed");
+    for (const g of svg.querySelectorAll("g[data-id]")) g.classList.toggle("lit", nodes.has(+g.dataset.id));
+    for (const a of svg.querySelectorAll("path.arrow, g.label")) a.classList.toggle("lit", arrows(a));
+  };
+  const clear = () => { svg.classList.remove("dimmed"); for (const x of svg.querySelectorAll(".lit")) x.classList.remove("lit"); };
+  const lightNode = (nid) => {
+    const near = new Set([nid]);
+    for (const a of parts((a) => +a.dataset.from === nid || +a.dataset.to === nid)) { near.add(+a.dataset.from); near.add(+a.dataset.to); }
+    light(near, (a) => +a.dataset.from === nid || +a.dataset.to === nid);
+  };
+  svg.addEventListener("mouseover", (ev) => {
+    const g = ev.target.closest("g[data-id]");
+    if (g) return lightNode(+g.dataset.id);
+    const a = ev.target.closest("path.arrow, g.label");
+    if (a) light(new Set([+a.dataset.from, +a.dataset.to]), (b) => b.dataset.from === a.dataset.from && b.dataset.to === a.dataset.to);
+  });
+  svg.addEventListener("mouseleave", clear);
+  svg.addEventListener("click", (ev) => {
+    const g = ev.target.closest("g[data-id]");
+    if (g) flowSheet(id, +g.dataset.id);
+  });
+  viewport.addEventListener("dblclick", (ev) => { ev.preventDefault(); openFlowView(id); });
+  viewport.lightNode = lightNode; viewport.clear = clear;
+  if (flowSel?.map === id) for (const g of svg.querySelectorAll("g[data-id]")) g.classList.toggle("sel", +g.dataset.id === flowSel.node);
+  return viewport;
+}
+function markSelected() {
+  for (const v of document.querySelectorAll("#flowcharts .viewport.chart")) {
+    for (const g of v.querySelectorAll("g[data-id]")) g.classList.toggle("sel", flowSel?.map === +v.dataset.map && +g.dataset.id === flowSel.node);
+  }
+}
+function flowSheet(id, nid) {
+  const map = store.flows.get(id)?.map;
+  const n = map?.nodes.find((x) => x.id === nid);
+  if (!n) return;
+  flowSel = { map: id, node: nid };
+  const name = (x) => esc(map.nodes.find((m) => m.id === x)?.text || `#${x}`);
+  const arrow = (e, dir) => `<div class="sub">${dir === "in" ? "←" : "→"} <a class="ref" data-node="${dir === "in" ? e.from : e.to}">${name(dir === "in" ? e.from : e.to)}</a>${e.label ? ` · <em>${esc(e.label)}</em>` : ""}</div>`;
+  let html = `<button class="close" id="fc-close">Close</button><h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)} · #${map.id} ${esc(map.title)}</div>`;
+  const ins = map.edges.filter((e) => e.to === nid), outs = map.edges.filter((e) => e.from === nid);
+  html += ins.map((e) => arrow(e, "in")).join("") + outs.map((e) => arrow(e, "out")).join("");
+  for (const l of map.links || []) {
+    const mine = l.from_map === map.id && l.from_node === nid, theirs = l.to_map === map.id && l.to_node === nid;
+    if (!mine && !theirs) continue;
+    const other = mine ? l.to_map : l.from_map, m = store.maps.get(other) || store.flows.get(other)?.map;
+    if (m) html += `<div class="sub">${esc(l.label || "linked")} ${mine ? "→" : "←"} <a class="ref" data-map="${other}">#${other} ${esc(m.title)}</a></div>`;
+  }
+  html += entriesHtml([...new Set([...(n.refs || []), ...ins.concat(outs).flatMap((e) => e.refs || [])])]);
+  const sheet = $("fc-sheet");
+  sheet.innerHTML = html; sheet.hidden = false;
+  $("fc-close").onclick = closeFlowSheet;
+  markSelected();
+}
+function closeFlowSheet() { $("fc-sheet").hidden = true; flowSel = null; markSelected(); }
+$("fc-sheet").addEventListener("click", (ev) => {
+  const a = ev.target.closest("a.ref");
+  if (!a) return;
+  if (a.dataset.node) return flowSheet(flowSel.map, +a.dataset.node);
+  if (a.dataset.map) {
+    const id = +a.dataset.map;
+    closeFlowSheet();
+    if (store.flows.has(id)) { closeFlowView(); cards.get(id)?.scrollIntoView({ block: "start" }); }
+    else if (store.maps.has(id)) { showTab("mindmaps"); openMap(id); }
+    return;
+  }
+  openEntry(+a.dataset.ref);
+});
+function openFlowView(id) { flowOpen = id; flowZoom = { k: 1 }; drawFlowView(true); }
+function drawFlowView(first) {
+  const item = store.flows.get(flowOpen);
+  if (!item) return closeFlowView();
+  $("fv-title").textContent = `#${item.map.id} ${item.map.title}`;
+  $("flowview").hidden = false;
+  const viewport = flowViewport(flowOpen, flowZoom);
+  $("fv-body").replaceChildren(viewport);
+  if (first) viewport.zoom.fit();
+}
+function closeFlowView() { $("flowview").hidden = true; $("fv-body").replaceChildren(); flowOpen = null; }
+$("fv-back").onclick = closeFlowView;
+$("flowview").querySelector(".mv-zoom").addEventListener("click", (ev) => {
+  const b = ev.target.closest("button[data-z]");
+  const z = $("fv-body").querySelector(".viewport")?.zoom;
+  if (!b || !z) return;
+  ({ in: () => z.by(1.25), out: () => z.by(0.8), fit: z.fit, 1: z.reset })[b.dataset.z]();
+});
 $("charts").addEventListener("click", (ev) => {
+  const card = ev.target.closest(".card");
+  const a = ev.target.closest("button[data-a]");
+  if (a) {
+    const id = +card.dataset.id;
+    if (a.dataset.a === "open") openFlowView(id);
+    else download(new Blob([store.flows.get(id).svg], { type: "image/svg+xml" }), fileName(`flowchart-${id}`, "svg"));
+    return;
+  }
   const b = ev.target.closest("button[data-z]");
   if (!b) return;
-  const z = b.closest(".card").children[1].zoom;
+  const z = card.children[1].zoom;
   ({ in: () => z.by(1.25), out: () => z.by(0.8), fit: z.fit, 1: z.reset })[b.dataset.z]();
 });
 

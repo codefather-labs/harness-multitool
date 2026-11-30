@@ -483,6 +483,12 @@ pub fn svg(chart: &Flowchart, t: &Theme, cols: u16, rows: u16, pan: (u16, u16)) 
     let py = |y: u16| (y as i32 + oy) as f32 * CH;
     let (line, text, muted) = (hex(t.border_subtle), hex(t.text), hex(t.text_muted));
     let mut s = svg_open(cols, rows, t.text_muted);
+    // CON-211: a soft shadow under each symbol, and a glow for the step a live run is at.
+    s += &format!(
+        r#"<defs><filter id="shadow" x="-20%" y="-20%" width="140%" height="150%"><feDropShadow dx="0" dy="2" stdDeviation="3" flood-color="{}" flood-opacity="{}"/></filter><filter id="glow" x="-30%" y="-30%" width="160%" height="160%"><feGaussianBlur stdDeviation="5"/></filter></defs>"#,
+        if t.dark { "#000000" } else { "#0f172a" },
+        if t.dark { 0.55 } else { 0.14 }
+    );
     for (a, b, label) in &l.arrows {
         let ((x0, y0), bend, (x1, y1)) = route(&l, *a, *b);
         let (path, lx, ly) = match l.direction {
@@ -509,12 +515,12 @@ pub fn svg(chart: &Flowchart, t: &Theme, cols: u16, rows: u16, pan: (u16, u16)) 
                 (path, fx1 + 30.0, fm + (fy1 - fm) / 2.0)
             }
         };
-        s += &format!(r#"<path d="{path}" fill="none" stroke="{muted}" stroke-width="2" marker-end="url(#arrow)"/>"#);
+        s += &format!(r#"<path d="{path}" fill="none" stroke="{muted}" stroke-width="1.8" stroke-linecap="round" marker-end="url(#arrow)"/>"#);
         if let Some(lb) = label {
             let lw = (lb.chars().count() as f32 + 2.0) * CW;
             let lx = lx - lw / 2.0;
             s += &format!(
-                r#"<rect x="{lx}" y="{}" width="{lw}" height="22" rx="11" fill="{}" stroke="{line}" stroke-width="1.5"/><text x="{}" y="{}" fill="{text}" text-anchor="middle">{}</text>"#,
+                r#"<rect x="{lx}" y="{}" width="{lw}" height="22" rx="11" fill="{}" stroke="{line}" stroke-width="1"/><text x="{}" y="{}" fill="{text}" text-anchor="middle">{}</text>"#,
                 ly - 11.0,
                 hex(t.surface),
                 lx + lw / 2.0,
@@ -524,11 +530,28 @@ pub fn svg(chart: &Flowchart, t: &Theme, cols: u16, rows: u16, pan: (u16, u16)) 
         }
     }
     for p in &l.nodes {
-        let (fill, stroke) = colours(p, t, bg);
+        let (fill, stroke) = match colours(p, t, bg) {
+            // In the picture a plain symbol is a card with a visible edge (CON-211); the text keeps its colours.
+            (f, s) if f == t.surface_raised && s == t.border_subtle => (mix(t.text, bg, 0.07), mix(t.text, bg, 0.38)),
+            c => c,
+        };
         let (fill, stroke) = (hex(fill), hex(stroke));
         let (x, y, w, h) = (px(p.x) + 2.0, py(p.y) + 4.0, p.w as f32 * CW - 4.0, p.h as f32 * CH - 8.0);
         let (cx, cy, r, b) = (x + w / 2.0, y + h / 2.0, x + w, y + h);
-        let st = format!(r#"fill="{fill}" stroke="{stroke}" stroke-width="2.5" stroke-linejoin="round""#);
+        let st = format!(r#"fill="{fill}" stroke="{stroke}" stroke-width="2" stroke-linejoin="round""#);
+        if p.active || p.changed {
+            // The glow: the symbol's outline in the accent, blurred, under the symbol.
+            s += &format!(
+                r#"<rect x="{}" y="{}" width="{}" height="{}" rx="12" fill="{}" opacity="{}" filter="url(#glow)"/>"#,
+                x - 6.0,
+                y - 6.0,
+                w + 12.0,
+                h + 12.0,
+                hex(t.accent_line),
+                if p.active { 0.55 } else { 0.25 }
+            );
+        }
+        s += r#"<g filter="url(#shadow)">"#;
         s += &match p.symbol {
             Symbol::Start | Symbol::End | Symbol::Connector => format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="{}" {st}/>"#, h / 2.0),
             Symbol::Decision => format!(r#"<path d="M{cx} {} L{} {cy} L{cx} {} L{} {cy} Z" {st}/>"#, y - 6.0, r + 6.0, b + 6.0, x - 6.0),
@@ -574,8 +597,9 @@ pub fn svg(chart: &Flowchart, t: &Theme, cols: u16, rows: u16, pan: (u16, u16)) 
                 }
                 out
             }
-            Symbol::Process => format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="9" {st}/>"#),
+            Symbol::Process => format!(r#"<rect x="{x}" y="{y}" width="{w}" height="{h}" rx="10" {st}/>"#),
         };
+        s += "</g>";
         if p.active {
             s += &format!(
                 r#"<rect x="{}" y="{}" width="{}" height="{}" rx="12" fill="none" stroke="{}" stroke-width="2.5"/>"#,
@@ -634,6 +658,22 @@ mod tests {
         assert!(l.nodes[0].y < l.nodes[1].y && l.nodes[1].y < l.nodes[2].y);
         assert_eq!(l.nodes[2].y, l.nodes[3].y);
         assert!(l.nodes[2].x + l.nodes[2].w <= l.nodes[3].x);
+    }
+
+    /// CON-211: the new look renders in every built-in theme, and only the live and changed steps glow.
+    #[test]
+    fn the_look_renders_in_every_theme_and_only_live_steps_glow() {
+        let chart = crate::debug::sample_flow_gallery();
+        let lit = chart.nodes.iter().filter(|n| n.active || n.changed).count();
+        for id in ["dark", "light", "paper", "sand", "blossom", "mist", "nord", "monokai", "cyan"] {
+            let t = Theme::builtin(id).unwrap();
+            let s = svg(&chart, &t, 150, 44, (0, 0));
+            let tree = resvg::usvg::Tree::from_str(&s, &resvg::usvg::Options::default()).unwrap();
+            let mut pixmap = resvg::tiny_skia::Pixmap::new(600, 300).unwrap();
+            resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(0.33, 0.26), &mut pixmap.as_mut());
+            assert_eq!(s.matches("url(#glow)").count(), lit, "{id}");
+            assert_eq!(s.matches("url(#shadow)").count(), chart.nodes.len(), "{id}");
+        }
     }
 
     #[test]
