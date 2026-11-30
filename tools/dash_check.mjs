@@ -89,38 +89,62 @@ const target_ = await js(`(() => { const r = document.getElementById("graph").ge
 results.click_at = target_;
 if (target_) { await mouse("mousePressed", target_[0], target_[1]); await mouse("mouseReleased", target_[0], target_[1]); }
 await sleep(500);
-results.panel_entries = await js(`document.querySelectorAll("#panel .entry").length`);
-results.panel_charts = await js(`document.querySelectorAll("#panel .charts svg").length`);
-results.panel_title = await js(`document.querySelector("#panel h3")?.textContent || ""`);
+// A node of a map opens that map in place, with the node's sheet (CON-210 as amended).
+results.panel_entries = await js(`document.querySelectorAll("#mv-sheet .entry").length`);
+results.panel_charts = await js(`[...document.querySelectorAll("#mv-sheet a.ref[data-map]")].filter((a) => store.flows.has(+a.dataset.map)).length`);
+results.panel_title = await js(`document.querySelector("#mv-sheet h3")?.textContent || ""`);
 await shot("mindmaps-panel.png");
+await js(`closeMap(); true`);
+const settle = async () => { for (let i = 0; i < 80 && await js(`graph.busy`); i++) await sleep(150); };
+await settle();
 // A click on an edge with refs (the arrow 'leads to').
 results.maps_debug = await js(`({ maps: store.maps.size, edges: [...store.maps.values()].reduce((a, m) => a + m.edges.length, 0), graphNodes: graph.nodes.size })`);
 results.edge_panel = await js(`(() => { for (const m of store.maps.values()) for (const x of m.edges) { const a = graph.nodes.get("m" + m.id + ":" + x.from), b = graph.nodes.get("m" + m.id + ":" + x.to); if (a && b) { showPanel({ edge: { a, b, kind: "edge", label: x.label, refs: x.refs, map: m.id } }); return document.querySelectorAll("#panel .entry").length; } } return -1; })()`);
 await shot("mindmaps-edge-panel.png");
 await js(`document.getElementById("closepanel")?.click(); true`);
-// Mind maps as mind maps (CON-210): every root named; a map opened as a tree; a node's refs; Back.
+// Mind maps (CON-210 as amended, journal#1825): every root named; a map opened unfolds in place in
+// the 3D graph, every node of it named, the rest held still and faded; a node's sheet; Back.
 results.mm_root_labels = await js(`[graph.rootLabels, store.maps.size]`);
-const camBefore = await js(`JSON.stringify({ px: graph.cam.px, py: graph.cam.py, dist: graph.cam.dist })`);
+const camKeys = `JSON.stringify(Object.fromEntries(["px", "py", "dist", "yaw", "pitch", "tx", "ty", "tz"].map((k) => [k, Math.round(graph.cam[k] * 100) / 100])))`;
+const camBefore = await js(camKeys);
 const firstMap = await js(`Math.min(...store.maps.keys())`);
+const othersBefore = await js(`JSON.stringify([...graph.nodes.values()].filter((n) => n.map && n.map !== ${firstMap}).map((n) => [n.key, Math.round(n.x), Math.round(n.y), Math.round(n.z)]))`);
 await js(`[...document.querySelectorAll("#maprows .maprow")].find((r) => r.querySelector(".mid").textContent === "#${firstMap}").click(); true`);
-await sleep(1100);
-results.mm_view_open = await js(`!$("mapview").hidden`);
-results.mm_nodes = await js(`[document.querySelectorAll("#mv-body svg g.node[data-id]").length, store.maps.get(${firstMap}).nodes.length]`);
-results.mm_texts = await js(`(() => { const t = document.querySelector("#mv-body svg").textContent; return store.maps.get(${firstMap}).nodes.every((n) => t.includes(n.text.split(" ")[0])); })()`);
+await settle();
+results.mm_view_open = await js(`!$("mapview").hidden && graph.focus === ${firstMap}`);
+results.mm_target_at_root = await js(`(() => { const r = [...graph.nodes.values()].find((n) => n.map === ${firstMap} && n.root); return Math.hypot(graph.cam.tx - r.x, graph.cam.ty - r.y, graph.cam.tz - r.z) < 2; })()`);
+results.mm_nodes = await js(`[graph.labelsDrawn, store.maps.get(${firstMap}).nodes.length]`);
+results.mm_others_drawn_still = await js(`(() => { let other = 0; for (const n of graph.lastProjection.keys()) if (n.map && n.map !== ${firstMap}) other++; return [other > 0, JSON.stringify([...graph.nodes.values()].filter((n) => n.map && n.map !== ${firstMap}).map((n) => [n.key, Math.round(n.x), Math.round(n.y), Math.round(n.z)])) === ${JSON.stringify(othersBefore)}]; })()`);
+// Labels: no two pills cover more than half of the smaller one.
+results.mm_label_overlaps = await js(`(() => { const r = graph.labelRects; let bad = 0; for (let i = 0; i < r.length; i++) for (let j = i + 1; j < r.length; j++) { const a = r[i], b = r[j]; const ox = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)), oy = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y)); if (ox * oy > 0.5 * Math.min(a.w * a.h, b.w * b.h)) bad++; } return [bad, r.length]; })()`);
+results.mm_all_in_view = await js(`(() => { const c = $("graph"); let out = 0; for (const [n, p] of graph.lastProjection) if (n.map === ${firstMap} && (p.x < 0 || p.y < 0 || p.x > c.clientWidth || p.y > c.clientHeight)) out++; return out; })()`);
 await shot("mindmap-view.png");
-const withRefs = await js(`store.maps.get(${firstMap}).nodes.find((n) => (n.refs || []).length)?.id`);
-await js(`document.querySelector('#mv-body svg g.node[data-id="${withRefs}"]').dispatchEvent(new MouseEvent("click", { bubbles: true })); true`);
+// Drag rotates around the map: the root stays near the middle.
+{
+  const yaw0 = await js(`graph.cam.yaw`);
+  const [gx, gy] = await js(`(() => { const r = $("graph").getBoundingClientRect(); return [r.left + 80, r.top + r.height - 80]; })()`);
+  await mouse("mousePressed", gx, gy); for (let i = 1; i <= 5; i++) await mouse("mouseMoved", gx + i * 20, gy); await mouse("mouseReleased", gx + 100, gy);
+  await sleep(300);
+  results.mm_rotates_around_map = await js(`(() => { const r = [...graph.lastProjection.entries()].find(([n]) => n.map === ${firstMap} && n.root)[1]; const c = $("graph"); return [graph.cam.yaw !== ${yaw0}, Math.round(Math.hypot(r.x - c.clientWidth / 2, r.y - c.clientHeight / 2))]; })()`);
+  const d0 = await js(`graph.cam.dist`);
+  await js(`document.querySelector("#mapview button[data-z='in']").click(); true`);
+  results.mm_zoom_button = await js(`graph.cam.dist < ${d0}`);
+  await js(`document.querySelector("#mapview button[data-z='fit']").click(); true`);
+  await settle();
+}
+const withRefs = await js(`store.maps.get(${firstMap}).nodes.find((n) => (n.refs || []).length && n.parent != null)?.id`);
+const mmNodeAt = await js(`(() => { const e = [...graph.lastProjection.entries()].find(([n]) => n.map === ${firstMap} && n.id === ${withRefs}); const r = $("graph").getBoundingClientRect(); return [r.left + e[1].x, r.top + e[1].y]; })()`);
+await mouse("mousePressed", mmNodeAt[0], mmNodeAt[1]); await mouse("mouseReleased", mmNodeAt[0], mmNodeAt[1]);
 await sleep(300);
 results.mm_node_sheet = await js(`[document.querySelectorAll("#mv-sheet .entry").length, store.maps.get(${firstMap}).nodes.find((n) => n.id === ${withRefs}).refs.length]`);
 await shot("mindmap-node.png");
 await js(`$("mv-back").click(); true`);
-await sleep(300);
-results.mm_back = await js(`$("mapview").hidden && JSON.stringify({ px: graph.cam.px, py: graph.cam.py, dist: graph.cam.dist }) === ${JSON.stringify(camBefore)}`);
-// Map 4, which the demo changes at 28 s, is left open to see it redrawn in place.
+await settle();
+results.mm_back = await js(`$("mapview").hidden && graph.focus === null && ${camKeys} === ${JSON.stringify(camBefore)}`);
+// Map 4, which the demo changes at 28 s, is left open to see it change in place.
 await js(`openMap(4); true`);
-await sleep(900);
-await js(`$("mv-body").querySelector(".viewport").zoom.by(1.25); true`);
-results.mm_live_zoom_before = await js(`mapZoom.k`);
+await settle();
+results.mm_live_cam_before = await js(camKeys);
 
 // Flowcharts.
 await js(`showTab("flowcharts"); true`);
@@ -291,7 +315,9 @@ results.u_commits_after_live = await js(`updates.order.length`);
 results.u_live_commit = await js(`updates.order[updates.order.length - 1]?.subject`);
 results.fc_live_redrawn = await js(`({ full: !$("flowview").hidden, added: $("fv-body").querySelector("svg").textContent.includes("Added live"), zoom: $("fv-body").querySelector(".viewport").zoom.k(), sheet: !$("fc-sheet").hidden && $("fc-sheet").querySelector("h3").textContent === "Read" })`);
 await js(`closeFlowView(); closeFlowSheet(); true`);
-results.mm_live_redrawn = await js(`[!$("mapview").hidden, $("mv-body").querySelector("svg").textContent.includes("A node added live"), mapZoom.k]`);
+await js(`showTab("mindmaps"); graph.wake(); true`); await sleep(500); await settle();
+results.mm_live_redrawn = await js(`[!$("mapview").hidden && graph.focus === 4, [...graph.nodes.values()].some((n) => n.map === 4 && n.text === "A node added live"), graph.labelsDrawn === store.maps.get(4).nodes.length, ${camKeys} === ${JSON.stringify(results.mm_live_cam_before)}]`);
+await js(`closeMap(); true`);
 await js(`closeMap(); true`);
 say("changes made: " + readFileSync(changes, "utf8").trim().replace(/\n/g, "; "));
 results.touched = await js(`touched`);
@@ -400,7 +426,20 @@ results.phone_maps_drawer = await js(`getComputedStyle($("maplist")).display !==
 { const [x, y] = await center("#maprows .maprow"); await tapAt(x, y); }
 await sleep(1100);
 results.phone_map_open = await js(`!$("mapview").hidden && $("mapview").getBoundingClientRect().width >= 389`);
-const gnode = await js(`(() => { const g = document.querySelector("#mv-body svg g.node[data-id]"); const r = g.getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
+await sleep(2500);
+const pm = await js(`graph.focus`);
+const d0p = await js(`graph.cam.dist`), yaw0p = await js(`graph.cam.yaw`);
+{ const [vx, vy] = await center("#graph");
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: vx - 20, y: vy + 150, id: 1 }] });
+  for (let i = 1; i <= 6; i++) await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: vx - 20 + i * 12, y: vy + 150, id: 1 }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x: vx - 30, y: vy + 150, id: 1 }, { x: vx + 30, y: vy + 150, id: 2 }] });
+  for (let i = 1; i <= 6; i++) await send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: vx - 30 - i * 10, y: vy + 150, id: 1 }, { x: vx + 30 + i * 10, y: vy + 150, id: 2 }] });
+  await send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] }); }
+await sleep(300);
+results.phone_map_gestures = await js(`[graph.cam.yaw !== ${yaw0p}, graph.cam.dist < ${d0p}]`);
+await js(`graph.fitFocus(); true`); await sleep(1500);
+const gnode = await js(`(() => { const e = [...graph.lastProjection.entries()].find(([n]) => n.map === ${pm} && !n.root); const r = $("graph").getBoundingClientRect(); return [r.left + e[1].x, r.top + e[1].y]; })()`);
 await tapAt(gnode[0], gnode[1]);
 await sleep(300);
 results.phone_map_node = await js(`!$("mv-sheet").hidden`);

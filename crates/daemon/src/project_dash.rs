@@ -282,18 +282,9 @@ impl Feed {
                 };
                 flows.push((id.to_string(), json!({"t": "flowchart", "map": value, "svg": svg})));
             } else {
-                // Each mind map's own drawing, a tree with every node's text, for the map view
-                // (CON-210); drawn again only when the map changed.
-                let h = hash_of(&value);
-                let svg = match self.svgs.get(&id) {
-                    Some((old, svg)) if *old == h => svg.clone(),
-                    _ => {
-                        let svg = mindmap_svg::render_svg(&map, mindmap_svg::Theme::Auto);
-                        self.svgs.insert(id, (h, svg.clone()));
-                        svg
-                    }
-                };
-                minds.push((id.to_string(), json!({"t": "map", "map": value, "svg": svg})));
+                // A mind map opens in the page's own 3D graph (CON-210 as amended, journal#1825):
+                // no drawing of it is sent.
+                minds.push((id.to_string(), json!({"t": "map", "map": value})));
             }
         }
         self.diff("e:", entries, "entry_gone", &mut out);

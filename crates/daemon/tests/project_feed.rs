@@ -122,6 +122,9 @@ fn a_project_feed_sends_the_project_once_then_only_what_changed() {
     assert!(kinds.contains(&"map") && kinds.contains(&"flowchart") && kinds.contains(&"session"), "{kinds:?}");
     let flowchart = state["items"].as_array().unwrap().iter().find(|i| i["t"] == "flowchart").unwrap();
     assert!(flowchart["svg"].as_str().unwrap().starts_with("<svg"), "the daemon draws the chart");
+    // A mind map is drawn by the page in 3D, so no drawing of it comes (CON-210 as amended).
+    let map = state["items"].as_array().unwrap().iter().find(|i| i["t"] == "map").unwrap();
+    assert!(map.get("svg").is_none(), "{map}");
 
     // The daemon's own journal call: pushed at once, and nothing else with it.
     let made = Instant::now();

@@ -110,7 +110,7 @@ The token lets whoever has it see and start games, so keep it to yourself.
 
 Export, on the Updates tab: an SVG of the view (each node a link with a hover title; a commit links to its GitHub page when the project is on GitHub, and the file opened in a browser shows a card on click), an animated GIF of the playback, and video of it for Instagram (Reel 9:16, 4:5, 1:1) and LinkedIn (16:9, 1:1), MP4 at 30 fps, 15 to 60 s. The GIF, and the MP4 when the browser cannot record MP4 itself, are made by the daemon's ffmpeg, so they need ffmpeg installed (CON-210).
 
-**Mind maps** opens on an overview of all the project's maps; a click on one, or on its name in the list, flies into it and shows it as a mind map, drawn as the window and Telegram draw it, with every node's text; a click on a node shows its journal entries, and Back returns to the overview.
+**Mind maps** opens on an overview of all the project's maps; a click on one, or on its name in the list, dives the camera into it and unfolds it in place in the same 3D graph: its nodes spread out with every node's text, the rest of the graph stays around it faded, and the camera turns around that map. A click on a node shows its journal entries and links, a faded node of another map opens that one, and Back folds the map and returns to the overview's camera (CON-210, amended by journal#1825).
 
 The page has harness-multitool.dev's look, dark or light as your system is. It fits any screen: on a narrow window the sidebar becomes a rail of icons, and on a phone a tab bar at the bottom, with Agents opening a conversation full screen. The graphs take touch: one finger turns them, a pinch zooms, two fingers move them, and a tap opens a node.
 

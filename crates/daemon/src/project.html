@@ -200,16 +200,13 @@
   .maprow .mid { color: var(--accent); font-size: 11px; } .maprow .mcount { margin-left: auto; color: var(--muted); font-size: 11px; }
   .maprow.closedmap { opacity: .55; }
   .maps-toggle { display: none; }
-  .mapview { position: absolute; inset: 0; z-index: 5; background: var(--bg); display: flex; flex-direction: column; animation: appear .25s ease-out; }
-  .mv-head { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--surface); }
+  /* An opened map unfolds in the 3D graph itself (CON-210 as amended, journal#1825): the view is a bar over it. */
+  .mapview { position: absolute; left: 0; right: 0; top: 0; z-index: 5; animation: appear .25s ease-out; }
+  .mv-head { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--glass); backdrop-filter: blur(10px); }
+  #mv-sheet { z-index: 6; }
   .mv-head button { background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 4px 12px; cursor: pointer; }
   .mv-head .mv-zoom { margin-left: auto; display: flex; gap: 4px; }
   .mv-head .mv-zoom button { border-radius: 6px; padding: 3px 9px; }
-  #mv-body { flex: 1; overflow: hidden; display: flex; }
-  #mv-body .viewport { flex: 1; max-height: none; }
-  #mv-body svg g.node { cursor: pointer; }
-  #mv-body svg g.node:hover { filter: brightness(1.25); }
-  #mv-body svg g.node.hl > * { stroke: var(--accent); stroke-width: 3px; }
   @media (max-width: 719px) {
     .maplist { display: none; left: 8px; right: 8px; width: auto; top: 54px; bottom: 8px; }
     body.show-maps .maplist { display: flex; }
@@ -385,10 +382,9 @@
     <button class="maps-toggle" id="maps-toggle">Maps</button>
     <div class="maplist" id="maplist"><input id="mapq" type="search" placeholder="Find a map"><div id="maprows"></div></div>
     <div class="mapview" id="mapview" hidden>
-      <div class="mv-head"><button id="mv-back">← All maps</button><strong id="mv-title"></strong><span class="mv-zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button><button data-z="1">1:1</button></span></div>
-      <div id="mv-body"></div>
-      <div id="mv-sheet" class="sheet" hidden></div>
+      <div class="mv-head"><button id="mv-back">← All maps</button><strong id="mv-title"></strong><span class="mv-zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button></span></div>
     </div>
+    <div id="mv-sheet" class="sheet" hidden></div>
     <div class="tip" id="tip" hidden></div>
     <div id="panel" class="sheet" hidden></div>
   </section>
@@ -786,8 +782,12 @@ const graph = (() => {
   const canvas = $("graph"), cx = canvas.getContext("2d");
   const nodes = new Map(); // key -> node
   let edges = [];          // {a, b, kind, label, refs, map}
-  const cam = { yaw: 0.6, pitch: 0.35, dist: 1400, px: 0, py: 0 };
+  // tx, ty, tz: the point the camera turns around (the project, or an opened map's root).
+  const cam = { yaw: 0.6, pitch: 0.35, dist: 1400, px: 0, py: 0, tx: 0, ty: 0, tz: 0 };
   let alpha = 0, frame = 0, hover = null, selected = null, w = 0, h = 0, dpr = 1, fitted = false;
+  // An opened map unfolds in place (journal#1825): `focus` is its id; `goal` eases the camera.
+  let focus = null, focusFitted = false, goal = null;
+  const inFocus = (n) => focus !== null && n.map === focus;
   const P = { key: "P", x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, kind: "project", text: "", fixed: true };
   nodes.set("P", P);
 
@@ -855,17 +855,27 @@ const graph = (() => {
       const a = list[i];
       for (let j = i + 1; j < n; j++) {
         const b = list[j];
+        // While a map is open only its nodes move: pairs of two others need no force.
+        const fa = inFocus(a), fb = inFocus(b);
+        if (focus !== null && !fa && !fb) continue;
         let dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
         let d2 = dx * dx + dy * dy + dz * dz;
-        if (d2 > 90000 && !(a.root && b.root)) continue;
+        const both = fa && fb;
+        if (d2 > (both ? 640000 : 90000) && !(a.root && b.root)) continue;
         if (d2 < 1) { dx = Math.random() - .5; dy = Math.random() - .5; dz = Math.random() - .5; d2 = 1; }
-        const f = 900 / d2 * alpha;
+        // The open map's nodes push each other apart harder, to leave room for their names.
+        const f = (both ? 30000 : 900) / d2 * alpha;
         a.vx += dx * f; a.vy += dy * f; a.vz += dz * f;
         b.vx -= dx * f; b.vy -= dy * f; b.vz -= dz * f;
       }
     }
+    // In an open map a branch grows with the number of its siblings, so a crowded node's names fit.
+    const kids = new Map();
+    if (focus !== null) for (const e of edges) if (e.kind === "tree" && e.map === focus) kids.set(e.a, (kids.get(e.a) || 0) + 1);
     for (const e of edges) {
-      const len = e.kind === "root" ? 380 : e.kind === "tree" ? 55 : e.kind === "edge" ? 70 : 160;
+      const open = focus !== null && e.map === focus && e.kind !== "cross";
+      const spread = open && e.kind === "tree" ? Math.max(1, Math.sqrt((kids.get(e.a) || 1) / 2)) : 1;
+      const len = e.kind === "root" ? 380 : e.kind === "tree" ? (open ? 150 * spread : 55) : e.kind === "edge" ? (open ? 170 : 70) : 160;
       const k = e.kind === "cross" ? 0.004 : 0.03;
       const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, dz = e.b.z - e.a.z;
       const d = Math.hypot(dx, dy, dz) || 1, f = (d - len) / d * k * alpha;
@@ -874,6 +884,8 @@ const graph = (() => {
     }
     for (const a of list) {
       if (a.fixed) { a.x = a.y = a.z = a.vx = a.vy = a.vz = 0; continue; }
+      // While a map is open, the rest of the graph and the map's root are held where they are.
+      if (focus !== null && (!inFocus(a) || a.root)) { a.vx = a.vy = a.vz = 0; continue; }
       a.vx *= 0.6; a.vy *= 0.6; a.vz *= 0.6;
       a.x += a.vx; a.y += a.vy; a.z += a.vz;
     }
@@ -882,7 +894,61 @@ const graph = (() => {
       alpha = 0;
       // The first time the layout settles, the camera steps back until the whole graph is in view.
       if (!fitted) { fitted = true; fit(); }
+      if (focus !== null && !focusFitted) { focusFitted = 1; fitFocus(); }
     }
+  }
+  // The distance that shows the whole open map around its root.
+  // The distance and offset that make the open map, names included, fill what the list and the bar
+  // leave of the canvas: measured on screen, since a 3D extent says little of the drawn one.
+  function fitFocus() {
+    const root = focusRoot();
+    if (!root) return;
+    const list = $("maplist").offsetParent && w > 720 ? $("maplist").offsetWidth + 24 : 0;
+    const bar = 56, room = { x: 16, y: bar + 8, w: w - list - 32, h: h - bar - 24 };
+    // Measured as the camera will be once it has arrived, not where it is mid-flight.
+    const now = { ...cam };
+    Object.assign(cam, goal || {}, { tx: root.x, ty: root.y, tz: root.z, px: 0, py: 0 });
+    let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+    for (const n of nodes.values()) {
+      if (!inFocus(n)) continue;
+      const p = project(n);
+      if (!p) continue;
+      x0 = Math.min(x0, p.x - 110); x1 = Math.max(x1, p.x + 110); y0 = Math.min(y0, p.y - 12); y1 = Math.max(y1, p.y + 44);
+    }
+    const from = cam.dist;
+    Object.assign(cam, now);
+    if (!isFinite(x0)) return;
+    // Drawn size goes as 1 / distance (the map's root is the camera's target, on screen at the
+    // canvas's centre with no pan).
+    const k = Math.min(room.w / (x1 - x0), room.h / (y1 - y0));
+    const dist = Math.max(250, Math.min(9000, from / Math.max(0.2, Math.min(4, k))));
+    const f = from / dist;
+    const mx = w / 2 + ((x0 + x1) / 2 - w / 2) * f, my = h / 2 + ((y0 + y1) / 2 - h / 2) * f;
+    goal = { ...(goal || {}), tx: root.x, ty: root.y, tz: root.z, dist, px: room.x + room.w / 2 - mx, py: room.y + room.h / 2 - my };
+    wake();
+  }
+  function focusRoot() { for (const n of nodes.values()) if (inFocus(n) && n.root) return n; return null; }
+  function open(id) {
+    focus = id; focusFitted = false;
+    const root = focusRoot();
+    if (root) goal = { tx: root.x, ty: root.y, tz: root.z, px: 0, py: 0, dist: Math.min(cam.dist, 1200) };
+    reheat(0.7);
+  }
+  function close(back) {
+    focus = null; focusFitted = true;
+    goal = back ? { tx: back.tx, ty: back.ty, tz: back.tz, px: back.px, py: back.py, dist: back.dist, yaw: back.yaw, pitch: back.pitch } : null;
+    reheat(0.5);
+  }
+  // The camera moves a little toward its goal each frame; it is there when close enough.
+  function ease() {
+    if (!goal) return false;
+    let moving = false;
+    for (const k of Object.keys(goal)) {
+      const d = goal[k] - cam[k];
+      if (Math.abs(d) > (k === "yaw" || k === "pitch" ? 0.001 : 0.5)) { cam[k] += d * 0.14; moving = true; } else cam[k] = goal[k];
+    }
+    if (!moving) goal = null;
+    return moving;
   }
   function fit() {
     let r = 0;
@@ -893,12 +959,24 @@ const graph = (() => {
   }
   function project(p) {
     const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
-    const x1 = p.x * cy - p.z * sy, z1 = p.x * sy + p.z * cy;
-    const y2 = p.y * cp - z1 * sp, z2 = p.y * sp + z1 * cp;
+    const X = p.x - cam.tx, Y = p.y - cam.ty, Z = p.z - cam.tz;
+    const x1 = X * cy - Z * sy, z1 = X * sy + Z * cy;
+    const y2 = Y * cp - z1 * sp, z2 = Y * sp + z1 * cp;
     const depth = z2 + cam.dist;
     if (depth < 20) return null;
     const s = 900 / depth;
     return { x: w / 2 + cam.px + x1 * s, y: h / 2 + cam.py + y2 * s, s, depth };
+  }
+  // A name in at most two lines of about `max` pixels, the rest cut with an ellipsis.
+  function wrapLabel(text, max) {
+    const words = String(text).split(/\s+/), lines = [""];
+    for (const word of words) {
+      const next = lines[lines.length - 1] ? lines[lines.length - 1] + " " + word : word;
+      if (cx.measureText(next).width <= max || !lines[lines.length - 1]) lines[lines.length - 1] = next;
+      else if (lines.length < 2) lines.push(word);
+      else { lines[1] += " …"; break; }
+    }
+    return lines.map((l) => { while (cx.measureText(l).width > max + 20 && l.length > 4) l = l.slice(0, -2) + "…"; return l; });
   }
   function draw() {
     if (!w || !h) return;
@@ -909,7 +987,8 @@ const graph = (() => {
     for (const e of edges) {
       const a = at.get(e.a), b = at.get(e.b);
       if (!a || !b) continue;
-      const near = Math.min(1, 1600 / ((a.depth + b.depth) / 2));
+      // While a map is open, what is not its own is drawn faint around it.
+      const near = Math.min(1, 1600 / ((a.depth + b.depth) / 2)) * (focus === null ? 1 : e.map === focus || inFocus(e.a) || inFocus(e.b) ? 2.2 : 0.15);
       const on = selected && selected.edge === e;
       cx.strokeStyle = on ? "#ffffff" : e.kind === "cross" ? `rgba(252,196,25,${0.7 * near})` : e.kind === "edge" ? `rgba(218,119,242,${0.7 * near})` : e.kind === "root" ? `rgba(122,162,247,${0.35 * near})` : `rgba(160,170,190,${0.45 * near})`;
       cx.lineWidth = on ? 2.5 : e.kind === "cross" ? 1.4 : 1;
@@ -919,8 +998,9 @@ const graph = (() => {
     cx.setLineDash([]);
     const order = [...at.entries()].sort((p, q) => q[1].depth - p[1].depth);
     for (const [n, p] of order) {
-      const r = Math.max(2, (n.kind === "project" ? 16 : n.root ? 9 : 5.5) * p.s);
-      cx.globalAlpha = (n.state === "dropped" || n.mapState === "closed") ? 0.35 : Math.min(1, 0.35 + 1200 / p.depth * 0.5);
+      // The open map's nodes are drawn larger, to read as the subject (journal#1825).
+      const r = Math.max(2, (n.kind === "project" ? 16 : n.root ? 9 : 5.5) * p.s * (inFocus(n) ? 2.2 : 1));
+      cx.globalAlpha = ((n.state === "dropped" || n.mapState === "closed") ? 0.35 : Math.min(1, 0.35 + 1200 / p.depth * 0.5)) * (focus !== null && !inFocus(n) ? 0.15 : 1);
       cx.fillStyle = KIND_COLOR[n.kind] || "#adb5bd";
       cx.beginPath(); cx.arc(p.x, p.y, r, 0, Math.PI * 2); cx.fill();
       if (n.state === "done") { cx.strokeStyle = "#51cf66"; cx.lineWidth = 1.5; cx.stroke(); }
@@ -931,9 +1011,41 @@ const graph = (() => {
     // Names: the project, the maps' roots when near, and the node under the pointer.
     cx.font = "12px system-ui, sans-serif"; cx.textAlign = "center";
     let rootLabels = 0;
+    // The open map: every node named by its text, on up to two lines, nearest drawn last.
+    const rects = [];
+    if (focus !== null) {
+      cx.font = "13px system-ui, sans-serif"; cx.textAlign = "center";
+      // Placed nearest first: a name goes under its node, else above it, else beside; one that
+      // fits nowhere is drawn faint. Then painted farthest first, so near names lie on top.
+      const placed = [];
+      const hits = (r) => placed.some((q) => !q.faint && r.x < q.x + q.w && q.x < r.x + r.w && r.y < q.y + q.h && q.y < r.y + r.h);
+      for (const [n, p] of [...order].reverse()) {
+        if (!inFocus(n)) continue;
+        const lines = wrapLabel(n.root ? `#${n.map} ${n.title}` : n.text, 200);
+        const tw = Math.max(...lines.map((l) => cx.measureText(l).width)) + 12, hh = lines.length * 15 + 5;
+        const spots = [[p.x - tw / 2, p.y + p.r + 4], [p.x - tw / 2, p.y - p.r - 4 - hh], [p.x + p.r + 6, p.y - hh / 2], [p.x - p.r - 6 - tw, p.y - hh / 2]];
+        let at = spots.map(([x, y]) => ({ x, y, w: tw, h: hh })).find((r) => !hits(r));
+        const faint = !at;
+        if (!at) at = { x: spots[0][0], y: spots[0][1], w: tw, h: hh };
+        placed.push({ ...at, n, lines, faint, depth: p.depth });
+      }
+      for (const r of placed.reverse()) {
+        cx.globalAlpha = r.faint ? 0.3 : r.n.state === "dropped" ? 0.55 : 1;
+        cx.fillStyle = "rgba(15,17,21,.82)"; cx.beginPath(); cx.roundRect(r.x, r.y, r.w, r.h, 6); cx.fill();
+        cx.fillStyle = KIND_COLOR[r.n.kind] || "#adb5bd"; cx.fillRect(r.x, r.y + 4, 2, r.h - 8);
+        cx.fillStyle = r.n.root ? "#ffffff" : "#e6e9ef";
+        r.lines.forEach((l, i) => cx.fillText(l, r.x + r.w / 2, r.y + 14 + i * 15));
+        rects.push({ x: r.x, y: r.y, w: r.w, h: r.h, depth: r.depth, faint: r.faint });
+      }
+      cx.globalAlpha = 1;
+    }
+    graph.labelRects = rects;
+    graph.labelsDrawn = rects.length;
     for (const [n, p] of order) {
+      if (focus !== null && inFocus(n)) continue;
       // Every map's root is named (CON-210); a node only under the pointer.
       if (!(n.kind === "project" || n.root || n === hover || (selected && selected.node === n))) continue;
+      if (focus !== null && n !== hover) continue;
       if (n.root) rootLabels++;
       const label = n.kind === "project" ? $("project").textContent : (n.root ? `#${n.map} ${n.title}` : n.text);
       const text = label.length > 60 ? label.slice(0, 60) + "…" : label;
@@ -949,9 +1061,12 @@ const graph = (() => {
     if (tab !== "mindmaps") return;
     const started = performance.now();
     if (alpha > 0) for (let i = 0; i < 2; i++) step();
+    const easing = ease();
+    // The first fit is made while the camera still flies in; once all is still, it is made again.
+    if (focus !== null && focusFitted === 1 && !easing && alpha === 0) { focusFitted = 2; fitFocus(); }
     draw();
     graph.frameMs = performance.now() - started;
-    if (alpha > 0) wake();
+    if (alpha > 0 || easing || goal) wake();
   }
   function pick(mx, my) {
     const at = graph.lastProjection || new Map();
@@ -977,6 +1092,7 @@ const graph = (() => {
     if (drag) {
       const dx = ev.clientX - drag.x, dy = ev.clientY - drag.y;
       if (Math.abs(dx) + Math.abs(dy) > 2) drag.moved = true;
+      if (goal) { delete goal.yaw; delete goal.pitch; if (drag.pan) { delete goal.px; delete goal.py; } }
       if (drag.pan) { cam.px += dx; cam.py += dy; } else { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.006)); }
       drag.x = ev.clientX; drag.y = ev.clientY;
       wake(); return;
@@ -987,7 +1103,7 @@ const graph = (() => {
     const tip = $("tip");
     if (hit) {
       tip.hidden = false; tip.style.left = (ev.clientX - r.left + 14) + "px"; tip.style.top = (ev.clientY - r.top + 10) + "px";
-      tip.textContent = hit.node ? (hit.node.kind === "project" ? "the project" : `${hit.node.kind}: ${hit.node.text}`) : `${hit.edge.kind === "cross" ? "link across maps" : hit.edge.kind === "edge" ? "arrow" : "branch"}${hit.edge.label ? ": " + hit.edge.label : ""}`;
+      tip.textContent = hit.node ? (hit.node.kind === "project" ? "the project" : `${hit.node.kind}: ${hit.node.text}${focus !== null && !inFocus(hit.node) ? `  (map #${hit.node.map}: click to open it)` : ""}`) : `${hit.edge.kind === "cross" ? "link across maps" : hit.edge.kind === "edge" ? "arrow" : "branch"}${hit.edge.label ? ": " + hit.edge.label : ""}`;
     } else tip.hidden = true;
     if (next !== hover) { hover = next; wake(); }
   });
@@ -998,18 +1114,28 @@ const graph = (() => {
     const r = canvas.getBoundingClientRect();
     const hit = pick(ev.clientX - r.left, ev.clientY - r.top);
     selected = hit;
-    if (hit && hit.node && hit.node.map) openMap(hit.node.map, hit.node.id); else showPanel(hit);
+    clicked(hit);
     wake();
   });
-  canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); cam.dist = Math.max(150, Math.min(9000, cam.dist * (ev.deltaY < 0 ? 0.88 : 1.14))); wake(); }, { passive: false });
+  // In the overview a node opens its map; in an open map, its node's sheet, or another map.
+  function clicked(hit) {
+    if (focus !== null) {
+      if (hit && hit.node && inFocus(hit.node)) return mapNodeSheet(store.maps.get(focus), hit.node.id);
+      if (hit && hit.node && hit.node.map) return openMap(hit.node.map, hit.node.id);
+      $("mv-sheet").hidden = true; return;
+    }
+    if (hit && hit.node && hit.node.map) openMap(hit.node.map, hit.node.id); else showPanel(hit);
+  }
+  const zoomBy = (f) => { if (goal) delete goal.dist; cam.dist = Math.max(150, Math.min(9000, cam.dist * f)); wake(); };
+  canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); zoomBy(ev.deltaY < 0 ? 0.88 : 1.14); }, { passive: false });
   window.addEventListener("resize", () => tab === "mindmaps" && resize());
   touchGestures(canvas, {
     rotate: (dx, dy) => { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.006)); wake(); },
     pan: (dx, dy) => { cam.px += dx; cam.py += dy; wake(); },
-    zoom: (f) => { cam.dist = Math.max(150, Math.min(9000, cam.dist / f)); wake(); },
-    tap: (x, y) => { selected = pick(x, y); if (selected && selected.node && selected.node.map) openMap(selected.node.map, selected.node.id); else showPanel(selected); wake(); },
+    zoom: (f) => zoomBy(1 / f),
+    tap: (x, y) => { selected = pick(x, y); clicked(selected); wake(); },
   });
-  return { cam, setMap, dropMap, wake, resize, reheat, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null };
+  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
 })();
 
 function entriesHtml(ids) {
@@ -1072,22 +1198,21 @@ function showPanel(hit) {
 }
 $("panel").addEventListener("click", (ev) => { const ref = ev.target.closest("a.ref"); if (ref) openEntry(+ref.dataset.ref); });
 
-function putMap(map, svgText) {
+function putMap(map) {
   store.maps.set(map.id, map);
-  if (svgText) mapSvgs.set(map.id, svgText);
+  // The open map changes in place, in the graph itself; the camera stays (journal#1825).
   graph.setMap(map); counts(); mapRow(map);
-  // The open map, redrawn in place at its zoom.
-  if (openMapId === map.id && svgText) drawMapView();
+  if (openMapId === map.id) $("mv-title").textContent = `#${map.id} ${map.title}`;
 }
 function dropMap(id) {
-  store.maps.delete(id); mapSvgs.delete(id); graph.dropMap(id); counts();
+  store.maps.delete(id); graph.dropMap(id); counts();
   mapRows.get(id)?.remove(); mapRows.delete(id);
   if (openMapId === id) closeMap();
 }
 
-// ---- A map's own view (CON-210): the overview's list, and a map drawn as a tree ----
-const mapSvgs = new Map(), mapRows = new Map();
-let openMapId = null, mapZoom = { k: 1 }, savedCam = null, highlight = null;
+// ---- A map opened in the graph (CON-210 as amended, journal#1825), and the overview's list ----
+const mapRows = new Map();
+let openMapId = null, savedCam = null;
 function mapRow(map) {
   let row = mapRows.get(map.id);
   if (!row) { row = el("button", "maprow"); row.onclick = () => { document.body.classList.remove("show-maps"); openMap(map.id); }; mapRows.set(map.id, row); }
@@ -1101,42 +1226,18 @@ function mapRow(map) {
 }
 $("mapq").addEventListener("input", () => { const q = $("mapq").value.toLowerCase(); for (const r of mapRows.values()) r.hidden = !r.dataset.title.includes(q); });
 $("maps-toggle").onclick = () => document.body.classList.toggle("show-maps");
+// The camera dives into the map's root and the map unfolds there, the rest of the graph around it.
 function openMap(id, node) {
-  if (!store.maps.has(id)) return;
-  const root = graph.nodes.get(`m${id}:${store.maps.get(id).root}`);
-  savedCam = { ...graph.cam };
-  highlight = node ?? null;
-  // The camera flies to the map's root, then the map opens.
-  const from = { ...graph.cam }, started = performance.now();
-  const p = root && graph.lastProjection?.get(root);
-  const r = $("graph").getBoundingClientRect();
-  const to = p ? { px: from.px + (r.width / 2 - p.x), py: from.py + (r.height / 2 - p.y), dist: from.dist * 0.45 } : from;
-  const fly = (now) => {
-    const t = Math.min(1, (now - started) / 600), e = t * (2 - t);
-    graph.cam.px = from.px + (to.px - from.px) * e; graph.cam.py = from.py + (to.py - from.py) * e; graph.cam.dist = from.dist + (to.dist - from.dist) * e;
-    graph.wake();
-    if (t < 1) requestAnimationFrame(fly); else { openMapId = id; mapZoom = { k: 1 }; drawMapView(true); }
-  };
-  requestAnimationFrame(fly);
-}
-function drawMapView(first) {
-  const map = store.maps.get(openMapId), text = mapSvgs.get(openMapId);
-  if (!map || !text) return;
+  const map = store.maps.get(id);
+  if (!map) return;
+  if (openMapId === null) savedCam = { ...graph.cam };
+  openMapId = id;
+  $("panel").hidden = true; $("mv-sheet").hidden = true;
   $("mv-title").textContent = `#${map.id} ${map.title}`;
-  const body = $("mv-body");
-  const viewport = chartViewport(text, mapZoom);
-  body.replaceChildren(viewport);
   $("mapview").hidden = false;
-  if (first) viewport.zoom.fit();
-  for (const g of viewport.querySelectorAll("g.node[data-id]")) if (+g.dataset.id === highlight) g.classList.add("hl");
-  viewport.addEventListener("click", (ev) => {
-    const g = ev.target.closest("g.node[data-id]");
-    if (!g) return;
-    highlight = +g.dataset.id;
-    for (const o of viewport.querySelectorAll("g.node.hl")) o.classList.remove("hl");
-    g.classList.add("hl");
-    mapNodeSheet(map, +g.dataset.id);
-  });
+  graph.open(id);
+  // A node clicked in the overview shows its sheet at once.
+  if (node != null && node !== map.root) mapNodeSheet(map, node);
 }
 function mapNodeSheet(map, id) {
   const n = map.nodes.find((x) => x.id === id);
@@ -1156,19 +1257,19 @@ function mapNodeSheet(map, id) {
 $("mv-sheet").addEventListener("click", (ev) => {
   const a = ev.target.closest("a.ref");
   if (!a) return;
-  if (a.dataset.map) { const id = +a.dataset.map; if (store.maps.has(id)) { $("mv-sheet").hidden = true; openMapId = id; highlight = null; mapZoom = { k: 1 }; drawMapView(true); } else { closeMap(); showTab("flowcharts"); } }
+  if (a.dataset.map) { const id = +a.dataset.map; if (store.maps.has(id)) openMap(id); else { closeMap(); showTab("flowcharts"); } }
   else openEntry(+a.dataset.ref);
 });
+// Back: the map folds and the camera returns to where it was before the first map was opened.
 function closeMap() {
   $("mapview").hidden = true; $("mv-sheet").hidden = true; openMapId = null;
-  if (savedCam) { Object.assign(graph.cam, savedCam); savedCam = null; graph.wake(); }
+  graph.close(savedCam); savedCam = null;
 }
 $("mv-back").onclick = closeMap;
 $("mapview").querySelector(".mv-zoom").addEventListener("click", (ev) => {
   const b = ev.target.closest("button[data-z]");
-  const z = $("mv-body").querySelector(".viewport")?.zoom;
-  if (!b || !z) return;
-  ({ in: () => z.by(1.25), out: () => z.by(0.8), fit: z.fit, 1: z.reset })[b.dataset.z]();
+  if (!b) return;
+  ({ in: () => graph.zoomBy(0.8), out: () => graph.zoomBy(1.25), fit: graph.fitFocus })[b.dataset.z]();
 });
 
 // ---- Agents ----
@@ -1809,7 +1910,7 @@ function apply(item) {
   switch (item.t) {
     case "entry": return putEntry(item.entry, applying);
     case "entry_gone": return dropEntry(+item.id);
-    case "map": return putMap(item.map, item.svg);
+    case "map": return putMap(item.map);
     case "map_gone": return dropMap(+item.id);
     case "flowchart": return putFlow(item);
     case "flowchart_gone": return dropFlow(+item.id);
