@@ -651,7 +651,7 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
         let (ka, kb) = (nodes[&e.from].kind.as_str(), nodes[&e.to].kind.as_str());
         // A path from the drawing's own coordinates, shifted onto the page.
         let pt = |x: f64, y: f64| format!("{} {}", n(x + dx), n(y + dy));
-        let (path, lx, ly) = if !is_back(e) {
+        let (path, lx, ly, flip) = if !is_back(e) {
             let way: Vec<(f64, f64)> = routes.get(&(e.from, e.to)).cloned().unwrap_or_default();
             let v = vertex.get(&e.id).copied().unwrap_or(0);
             let (x1, y1) = port(a, ka, down, true, out_t.get(&e.id).copied().unwrap_or(0.0), v);
@@ -680,14 +680,20 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
                 cur = next;
             }
             // The label sits by the arrow's start, where "yes"/"no" belong.
-            let (lx, ly) = if side_exit {
-                if down { (x1 + v as f64 * 6.0 - if v < 0 { 24.0 } else { 0.0 }, y1 - 6.0) } else { (x1 + 6.0, y1 + v as f64 * 14.0) }
+            // A side exit's pill sits outside the vertex, above its line, so it never covers the
+            // decision's text (CON-211); `flip` ends it at the vertex instead of starting there.
+            let (lx, ly, flip) = if side_exit {
+                if down {
+                    if v < 0 { (x1 + 3.0, y1 - 8.0, true) } else { (x1 + 11.0, y1 - 8.0, false) }
+                } else {
+                    (x1 + 6.0, y1 + v as f64 * 14.0, false)
+                }
             } else if down {
-                (x1 + 5.0, y1 + 15.0)
+                (x1 + 5.0, y1 + 15.0, false)
             } else {
-                (x1 + 8.0, y1 - 6.0)
+                (x1 + 8.0, y1 - 6.0, false)
             };
-            (d, lx, ly)
+            (d, lx, ly, flip)
         } else {
             // Loop back: out of the far side into the gap after the source's
             // layer, along a lane beside every layer, into the gap before the
@@ -702,6 +708,7 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
                     rounded(&[(x1, y1), (x1, g1), (x, g1), (x, g2), (x2, g2), (x2, y2)].map(|(a, b)| (a + dx, b + dy)), 10.0),
                     x + 6.0,
                     (g1 + g2) / 2.0,
+                    false,
                 )
             } else {
                 let y = lanes_from + 16.0 + lane - 14.0;
@@ -712,6 +719,7 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
                     rounded(&[(x1, y1), (g1, y1), (g1, y), (g2, y), (g2, y2), (x2, y2)].map(|(a, b)| (a + dx, b + dy)), 10.0),
                     (g1 + g2) / 2.0,
                     y + 15.0,
+                    false,
                 )
             }
         };
@@ -731,6 +739,7 @@ pub fn render_svg(map: &Map, theme: Theme) -> String {
         }
         if !label.is_empty() {
             let lw = text_width(&label, 11.0) + 14.0;
+            let lx = if flip { lx - lw } else { lx };
             labels.push_str(&format!(
                 "<g class=\"label\" data-edge=\"{}\" data-from=\"{}\" data-to=\"{}\"><rect class=\"lbg\" x=\"{}\" y=\"{}\" width=\"{}\" height=\"17\" rx=\"8.5\" fill=\"{}\" stroke=\"{}\" stroke-width=\"0.8\" stroke-opacity=\"0.5\"/><text class=\"mu\" x=\"{}\" y=\"{}\" font-size=\"11\" fill=\"{}\">{}</text></g>\n",
                 e.id, e.from, e.to, n(lx + dx - 7.0), n(ly + dy - 12.5), n(lw), pal.surface, pal.muted, n(lx + dx), n(ly + dy), pal.muted, esc(&label)

@@ -199,6 +199,28 @@ fn a_conversation_feed_sends_its_items_then_what_it_grows_by() {
 /// For a browser (CON-206): with MT_PROJECT_DASH_LIVE=<seconds> and MT_PROJECT_DASH_URL=<file>, a
 /// daemon of its own serves a fixture project and writes the page's address to the file. After 25 s
 /// it makes one change of each kind, 3 s apart, and says so in <file>.changes. Skipped otherwise.
+/// `MT_PROJECT_DASH_SERVE=<data dir> MT_PROJECT_DASH_ROOT=<project folder> MT_PROJECT_DASH_URL=<file>
+/// MT_PROJECT_DASH_LIVE=<seconds>`: a daemon of its own serves the dashboard of a real project's
+/// journal, imported into <data dir> with `multitool journal import`, so a new page can be seen on
+/// it before release (CON-211). Nothing else runs: no Telegram, no reap. Skipped otherwise.
+#[test]
+fn project_dashboard_of_an_imported_journal() {
+    let (Some(secs), Some(out), Some(data), Some(root)) = (
+        std::env::var("MT_PROJECT_DASH_LIVE").ok().and_then(|s| s.parse::<u64>().ok()),
+        std::env::var_os("MT_PROJECT_DASH_URL"),
+        std::env::var_os("MT_PROJECT_DASH_SERVE"),
+        std::env::var("MT_PROJECT_DASH_ROOT").ok(),
+    ) else {
+        return;
+    };
+    let data = Path::new(&data);
+    let daemon = Daemon::start(data, 0).unwrap();
+    // A read makes the project known to the daemon.
+    memory(data, &root, json!({"op": "map_list"}));
+    std::fs::write(&out, format!("http://127.0.0.1:{}{}?token={}", daemon.port(), project_path(data, &root), daemon.admin_token())).unwrap();
+    std::thread::sleep(Duration::from_secs(secs));
+}
+
 #[test]
 fn project_dashboard_live_demo() {
     let (Some(secs), Some(out)) = (std::env::var("MT_PROJECT_DASH_LIVE").ok().and_then(|s| s.parse::<u64>().ok()), std::env::var_os("MT_PROJECT_DASH_URL")) else { return };

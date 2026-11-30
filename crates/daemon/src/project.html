@@ -128,6 +128,12 @@
   #fc-sheet { z-index: 7; }
   #fv-body { flex: 1; overflow: hidden; display: flex; }
   #fv-body .viewport { flex: 1; max-height: none; }
+  /* The chart and its card are one surface (the owner, 2026-11-30): the drawing's own background and
+     dot grid give way to the card's, which fills the whole card, and the drawing sits centred in it. */
+  .viewport.chart { background-color: var(--bg); background-image: radial-gradient(circle, color-mix(in srgb, var(--muted) 38%, transparent) 0.9px, transparent 1.2px); background-size: 18px 18px; }
+  .viewport.chart svg { display: block; margin: 0 auto; }
+  .viewport.chart svg > rect.bg, .viewport.chart svg > rect[fill="url(#dots)"] { display: none; }
+  #fv-body .viewport.chart { display: block; }
   .chart svg g[data-id] { cursor: pointer; transition: opacity .15s; }
   .chart svg path.arrow, .chart svg g.label { transition: opacity .15s, stroke .15s; }
   .chart svg.dimmed g[data-id]:not(.lit), .chart svg.dimmed path.arrow:not(.lit), .chart svg.dimmed g.label:not(.lit) { opacity: .18; }
