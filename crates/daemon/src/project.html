@@ -247,6 +247,11 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   /* Its own background, not a transparent one: Chrome paints a frame whose colour scheme differs
      from its page's opaque, so the site matches the dashboard's background instead. */
   body.embed main { grid-column: 1 / -1; grid-row: 1 / -1; }
+  /* Its tour's cards come in from the right, one after another, as a slider. */
+  body.embed #panel { max-height: 38%; }
+  body.embed #panel.slide { animation: slide-in .45s ease-out; }
+  @keyframes slide-in { from { opacity: 0; transform: translateX(40px); } to { opacity: 1; transform: none; } }
+  @media (prefers-reduced-motion: reduce) { body.embed #panel.slide { animation: none; } }
   /* The presentation: nothing but the graph and its time, for a recording. */
   body.present { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
   body.present header, body.present nav, body.present .legend, body.present .keys, body.present .bar.auto-hide { visibility: hidden; }
@@ -1181,6 +1186,8 @@ const graph = (() => {
   });
   // In the overview a node opens its map; in an open map, its node's sheet, or another map.
   function clicked(hit) {
+    // The site's first screen (CON-217): a click shows the node and its entries in place.
+    if (embedGraph) { tourPause(); return showPanel(hit); }
     if (focus !== null) {
       if (hit && hit.node && inFocus(hit.node)) return mapNodeSheet(store.maps.get(focus), hit.node.id);
       if (hit && hit.node && hit.node.map) return openMap(hit.node.map, hit.node.id);
@@ -2410,6 +2417,29 @@ if (embedGraph) {
   if (!still) graph.turn(0.0016);
 }
 showTab(tab);
+// The first screen's tour (CON-217, journal#1943): every `tour` seconds the next node that cites
+// journal entries is lit, and its card and entries show in the panel below it; a drag, a wheel, a
+// pinch or a click holds the tour for 15 s.
+const tourSeconds = embedGraph ? +(modes.get("tour") || 0) : 0;
+let tourHeldUntil = 0, tourStep = 0;
+function tourPause() { tourHeldUntil = performance.now() + 15000; }
+if (tourSeconds > 0) {
+  for (const kind of ["pointerdown", "wheel", "touchstart"]) $("graph").addEventListener(kind, tourPause, { passive: true });
+  const tourNext = () => {
+    if (performance.now() < tourHeldUntil) return;
+    const lit = [...graph.nodes.values()].filter((n) => n.kind !== "project" && (n.refs || []).some((r) => store.entries.has(r)));
+    if (!lit.length) return;
+    // Spread over the graph rather than one map after another.
+    const n = lit[(tourStep++ * 7919) % lit.length];
+    graph.selected = { node: n };
+    showPanel({ node: n });
+    $("panel").classList.remove("slide"); void $("panel").offsetWidth; $("panel").classList.add("slide");
+    graph.wake();
+    window.dispatchEvent(new CustomEvent("tour", { detail: { map: n.map, node: n.id } }));
+  };
+  setInterval(tourNext, tourSeconds * 1000);
+  window.addEventListener("snapshot-ready", () => setTimeout(tourNext, 1200));
+}
 if (snapshotUrl) {
   // A state from a file (the site's own copy of a project, CON-217): no socket.
   $("conn").textContent = "snapshot";
