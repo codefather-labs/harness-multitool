@@ -659,3 +659,7 @@ A HOOK card shows the loop event the hooks ran on (SessionStart, PostCompact, Pr
 The frame takes the colour of the worst outcome: warning for a veto or a timeout, error for a failure.
 
 Drawing never takes a session down (CON-113). A card that cannot be drawn shows a line saying so, and its error goes to `draw-errors.log` in the data folder. One item takes at most 4000 rows, and its last row says how many more were not drawn.
+
+## On a narrow screen (CON-220)
+
+Under 64 columns (a phone, or a narrow terminal window) the Dashboard and Settings buttons stand under the composer, side by side. Settings shows its list of sections across the window; Enter or a click opens a section as a page of its own, with **← Settings** at its top to go back (← and Tab too). Esc closes Settings, as on a wide screen.
