@@ -697,7 +697,7 @@ mod tests {
 /// A project's state as its dashboard's feed sends it, once (CON-217): commits, entries, mind maps
 /// and flowcharts, never the agents' conversations. With `public`, every text is scrubbed (`scrub`)
 /// and the project's folder is left out. Read straight from the journal and git: no daemon.
-pub fn snapshot(data_dir: &Path, root: &str, public: bool) -> Value {
+pub fn snapshot(data_dir: &Path, root: &str, public: Option<&Private>) -> Value {
     let place = harness_memory_journal::project::place(data_dir, Path::new(root), crate::git_origin(root).as_deref());
     let project = Project { root: root.to_string(), file: place.file, key: place.key, data_dir: data_dir.to_path_buf() };
     let name = project.name();
@@ -706,8 +706,8 @@ pub fn snapshot(data_dir: &Path, root: &str, public: bool) -> Value {
     let mut items = feed.commit_changes();
     items.extend(feed.journal_changes());
     let mut out = json!({"t": "snapshot", "project": {"name": name, "web": web}, "items": items});
-    if public {
-        scrub_value(&mut out, "");
+    if let Some(private) = public {
+        scrub_value(&mut out, "", private);
     } else {
         out["project"]["root"] = json!(root);
     }
@@ -717,20 +717,279 @@ pub fn snapshot(data_dir: &Path, root: &str, public: bool) -> Value {
 /// What `scrub` leaves alone: identifiers, not text.
 const KEPT_KEYS: [&str; 4] = ["hash", "parents", "commits", "id"];
 
-fn scrub_value(v: &mut Value, key: &str) {
+fn scrub_value(v: &mut Value, key: &str, private: &Private) {
     if KEPT_KEYS.contains(&key) {
         return;
     }
     match v {
         Value::String(s) => {
-            let clean = scrub(s);
+            let clean = private.mask(&scrub(s));
             if clean != *s {
                 *s = clean;
             }
         }
-        Value::Array(list) => list.iter_mut().for_each(|x| scrub_value(x, key)),
-        Value::Object(map) => map.iter_mut().for_each(|(k, x)| scrub_value(x, k)),
+        Value::Array(list) => list.iter_mut().for_each(|x| scrub_value(x, key, private)),
+        Value::Object(map) => map.iter_mut().for_each(|(k, x)| scrub_value(x, k, private)),
         _ => {}
+    }
+}
+
+/// The owner and the name of a repository, from its remote's URL in any of git's forms
+/// (`git@host:owner/repo.git`, `https://host/owner/repo`, `ssh://git@host/owner/repo`).
+pub fn remote_owner_repo(url: &str) -> Option<(String, String)> {
+    let url = url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let path = match url.split_once("://") {
+        Some((_, rest)) => rest.split_once('/')?.1,
+        None => url.split_once(':')?.1,
+    };
+    let mut parts = path.rsplit('/');
+    let repo = parts.next()?.to_string();
+    let owner = parts.next()?.to_string();
+    (!owner.is_empty() && !repo.is_empty()).then_some((owner, repo))
+}
+
+/// The words a public snapshot may not hold besides what `scrub`'s rules find (CON-217,
+/// journal#1953): who and where the user is, their other projects and those projects' owners,
+/// their Telegram bot and people, and their own list. Each is masked as a whole word, any case:
+/// ‹user›, ‹host›, ‹project›, ‹bot›, ‹private›. The kept words (this project's name, its
+/// repository's owner, and the list's `!word` lines) are never masked, nor a word inside them.
+#[derive(Debug, Default, Clone)]
+pub struct Private {
+    /// (word, mark), the longest first.
+    words: Vec<(String, &'static str)>,
+    masks: Vec<(regex::Regex, &'static str)>,
+    keep: Option<regex::Regex>,
+    /// This project's folder name and what it is written as.
+    rename: Option<(regex::Regex, String)>,
+}
+
+/// Where a Private set's words come from. Every field may be empty.
+#[derive(Debug, Default, Clone)]
+pub struct PrivateSources {
+    /// The user's names on this machine and the machine's: $USER, the home folder's name.
+    pub users: Vec<String>,
+    pub hosts: Vec<String>,
+    /// Folders whose names are other projects: their children's names are masked, and the owners
+    /// of those that are git repositories.
+    pub project_dirs: Vec<PathBuf>,
+    /// The daemon's journals folder: `<name>-<hash>.db` names other projects.
+    pub journals: Option<PathBuf>,
+    /// The Telegram bot's token (only its id is taken), its username, and people's ids.
+    pub bot_token: Option<String>,
+    pub bot_username: Option<String>,
+    pub people: Vec<i64>,
+    /// The user's own list, outside every repository: a word a line, `!word` keeps it, `#` a note.
+    pub deny_file: Option<PathBuf>,
+    /// This project: its folder's name and its repository's owner and name stay.
+    pub own: Vec<String>,
+    /// This project's folder, when its name is not its repository's: it is written as the
+    /// repository's name, as a reader of the public repository knows it.
+    pub folder_as: Option<(String, String)>,
+}
+
+impl Private {
+    /// What this machine says, for the project at `root`: the user and host, the projects beside
+    /// it and in the daemon's journals, the bot of `<data>/daemon/telegram.json` with the token and
+    /// people given, and `<harness root>/public-deny`.
+    pub fn of_machine(data_dir: &Path, root: &str, harness_root: Option<&Path>, bot_token: Option<String>, people: Vec<i64>) -> Private {
+        let mut src = PrivateSources { bot_token, people, journals: Some(data_dir.join("journals")), ..Default::default() };
+        if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("USERNAME")) {
+            src.users.push(user);
+        }
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from).and_then(|h| h.file_name().map(|n| n.to_string_lossy().into_owned())) {
+            src.users.push(home);
+        }
+        for f in ["/etc/hostname", "/proc/sys/kernel/hostname"] {
+            if let Ok(h) = std::fs::read_to_string(f) {
+                src.hosts.push(h.trim().to_string());
+            }
+        }
+        if let Some(parent) = Path::new(root).parent() {
+            src.project_dirs.push(parent.to_path_buf());
+        }
+        let kept: Value = std::fs::read_to_string(data_dir.join("daemon").join("telegram.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
+        src.bot_username = kept["username"].as_str().map(str::to_string);
+        src.deny_file = harness_root.map(|h| h.join("public-deny"));
+        let folder = Path::new(root).file_name().map(|n| n.to_string_lossy().into_owned());
+        match crate::git_origin(root).as_deref().and_then(remote_owner_repo) {
+            Some((owner, repo)) => {
+                if let Some(folder) = folder.filter(|f| !f.eq_ignore_ascii_case(&repo)) {
+                    src.folder_as = Some((folder, repo.clone()));
+                }
+                src.own.push(owner);
+                src.own.push(repo);
+            }
+            None => src.own.extend(folder),
+        }
+        Private::from_sources(&src)
+    }
+
+    pub fn from_sources(src: &PrivateSources) -> Private {
+        let mut words: Vec<(String, &'static str)> = Vec::new();
+        let mut kept: Vec<String> = src.own.iter().filter(|w| !w.is_empty()).cloned().collect();
+        let add = |w: &str, mark: &'static str, words: &mut Vec<(String, &'static str)>| {
+            let w = w.trim();
+            if !w.is_empty() && !words.iter().any(|(x, _)| x.eq_ignore_ascii_case(w)) {
+                words.push((w.to_string(), mark));
+            }
+        };
+        for u in &src.users {
+            add(u, "‹user›", &mut words);
+        }
+        for h in &src.hosts {
+            add(h, "‹host›", &mut words);
+        }
+        // Another project's name, and its stem before a dot ("shop.ai" also as "shop").
+        let project = |name: &str, words: &mut Vec<(String, &'static str)>| {
+            add(name, "‹project›", words);
+            if let Some((stem, _)) = name.split_once('.').filter(|(s, _)| s.len() >= 3) {
+                add(stem, "‹project›", words);
+            }
+        };
+        for dir in &src.project_dirs {
+            let Ok(list) = std::fs::read_dir(dir) else { continue };
+            for e in list.flatten() {
+                let path = e.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                project(&name, &mut words);
+                if let Some((owner, _)) = crate::git_origin(&path.to_string_lossy()).as_deref().and_then(remote_owner_repo) {
+                    add(&owner, "‹private›", &mut words);
+                }
+            }
+        }
+        if let Some(dir) = &src.journals
+            && let Ok(list) = std::fs::read_dir(dir)
+        {
+            for e in list.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                // <name>-<12 hex>.db, and its .before-import-<time> copies.
+                let Some(stem) = name.split(".db").next().filter(|_| name.contains(".db")).or_else(|| name.split(".before-import").next().filter(|_| name.contains(".before-import"))) else { continue };
+                let Some((base, hash)) = stem.rsplit_once('-') else { continue };
+                if hash.len() == 12 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    project(base, &mut words);
+                }
+            }
+        }
+        if let Some(token) = &src.bot_token
+            && let Some((id, _)) = token.split_once(':')
+            && id.bytes().all(|b| b.is_ascii_digit())
+        {
+            add(id, "‹bot›", &mut words);
+        }
+        if let Some(name) = &src.bot_username {
+            add(name.trim_start_matches('@'), "‹bot›", &mut words);
+        }
+        for p in &src.people {
+            add(&p.to_string(), "‹private›", &mut words);
+        }
+        if let Some(file) = &src.deny_file
+            && let Ok(text) = std::fs::read_to_string(file)
+        {
+            for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+                match line.strip_prefix('!') {
+                    Some(keep) => kept.push(keep.trim().to_string()),
+                    None => add(line, "‹private›", &mut words),
+                }
+            }
+        }
+        // A word is not private when it is one this project keeps, or a part of one (the
+        // project's public site keeps its repository's name).
+        words.retain(|(w, _)| !kept.iter().any(|k| k.eq_ignore_ascii_case(w)));
+        if let Some((folder, _)) = &src.folder_as {
+            words.retain(|(w, _)| !w.eq_ignore_ascii_case(folder));
+        }
+        words.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+        let mut private = Private::new(words, kept);
+        private.rename = src.folder_as.as_ref().map(|(folder, repo)| {
+            (regex::Regex::new(&format!(r"(?i)(^|[^\p{{L}}\p{{N}}_]){}($|[^\p{{L}}\p{{N}}_])", regex::escape(folder))).expect("an escaped word"), repo.clone())
+        });
+        private
+    }
+
+    fn new(words: Vec<(String, &'static str)>, kept: Vec<String>) -> Private {
+        // One pattern for every word, the longest first, so a longer name ("alice-box") wins over
+        // a word inside it ("alice"), whatever their marks.
+        let mut masks = Vec::new();
+        if !words.is_empty() {
+            let alts: Vec<String> = words.iter().map(|(w, _)| regex::escape(w)).collect();
+            // A word stands alone: no letter, digit or underscore on either side. `-`, `.` and `/`
+            // are edges, so a word is found inside paths and dash-encoded folders too.
+            let re = regex::Regex::new(&format!(r"(?i)(^|[^\p{{L}}\p{{N}}_])({})($|[^\p{{L}}\p{{N}}_])", alts.join("|"))).expect("escaped words");
+            masks.push((re, ""));
+        }
+        let mut kept_sorted = kept;
+        kept_sorted.retain(|k| !k.is_empty());
+        kept_sorted.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        let keep = (!kept_sorted.is_empty()).then(|| regex::Regex::new(&format!("(?i){}", kept_sorted.iter().map(|k| regex::escape(k)).collect::<Vec<_>>().join("|"))).expect("escaped words"));
+        Private { words, masks, keep, rename: None }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.words.is_empty()
+    }
+
+    /// The text with every private word masked; the kept words are left as they are.
+    pub fn mask(&self, text: &str) -> String {
+        let renamed;
+        let text = match &self.rename {
+            Some((re, repo)) if re.is_match(text) => {
+                renamed = re.replace_all(text, format!("${{1}}{repo}${{2}}").as_str()).into_owned();
+                renamed.as_str()
+            }
+            _ => text,
+        };
+        if self.masks.is_empty() {
+            return text.to_string();
+        }
+        // Kept words step aside behind placeholders, then come back.
+        let mut held: Vec<String> = Vec::new();
+        let mut out = match &self.keep {
+            Some(keep) => keep
+                .replace_all(text, |c: &regex::Captures<'_>| {
+                    held.push(c[0].to_string());
+                    format!("\u{E000}{}\u{E001}", held.len() - 1)
+                })
+                .into_owned(),
+            None => text.to_string(),
+        };
+        let mark_of = |word: &str| self.words.iter().find(|(w, _)| w.eq_ignore_ascii_case(word)).map_or("‹private›", |(_, m)| *m);
+        for (re, _) in &self.masks {
+            // Twice: two words side by side share the edge between them.
+            for _ in 0..2 {
+                if !re.is_match(&out) {
+                    break;
+                }
+                out = re.replace_all(&out, |c: &regex::Captures<'_>| format!("{}{}{}", &c[1], mark_of(&c[2]), &c[3])).into_owned();
+            }
+        }
+        if !held.is_empty() {
+            let back = regex::Regex::new("\u{E000}(\\d+)\u{E001}").expect("a valid pattern");
+            out = back.replace_all(&out, |c: &regex::Captures<'_>| held[c[1].parse::<usize>().unwrap_or(0)].clone()).into_owned();
+        }
+        out
+    }
+
+    /// The private words still in a text, kept words aside: each with how often it is there.
+    pub fn found(&self, text: &str) -> Vec<(String, &'static str, usize)> {
+        let clean = match &self.keep {
+            Some(keep) => keep.replace_all(text, " ").into_owned(),
+            None => text.to_string(),
+        };
+        let lower = clean.to_lowercase();
+        self.words
+            .iter()
+            .filter_map(|(w, mark)| {
+                let re = regex::Regex::new(&format!(r"(?i)(^|[^\p{{L}}\p{{N}}_]){}($|[^\p{{L}}\p{{N}}_])", regex::escape(w))).ok()?;
+                let n = if lower.contains(&w.to_lowercase()) { re.find_iter(&clean).count() } else { 0 };
+                (n > 0).then(|| (w.clone(), *mark, n))
+            })
+            .collect()
     }
 }
 
@@ -747,7 +1006,10 @@ pub fn scrub(text: &str) -> String {
             (r(r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b"), "‹secret›"),
             (r(r"\b[0-9a-fA-F]{32,}\b"), "‹secret›"),
             (r(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "‹email›"),
-            (r(r"/(home|Users)/[^/\s'\x22`]+"), "‹home›"),
+            // A home folds to `~`, as a reader writes it (journal#1955); a folder named after a
+            // home, as Claude Code names its projects (`-home-<user>-…`), loses the user.
+            (r(r"/(home|Users)/[^/\s'\x22`]+"), "~"),
+            (r(r"(^|[/\s'\x22`])-(home|Users)-[^-/\s'\x22`]+"), "${1}-${2}-‹user›"),
         ]
     });
     let mut out = text.to_string();
@@ -808,7 +1070,9 @@ mod scrubbing {
             ("on 127.0.0.1:8080 and 0.0.0.0", "on 127.0.0.1:8080 and 0.0.0.0"),
             ("v6 fe80:0:0:0:abcd:1:2:3 here", "v6 ‹ip› here"),
             ("at 14:52:30 sharp", "at 14:52:30 sharp"),
-            ("in /home/codefather-server/Documents/x", "in ‹home›/Documents/x"),
+            ("in /home/codefather-server/Documents/x", "in ~/Documents/x"),
+            ("in /tmp/c/-home-alice-Documents-x/y.log", "in /tmp/c/-home-‹user›-Documents-x/y.log"),
+            ("codex-home-skills stays", "codex-home-skills stays"),
             ("bot 1234567890:AAH-abcdefghijklmnopqrstuvwxyz0123456", "bot ‹secret›"),
             ("hash 0123456789abcdef0123456789abcdef", "hash ‹secret›"),
             ("commit a6606a0 and d9c7260", "commit a6606a0 and d9c7260"),
@@ -824,12 +1088,86 @@ mod scrubbing {
     #[test]
     fn identifiers_stay_and_text_is_scrubbed() {
         let mut v = json!({"t": "commit", "commit": {"hash": "0123456789abcdef0123456789abcdef01234567", "parents": ["0123456789abcdef0123456789abcdef01234567"], "subject": "from a@b.cd"}, "entry": {"id": 5, "body": "x 10.0.0.1", "commits": ["0123456789abcdef0123456789abcdef01234567"]}});
-        scrub_value(&mut v, "");
+        scrub_value(&mut v, "", &Private::default());
         assert_eq!(v["commit"]["hash"].as_str().map(str::len), Some(40));
         assert_eq!(v["commit"]["parents"][0].as_str().map(str::len), Some(40));
         assert_eq!(v["commit"]["subject"], "from ‹email›");
         assert_eq!(v["entry"]["body"], "x ‹ip›");
         assert_eq!(v["entry"]["commits"][0].as_str().map(str::len), Some(40));
+    }
+}
+
+#[cfg(test)]
+mod private_words {
+    use super::*;
+
+    fn machine() -> (PathBuf, Private) {
+        let dir = std::env::temp_dir().join(format!("mt-private-{}-{:?}", std::process::id(), std::thread::current().id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let projects = dir.join("projects");
+        for p in ["shopfront", "cv", "trader.ai", "harness-multitool.dev", "mine-local"] {
+            std::fs::create_dir_all(projects.join(p)).unwrap();
+        }
+        std::fs::write(projects.join("notes.md"), "a file, not a project").unwrap();
+        let journals = dir.join("journals");
+        std::fs::create_dir_all(&journals).unwrap();
+        std::fs::write(journals.join("ledgerapp-0123456789ab.db"), "").unwrap();
+        std::fs::write(journals.join("oldthing-0123456789ab.before-import-1793624894"), "").unwrap();
+        std::fs::write(journals.join("readme.txt"), "").unwrap();
+        let deny = dir.join("public-deny");
+        std::fs::write(&deny, "# notes\nAcmeCloud\ndeploy-user\n!shopfront\n").unwrap();
+        let src = PrivateSources {
+            users: vec!["alice".into()],
+            hosts: vec!["alice-box".into()],
+            project_dirs: vec![projects],
+            journals: Some(journals),
+            bot_token: Some("8805383492:AAH-abcdefghijklmnopqrstuvwxyz0123456".into()),
+            bot_username: Some("@alice_dev_bot".into()),
+            people: vec![123456789],
+            deny_file: Some(deny),
+            own: vec!["codeowner".into(), "harness-multitool".into()],
+            folder_as: Some(("mine-local".into(), "harness-multitool".into())),
+        };
+        (dir, Private::from_sources(&src))
+    }
+
+    #[test]
+    fn every_source_gives_its_words_and_each_is_masked() {
+        let (dir, private) = machine();
+        let cases = [
+            ("/tmp/claude-1000/-home-alice-Documents-projects-trader.ai/x", "/tmp/claude-1000/-home-‹user›-Documents-projects-‹project›/x"),
+            ("ssh to alice-box as deploy-user on AcmeCloud", "ssh to ‹host› as ‹private› on ‹private›"),
+            ("@alice_dev_bot (id 8805383492) for 123456789", "@‹bot› (id ‹bot›) for ‹private›"),
+            ("trader's log, the cv folder, CV too", "‹project›'s log, the ‹project› folder, ‹project› too"),
+            ("ledgerapp and oldthing moved", "‹project› and ‹project› moved"),
+            ("shopfront is kept by the list", "shopfront is kept by the list"),
+            ("https://github.com/codeowner/harness-multitool and harness-multitool.dev", "https://github.com/codeowner/harness-multitool and harness-multitool.dev"),
+            ("built in mine-local/target", "built in harness-multitool/target"),
+            ("notes.md, recv and cvs stay", "notes.md, recv and cvs stay"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(private.mask(raw), want, "{raw}");
+            assert!(private.found(&private.mask(raw)).is_empty(), "{raw}");
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_word_left_in_is_found_and_the_snapshot_is_refused() {
+        let (dir, private) = machine();
+        let left = private.found("the trader.ai run on alice-box");
+        let marks: Vec<&str> = left.iter().map(|(_, m, _)| *m).collect();
+        assert!(marks.contains(&"‹project›") && marks.contains(&"‹host›"), "{left:?}");
+        assert!(private.found("nothing private here").is_empty());
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn remotes_name_their_owner_and_repository() {
+        for url in ["git@github.com:owner/repo.git", "https://github.com/owner/repo", "ssh://git@gh-labs/owner/repo.git", "gh-vlad:owner/repo"] {
+            assert_eq!(remote_owner_repo(url), Some(("owner".to_string(), "repo".to_string())), "{url}");
+        }
+        assert_eq!(remote_owner_repo("/a/local/path"), None);
     }
 }
 

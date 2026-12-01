@@ -117,6 +117,27 @@ enum CallbackAction {
     List,
 }
 
+/// A project's snapshot (CON-217): whole, or fit to publish, with every private word of this
+/// machine masked (journal#1953) and refused when one is still in it.
+fn public_or_whole_snapshot(data: &std::path::Path, root: &str, public: bool) -> Result<serde_json::Value> {
+    use harness_daemon::project_dash::{Private, snapshot};
+    if !public {
+        return Ok(snapshot(data, root, None));
+    }
+    let tg = config::load().map(|c| c.telegram).unwrap_or_default();
+    let token = std::env::var("MULTITOOL_TELEGRAM_TOKEN").ok().filter(|t| !t.is_empty()).or(tg.token.clone());
+    let mut people = tg.allowed_users.clone();
+    people.extend(tg.chat);
+    let private = Private::of_machine(data, root, config::root().ok().as_deref(), token, people);
+    let out = snapshot(data, root, Some(&private));
+    let left = private.found(&out.to_string());
+    if !left.is_empty() {
+        let kinds: Vec<String> = left.iter().map(|(_, mark, n)| format!("{mark} ×{n}")).collect();
+        return Err(anyhow!("the public snapshot still holds private words ({}): not written", kinds.join(", ")));
+    }
+    Ok(out)
+}
+
 #[derive(Subcommand)]
 enum DashboardAction {
     /// The project's state as its dashboard draws it, as JSON on standard output: commits, entries,
@@ -124,7 +145,9 @@ enum DashboardAction {
     /// no daemon (CON-217).
     Snapshot {
         /// Fit to publish: emails, IP addresses other than loopback, home paths and token-like
-        /// strings replaced by marks, and the folder left out.
+        /// strings replaced by marks, and the folder left out; this machine's private words too
+        /// (its user and host, the other projects, the bot, ~/.harness/public-deny), and refused
+        /// when one is still in it.
         #[arg(long)]
         public: bool,
     },
@@ -486,7 +509,7 @@ fn main() -> Result<()> {
             if !harness_daemon::project_dash::has_journal(&data, &root) {
                 return Err(anyhow!("this folder's project has no journal yet"));
             }
-            println!("{}", harness_daemon::project_dash::snapshot(&data, &root, public));
+            println!("{}", public_or_whole_snapshot(&data, &root, public)?);
             Ok(())
         }
         Command::Dashboard { open, rotate, action: None } => {

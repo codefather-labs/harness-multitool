@@ -128,6 +128,14 @@ The project's principles name many agents across machines as the normal case (P-
 
 **Off the daemon (CON-217).** The site shows this same page: `snapshot=<url>` draws a state from a JSON file with no socket, `embed=graph` shows only the turning 3D graph for the site's first screen, and `feed=parent` takes its items by same-origin `postMessage` for the site's playground. `multitool dashboard snapshot --public` prints a project's state for it, with emails, IPs, home paths and token-like strings replaced by marks.
 
+**A public graph (CON-217, planned: journal#1953 to journal#1959).** A public snapshot holds no private word. Besides the regex rules (emails, IPs, home paths folded to `~/…`, token-like strings), it masks a set of words the harness finds itself:
+- the machine's user and host names;
+- the other projects it knows (journals, `~/.harness/projects`, the root's sibling folders) and their repositories' owners;
+- the Telegram bot's username and id, and `allowed_users`;
+- the user's own list `~/.harness/public-deny`, kept outside every repository (`!word` keeps a word).
+
+Each becomes a mark: ‹user› ‹host› ‹project› ‹bot› ‹private›. The dashboard draws every mark as a muted '🔒 kind' pill. A snapshot that still holds a private word after the scrub is refused. `multitool graph export` writes it to `.harness/graph/graph.json` in a project that has 'Graph in the repository' on, one item per line, before a push of main. The site deploys that file.
+
 ### What works today
 
 - **One machine, one daemon.** The HTTP port binds `127.0.0.1` only (`crates/daemon/src/lib.rs:319`). The socket is a local AF_UNIX file readable only by its user (`crates/daemon/src/socket.rs:87`). Nothing listens on a network address.
