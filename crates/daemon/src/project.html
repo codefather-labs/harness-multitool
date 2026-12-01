@@ -930,7 +930,10 @@ const graph = (() => {
     }
     for (const key of [...nodes.keys()]) if (key.startsWith(prefix) && !keep.has(key)) nodes.delete(key);
     rebuildEdges();
-    reheat(0.5);
+    // Once the graph is shown, a map that arrives or grows warms only itself (CON-219): it buds and
+    // its neighbours make room, the rest stays still. Before that, the whole layout settles.
+    if (window.stateAt && !calmMotion) { for (const key of keep) { const n = nodes.get(key); if (n) { n.heat = 1; n.bud = true; } } wake(); }
+    else reheat(0.5);
   }
   function dropMap(id) {
     const prefix = `m${id}:`;
@@ -957,14 +960,60 @@ const graph = (() => {
   }
   function reheat(a) { alpha = Math.max(alpha, a); wake(); }
   function wake() { if (!frame && tab === "mindmaps") frame = requestAnimationFrame(tick); }
+  // Under reduced motion branches are put apart at once, not animated (CON-219).
+  const calmMotion = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  let hotCount = 0;
+  // Each map's cluster is a soft body (CON-219): its centre and its reach. Bodies that crowd each
+  // other push apart as wholes, a little each step, like cells that like their room.
+  const CELL_MARGIN = 40, CELL_K = 0.012, CELL_MOST = 3;
+  function cells() {
+    const bodies = new Map();
+    for (const n of nodes.values()) {
+      if (!n.map || n.fixed) continue;
+      let b = bodies.get(n.map);
+      if (!b) { b = { x: 0, y: 0, z: 0, r: 0, list: [], hot: 0 }; bodies.set(n.map, b); }
+      b.x += n.x; b.y += n.y; b.z += n.z; b.list.push(n); if (n.bud) b.hot = 1;
+    }
+    const all = [...bodies.values()];
+    for (const b of all) {
+      b.x /= b.list.length; b.y /= b.list.length; b.z /= b.list.length;
+      for (const n of b.list) b.r = Math.max(b.r, Math.hypot(n.x - b.x, n.y - b.y, n.z - b.z));
+      b.r += CELL_MARGIN;
+    }
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i];
+      for (let j = i + 1; j < all.length; j++) {
+        const b = all[j];
+        // Only around a branch that has just arrived: the one that buds pushes, and those it
+        // pushes move, but do not push on in turn, so the graph does not spread out for ever.
+        if (!a.hot && !b.hot) continue;
+        let dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+        const d = Math.hypot(dx, dy, dz);
+        const overlap = a.r + b.r - d;
+        if (overlap <= 0) continue;
+        if (d < 1) { dx = Math.random() - .5; dy = Math.random() - .5; dz = Math.random() - .5; }
+        const len = Math.hypot(dx, dy, dz) || 1;
+        // A soft spring on the overlap, shared by size: the smaller body moves more.
+        const push = Math.min(CELL_MOST, overlap * CELL_K), wa = b.list.length / (a.list.length + b.list.length), wb = 1 - wa;
+        const ux = dx / len, uy = dy / len, uz = dz / len;
+        for (const n of a.list) { n.vx += ux * push * wa; n.vy += uy * push * wa; n.vz += uz * push * wa; n.heat = Math.max(n.heat || 0, 0.5); }
+        for (const n of b.list) { n.vx -= ux * push * wb; n.vy -= uy * push * wb; n.vz -= uz * push * wb; n.heat = Math.max(n.heat || 0, 0.5); }
+      }
+    }
+  }
   function step() {
     const list = [...nodes.values()];
     const n = list.length;
+    // Settling the whole layout, or only what is warm (a new branch and those it pushes).
+    const whole = alpha > 0;
+    const hot = whole ? list : list.filter((x) => x.heat > 0.02);
+    if (focus === null && !whole) cells();
     // Repulsion between all pairs, cut off far away.
-    for (let i = 0; i < n; i++) {
-      const a = list[i];
-      for (let j = i + 1; j < n; j++) {
+    for (let i = 0; i < (whole ? n : hot.length); i++) {
+      const a = whole ? list[i] : hot[i];
+      for (let j = whole ? i + 1 : 0; j < n; j++) {
         const b = list[j];
+        if (!whole && b === a) continue;
         // While a map is open only its nodes move: pairs of two others need no force.
         const fa = inFocus(a), fb = inFocus(b);
         if (focus !== null && !fa && !fb) continue;
@@ -974,7 +1023,7 @@ const graph = (() => {
         if (d2 > (both ? 640000 : 90000) && !(a.root && b.root)) continue;
         if (d2 < 1) { dx = Math.random() - .5; dy = Math.random() - .5; dz = Math.random() - .5; d2 = 1; }
         // The open map's nodes push each other apart harder, to leave room for their names.
-        const f = (both ? 30000 : 900) / d2 * alpha;
+        const f = (both ? 30000 : 900) / d2 * (whole ? alpha : Math.max(a.heat || 0, b.heat || 0) * 0.4);
         a.vx += dx * f; a.vy += dy * f; a.vz += dz * f;
         b.vx -= dx * f; b.vy -= dy * f; b.vz -= dz * f;
       }
@@ -988,7 +1037,9 @@ const graph = (() => {
       const len = e.kind === "root" ? 380 : e.kind === "tree" ? (open ? 150 * spread : 55) : e.kind === "edge" ? (open ? 170 : 70) : 160;
       const k = e.kind === "cross" ? 0.004 : 0.03;
       const dx = e.b.x - e.a.x, dy = e.b.y - e.a.y, dz = e.b.z - e.a.z;
-      const d = Math.hypot(dx, dy, dz) || 1, f = (d - len) / d * k * alpha;
+      const warm = whole ? alpha : Math.max(e.a.heat || 0, e.b.heat || 0) * 0.4;
+      if (!warm) continue;
+      const d = Math.hypot(dx, dy, dz) || 1, f = (d - len) / d * k * warm;
       e.a.vx += dx * f; e.a.vy += dy * f; e.a.vz += dz * f;
       e.b.vx -= dx * f; e.b.vy -= dy * f; e.b.vz -= dz * f;
     }
@@ -996,14 +1047,22 @@ const graph = (() => {
       if (a.fixed) { a.x = a.y = a.z = a.vx = a.vy = a.vz = 0; continue; }
       // While a map is open, the rest of the graph and the map's root are held where they are.
       if (focus !== null && (!inFocus(a) || a.root)) { a.vx = a.vy = a.vz = 0; continue; }
-      a.vx *= 0.6; a.vy *= 0.6; a.vz *= 0.6;
+      // A warm node drifts, slowly and smoothly, as in a liquid; a cold one is still.
+      const heat = a.heat || 0;
+      if (!whole && heat <= 0.02) { a.vx = a.vy = a.vz = 0; a.heat = 0; continue; }
+      const damp = !whole || heat > 0.02 ? 0.86 : 0.6;
+      a.vx *= damp; a.vy *= damp; a.vz *= damp;
+      // Never a jump: a step moves at most a few units.
+      const v = Math.hypot(a.vx, a.vy, a.vz), most = 4;
+      if (v > most) { a.vx *= most / v; a.vy *= most / v; a.vz *= most / v; }
       a.x += a.vx; a.y += a.vy; a.z += a.vz;
+      if (heat) { a.heat = heat * 0.988; if (a.heat < 0.05) a.bud = false; }
     }
+    hotCount = 0; for (const x of list) if (x.heat > 0.02) hotCount++;
     alpha *= 0.985;
     if (alpha < 0.01) {
       alpha = 0;
-      // The first time the layout settles, the camera steps back until the whole graph is in view.
-      if (!fitted) { fitted = true; fit(); }
+      // No fit here (CON-219): the camera was placed once, before the first frame with data.
       if (focus !== null && !focusFitted) { focusFitted = 1; fitFocus(); }
     }
   }
@@ -1060,9 +1119,17 @@ const graph = (() => {
     if (!moving) goal = null;
     return moving;
   }
-  function fit() {
+  // The camera's distance, set once from where the nodes start (CON-219): the layout spreads a
+  // little as it settles, so a margin is kept for that instead of stepping back later.
+  function placeOnce() {
+    if (fitted || nodes.size < 2) return;
+    fitted = true;
+    if (calmMotion) { alpha = 1; for (let i = 0; i < 300 && alpha > 0; i++) step(); }
+    fit(calmMotion ? 1 : 1.35);
+  }
+  function fit(spread = 1) {
     let r = 0;
-    for (const n of nodes.values()) r = Math.max(r, Math.hypot(n.x, n.y, n.z));
+    for (const n of nodes.values()) r = Math.max(r, Math.hypot(n.x, n.y, n.z) * spread);
     const side = Math.max(200, Math.min(w, h) / 2 - 30);
     cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
     // The site's first screen fills itself with the graph, once: a later resize keeps the zoom.
@@ -1282,7 +1349,9 @@ const graph = (() => {
     frame = 0;
     if (tab !== "mindmaps") return;
     const started = performance.now();
-    if (alpha > 0) for (let i = 0; i < 2; i++) step();
+    // Heat set since the last step (a new branch) counts at once.
+    if (!hotCount) for (const x of nodes.values()) if (x.heat > 0.02) { hotCount = 1; break; }
+    if (alpha > 0 || hotCount > 0) for (let i = 0; i < 2; i++) step();
     const easing = ease();
     // Turning by itself (the site's first screen), unless the pointer holds it.
     if (spin && !hover) cam.yaw += spin;
@@ -1290,7 +1359,7 @@ const graph = (() => {
     if (focus !== null && focusFitted === 1 && !easing && alpha === 0) { focusFitted = 2; fitFocus(); }
     draw();
     graph.frameMs = performance.now() - started;
-    if (alpha > 0 || easing || goal || spin || freshSeen) wake();
+    if (alpha > 0 || hotCount > 0 || easing || goal || spin || freshSeen) wake();
   }
   function pick(mx, my) {
     const at = graph.lastProjection || new Map();
@@ -1363,7 +1432,7 @@ const graph = (() => {
   });
   // Turning by itself, `speed` radians a frame (the site's first screen, CON-217); 0 stops it.
   const turn = (speed) => { spin = speed; wake(); };
-  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, turn, frameNodes, searchRank, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
+  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, turn, frameNodes, searchRank, placeOnce, get hotCount() { return hotCount; }, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
 })();
 
 function entriesHtml(ids) {
@@ -2170,6 +2239,7 @@ function receive(m) {
     applying = false;
     for (const it of m.items) if (it.t !== "entry") apply(it);
     updateShown();
+    graph.placeOnce();
     window.stateAt = performance.now();
   } else if (m.t === "delta") {
     for (const it of m.items) apply(it);
