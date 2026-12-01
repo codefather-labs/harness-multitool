@@ -166,7 +166,7 @@ CREATE TABLE IF NOT EXISTS pipelines (project TEXT NOT NULL, name TEXT NOT NULL,
 CREATE TABLE IF NOT EXISTS pool (project TEXT NOT NULL, pipeline TEXT NOT NULL, session TEXT NOT NULL, free_since_ms INTEGER NOT NULL, PRIMARY KEY (project, pipeline, session));
 CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, project TEXT NOT NULL, pipeline TEXT NOT NULL, idempotent_id TEXT NOT NULL, session TEXT, reply_url TEXT NOT NULL, node INTEGER NOT NULL, iteration INTEGER NOT NULL DEFAULT 0, opened_ms INTEGER NOT NULL, closed_ms INTEGER, outcome TEXT, UNIQUE (project, pipeline, idempotent_id));
 CREATE TABLE IF NOT EXISTS callbacks (uuid TEXT PRIMARY KEY, run TEXT, at_ms INTEGER NOT NULL, node INTEGER, info INTEGER NOT NULL DEFAULT 0, off_edge INTEGER NOT NULL DEFAULT 0, body TEXT NOT NULL, iteration INTEGER, delivered_ms INTEGER);
-CREATE TABLE IF NOT EXISTS iterations (run TEXT NOT NULL, n INTEGER NOT NULL, node INTEGER NOT NULL, delivered_ms INTEGER NOT NULL, replied_ms INTEGER, reply TEXT, PRIMARY KEY (run, n));
+CREATE TABLE IF NOT EXISTS iterations (run TEXT NOT NULL, n INTEGER NOT NULL, node INTEGER NOT NULL, delivered_ms INTEGER NOT NULL, replied_ms INTEGER, reply TEXT, tools_ms INTEGER, PRIMARY KEY (run, n));
 CREATE TABLE IF NOT EXISTS tool_calls (run TEXT NOT NULL, iteration INTEGER NOT NULL, at_ms INTEGER NOT NULL, name TEXT NOT NULL, input TEXT, output TEXT);
 CREATE TABLE IF NOT EXISTS reply_tries (run TEXT NOT NULL, iteration INTEGER NOT NULL, try INTEGER NOT NULL, at_ms INTEGER NOT NULL, status INTEGER, error TEXT);
 CREATE INDEX IF NOT EXISTS runs_open ON runs (project, pipeline, closed_ms);
@@ -207,6 +207,18 @@ pub struct Logged {
     pub iteration: Option<i64>,
 }
 
+/// An iteration whose tool calls are still to be read from its agent's log.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Uncollected {
+    pub run: String,
+    pub iteration: i64,
+    pub delivered_ms: i64,
+    pub replied_ms: i64,
+    pub session: String,
+    pub project: String,
+    pub pipeline: String,
+}
+
 /// What a callback did.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Outcome {
@@ -238,6 +250,8 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        // A store made before iterations had tools_ms.
+        let _ = conn.execute_batch("ALTER TABLE iterations ADD COLUMN tools_ms INTEGER;");
         Ok(Store { conn })
     }
 
@@ -445,6 +459,21 @@ impl Store {
 
     pub fn tool_call(&self, run: &str, iteration: i64, now_ms: i64, name: &str, input: &str, output: &str) -> Sql<()> {
         self.conn.execute("INSERT INTO tool_calls (run, iteration, at_ms, name, input, output) VALUES (?1, ?2, ?3, ?4, ?5, ?6)", params![run, iteration, now_ms, name, input, output])?;
+        Ok(())
+    }
+
+    /// Replied iterations whose tool calls are not read yet, replied before `before_ms`: (run,
+    /// iteration, delivered, replied, session, project, pipeline). A session's log is written after
+    /// a tool returns, so they are read a while after the reply.
+    pub fn uncollected(&self, before_ms: i64) -> Sql<Vec<Uncollected>> {
+        let mut st = self.conn.prepare(
+            "SELECT i.run, i.n, i.delivered_ms, i.replied_ms, r.session, r.project, r.pipeline FROM iterations i JOIN runs r ON r.id = i.run WHERE i.replied_ms IS NOT NULL AND i.replied_ms < ?1 AND i.tools_ms IS NULL AND r.session IS NOT NULL",
+        )?;
+        st.query_map(params![before_ms], |r| Ok(Uncollected { run: r.get(0)?, iteration: r.get(1)?, delivered_ms: r.get(2)?, replied_ms: r.get(3)?, session: r.get(4)?, project: r.get(5)?, pipeline: r.get(6)? }))?.collect()
+    }
+
+    pub fn collected(&self, run: &str, iteration: i64, now_ms: i64) -> Sql<()> {
+        self.conn.execute("UPDATE iterations SET tools_ms = ?1 WHERE run = ?2 AND n = ?3", params![now_ms, run, iteration])?;
         Ok(())
     }
 

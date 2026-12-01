@@ -82,7 +82,7 @@ Nothing of a callback's content is ever put in the instruction's place.
 
 ### The reply (IF-27)
 
-The agent answers an iteration with `pasm_reply {data, iteration?}`; `iteration`, when given, must be the one waiting, so a repeated reply never answers the next. The daemon:
+The agent answers an iteration with `pasm_reply {data, iteration?}` (a `data` that is a string holding a JSON object or array is taken as that JSON: small models send it so); `iteration`, when given, must be the one waiting, so a repeated reply never answers the next. The daemon:
 
 - POSTs `{pipeline, idempotent_id, run, iteration, state, data}` to the run's `reply_url`, signed in
   `X-Multitool-Signature: sha256=<hex HMAC-SHA256 of the body with the pipeline's token>`;
@@ -116,7 +116,7 @@ journals:
 
 - the runs: pipeline, project, `idempotent_id`, agent, `reply_url`, opened, closed, outcome;
 - each callback: its body, the state it named, `off_edge`, and when it was delivered;
-- each iteration: the agent's tool calls with their input and output, and the reply with its tries.
+- each iteration: the agent's tool calls with their input and output, read from its session's log a few seconds after the reply (a tool's call is logged once it returns), and the reply with its tries.
 
 Open runs are read back from it when the daemon starts, so a restart loses no run and no route
 (INV-26). Closed runs are deleted after the days set in **Settings > Pipelines** (default 30). That
@@ -128,6 +128,10 @@ planned.
 The window of a pool agent shows the run's template as a flowchart card with its current node lit,
 as step-debug's flowstate does (ADR 0013). A tab registers with the daemon with its host window and
 tab, so the daemon asks the host which session it holds now and lights the node in that tab.
+
+### Checked end to end
+
+`tools/pasm_e2e.py` runs a daemon apart from the user's, in a Docker container (`pasm-e2e-daemon:local`: a rootfs of the host's loader, libc, libm, libgcc_s and dash, made with `docker import`, the binary mounted), two terminal windows with agents on Ollama, and a client that opens two runs, verifies every reply's signature and drives each run to its end.
 
 ### Not in this version
 

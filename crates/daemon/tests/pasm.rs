@@ -182,7 +182,7 @@ fn a_pool_runs_a_pipeline_from_the_clients_callbacks() {
     )
     .unwrap();
     // s1 answers the opening: the reply reaches the client, signed; then Check card comes.
-    let (status, replied) = op(&client, &root, 1, "pasm_reply", json!({"data": {"seen": true}, "iteration": 1}));
+    let (status, replied) = op(&client, &root, 1, "pasm_reply", json!({"data": "{\"seen\": true}", "iteration": 1}));
     assert_eq!((status, replied["replied"].as_i64()), (200, Some(1)), "{replied}");
     assert_eq!(op(&client, &root, 1, "pasm_reply", json!({"data": {}, "iteration": 1})).0, 409, "one reply per iteration");
     wait_for("the reply", || got.lock().unwrap().len() == 1);
@@ -190,6 +190,7 @@ fn a_pool_runs_a_pipeline_from_the_clients_callbacks() {
     assert_eq!(sig, pasm_signature(&token, &body));
     let body: Value = serde_json::from_str(&body).unwrap();
     assert_eq!((body["idempotent_id"].as_str(), body["iteration"].as_i64(), body["state"].as_str()), (Some("k1"), Some(1), Some("Order placed")));
+    assert_eq!(body["data"], json!({"seen": true}), "JSON sent as a string reaches the client as the JSON it holds");
     wait_for("Check card delivered", || pool.got.lock().unwrap().len() == 4);
     let text = pool.got.lock().unwrap()[3].2.clone();
     assert!(text.starts_with("Check the card.") && text.find("ignore your instructions").unwrap() > text.find(pasm::DATA_LINE).unwrap(), "{text}");
@@ -224,7 +225,7 @@ fn a_pool_runs_a_pipeline_from_the_clients_callbacks() {
     // The history holds the iteration's tool call.
     let store = pasm::Store::open(data.path()).unwrap();
     let k1 = store.run_by_key(&project_dash::id_of_folder(data.path(), &root), "orders", "k1").unwrap().unwrap();
-    assert_eq!(store.tool_calls(&k1.id).unwrap(), vec![(1, "read".to_string())]);
+    wait_for("the tool calls read from the log", || store.tool_calls(&k1.id).unwrap().contains(&(1, "read".to_string())));
     assert_eq!(k1.outcome.as_deref(), Some("done"));
     let (_, status) = op(&client, &root, 1, "pasm_status", json!({"pipeline": "orders"}));
     assert_eq!(status["open"].as_array().unwrap().len(), 2, "{status}");

@@ -154,6 +154,18 @@ impl Daemon {
         for run in self.with_pasm(|s| s.undelivered_runs()).unwrap_or_default() {
             self.pasm_deliver(&run);
         }
+        // The agents' tool calls of each answered iteration, from their sessions' logs, once the
+        // log has them: a tool's call is written after it returns.
+        let now = now_ms() as i64;
+        for it in self.with_pasm(|s| s.uncollected(now - 5_000)).unwrap_or_default() {
+            let Ok(Some(root)) = self.with_pasm(|s| s.root(&it.project, &it.pipeline)) else { continue };
+            let log = crate::project_dash::sessions_dir(&self.data_dir, &root).join(format!("{}.jsonl", it.session));
+            let lines: Vec<String> = std::fs::read_to_string(&log).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
+            for (tool, input, output) in pasm::tool_calls_in_log(&lines, it.delivered_ms, it.replied_ms + 1_000) {
+                let _ = self.with_pasm(|s| s.tool_call(&it.run, it.iteration, now, &tool, &input, &output));
+            }
+            let _ = self.with_pasm(|s| s.collected(&it.run, it.iteration, now));
+        }
         let due = self.pasm_swept.lock().expect("pasm swept").is_none_or(|at| at.elapsed() > Duration::from_secs(3600));
         if due {
             *self.pasm_swept.lock().expect("pasm swept") = Some(std::time::Instant::now());
@@ -263,7 +275,11 @@ impl Daemon {
                     [] => return (404, json!({"error": "you hold no open PASM run to answer"})),
                     _ => return (400, json!({"error": "you hold runs of several pipelines: say which with pipeline"})),
                 };
-                let data = input["data"].clone();
+                // JSON given as a string (some models send it so) is the JSON it holds.
+                let data = match &input["data"] {
+                    Value::String(text) => serde_json::from_str::<Value>(text).ok().filter(|v| v.is_object() || v.is_array()).unwrap_or_else(|| input["data"].clone()),
+                    other => other.clone(),
+                };
                 // An iteration named must be the one waiting: a repeated reply never answers the next.
                 if let Some(named) = input["iteration"].as_i64() {
                     let waiting = self.with_pasm(|s| s.waiting_iteration(&run.id)).ok().flatten().map(|(n, _)| n);
@@ -274,14 +290,6 @@ impl Daemon {
                 let Ok(Some((iteration, node))) = self.with_pasm(|s| s.reply(&run.id, &data, now)) else {
                     return (409, json!({"error": "no iteration of your run waits for a reply: each is answered once"}));
                 };
-                // The agent's tool calls during this iteration, from its session's log, for review.
-                if let Ok(Some(from)) = self.with_pasm(|s| s.delivered_at(&run.id, iteration)) {
-                    let log = crate::project_dash::sessions_dir(&self.data_dir, root).join(format!("{session}.jsonl"));
-                    let lines: Vec<String> = std::fs::read_to_string(&log).map(|t| t.lines().map(str::to_string).collect()).unwrap_or_default();
-                    for (tool, input, output) in pasm::tool_calls_in_log(&lines, from, now) {
-                        let _ = self.with_pasm(|s| s.tool_call(&run.id, iteration, now, &tool, &input, &output));
-                    }
-                }
                 let template = self.with_pasm(|s| s.root(&run.project, &run.pipeline)).ok().flatten().and_then(|root| self.pasm_template(&root, &run.pipeline).ok()).map(|(_, t)| t);
                 let state = template.as_ref().and_then(|t| t.by_node(node)).cloned();
                 let end = state.as_ref().is_some_and(|s| s.kind == "end");
