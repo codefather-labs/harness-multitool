@@ -113,6 +113,9 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   a.ref { color: var(--accent); cursor: pointer; text-decoration: none; }
   a.ref:hover { text-decoration: underline; }
   .entry.flash { outline: 2px solid var(--accent); }
+  .entry.arrived { animation: arrived 2.4s ease-out; }
+  @keyframes arrived { 0% { background: var(--selection); box-shadow: inset 3px 0 0 var(--accent); transform: translateX(-6px); } 15% { transform: none; } 100% { background: transparent; box-shadow: inset 0 0 0 transparent; } }
+  @media (prefers-reduced-motion: reduce) { .entry.arrived { animation: none; } }
   .cat-decision { --cat: #F5A623; } .cat-finding { --cat: #7AB8F5; } .cat-update { --cat: #6FD6E8; } .cat-bug { --cat: #FF7A7A; }
   .cat-todo { --cat: #B89CF5; } .cat-verification { --cat: #70DB9B; } .cat-lesson { --cat: #F59BD0; } .cat-question { --cat: #F5D76E; }
 
@@ -585,6 +588,8 @@ function putEntry(e, bulk) {
   row.firstChild.innerHTML = entryHead(e);
   row.lastChild.innerHTML = row.classList.contains("expanded") ? entryBody(e) : "";
   if (bulk && isNew) $("entries").append(row); else placeRow(row, e);
+  // A new entry that arrives live is seen arriving (journal#2040).
+  if (isNew && !bulk) { row.classList.add("arrived"); setTimeout(() => row.classList.remove("arrived"), 2400); }
   addOption($("cat"), e.category);
   for (const f of e.flags || []) addOption($("flag"), f.flag);
   filterRow(row);
@@ -918,7 +923,7 @@ const graph = (() => {
         const parent = n.parent == null ? P : nodes.get(prefix + n.parent);
         let [x, y, z] = n.parent == null ? around(map.id, 420) : [parent?.x || 0, parent?.y || 0, parent?.z || 0];
         if (n.parent != null) { const d = Math.hypot(x, y, z) || 1; x += x / d * 40 + (Math.random() - .5) * 30; y += y / d * 40 + (Math.random() - .5) * 30; z += z / d * 40 + (Math.random() - .5) * 30; }
-        node = { key, x, y, z, vx: 0, vy: 0, vz: 0 };
+        node = { key, x, y, z, vx: 0, vy: 0, vz: 0, born: window.stateAt ? performance.now() : 0 };
         nodes.set(key, node);
       }
       Object.assign(node, { map: map.id, id: n.id, kind: n.parent == null ? "topic" : n.kind, text: n.text, state: n.state, refs: n.refs, root: n.parent == null, title: map.title, mapState: map.state });
@@ -1105,8 +1110,11 @@ const graph = (() => {
     goal = { tx: x, ty: y, tz: z, px: 0, py: 0, dist: Math.max(300, Math.min(9000, r * 900 / side + r)) };
     wake();
   }
+  const FRESH_MS = 1600;
+  let freshSeen = false;
   function draw() {
     if (!w || !h) return;
+    freshSeen = false;
     cx.setTransform(dpr, 0, 0, dpr, 0, 0);
     cx.clearRect(0, 0, w, h);
     const at = new Map();
@@ -1140,6 +1148,15 @@ const graph = (() => {
         cx.lineWidth = rank === 2 ? 2.5 : 1.5; cx.beginPath(); cx.arc(p.x, p.y, r + (rank === 2 ? 5 : 3), 0, Math.PI * 2); cx.stroke(); cx.restore();
       }
       if (n.state === "done") { cx.strokeStyle = "#51cf66"; cx.lineWidth = 1.5; cx.stroke(); }
+      // A node that has just arrived flares: a ring that widens and fades (journal#2040).
+      const age = n.born ? performance.now() - n.born : Infinity;
+      if (age < FRESH_MS) {
+        const f = age / FRESH_MS;
+        cx.save(); cx.globalAlpha = 1 - f;
+        cx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#F5A623";
+        cx.lineWidth = 2.5 * (1 - f) + 0.5; cx.beginPath(); cx.arc(p.x, p.y, r + 3 + 22 * f, 0, Math.PI * 2); cx.stroke(); cx.restore();
+        freshSeen = true;
+      }
       if (n === hover || (selected && selected.node === n)) { cx.strokeStyle = "#fff"; cx.lineWidth = 2; cx.beginPath(); cx.arc(p.x, p.y, r + 3, 0, Math.PI * 2); cx.stroke(); }
       p.r = r;
     }
@@ -1273,7 +1290,7 @@ const graph = (() => {
     if (focus !== null && focusFitted === 1 && !easing && alpha === 0) { focusFitted = 2; fitFocus(); }
     draw();
     graph.frameMs = performance.now() - started;
-    if (alpha > 0 || easing || goal || spin) wake();
+    if (alpha > 0 || easing || goal || spin || freshSeen) wake();
   }
   function pick(mx, my) {
     const at = graph.lastProjection || new Map();
@@ -2745,7 +2762,11 @@ if (snapshotUrl) {
   // The embedding page's items (the site's playground): only from this page's own origin.
   $("dot").className = "dot on"; $("conn").textContent = "demo";
   window.addEventListener("message", (e) => {
-    if (e.origin !== location.origin || !e.data || !["hello", "state", "delta"].includes(e.data.t)) return;
+    if (e.origin !== location.origin || !e.data) return;
+    // The page around asks whether this one is ready: it may have started after the first word
+    // (the playground's script loads the wasm first), and then it would wait for ever.
+    if (e.data.t === "ping") return window.parent.postMessage({ t: "dashboard-ready" }, location.origin);
+    if (!["hello", "state", "delta"].includes(e.data.t)) return;
     receive(e.data);
   });
   if (window.parent !== window) window.parent.postMessage({ t: "dashboard-ready" }, location.origin);
