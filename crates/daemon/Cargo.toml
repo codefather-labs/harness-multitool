@@ -24,6 +24,7 @@ toml = "1"
 sha2 = "0.10"
 ureq = { version = "3", features = ["json"] }
 uuid = { version = "1", features = ["v4"] }
+regex = "1"
 # The site tunnel's relay client (CON-215, journal#1872): blocking, over the rustls ureq already brings.
 tungstenite = { version = "0.30", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 

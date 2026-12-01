@@ -1210,6 +1210,7 @@ dependencies = [
  "harness-platform-native",
  "libc",
  "pollster",
+ "regex",
  "rusqlite",
  "serde",
  "serde_json",

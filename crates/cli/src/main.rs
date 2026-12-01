@@ -118,6 +118,19 @@ enum CallbackAction {
 }
 
 #[derive(Subcommand)]
+enum DashboardAction {
+    /// The project's state as its dashboard draws it, as JSON on standard output: commits, entries,
+    /// mind maps and flowcharts, never the agents' conversations. Read from the journal and git, with
+    /// no daemon (CON-217).
+    Snapshot {
+        /// Fit to publish: emails, IP addresses other than loopback, home paths and token-like
+        /// strings replaced by marks, and the folder left out.
+        #[arg(long)]
+        public: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum TelegramAction {
     /// A local Bot API server: Telegram's own, built from source, run by the daemon (CON-207).
     Server {
@@ -304,6 +317,8 @@ enum Command {
         /// Make a new dashboard token: every earlier project dashboard address stops working.
         #[arg(long)]
         rotate: bool,
+        #[command(subcommand)]
+        action: Option<DashboardAction>,
     },
     /// The daemon: the single entry point of callbacks (the terminal UI starts it when needed).
     Daemon {
@@ -465,7 +480,16 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Import { source, id } => import_conversation(&source, id.as_deref()),
-        Command::Dashboard { open, rotate } => {
+        Command::Dashboard { action: Some(DashboardAction::Snapshot { public }), .. } => {
+            let data = config::data_dir()?;
+            let root = std::env::current_dir()?.to_string_lossy().into_owned();
+            if !harness_daemon::project_dash::has_journal(&data, &root) {
+                return Err(anyhow!("this folder's project has no journal yet"));
+            }
+            println!("{}", harness_daemon::project_dash::snapshot(&data, &root, public));
+            Ok(())
+        }
+        Command::Dashboard { open, rotate, action: None } => {
             let data = config::data_dir()?;
             if rotate {
                 harness_daemon::rotate_dashboard_token(&data).map_err(|e| anyhow!(e))?;

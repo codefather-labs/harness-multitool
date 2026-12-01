@@ -544,3 +544,32 @@ fn project_dashboard_hostile_demo() {
     std::fs::write(&out, format!("http://127.0.0.1:{}{}?token={}", daemon.port(), project_path(d, &root), daemon.admin_token())).unwrap();
     std::thread::sleep(Duration::from_secs(secs));
 }
+
+/// CON-217: a public snapshot holds the journal's entries and maps with every private string
+/// marked, and none of the conversations.
+#[test]
+fn a_public_snapshot_marks_what_is_private() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let place = harness_memory_journal::project::place(data.path(), std::path::Path::new(&root), None);
+    let mut conn = harness_memory_journal::journal::open_at(&place.file, &place.key, true).unwrap().unwrap();
+    let body = "Deployed to root@95.179.242.74 by vlad@example.com from /home/vlad/site, bot 1234567890:AAH-abcdefghijklmnopqrstuvwxyz0123456, key 0123456789abcdef0123456789abcdef; local 127.0.0.1 stays.";
+    harness_memory_journal::journal::add(&mut conn, &harness_memory_journal::journal::NewEntry { body: body.into(), category: "update".into(), tags: vec!["t".into()], salience: "medium".into(), ..Default::default() }, 1).unwrap();
+    let sessions = project_dash::sessions_dir(data.path(), &root);
+    std::fs::create_dir_all(&sessions).unwrap();
+    std::fs::write(sessions.join("s-1.jsonl"), "{\"seq\":0,\"at_ms\":1,\"event\":\"user_message\",\"text\":\"a private chat\"}\n").unwrap();
+    let snap = project_dash::snapshot(data.path(), &root, true);
+    let text = snap.to_string();
+    for private in ["95.179.242.74", "vlad@example.com", "/home/vlad", "1234567890:AAH", "0123456789abcdef0123456789abcdef", &root, "a private chat"] {
+        assert!(!text.contains(private), "{private} left in: {text}");
+    }
+    assert!(text.contains("127.0.0.1") && text.contains("‹ip›") && text.contains("‹email›") && text.contains("‹home›") && text.contains("‹secret›"), "{text}");
+    assert_eq!(snap["t"], "snapshot");
+    assert!(snap["items"].as_array().unwrap().iter().any(|i| i["t"] == "entry"), "the entry is there");
+    assert!(!snap["items"].as_array().unwrap().iter().any(|i| i["t"] == "session"), "no conversations");
+    // Not public: the folder is named, and nothing is marked.
+    let own = project_dash::snapshot(data.path(), &root, false);
+    assert_eq!(own["project"]["root"], root.as_str());
+    assert!(own.to_string().contains("95.179.242.74"));
+}

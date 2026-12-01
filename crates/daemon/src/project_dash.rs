@@ -694,6 +694,85 @@ mod tests {
     }
 }
 
+/// A project's state as its dashboard's feed sends it, once (CON-217): commits, entries, mind maps
+/// and flowcharts, never the agents' conversations. With `public`, every text is scrubbed (`scrub`)
+/// and the project's folder is left out. Read straight from the journal and git: no daemon.
+pub fn snapshot(data_dir: &Path, root: &str, public: bool) -> Value {
+    let place = harness_memory_journal::project::place(data_dir, Path::new(root), crate::git_origin(root).as_deref());
+    let project = Project { root: root.to_string(), file: place.file, key: place.key, data_dir: data_dir.to_path_buf() };
+    let name = project.name();
+    let web = crate::git_origin(root).and_then(|o| github_page(&o));
+    let mut feed = Feed::new(project);
+    let mut items = feed.commit_changes();
+    items.extend(feed.journal_changes());
+    let mut out = json!({"t": "snapshot", "project": {"name": name, "web": web}, "items": items});
+    if public {
+        scrub_value(&mut out, "");
+    } else {
+        out["project"]["root"] = json!(root);
+    }
+    out
+}
+
+/// What `scrub` leaves alone: identifiers, not text.
+const KEPT_KEYS: [&str; 4] = ["hash", "parents", "commits", "id"];
+
+fn scrub_value(v: &mut Value, key: &str) {
+    if KEPT_KEYS.contains(&key) {
+        return;
+    }
+    match v {
+        Value::String(s) => {
+            let clean = scrub(s);
+            if clean != *s {
+                *s = clean;
+            }
+        }
+        Value::Array(list) => list.iter_mut().for_each(|x| scrub_value(x, key)),
+        Value::Object(map) => map.iter_mut().for_each(|(k, x)| scrub_value(x, k)),
+        _ => {}
+    }
+}
+
+/// A text fit to publish (CON-217): emails, IP addresses other than loopback, home paths and
+/// token-like strings are each replaced by a mark (‹email›, ‹ip›, ‹home›, ‹secret›).
+pub fn scrub(text: &str) -> String {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static RULES: OnceLock<Vec<(Regex, &'static str)>> = OnceLock::new();
+    let rules = RULES.get_or_init(|| {
+        let r = |p: &str| Regex::new(p).expect("a valid pattern");
+        vec![
+            (r(r"(?i)\b(bearer|api[_-]?key|secret|token|password|passwd)\b(\s*[:=]\s*|\s+)[A-Za-z0-9._\-+/=]{16,}"), "${1}${2}‹secret›"),
+            (r(r"\b\d{8,10}:[A-Za-z0-9_-]{30,}\b"), "‹secret›"),
+            (r(r"\b[0-9a-fA-F]{32,}\b"), "‹secret›"),
+            (r(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "‹email›"),
+            (r(r"/(home|Users)/[^/\s'\x22`]+"), "‹home›"),
+        ]
+    });
+    let mut out = text.to_string();
+    for (re, with) in rules {
+        if re.is_match(&out) {
+            out = re.replace_all(&out, *with).into_owned();
+        }
+    }
+    // Addresses: loopback and the unspecified address stay; an IPv6 needs a hex letter, so a time
+    // such as 14:52:30 is not one.
+    static V4: OnceLock<Regex> = OnceLock::new();
+    static V6: OnceLock<Regex> = OnceLock::new();
+    let v4 = V4.get_or_init(|| Regex::new(r"\b(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})\b").expect("a valid pattern"));
+    out = v4
+        .replace_all(&out, |c: &regex::Captures<'_>| {
+            let parts: Vec<u32> = (1..=4).filter_map(|i| c[i].parse().ok()).collect();
+            let loopback = parts.first() == Some(&127) || parts.iter().all(|p| *p == 0);
+            if parts.len() == 4 && parts.iter().all(|p| *p <= 255) && !loopback { "‹ip›".to_string() } else { c[0].to_string() }
+        })
+        .into_owned();
+    let v6 = V6.get_or_init(|| Regex::new(r"\b(?:[0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b").expect("a valid pattern"));
+    out = v6.replace_all(&out, |c: &regex::Captures<'_>| if c[0].chars().any(|ch| ch.is_ascii_alphabetic()) { "‹ip›".to_string() } else { c[0].to_string() }).into_owned();
+    out
+}
+
 /// How big a part of a feed's frame may grow (CON-215): well under the 4 MB a tunnel's relay passes.
 pub const PART_BYTES: usize = 1 << 20;
 
@@ -714,6 +793,44 @@ pub fn in_parts(items: &[Value], max: usize) -> Vec<String> {
         }
     }
     parts
+}
+
+#[cfg(test)]
+mod scrubbing {
+    use super::*;
+
+    #[test]
+    fn what_is_private_is_marked_and_the_rest_kept() {
+        let cases = [
+            ("mail me at a.b+c@example.co.uk now", "mail me at ‹email› now"),
+            ("ssh root@95.179.242.74", "ssh root@‹ip›"),
+            ("the server 95.179.242.74 answers", "the server ‹ip› answers"),
+            ("on 127.0.0.1:8080 and 0.0.0.0", "on 127.0.0.1:8080 and 0.0.0.0"),
+            ("v6 fe80:0:0:0:abcd:1:2:3 here", "v6 ‹ip› here"),
+            ("at 14:52:30 sharp", "at 14:52:30 sharp"),
+            ("in /home/codefather-server/Documents/x", "in ‹home›/Documents/x"),
+            ("bot 1234567890:AAH-abcdefghijklmnopqrstuvwxyz0123456", "bot ‹secret›"),
+            ("hash 0123456789abcdef0123456789abcdef", "hash ‹secret›"),
+            ("commit a6606a0 and d9c7260", "commit a6606a0 and d9c7260"),
+            ("Authorization: Bearer sk-abcdefghijklmnopqrstu", "Authorization: Bearer ‹secret›"),
+            ("the token is the only key", "the token is the only key"),
+            ("Ввод данных и проверка", "Ввод данных и проверка"),
+        ];
+        for (raw, want) in cases {
+            assert_eq!(scrub(raw), want, "{raw}");
+        }
+    }
+
+    #[test]
+    fn identifiers_stay_and_text_is_scrubbed() {
+        let mut v = json!({"t": "commit", "commit": {"hash": "0123456789abcdef0123456789abcdef01234567", "parents": ["0123456789abcdef0123456789abcdef01234567"], "subject": "from a@b.cd"}, "entry": {"id": 5, "body": "x 10.0.0.1", "commits": ["0123456789abcdef0123456789abcdef01234567"]}});
+        scrub_value(&mut v, "");
+        assert_eq!(v["commit"]["hash"].as_str().map(str::len), Some(40));
+        assert_eq!(v["commit"]["parents"][0].as_str().map(str::len), Some(40));
+        assert_eq!(v["commit"]["subject"], "from ‹email›");
+        assert_eq!(v["entry"]["body"], "x ‹ip›");
+        assert_eq!(v["entry"]["commits"][0].as_str().map(str::len), Some(40));
+    }
 }
 
 #[cfg(test)]
