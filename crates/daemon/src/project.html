@@ -1180,8 +1180,10 @@ const graph = (() => {
     for (const [n, p] of order) {
       if (focus !== null && inFocus(n)) continue;
       // Every map's root is named (CON-210); a node only under the pointer.
-      if (!(n.kind === "project" || n.root || n === hover || (selected && selected.node === n))) continue;
+      if (!(n.kind === "project" || n.root || n === hover || (selected && selected.node === n) || (graph.search && searchRank(n) === 2))) continue;
       if (focus !== null && n !== hover) continue;
+      // While a search shows its answer, only its nodes are named (CON-218).
+      if (graph.search && n !== hover && !searchRank(n)) continue;
       // The site's first screen (CON-217) names only what the pointer is on: the graph is the picture.
       if (embedGraph && n !== hover && !(selected && selected.node === n)) continue;
       if (embedGraph && graph.caption && graph.caption.node === n && n !== hover) continue;
