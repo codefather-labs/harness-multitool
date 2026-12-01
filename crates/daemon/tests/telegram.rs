@@ -941,32 +941,70 @@ fn the_dashboard_button_opens_the_project_through_its_tunnel() {
     // No tunnel: ask the agent.
     // (A tap carries no topic here, so the topic's own command: the menu sends the same.)
     w.fake.lock().unwrap().updates.push(message(2, -100, Some(7), "/dashboard"));
-    until("no tunnel", || said(&w.fake).iter().any(|t| t.contains("has no tunnel yet") && t.contains("Ask your agent")));
+    until("no tunnel", || said(&w.fake).iter().any(|t| t.contains("has no tunnel yet")));
+    // With three buttons to choose by (journal#1888).
+    let choices = || w.fake.lock().unwrap().sent.iter().rev().find(|b| b["text"].as_str().is_some_and(|t| t.contains("has no tunnel yet"))).map(|b| b["reply_markup"]["inline_keyboard"].to_string()).unwrap_or_default();
+    assert!(["tun:site", "tun:ngrok", "tun:cancel"].iter().all(|c| choices().contains(c)), "{}", choices());
+    let tap_in = |id: i64, data: &str| json!({"update_id": id, "callback_query": {"id": format!("q{id}"), "from": {"id": 42}, "data": data, "message": {"chat": {"id": -100}, "message_thread_id": 7, "message_id": 5}}});
+    // Cancel: nothing set up.
+    w.fake.lock().unwrap().updates.push(tap_in(20, "tun:cancel"));
+    until("cancelled", || said(&w.fake).iter().any(|t| t == "No tunnel set up."));
+    // ngrok: the choice goes to the agent as the user's word.
+    w.fake.lock().unwrap().updates.push(tap_in(21, "tun:ngrok"));
+    until("to the agent", || w.host.got.lock().unwrap().iter().any(|(_, t)| t.contains("My own ngrok") && t.contains("dashboard tunnel")));
+    until("said so", || said(&w.fake).iter().any(|t| t.contains("Your agent sets it up")));
+    // The site: the daemon opens it itself, then gives the dashboard.
+    let relay = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    unsafe { std::env::set_var("MULTITOOL_RELAY_URL", format!("ws://{}/relay", relay.local_addr().unwrap())) };
+    w.fake.lock().unwrap().updates.push(tap_in(22, "tun:site"));
+    let (stream, _) = relay.accept().unwrap();
+    let mut site = tungstenite::accept(stream).unwrap();
+    let register: Value = loop {
+        if let tungstenite::Message::Text(t) = site.read().unwrap() {
+            break serde_json::from_str(t.as_str()).unwrap();
+        }
+    };
+    let id = register["tunnel"].as_str().unwrap().to_string();
+    site.send(tungstenite::Message::text(json!({"t": "ok", "url": format!("https://site.test/d/{id}/"), "lease_s": 900}).to_string())).unwrap();
+    until("opened", || said(&w.fake).iter().any(|t| t.contains("The tunnel is open")));
+    until("then the steps", || said(&w.fake).iter().any(|t| t.contains("/newapp")));
+    // Closed again, for the rest of this test's own tunnel.
+    w.daemon.tunnel_op("dashboard_tunnel_close", &root, &json!({}));
+    drop(site);
+    w.fake.lock().unwrap().uploads.clear();
+    w.fake.lock().unwrap().sent.clear();
     // A site tunnel, as the agent's tool keeps it.
     let project = project_dash::id_of_folder(w.data.path(), &root);
     let mut all = std::collections::BTreeMap::new();
     all.insert(project.clone(), tunnels::Tunnel { kind: "site".into(), project: project.clone(), url: "https://site.test/d/abc/".into(), id: "abc".into(), secret: "s".into(), ..Default::default() });
     tunnels::save(w.data.path(), &all).unwrap();
     // A group, before the Mini App is made: the BotFather steps with the site's entry.
-    w.fake.lock().unwrap().updates.push(message(3, -100, Some(7), "/dashboard"));
+    w.fake.lock().unwrap().updates.push(message(33, -100, Some(7), "/dashboard"));
     until("steps", || said(&w.fake).iter().any(|t| t.contains("/newapp") && t.contains("@test_multitool_bot") && t.contains("/empty") && t.contains("https://harness-multitool.dev/tg") && t.contains("/miniapp dashboard")));
     // With the picture BotFather asks for, ready to forward: the site's logo at 640×360.
     until("picture", || w.fake.lock().unwrap().uploads.iter().any(|(method, fields, _, bytes)| method == "sendPhoto" && fields["message_thread_id"] == "7" && bytes.as_slice() == harness_daemon::telegram::MINI_APP_PICTURE));
     let png = harness_daemon::telegram::MINI_APP_PICTURE;
     assert_eq!((u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap())), (640, 360));
     // Named: a link to the Mini App with the tunnel as its start parameter.
-    w.fake.lock().unwrap().updates.push(message(4, -100, Some(7), "/miniapp dashboard"));
+    w.fake.lock().unwrap().updates.push(message(34, -100, Some(7), "/miniapp dashboard"));
     until("named", || said(&w.fake).iter().any(|t| t.contains("Mini App is dashboard")));
-    w.fake.lock().unwrap().updates.push(message(5, -100, Some(7), "/dashboard"));
+    w.fake.lock().unwrap().updates.push(message(35, -100, Some(7), "/dashboard"));
     until("link", || w.fake.lock().unwrap().sent.iter().any(|b| b["reply_markup"]["inline_keyboard"][0][0]["url"] == "https://t.me/test_multitool_bot/dashboard?startapp=abc"));
     // A stranger's press does nothing.
     let before = w.fake.lock().unwrap().sent.len();
-    w.fake.lock().unwrap().updates.push(tap(6, 666, -100, "svc:dashboard"));
+    w.fake.lock().unwrap().updates.push(tap(36, 666, -100, "svc:dashboard"));
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(w.fake.lock().unwrap().sent.len(), before);
     // The private chat, now bound: a web_app button to the tunnel.
-    w.fake.lock().unwrap().updates.push(message(7, 42, None, "hi"));
+    w.fake.lock().unwrap().updates.push(message(37, 42, None, "hi"));
     until("moved", || w.host.got.lock().unwrap().len() == 2);
-    w.fake.lock().unwrap().updates.push(message(8, 42, None, "/dashboard"));
+    w.fake.lock().unwrap().updates.push(message(38, 42, None, "/dashboard"));
     until("web_app", || w.fake.lock().unwrap().sent.iter().any(|b| b["reply_markup"]["inline_keyboard"][0][0]["web_app"]["url"] == "https://site.test/d/abc/"));
+    // /miniapp with no name (journal#1889): the next word is the name, not a word to the agent.
+    let got = w.host.got.lock().unwrap().len();
+    w.fake.lock().unwrap().updates.push(message(39, 42, None, "/miniapp@test_multitool_bot"));
+    until("asked for the name", || said(&w.fake).iter().any(|t| t.contains("Send the Mini App's short name now")));
+    w.fake.lock().unwrap().updates.push(message(40, 42, None, "harness_multitool"));
+    until("named by the next word", || said(&w.fake).iter().any(|t| t.contains("Mini App is harness_multitool")));
+    assert_eq!(w.host.got.lock().unwrap().len(), got, "the name did not go to the agent");
 }
