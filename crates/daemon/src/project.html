@@ -244,7 +244,8 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   /* The site's first screen (CON-217): only the graph, turning, on the page behind it. */
   body.embed { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
   body.embed header, body.embed nav, body.embed .legend, body.embed .maps-toggle, body.embed .maplist, body.embed .banner { display: none !important; }
-  html.embed, body.embed, body.embed main, body.embed .stage { background: transparent; }
+  /* Its own background, not a transparent one: Chrome paints a frame whose colour scheme differs
+     from its page's opaque, so the site matches the dashboard's background instead. */
   body.embed main { grid-column: 1 / -1; grid-row: 1 / -1; }
   /* The presentation: nothing but the graph and its time, for a recording. */
   body.present { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
