@@ -573,3 +573,60 @@ fn a_public_snapshot_marks_what_is_private() {
     assert_eq!(own["project"]["root"], root.as_str());
     assert!(own.to_string().contains("95.179.242.74"));
 }
+
+/// CON-218: the dashboard's search answers what an agent's journal_search answers, from the same
+/// function, with its depth, and only to the dashboard's token.
+#[test]
+fn the_dashboard_search_is_the_agents_search() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    let a = add_entry(data.path(), &root, "The zebra apparatus is chosen for the dashboard.");
+    let b = add_entry(data.path(), &root, &format!("Builds on journal#{a}: the apparatus runs."));
+    let c = add_entry(data.path(), &root, &format!("Follows journal#{b}, two hops away."));
+    let token = dashboard_token(data.path()).unwrap();
+    let path = project_path(data.path(), &root);
+    let get = |query: &str| -> (u16, Value) {
+        let text = http(daemon.port(), &format!("{path}/search?{query}&token={token}"));
+        let status: u16 = text.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+        // A chunked body: its JSON is between the first chunk's size line and the end.
+        let json = body.find('{').map(|i| &body[i..body.rfind('}').unwrap() + 1]).unwrap_or("null");
+        (status, serde_json::from_str(json).unwrap_or(Value::Null))
+    };
+    let ids = |v: &Value, key: &str| -> Vec<u64> { v[key].as_array().map_or(Vec::new(), |l| l.iter().filter_map(|e| e["id"].as_u64()).collect()) };
+    let (status, two) = get("q=zebra");
+    assert_eq!(status, 200, "{two}");
+    assert_eq!(ids(&two, "entries"), vec![a], "{two}");
+    assert_eq!(ids(&two, "linked"), vec![b, c], "depth 2 by default, nearest first: {two}");
+    let (_, one) = get("q=zebra&depth=1");
+    assert_eq!(ids(&one, "linked"), vec![b], "{one}");
+    // The same answer as the tool's function, on the same store.
+    let place = harness_memory_journal::project::place(data.path(), Path::new(&root), git_origin(&root).as_deref());
+    let store = harness_memory_journal::plugin::JournalMemory::open_at(&place.file, &place.key, "test").unwrap();
+    let direct = futures_lite_ready(harness_tools_memory::search_answer(&store, &json!({"query": "zebra"}), 100));
+    assert_eq!(two, direct);
+    // Words of SQL or FTS syntax are words; nothing at all is nothing.
+    for hostile in ["q=%22%20OR%201%3D1%20--", "q=NEAR(", "q=*", "q=%E2%80%B9project%E2%80%BA"] {
+        let (status, answer) = get(hostile);
+        assert_eq!(status, 200, "{hostile}: {answer}");
+        assert!(answer["entries"].is_array(), "{hostile}: {answer}");
+    }
+    assert_eq!(get("q=").1, json!({"entries": []}));
+    // Only to the dashboard's token, and only for a project the daemon knows.
+    let wrong = http(daemon.port(), &format!("{path}/search?q=zebra&token=not-it"));
+    assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+    let none = http(daemon.port(), &format!("/dashboard/project/0000000000000000/search?q=zebra&token={token}"));
+    assert!(none.starts_with("HTTP/1.1 404"), "{none}");
+}
+
+/// The journal store answers at once: no executor is needed to read its future.
+fn futures_lite_ready<T>(future: impl std::future::Future<Output = harness_api::PluginResult<T>>) -> T {
+    let mut future = std::pin::pin!(future);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match future.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(value) => value.unwrap_or_else(|e| panic!("{e}")),
+        std::task::Poll::Pending => panic!("the journal store answers at once"),
+    }
+}

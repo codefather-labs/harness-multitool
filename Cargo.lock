@@ -1208,6 +1208,7 @@ dependencies = [
  "harness-games",
  "harness-memory-journal",
  "harness-platform-native",
+ "harness-tools-memory",
  "libc",
  "pollster",
  "regex",

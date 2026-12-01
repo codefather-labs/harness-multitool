@@ -181,6 +181,12 @@ pub trait ConversationHost: Send + Sync {
 /// The Telegram channel's settings, as they stand when asked.
 pub type TelegramSource = Arc<dyn Fn() -> Option<telegram::Config> + Send + Sync>;
 
+/// Where the `search_max_linked` setting is read, each time a dashboard searches (CON-218).
+pub type SearchPageSource = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// The setting's default, when no window has told the daemon where to read it (CON-118).
+const SEARCH_PAGE_DEFAULT: u64 = 100;
+
 /// A window open now, with the sessions open in it (CON-192).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct OpenWindow {
@@ -277,6 +283,7 @@ pub struct Daemon {
     telegram: Mutex<Option<telegram::Channel>>,
     telegram_generation: std::sync::atomic::AtomicU64,
     telegram_source: Mutex<Option<TelegramSource>>,
+    search_page_source: Mutex<Option<SearchPageSource>>,
     channels_stopped: std::sync::atomic::AtomicBool,
     /// The local socket's server, stopped with the daemon (CON-130).
     local: Mutex<Option<Arc<socket::Server>>>,
@@ -475,6 +482,7 @@ impl Daemon {
             telegram: Mutex::new(None),
             telegram_generation: Default::default(),
             telegram_source: Mutex::new(None),
+            search_page_source: Mutex::new(None),
             channels_stopped: std::sync::atomic::AtomicBool::new(false),
             local: Mutex::new(Some(local.clone())),
             instance: uuid::Uuid::new_v4().to_string(),
@@ -719,6 +727,38 @@ impl Daemon {
     }
 
     /// Where the channel's settings come from: read now, and again when the user saves them.
+    /// Where the search page's size is read (CON-218): the `search_max_linked` setting, as agents get it.
+    pub fn search_page_from(&self, source: SearchPageSource) {
+        *self.search_page_source.lock().expect("search page source") = Some(source);
+    }
+
+    /// The project dashboard's search (CON-218): what an agent's journal_search answers for the same
+    /// words, depth and offset, from the same function.
+    fn dashboard_search(&self, project: &project_dash::Project, url: &str) -> (u16, Value) {
+        let query = url.split_once('?').map_or("", |(_, q)| q);
+        let param = |name: &str| query.split('&').find_map(|kv| kv.strip_prefix(&format!("{name}="))).map(webapp::url_decode);
+        let words: String = param("q").unwrap_or_default().chars().take(500).collect();
+        if words.trim().is_empty() {
+            return (200, json!({"entries": []}));
+        }
+        let mut input = json!({"query": words});
+        if let Some(depth) = param("depth").and_then(|d| d.parse::<u64>().ok()) {
+            input["depth"] = json!(depth.min(5));
+        }
+        if let Some(offset) = param("offset").and_then(|o| o.parse::<u64>().ok()) {
+            input["offset"] = json!(offset);
+        }
+        let page = self.search_page_source.lock().expect("search page source").clone().map_or(SEARCH_PAGE_DEFAULT, |source| source());
+        let store = match self.memory_of(&project.root, "dashboard") {
+            Ok(store) => store,
+            Err(error) => return (500, json!({"error": error})),
+        };
+        match now_ready(Box::pin(harness_tools_memory::search_answer(&store, &input, page))) {
+            Ok(answer) => (200, answer),
+            Err(error) => (400, json!({"error": error.to_string()})),
+        }
+    }
+
     pub fn telegram_from(self: &Arc<Self>, source: TelegramSource) {
         *self.telegram_source.lock().expect("telegram source") = Some(source);
         self.reload_telegram();
@@ -1180,6 +1220,11 @@ impl Daemon {
         };
         match tail {
             "" => respond(request, 200, "text/html; charset=utf-8", PROJECT_PAGE.to_string()),
+            // The agent's search, seen (CON-218): read-only, the same answer as journal_search's.
+            "search" => {
+                let (status, answer) = self.dashboard_search(&project, request.url());
+                respond(request, status, "application/json", answer.to_string())
+            }
             "ws" => {
                 if let Some(stream) = socket(request) {
                     self.project_feed(stream, project);

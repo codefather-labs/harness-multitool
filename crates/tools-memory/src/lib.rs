@@ -169,22 +169,33 @@ pub struct MemoryTool {
 /// How far a graph is followed when nobody says (CON-118).
 const GRAPH_DEPTH: u64 = 2;
 
-impl MemoryTool {
-    /// Adds to a found entry's answer what is linked to it (CON-118). The entries stand whatever this says: a
-    /// memory that keeps no links adds nothing.
-    async fn add_graph(&self, answer: &mut Value, input: &Value) -> PluginResult<()> {
-        let ids: Vec<u64> = match self.name {
-            "journal_search" => answer["entries"].as_array().map_or(Vec::new(), |entries| entries.iter().filter_map(|e| e["id"].as_u64()).collect()),
-            _ => answer["id"].as_u64().into_iter().collect(),
-        };
-        let depth = optional_number(input, "depth", GRAPH_DEPTH)?;
-        let offset = optional_number(input, "offset", 0)? as usize;
-        let op = MemoryOp::JournalGraph { ids, depth, offset, limit: self.search_max_linked as usize };
-        if let (Ok(Value::Object(page)), Some(whole)) = (self.memory.more(op).await, answer.as_object_mut()) {
-            whole.extend(page);
-        }
-        Ok(())
+/// Adds to a found entry's answer what is linked to it (CON-118). The entries stand whatever this says: a
+/// memory that keeps no links adds nothing.
+async fn add_graph(memory: &dyn Memory, name: &str, answer: &mut Value, input: &Value, max_linked: u64) -> PluginResult<()> {
+    let ids: Vec<u64> = match name {
+        "journal_search" => answer["entries"].as_array().map_or(Vec::new(), |entries| entries.iter().filter_map(|e| e["id"].as_u64()).collect()),
+        _ => answer["id"].as_u64().into_iter().collect(),
+    };
+    let depth = optional_number(input, "depth", GRAPH_DEPTH)?;
+    let offset = optional_number(input, "offset", 0)? as usize;
+    let op = MemoryOp::JournalGraph { ids, depth, offset, limit: max_linked as usize };
+    if let (Ok(Value::Object(page)), Some(whole)) = (memory.more(op).await, answer.as_object_mut()) {
+        whole.extend(page);
     }
+    Ok(())
+}
+
+/// What an agent's journal_search answers, whole (CON-218): the closest entries, then `linked`. The
+/// tool answers with it, and so does the project dashboard's search, so both show the same thing.
+/// `input` is the tool's: {query, depth?, offset?}.
+pub async fn search_answer(memory: &dyn Memory, input: &Value, max_linked: u64) -> PluginResult<Value> {
+    let found = memory.journal_search(require(input, "query")?).await?;
+    let mut answer = json!({"entries": found});
+    add_graph(memory, "journal_search", &mut answer, input, max_linked).await?;
+    Ok(answer)
+}
+
+impl MemoryTool {
 
     /// Refuses a node past the limit, counting the map's nodes root included (CON-114). Nothing is
     /// added when it refuses. A map that cannot be read is left to the add, which says what is wrong.
@@ -236,8 +247,12 @@ impl Tool for MemoryTool {
             if matches!(self.name, "mindmap_add" | "flowchart_add") && let Err(e) = self.check_node_limit(input).await {
                 return ToolOutput::error(e.to_string());
             }
-            let mut answer = (self.action)(self.memory.as_ref(), input).await;
-            if matches!(self.name, "journal_search" | "journal_get") && let Ok(found) = &mut answer && let Err(e) = self.add_graph(found, input).await {
+            let mut answer = if self.name == "journal_search" {
+                search_answer(self.memory.as_ref(), input, self.search_max_linked).await
+            } else {
+                (self.action)(self.memory.as_ref(), input).await
+            };
+            if self.name == "journal_get" && let Ok(found) = &mut answer && let Err(e) = add_graph(self.memory.as_ref(), self.name, found, input, self.search_max_linked).await {
                 return ToolOutput::error(e.to_string());
             }
             // A todo's answer names every proof file of its branch (journal#928).
@@ -768,10 +783,28 @@ mod tests {
 
     fn answer_of(found: &MemoryTool, input: &Value) -> PluginResult<Value> {
         now(Box::pin(async {
+            if found.name == "journal_search" {
+                return search_answer(found.memory.as_ref(), input, found.search_max_linked).await;
+            }
             let mut answer = (found.action)(found.memory.as_ref(), input).await?;
-            found.add_graph(&mut answer, input).await?;
+            add_graph(found.memory.as_ref(), found.name, &mut answer, input, found.search_max_linked).await?;
             Ok(answer)
         }))
+    }
+
+    /// The dashboard's search answers what the tool answers (CON-218): the tool's journal_search runs
+    /// search_answer itself, so one function makes both; here it holds the entries and their graph,
+    /// with the depth, offset and page it was given.
+    #[test]
+    fn search_answer_is_the_entries_and_their_graph() {
+        let memory = Rc::new(Graphs::default());
+        let input = json!({"query": "q", "depth": 3, "offset": 2});
+        let direct = now(Box::pin(search_answer(memory.as_ref(), &input, 100))).unwrap();
+        assert!(direct["entries"].is_array() && direct["linked"][0]["via"] == "#8 cites #7", "{direct}");
+        let asked = memory.asked.borrow();
+        assert!(matches!(&asked[0], MemoryOp::JournalGraph { depth: 3, offset: 2, limit: 100, .. }), "{:?}", asked[0]);
+        drop(asked);
+        assert!(now(Box::pin(search_answer(memory.as_ref(), &json!({}), 100))).is_err(), "a search with no query is refused, as the tool's");
     }
 
     #[test]

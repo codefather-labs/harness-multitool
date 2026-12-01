@@ -128,6 +128,8 @@ The project's principles name many agents across machines as the normal case (P-
 
 **Off the daemon (CON-217).** The site shows this same page: `snapshot=<url>` draws a state from a JSON file with no socket, `embed=graph` shows only the turning 3D graph for the site's first screen, and `feed=parent` takes its items by same-origin `postMessage` for the site's playground. `multitool dashboard snapshot --public` prints a project's state for it, with emails, IPs, home paths and token-like strings replaced by marks.
 
+**The agent's search in the dashboard (CON-218, planned: journal#1980 to journal#1983).** The Mind maps tab has a search box that runs the very answer an agent's `journal_search` gets: the same function in tools-memory, called through `GET /dashboard/project/<pid>/search?q=&depth=&offset=` with the dashboard token. The map nodes whose refs meet the found entries are lit, those meeting the `linked` ones more softly, and the rest fade. Beside the graph the results come in the agent's order, with a 'Raw answer' toggle showing the JSON exactly as the agent receives it. On the site, `/demo/search` runs the same function over the public snapshot.
+
 **A public graph (CON-217, planned: journal#1953 to journal#1959).** A public snapshot holds no private word. Besides the regex rules (emails, IPs, home paths folded to `~/…`, token-like strings), it masks a set of words the harness finds itself:
 - the machine's user and host names;
 - the other projects it knows (journals, `~/.harness/projects`, the root's sibling folders) and their repositories' owners;

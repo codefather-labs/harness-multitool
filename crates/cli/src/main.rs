@@ -775,6 +775,7 @@ fn main() -> Result<()> {
             }
             let daemon = started.or_else(|_| harness_daemon::Daemon::start_with(&dir, port, plugins::callback_handlers())).map_err(|e| anyhow!(e))?;
             daemon.telegram_from(std::sync::Arc::new(config::telegram));
+            daemon.search_page_from(std::sync::Arc::new(config::search_page));
             // Ollama models a daemon before this one held when it died are unloaded, and this one's
             // holds are kept in the same file from now on (CON-190 point 11). Only once this daemon
             // has its place, so a second start never unloads what a live daemon holds.
