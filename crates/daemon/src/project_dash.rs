@@ -787,6 +787,23 @@ pub struct PrivateSources {
     pub folder_as: Option<(String, String)>,
 }
 
+/// A private word as a pattern: as it is, or, written `stem*`, the stem with any ending (a Russian
+/// name takes endings: клодбейс, клодбейсом, клодбейсовский).
+fn word_pattern(w: &str) -> String {
+    match w.strip_suffix('*') {
+        Some(stem) => format!(r"{}[\p{{L}}\p{{N}}_]*", regex::escape(stem)),
+        None => regex::escape(w),
+    }
+}
+
+/// Whether a found word is the private word `w` (a `stem*` takes any ending).
+fn is_word(w: &str, found: &str) -> bool {
+    match w.strip_suffix('*') {
+        Some(stem) => found.to_lowercase().starts_with(&stem.to_lowercase()),
+        None => w.to_lowercase() == found.to_lowercase(),
+    }
+}
+
 impl Private {
     /// What this machine says, for the project at `root`: the user and host, the projects beside
     /// it and in the daemon's journals, the bot of `<data>/daemon/telegram.json` with the token and
@@ -917,7 +934,7 @@ impl Private {
         // a word inside it ("alice"), whatever their marks.
         let mut masks = Vec::new();
         if !words.is_empty() {
-            let alts: Vec<String> = words.iter().map(|(w, _)| regex::escape(w)).collect();
+            let alts: Vec<String> = words.iter().map(|(w, _)| word_pattern(w)).collect();
             // A word stands alone: no letter, digit or underscore on either side. `-`, `.` and `/`
             // are edges, so a word is found inside paths and dash-encoded folders too.
             let re = regex::Regex::new(&format!(r"(?i)(^|[^\p{{L}}\p{{N}}_])({})($|[^\p{{L}}\p{{N}}_])", alts.join("|"))).expect("escaped words");
@@ -958,7 +975,7 @@ impl Private {
                 .into_owned(),
             None => text.to_string(),
         };
-        let mark_of = |word: &str| self.words.iter().find(|(w, _)| w.eq_ignore_ascii_case(word)).map_or("‹private›", |(_, m)| *m);
+        let mark_of = |word: &str| self.words.iter().find(|(w, _)| is_word(w, word)).map_or("‹private›", |(_, m)| *m);
         for (re, _) in &self.masks {
             // Twice: two words side by side share the edge between them.
             for _ in 0..2 {
@@ -985,8 +1002,8 @@ impl Private {
         self.words
             .iter()
             .filter_map(|(w, mark)| {
-                let re = regex::Regex::new(&format!(r"(?i)(^|[^\p{{L}}\p{{N}}_]){}($|[^\p{{L}}\p{{N}}_])", regex::escape(w))).ok()?;
-                let n = if lower.contains(&w.to_lowercase()) { re.find_iter(&clean).count() } else { 0 };
+                let re = regex::Regex::new(&format!(r"(?i)(^|[^\p{{L}}\p{{N}}_]){}($|[^\p{{L}}\p{{N}}_])", word_pattern(w))).ok()?;
+                let n = if lower.contains(&w.trim_end_matches('*').to_lowercase()) { re.find_iter(&clean).count() } else { 0 };
                 (n > 0).then(|| (w.clone(), *mark, n))
             })
             .collect()
@@ -1115,7 +1132,7 @@ mod private_words {
         std::fs::write(journals.join("oldthing-0123456789ab.before-import-1793624894"), "").unwrap();
         std::fs::write(journals.join("readme.txt"), "").unwrap();
         let deny = dir.join("public-deny");
-        std::fs::write(&deny, "# notes\nAcmeCloud\ndeploy-user\n!shopfront\n").unwrap();
+        std::fs::write(&deny, "# notes\nAcmeCloud\ndeploy-user\n!shopfront\nкотлет*\n").unwrap();
         let src = PrivateSources {
             users: vec!["alice".into()],
             hosts: vec!["alice-box".into()],
@@ -1144,6 +1161,7 @@ mod private_words {
             ("https://github.com/codeowner/harness-multitool and harness-multitool.dev", "https://github.com/codeowner/harness-multitool and harness-multitool.dev"),
             ("built in mine-local/target", "built in harness-multitool/target"),
             ("notes.md, recv and cvs stay", "notes.md, recv and cvs stay"),
+            ("с котлетой и котлетный, но не скотлета", "с ‹private› и ‹private›, но не скотлета"),
         ];
         for (raw, want) in cases {
             assert_eq!(private.mask(raw), want, "{raw}");

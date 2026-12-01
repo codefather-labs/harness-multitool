@@ -98,6 +98,7 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   .entry .cat { font-size: 11px; padding: 1px 8px; border-radius: 999px; color: var(--cat, var(--text)); border: 1px solid var(--cat, var(--border)); }
   .entry .title { flex-basis: 100%; color: var(--text); }
   .chip { font-size: 11px; padding: 1px 7px; border-radius: 999px; background: var(--raised); color: var(--muted); }
+  .redact { display: inline-block; font-size: .85em; line-height: 1.35; padding: 0 7px; margin: 0 1px; border-radius: 999px; background: var(--raised); color: var(--muted); border: 1px dashed var(--border); white-space: nowrap; vertical-align: baseline; cursor: help; }
   .flag { font-size: 11px; padding: 1px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); }
   .flag.open { border-color: var(--accent); color: var(--accent); }
   .flag.closed { text-decoration: line-through; opacity: .7; }
@@ -243,6 +244,7 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   .progress button { background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; cursor: pointer; }
   /* The site's first screen (CON-217): only the graph, turning, on the page behind it. */
   body.embed { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
+  body.embed #tip { display: none !important; }
   body.embed header, body.embed nav, body.embed .legend, body.embed .maps-toggle, body.embed .maplist, body.embed .banner { display: none !important; }
   /* Its own background, not a transparent one: Chrome paints a frame whose colour scheme differs
      from its page's opaque, so the site matches the dashboard's background instead. */
@@ -465,19 +467,28 @@ const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };
 const day = (ms) => new Date(ms).toISOString().replace("T", " ").slice(0, 16);
-const refsHtml = (text) => esc(text).replace(/journal#(\d+)/g, (m, id) => `<a class="ref" data-ref="${id}">${m}</a>`);
+// What a public snapshot hid (CON-217, journal#1955): each mark drawn as a muted pill, in HTML
+// already escaped (the marks hold no markup), or as plain words on a canvas.
+const MARKS = /‹(email|ip|home|secret|user|host|project|bot|private)›/g;
+const pills = (html) => html.replace(MARKS, (m, kind) => `<span class="redact" title="hidden for privacy">🔒 ${kind}</span>`);
+const plain = (text) => String(text ?? "").replace(MARKS, "🔒 $1");
+const refsHtml = (text) => pills(esc(text).replace(/journal#(\d+)/g, (m, id) => `<a class="ref" data-ref="${id}">${m}</a>`));
 
 const store = { entries: new Map(), maps: new Map(), flows: new Map(), sessions: new Map() };
 const shown = { entries: new Map() }; // the JSON each row was drawn from
 
 // ---- Tabs ----
-let tab = (location.hash || "#updates").slice(1);
+// The tab: the address's #fragment, or `tab=` for a page framed by another (a fragment in a frame
+// scrolls the page around it to the frame, CON-217).
+let tab = (location.hash || (modes.get("tab") ? "#" + modes.get("tab") : "") || "#updates").slice(1);
 function showTab(name) {
   if (!["updates", "journal", "mindmaps", "flowcharts", "games", "agents"].includes(name)) name = "updates";
   tab = name;
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
   for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== name;
-  history.replaceState(null, "", "#" + name);
+  // Not in a frame: a #fragment set before the frame has loaded is scrolled to when it has, and that
+  // scrolls the page around the frame to it (the site's landing jumped to its graphs, CON-217).
+  if (window.parent === window) history.replaceState(null, "", "#" + name);
   if (name === "mindmaps") { graph.resize(); graph.wake(); }
   if (name === "updates") { updates.resize(); updates.wake(); }
 }
@@ -829,7 +840,7 @@ function touchGestures(canvas, act) {
     pts.delete(ev.pointerId);
     if (pts.size === 0 && !moved && performance.now() - start.t < 400) {
       const r = canvas.getBoundingClientRect();
-      act.tap(ev.clientX - r.left, ev.clientY - r.top);
+      act.tap(ev.clientX - r.left, ev.clientY - r.top, ev);
     }
     if (pts.size === 1) { const [p] = pts.values(); last = { x: p.x, y: p.y }; }
   };
@@ -846,7 +857,7 @@ const graph = (() => {
   let edges = [];          // {a, b, kind, label, refs, map}
   // tx, ty, tz: the point the camera turns around (the project, or an opened map's root).
   const cam = { yaw: 0.6, pitch: 0.35, dist: 1400, px: 0, py: 0, tx: 0, ty: 0, tz: 0 };
-  let alpha = 0, frame = 0, hover = null, selected = null, w = 0, h = 0, dpr = 1, fitted = false, spin = 0;
+  let alpha = 0, frame = 0, hover = null, selected = null, w = 0, h = 0, dpr = 1, fitted = false, spin = 0, embedZoomed = false;
   // An opened map unfolds in place (journal#1825): `focus` is its id; `goal` eases the camera.
   let focus = null, focusFitted = false, goal = null;
   const inFocus = (n) => focus !== null && n.map === focus;
@@ -1017,8 +1028,8 @@ const graph = (() => {
     for (const n of nodes.values()) r = Math.max(r, Math.hypot(n.x, n.y, n.z));
     const side = Math.max(200, Math.min(w, h) / 2 - 30);
     cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
-    // The site's first screen fills itself with the graph.
-    if (embedGraph) cam.dist *= 0.55;
+    // The site's first screen fills itself with the graph, once: a later resize keeps the zoom.
+    if (embedGraph && !embedZoomed) { cam.dist *= 0.55; embedZoomed = true; }
     cam.px = 0; cam.py = 0;
   }
   function project(p) {
@@ -1085,7 +1096,7 @@ const graph = (() => {
       const hits = (r) => placed.some((q) => !q.faint && r.x < q.x + q.w && q.x < r.x + r.w && r.y < q.y + q.h && q.y < r.y + r.h);
       for (const [n, p] of [...order].reverse()) {
         if (!inFocus(n)) continue;
-        const lines = wrapLabel(n.root ? `#${n.map} ${n.title}` : n.text, 200);
+        const lines = wrapLabel(plain(n.root ? `#${n.map} ${n.title}` : n.text), 200);
         const tw = Math.max(...lines.map((l) => cx.measureText(l).width)) + 12, hh = lines.length * 15 + 5;
         const spots = [[p.x - tw / 2, p.y + p.r + 4], [p.x - tw / 2, p.y - p.r - 4 - hh], [p.x + p.r + 6, p.y - hh / 2], [p.x - p.r - 6 - tw, p.y - hh / 2]];
         let at = spots.map(([x, y]) => ({ x, y, w: tw, h: hh })).find((r) => !hits(r));
@@ -1112,15 +1123,80 @@ const graph = (() => {
       if (focus !== null && n !== hover) continue;
       // The site's first screen (CON-217) names only what the pointer is on: the graph is the picture.
       if (embedGraph && n !== hover && !(selected && selected.node === n)) continue;
+      if (embedGraph && graph.caption && graph.caption.node === n && n !== hover) continue;
       if (n.root) rootLabels++;
-      const label = n.kind === "project" ? $("project").textContent : (n.root ? `#${n.map} ${n.title}` : n.text);
+      const label = plain(n.kind === "project" ? $("project").textContent : (n.root ? `#${n.map} ${n.title}` : n.text));
       const text = label.length > 60 ? label.slice(0, 60) + "…" : label;
       cx.fillStyle = "rgba(15,17,21,.8)"; const tw = cx.measureText(text).width;
       cx.fillRect(p.x - tw / 2 - 4, p.y + p.r + 3, tw + 8, 16);
       cx.fillStyle = n.kind === "project" ? "#fff" : "#e6e9ef"; cx.fillText(text, p.x, p.y + p.r + 15);
     }
+    if (embedGraph) drawTour(at);
     graph.lastProjection = at;
     graph.rootLabels = rootLabels;
+  }
+  // The tour's pulse and caption (CON-217, journal#1965): a spark with a crackling tail runs from
+  // the last lit node to the next in 1.2 s, the next flares, and the path glows a moment after.
+  function drawTour(at) {
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#F5A623";
+    const pulse = graph.pulse;
+    if (pulse) {
+      const A = at.get(pulse.a), B = at.get(pulse.b);
+      const age = performance.now() - pulse.t0, RUN = 1200, GLOW = 1500, FLARE = 600;
+      if (age > RUN + GLOW) graph.pulse = null;
+      else if (A && B) {
+        const k = Math.min(1, age / RUN), e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+        const dx = B.x - A.x, dy = B.y - A.y, len = Math.hypot(dx, dy) || 1, nx = -dy / len, ny = dx / len;
+        cx.save();
+        cx.strokeStyle = accent; cx.shadowColor = accent; cx.lineCap = "round";
+        // The path, lit faintly behind the spark and fading after it.
+        const glow = age < RUN ? 0.25 * e : 0.25 * (1 - (age - RUN) / GLOW);
+        if (glow > 0) { cx.globalAlpha = glow; cx.lineWidth = 2; cx.shadowBlur = 8; cx.beginPath(); cx.moveTo(A.x, A.y); cx.lineTo(A.x + dx * Math.min(e, 1), A.y + dy * Math.min(e, 1)); cx.stroke(); }
+        if (age < RUN) {
+          // The tail: 30% of the path, jittered across it like an arc, brighter toward the head.
+          const from = Math.max(0, e - 0.3), steps = 14;
+          for (let i = 0; i < steps; i++) {
+            const t0 = from + (e - from) * (i / steps), t1 = from + (e - from) * ((i + 1) / steps);
+            const j0 = (Math.random() - 0.5) * 7 * (1 - i / steps), j1 = (Math.random() - 0.5) * 7 * (1 - (i + 1) / steps);
+            cx.globalAlpha = 0.15 + 0.85 * ((i + 1) / steps); cx.lineWidth = 1 + 2 * ((i + 1) / steps); cx.shadowBlur = 14;
+            cx.beginPath(); cx.moveTo(A.x + dx * t0 + nx * j0, A.y + dy * t0 + ny * j0); cx.lineTo(A.x + dx * t1 + nx * j1, A.y + dy * t1 + ny * j1); cx.stroke();
+          }
+          const hx = A.x + dx * e, hy = A.y + dy * e;
+          cx.globalAlpha = 1; cx.fillStyle = "#fff"; cx.shadowBlur = 22; cx.beginPath(); cx.arc(hx, hy, 3.2, 0, Math.PI * 2); cx.fill();
+        } else if (age < RUN + FLARE) {
+          // The arrival: a ring that widens and fades.
+          const f = (age - RUN) / FLARE;
+          cx.globalAlpha = 1 - f; cx.lineWidth = 2.5 * (1 - f) + 0.5; cx.shadowBlur = 16;
+          cx.beginPath(); cx.arc(B.x, B.y, (B.r || 5) + 4 + 26 * f, 0, Math.PI * 2); cx.stroke();
+        }
+        cx.restore();
+      }
+    }
+    const cap = graph.caption, C = cap && at.get(cap.node);
+    if (C && cap.node !== hover) {
+      // The lit node's caption: its name, and the first line of its newest entry.
+      cx.save();
+      cx.font = "600 12px system-ui, sans-serif";
+      const t1 = plain(cap.title.length > 64 ? cap.title.slice(0, 64) + "…" : cap.title);
+      cx.font = "11px system-ui, sans-serif";
+      const t2 = plain(cap.line.length > 72 ? cap.line.slice(0, 72) + "…" : cap.line);
+      const w2 = cap.line ? cx.measureText(t2).width : 0;
+      cx.font = "600 12px system-ui, sans-serif";
+      const bw = Math.max(cx.measureText(t1).width, w2) + 20, bh = cap.line ? 40 : 24;
+      // Beside the node, clear of the site's text on the frame's left (a fifth of it and more).
+      const left = w * 0.22;
+      let x = C.x + (C.r || 5) + 10, y = C.y - bh / 2;
+      if (x + bw > w - 8) x = C.x - (C.r || 5) - 10 - bw;
+      if (x < left) x = Math.min(Math.max(left, C.x + (C.r || 5) + 10), w - 8 - bw);
+      y = Math.max(8, Math.min(h - bh - 8, y));
+      const dark = (document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark")) === "dark";
+      cx.fillStyle = dark ? "rgba(15,17,21,.86)" : "rgba(255,255,255,.92)";
+      cx.strokeStyle = accent; cx.lineWidth = 1;
+      cx.beginPath(); cx.roundRect(x, y, bw, bh, 8); cx.fill(); cx.globalAlpha = 0.6; cx.stroke(); cx.globalAlpha = 1;
+      cx.textAlign = "left"; cx.fillStyle = dark ? "#F2F2ED" : "#20242A"; cx.fillText(t1, x + 10, y + 16);
+      if (cap.line) { cx.font = "11px system-ui, sans-serif"; cx.fillStyle = dark ? "#AEB8C5" : "#535C68"; cx.fillText(t2, x + 10, y + 32); }
+      cx.restore();
+    }
   }
   function tick() {
     frame = 0;
@@ -1171,7 +1247,7 @@ const graph = (() => {
     const tip = $("tip");
     if (hit) {
       tip.hidden = false; tip.style.left = (ev.clientX - r.left + 14) + "px"; tip.style.top = (ev.clientY - r.top + 10) + "px";
-      tip.textContent = hit.node ? (hit.node.kind === "project" ? "the project" : `${hit.node.kind}: ${hit.node.text}${focus !== null && !inFocus(hit.node) ? `  (map #${hit.node.map}: click to open it)` : ""}`) : `${hit.edge.kind === "cross" ? "link across maps" : hit.edge.kind === "edge" ? "arrow" : "branch"}${hit.edge.label ? ": " + hit.edge.label : ""}`;
+      tip.textContent = hit.node ? (hit.node.kind === "project" ? "the project" : `${hit.node.kind}: ${plain(hit.node.text)}${focus !== null && !inFocus(hit.node) ? `  (map #${hit.node.map}: click to open it)` : ""}`) : `${hit.edge.kind === "cross" ? "link across maps" : hit.edge.kind === "edge" ? "arrow" : "branch"}${hit.edge.label ? ": " + hit.edge.label : ""}`;
     } else tip.hidden = true;
     if (next !== hover) { hover = next; wake(); }
   });
@@ -1182,13 +1258,13 @@ const graph = (() => {
     const r = canvas.getBoundingClientRect();
     const hit = pick(ev.clientX - r.left, ev.clientY - r.top);
     selected = hit;
-    clicked(hit);
+    clicked(hit, ev);
     wake();
   });
   // In the overview a node opens its map; in an open map, its node's sheet, or another map.
-  function clicked(hit) {
-    // The site's first screen (CON-217): a click shows the node and its entries in place.
-    if (embedGraph) { tourPause(); return showPanel(hit); }
+  function clicked(hit, ev) {
+    // The site's first screen (CON-217): a person's click sends the node's journal to the page.
+    if (embedGraph) return embedClick(hit, ev);
     if (focus !== null) {
       if (hit && hit.node && inFocus(hit.node)) return mapNodeSheet(store.maps.get(focus), hit.node.id);
       if (hit && hit.node && hit.node.map) return openMap(hit.node.map, hit.node.id);
@@ -1203,7 +1279,7 @@ const graph = (() => {
     rotate: (dx, dy) => { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.006)); wake(); },
     pan: (dx, dy) => { cam.px += dx; cam.py += dy; wake(); },
     zoom: (f) => zoomBy(1 / f),
-    tap: (x, y) => { selected = pick(x, y); clicked(selected); wake(); },
+    tap: (x, y, ev) => { selected = pick(x, y); clicked(selected, ev); wake(); },
   });
   // Turning by itself, `speed` radians a frame (the site's first screen, CON-217); 0 stops it.
   const turn = (speed) => { spin = speed; wake(); };
@@ -1227,7 +1303,7 @@ function showPanel(hit) {
     html += `<h3>${esc($("project").textContent)}</h3><div class="sub">${store.maps.size} mind maps · ${store.flows.size} flowcharts · ${store.entries.size} journal entries</div>`;
   } else if (hit.node) {
     const n = hit.node, map = store.maps.get(n.map);
-    html += `<h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)} · map <strong>#${n.map} ${esc(map ? map.title : "")}</strong>${map && map.state !== "open" ? " (closed)" : ""}</div>`;
+    html += `<h3>${pills(esc(n.text))}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)} · map <strong>#${n.map} ${pills(esc(map ? map.title : ""))}</strong>${map && map.state !== "open" ? " (closed)" : ""}</div>`;
     const refs = [...(n.refs || [])];
     for (const l of (map && map.links) || []) {
       const mine = (l.from_map === n.map && l.from_node === n.id), theirs = (l.to_map === n.map && l.to_node === n.id);
@@ -1725,7 +1801,7 @@ const updates = (() => {
     let html = '<button class="close" id="uclose">Close</button>';
     if (n.kind === "commit") {
       const c = n.ref;
-      html += `<h3>${esc(c.subject)}</h3><div class="kv"><span>commit</span><span>${esc(c.hash)}</span><span>time</span><span>${esc(day(c.at))}</span>` +
+      html += `<h3>${pills(esc(c.subject))}</h3><div class="kv"><span>commit</span><span>${esc(c.hash)}</span><span>time</span><span>${esc(day(c.at))}</span>` +
         `<span>author</span><span>${esc(c.author)}</span><span>changed</span><span>${c.files} files · <span class="plus">+${c.added}</span> <span class="minus">−${c.removed}</span></span></div>`;
       const ups = edges.filter((e) => e.a === n && e.b.kind === "update").map((e) => e.b.ref);
       html += ups.length ? `<div class="sub">${ups.length} update${ups.length === 1 ? "" : "s"} recorded for it</div>` + ups.map((e) => `<div class="entry expanded" style="--cat:${CAT_COLOR[e.category] || "var(--border)"}"><div class="head">${entryHead(e)}</div><div class="body">${entryBody(e)}</div></div>`).join("")
@@ -1755,7 +1831,7 @@ const updates = (() => {
     const tip = $("u-tip");
     if (n) {
       tip.hidden = false; tip.style.left = (ev.clientX - r.left + 14) + "px"; tip.style.top = (ev.clientY - r.top + 10) + "px";
-      tip.textContent = n.kind === "commit" ? `${n.ref.hash.slice(0, 7)} · ${n.ref.subject}` : `#${n.ref.id} ${n.ref.category}: ${entryTitle(n.ref)}`;
+      tip.textContent = plain(n.kind === "commit" ? `${n.ref.hash.slice(0, 7)} · ${n.ref.subject}` : `#${n.ref.id} ${n.ref.category}: ${entryTitle(n.ref)}`);
     } else tip.hidden = true;
     if (n !== hover) { hover = n; draw(); }
   });
@@ -2415,32 +2491,82 @@ if (embedGraph) {
   document.body.classList.add("embed");
   tab = "mindmaps";
   const still = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
-  if (!still) graph.turn(0.0016);
+  // Very slowly (journal#1963): about one turn in 4 minutes at 60 frames a second.
+  if (!still) graph.turn(0.00044);
 }
 showTab(tab);
-// The first screen's tour (CON-217, journal#1943): every `tour` seconds the next node that cites
-// journal entries is lit, and its card and entries show in the panel below it; a drag, a wheel, a
-// pinch or a click holds the tour for 15 s.
+// The first screen's tour (CON-217, journal#1963, journal#1965): every `tour` seconds the next
+// node in the project's own order of time is lit, with a small caption, and a pulse of energy runs
+// to it from the one before. The tour opens nothing: only a person's click on a node sends its
+// journal to the page around (journal#1964). A drag, a wheel or a pinch holds it for 15 s, and an
+// open journal holds it until it closes.
 const tourSeconds = embedGraph ? +(modes.get("tour") || 0) : 0;
-let tourHeldUntil = 0, tourStep = 0;
+let tourHeldUntil = 0, tourStep = 0, tourLast = null, overlayOpen = false;
 function tourPause() { tourHeldUntil = performance.now() + 15000; }
+// A node's time: its oldest cited entry's. Ties by map, then by node.
+function nodeTime(n) {
+  let t = Infinity;
+  for (const r of n.refs || []) { const e = store.entries.get(r); if (e && (e.created_at || 0) < t) t = e.created_at || 0; }
+  return t;
+}
+function tourOrder() {
+  return [...graph.nodes.values()].filter((n) => n.kind !== "project" && Number.isFinite(nodeTime(n)))
+    .sort((a, b) => nodeTime(a) - nodeTime(b) || (a.map || 0) - (b.map || 0) || (a.id || 0) - (b.id || 0));
+}
+function newestEntry(n) {
+  let best = null;
+  for (const r of n.refs || []) { const e = store.entries.get(r); if (e && (!best || (e.created_at || 0) > (best.created_at || 0))) best = e; }
+  return best;
+}
 if (tourSeconds > 0) {
   for (const kind of ["pointerdown", "wheel", "touchstart"]) $("graph").addEventListener(kind, tourPause, { passive: true });
+  const calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
   const tourNext = () => {
-    if (performance.now() < tourHeldUntil) return;
-    const lit = [...graph.nodes.values()].filter((n) => n.kind !== "project" && (n.refs || []).some((r) => store.entries.has(r)));
-    if (!lit.length) return;
-    // Spread over the graph rather than one map after another.
-    const n = lit[(tourStep++ * 7919) % lit.length];
+    if (overlayOpen || performance.now() < tourHeldUntil) return;
+    const order = tourOrder();
+    if (!order.length) return;
+    const n = order[tourStep++ % order.length];
+    const e = newestEntry(n);
+    graph.caption = { node: n, title: n.text, line: e ? `#${e.id} ${entryTitle(e)}` : "" };
+    if (!calm && tourLast && tourLast !== n) graph.pulse = { a: tourLast, b: n, t0: performance.now() };
+    tourLast = n;
     graph.selected = { node: n };
-    showPanel({ node: n });
-    $("panel").classList.remove("slide"); void $("panel").offsetWidth; $("panel").classList.add("slide");
     graph.wake();
-    window.dispatchEvent(new CustomEvent("tour", { detail: { map: n.map, node: n.id } }));
+    window.dispatchEvent(new CustomEvent("tour", { detail: { map: n.map, node: n.id, step: tourStep - 1, time: nodeTime(n) } }));
   };
   setInterval(tourNext, tourSeconds * 1000);
   window.addEventListener("snapshot-ready", () => setTimeout(tourNext, 1200));
 }
+// A person's click on the first screen's graph: a node's journal goes to the page around, an empty
+// place closes it. Only from a real click (isTrusted), only to this page's own origin.
+function embedClick(hit, ev) {
+  if (!ev || !ev.isTrusted) return;
+  tourPause();
+  const inPage = window.parent !== window;
+  if (hit && hit.node && hit.node.kind !== "project") {
+    const n = hit.node, map = store.maps.get(n.map);
+    const entries = (n.refs || []).map((r) => store.entries.get(r)).filter(Boolean)
+      .sort((a, b) => (b.created_at || 0) - (a.created_at || 0))
+      .map((e) => ({ id: e.id, category: e.category, created: e.created, tags: e.tags || [], flags: (e.flags || []).map((f) => f.flag), body: e.body }));
+    graph.selected = { node: n }; graph.caption = null; overlayOpen = true; graph.wake();
+    if (inPage) window.parent.postMessage({ t: "node", title: n.text, kind: n.kind, map: map ? `#${map.id} ${map.title}` : "", entries }, location.origin);
+    else showPanel(hit);
+  } else {
+    overlayOpen = false; graph.selected = null; graph.wake();
+    if (inPage) window.parent.postMessage({ t: "empty" }, location.origin);
+    else showPanel(null);
+  }
+}
+// Esc closes the journal, also when the keys go to this frame after a click in it.
+if (embedGraph) window.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape" || !overlayOpen) return;
+  overlayOpen = false; graph.selected = null; graph.wake();
+  if (window.parent !== window) window.parent.postMessage({ t: "empty" }, location.origin);
+});
+if (embedGraph) window.addEventListener("message", (e) => {
+  if (e.origin !== location.origin || !e.data || e.data.t !== "overlay-closed") return;
+  overlayOpen = false; graph.selected = null; graph.wake();
+});
 if (snapshotUrl) {
   // A state from a file (the site's own copy of a project, CON-217): no socket.
   $("conn").textContent = "snapshot";
