@@ -511,8 +511,17 @@ say(JSON.stringify(results, null, 2));
 writeFileSync(join(proofDir, "results.json"), JSON.stringify(results, null, 2));
 writeFileSync(join(proofDir, "steps.txt"), log.join("\n") + "\n");
 // The exported SVG opened as a file: a click on a node shows its card, by its own script.
+// Shown, not downloaded again: the downloads were allowed into the proof folder above.
+await send("Browser.setDownloadBehavior", { behavior: "default" }).catch(() => {});
+await send("Page.setDownloadBehavior", { behavior: "default" }).catch(() => {});
+// From a blank page: Chrome shows an error page for a file opened straight from an http page.
+await send("Page.navigate", { url: "about:blank" });
+await sleep(300);
 await send("Page.navigate", { url: "file://" + join(downloads, "updates.svg") });
-await sleep(1500);
+// The file, not the dashboard still there: a navigation can take longer than a fixed wait.
+for (let i = 0; i < 50 && (await js(`document.contentType`).catch(() => "")) !== "image/svg+xml"; i++) await sleep(200);
+await sleep(300);
+say("svg file page: " + JSON.stringify(await js(`[document.URL, document.contentType, document.querySelectorAll("a").length]`)));
 const svgDot = await js(`(() => { const a = [...document.querySelectorAll("a")].find((x) => !x.getAttribute("target")); const r = a.querySelector("circle").getBoundingClientRect(); return [r.left + r.width / 2, r.top + r.height / 2]; })()`);
 await mouse("mousePressed", svgDot[0], svgDot[1]); await mouse("mouseReleased", svgDot[0], svgDot[1]);
 await sleep(300);

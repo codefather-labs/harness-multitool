@@ -241,6 +241,11 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   .progress .track { flex: 1; height: 6px; border-radius: 6px; background: var(--raised); overflow: hidden; }
   .progress #u-progress-bar { height: 100%; width: 0; background: var(--accent); transition: width .2s linear; }
   .progress button { background: var(--raised); border: 1px solid var(--border); border-radius: 999px; padding: 4px 10px; cursor: pointer; }
+  /* The site's first screen (CON-217): only the graph, turning, on the page behind it. */
+  body.embed { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
+  body.embed header, body.embed nav, body.embed .legend, body.embed .maps-toggle, body.embed .maplist, body.embed .banner { display: none !important; }
+  html.embed, body.embed, body.embed main, body.embed .stage { background: transparent; }
+  body.embed main { grid-column: 1 / -1; grid-row: 1 / -1; }
   /* The presentation: nothing but the graph and its time, for a recording. */
   body.present { grid-template-columns: 0 1fr; grid-template-rows: 0 1fr; }
   body.present header, body.present nav, body.present .legend, body.present .keys, body.present .bar.auto-hide { visibility: hidden; }
@@ -430,6 +435,14 @@ const tgApp = window.Telegram && window.Telegram.WebApp;
 const tgInit = (tgApp && tgApp.initData) || "";
 if (tgApp) { try { tgApp.ready(); tgApp.expand(); } catch (e) {} }
 const query = location.search + (tgInit ? `${location.search ? "&" : "?"}init=${encodeURIComponent(tgInit)}` : "");
+// Off the daemon (CON-217): the site shows this same page. snapshot=<url> draws a state from a
+// JSON file; feed=parent takes its items from the embedding page (same origin only); embed=graph
+// shows only the turning 3D graph. Served by the daemon, none of them is set.
+const modes = new URLSearchParams(location.search);
+const snapshotUrl = modes.get("snapshot");
+const fedByParent = modes.get("feed") === "parent";
+const embedGraph = modes.get("embed") === "graph";
+const offDaemon = !!snapshotUrl || fedByParent;
 // Through a tunnel but not from Telegram (a link opened as a web page), or Telegram's launch
 // refused: the data is not for this page, and it says how to open it.
 function refused() {
@@ -826,7 +839,7 @@ const graph = (() => {
   let edges = [];          // {a, b, kind, label, refs, map}
   // tx, ty, tz: the point the camera turns around (the project, or an opened map's root).
   const cam = { yaw: 0.6, pitch: 0.35, dist: 1400, px: 0, py: 0, tx: 0, ty: 0, tz: 0 };
-  let alpha = 0, frame = 0, hover = null, selected = null, w = 0, h = 0, dpr = 1, fitted = false;
+  let alpha = 0, frame = 0, hover = null, selected = null, w = 0, h = 0, dpr = 1, fitted = false, spin = 0;
   // An opened map unfolds in place (journal#1825): `focus` is its id; `goal` eases the camera.
   let focus = null, focusFitted = false, goal = null;
   const inFocus = (n) => focus !== null && n.map === focus;
@@ -997,6 +1010,8 @@ const graph = (() => {
     for (const n of nodes.values()) r = Math.max(r, Math.hypot(n.x, n.y, n.z));
     const side = Math.max(200, Math.min(w, h) / 2 - 30);
     cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
+    // The site's first screen fills itself with the graph.
+    if (embedGraph) cam.dist *= 0.55;
     cam.px = 0; cam.py = 0;
   }
   function project(p) {
@@ -1088,6 +1103,8 @@ const graph = (() => {
       // Every map's root is named (CON-210); a node only under the pointer.
       if (!(n.kind === "project" || n.root || n === hover || (selected && selected.node === n))) continue;
       if (focus !== null && n !== hover) continue;
+      // The site's first screen (CON-217) names only what the pointer is on: the graph is the picture.
+      if (embedGraph && n !== hover && !(selected && selected.node === n)) continue;
       if (n.root) rootLabels++;
       const label = n.kind === "project" ? $("project").textContent : (n.root ? `#${n.map} ${n.title}` : n.text);
       const text = label.length > 60 ? label.slice(0, 60) + "…" : label;
@@ -1104,11 +1121,13 @@ const graph = (() => {
     const started = performance.now();
     if (alpha > 0) for (let i = 0; i < 2; i++) step();
     const easing = ease();
+    // Turning by itself (the site's first screen), unless the pointer holds it.
+    if (spin && !hover) cam.yaw += spin;
     // The first fit is made while the camera still flies in; once all is still, it is made again.
     if (focus !== null && focusFitted === 1 && !easing && alpha === 0) { focusFitted = 2; fitFocus(); }
     draw();
     graph.frameMs = performance.now() - started;
-    if (alpha > 0 || easing || goal) wake();
+    if (alpha > 0 || easing || goal || spin) wake();
   }
   function pick(mx, my) {
     const at = graph.lastProjection || new Map();
@@ -1177,7 +1196,9 @@ const graph = (() => {
     zoom: (f) => zoomBy(1 / f),
     tap: (x, y) => { selected = pick(x, y); clicked(selected); wake(); },
   });
-  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
+  // Turning by itself, `speed` radians a frame (the site's first screen, CON-217); 0 stops it.
+  const turn = (speed) => { spin = speed; wake(); };
+  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, turn, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
 })();
 
 function entriesHtml(ids) {
@@ -1963,6 +1984,36 @@ function apply(item) {
   }
 }
 let applying = false, failures = 0;
+// What the dashboard is told, from the daemon's socket, a snapshot or the embedding page.
+function receive(m) {
+  if (m.t === "hello") {
+    $("project").textContent = m.project.name; $("root").textContent = m.project.root;
+    projectWeb = m.project.web || null;
+    document.title = `${m.project.name} · multitool`;
+  } else if (m.t === "state") {
+    // The whole project, after a connect: what is no longer there goes, the rest is drawn once.
+    const has = { entry: new Set(), map: new Set(), flowchart: new Set(), session: new Set(), commit: new Set() };
+    for (const it of m.items) has[it.t]?.add(String(it.entry?.id ?? it.map?.id ?? it.session?.id ?? it.commit?.hash));
+    for (const h of updates.hashes()) if (!has.commit.has(h)) updates.dropCommit(h);
+    for (const id of [...store.entries.keys()]) if (!has.entry.has(String(id))) dropEntry(id);
+    for (const id of [...store.maps.keys()]) if (!has.map.has(String(id))) dropMap(id);
+    for (const id of [...store.flows.keys()]) if (!has.flowchart.has(String(id))) dropFlow(id);
+    for (const id of [...store.sessions.keys()]) if (!has.session.has(String(id))) dropSession(id);
+    applying = rows.size === 0;
+    // Mind maps after their entries, so a click finds them.
+    for (const it of m.items) if (it.t === "entry") apply(it);
+    applying = false;
+    for (const it of m.items) if (it.t !== "entry") apply(it);
+    updateShown();
+    window.stateAt = performance.now();
+  } else if (m.t === "delta") {
+    for (const it of m.items) apply(it);
+    if (graph.selected && $("panel").hidden === false && m.items.some((i) => i.t === "entry" || i.t === "map")) {
+      const sel = graph.selected;
+      if (sel.node && !graph.nodes.has(sel.node.key)) { graph.selected = null; showPanel(null); } else showPanel(sel);
+    }
+  }
+}
 function connect() {
   if (tgApp && !tgInit) { refused(); return; }
   const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/ws${query}`);
@@ -1978,33 +2029,7 @@ function connect() {
       m = { t: "state", items: parts };
       parts = [];
     }
-    if (m.t === "hello") {
-      $("project").textContent = m.project.name; $("root").textContent = m.project.root;
-      projectWeb = m.project.web || null;
-      document.title = `${m.project.name} · multitool`;
-    } else if (m.t === "state") {
-      // The whole project, after a connect: what is no longer there goes, the rest is drawn once.
-      const has = { entry: new Set(), map: new Set(), flowchart: new Set(), session: new Set(), commit: new Set() };
-      for (const it of m.items) has[it.t]?.add(String(it.entry?.id ?? it.map?.id ?? it.session?.id ?? it.commit?.hash));
-      for (const h of updates.hashes()) if (!has.commit.has(h)) updates.dropCommit(h);
-      for (const id of [...store.entries.keys()]) if (!has.entry.has(String(id))) dropEntry(id);
-      for (const id of [...store.maps.keys()]) if (!has.map.has(String(id))) dropMap(id);
-      for (const id of [...store.flows.keys()]) if (!has.flowchart.has(String(id))) dropFlow(id);
-      for (const id of [...store.sessions.keys()]) if (!has.session.has(String(id))) dropSession(id);
-      applying = rows.size === 0;
-      // Mind maps after their entries, so a click finds them.
-      for (const it of m.items) if (it.t === "entry") apply(it);
-      applying = false;
-      for (const it of m.items) if (it.t !== "entry") apply(it);
-      updateShown();
-      window.stateAt = performance.now();
-    } else if (m.t === "delta") {
-      for (const it of m.items) apply(it);
-      if (graph.selected && $("panel").hidden === false && m.items.some((i) => i.t === "entry" || i.t === "map")) {
-        const sel = graph.selected;
-        if (sel.node && !graph.nodes.has(sel.node.key)) { graph.selected = null; showPanel(null); } else showPanel(sel);
-      }
-    }
+    receive(m);
   };
   sock.onclose = async (ev) => {
     // Through a tunnel the daemon opens the data only to Telegram's signed launch (CON-215): a
@@ -2182,7 +2207,8 @@ const name = a => a.nick || a.title || a.id;
 // address any more (journal#1054); the page says so and still tries, in case it comes back here.
 let failures = 0;
 function connect() {
-  if (tgApp && !tgInit) return;
+  // Off the daemon (CON-217) there are no tables to watch.
+  if ((tgApp && !tgInit) || offDaemon) return;
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/games/ws${query}`);
   ws.onopen = () => { failures = 0; $("gconn").textContent = "live"; $("gconn").className = "live"; };
   ws.onmessage = m => {
@@ -2375,8 +2401,34 @@ showThemeSwitch();
 // With no choice made, the page follows the system as it changes; the switch says where it goes.
 if (window.matchMedia) matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { showThemeSwitch(); if (!document.documentElement.dataset.theme) { graph.wake(); updates.wake(); } });
 
+if (embedGraph) {
+  document.documentElement.classList.add("embed");
+  document.body.classList.add("embed");
+  tab = "mindmaps";
+  const still = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!still) graph.turn(0.0016);
+}
 showTab(tab);
-connect();
+if (snapshotUrl) {
+  // A state from a file (the site's own copy of a project, CON-217): no socket.
+  $("conn").textContent = "snapshot";
+  fetch(snapshotUrl, { cache: "no-cache" }).then((r) => r.json()).then((snap) => {
+    receive({ t: "hello", project: { name: snap.project?.name || "", root: snap.project?.root || "", web: snap.project?.web || null } });
+    receive({ t: "state", items: snap.items || [] });
+    $("dot").className = "dot on";
+    window.dispatchEvent(new CustomEvent("snapshot-ready"));
+  }).catch((e) => { $("banner").textContent = `The snapshot did not load: ${e}`; $("banner").hidden = false; });
+} else if (fedByParent) {
+  // The embedding page's items (the site's playground): only from this page's own origin.
+  $("dot").className = "dot on"; $("conn").textContent = "demo";
+  window.addEventListener("message", (e) => {
+    if (e.origin !== location.origin || !e.data || !["hello", "state", "delta"].includes(e.data.t)) return;
+    receive(e.data);
+  });
+  if (window.parent !== window) window.parent.postMessage({ t: "dashboard-ready" }, location.origin);
+} else {
+  connect();
+}
 </script>
 </body>
 </html>

@@ -97,6 +97,7 @@ results.ok = results.steps.every(([, s]) => s.pwned === null && s.iframes === 0 
   && results.final.pwned === null && dialogs.length === 0 && results.journal_text && results.games_text && results.agents_text
   && results.updates_svg.foreign === 0 && results.updates_svg.handlers === 0 && results.updates_svg.jsLinks === 0 && results.updates_svg.scriptTags === 1 && !results.updates_svg.parseError
   && results.flow_svg.foreign === 0 && results.flow_svg.handlers === 0 && results.flow_svg.jsLinks === 0 && results.flow_svg.scriptTags === 0 && !results.flow_svg.parseError;
+writeFileSync(join(proofDir, "xss-results-page.json"), JSON.stringify(results, null, 2));
 // The exported SVG opened as the file it is, every node clicked: its card shows the text, nothing runs.
 await send("Page.navigate", { url: "file://" + join(proofDir, "hostile-updates.svg") });
 await sleep(1500);

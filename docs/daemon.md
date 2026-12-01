@@ -126,6 +126,8 @@ The token is the daemon's, made anew at each start: after a restart an open page
 
 The project's principles name many agents across machines as the normal case (P-9), and the roadmap plans for it. Today the daemon serves one machine.
 
+**Off the daemon (CON-217).** The site shows this same page: `snapshot=<url>` draws a state from a JSON file with no socket, `embed=graph` shows only the turning 3D graph for the site's first screen, and `feed=parent` takes its items by same-origin `postMessage` for the site's playground. `multitool dashboard snapshot --public` prints a project's state for it, with emails, IPs, home paths and token-like strings replaced by marks.
+
 ### What works today
 
 - **One machine, one daemon.** The HTTP port binds `127.0.0.1` only (`crates/daemon/src/lib.rs:319`). The socket is a local AF_UNIX file readable only by its user (`crates/daemon/src/socket.rs:87`). Nothing listens on a network address.
