@@ -9,7 +9,7 @@
 //   feed=parent: a delta posted by a same-origin parent adds an entry; one posted from another
 //     origin is ignored.
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, copyFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -34,7 +34,16 @@ await new Promise((r) => foreign.listen(0, "127.0.0.1", r));
 const other = `http://127.0.0.1:${foreign.address().port}`;
 
 const port = 9300 + Math.floor(Math.random() * 500);
-const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${mkdtempSync(join(tmpdir(), "mt-modes-chrome"))}`, "--window-size=1440,900", "--no-first-run", "about:blank"], { stdio: "ignore" });
+const profile = mkdtempSync(join(tmpdir(), "mt-modes-chrome"));
+const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--window-size=1440,900", "--no-first-run", "about:blank"], { stdio: "ignore", detached: true });
+// Chrome runs in a process group of its own, ended whole however this script ends: a browser left
+// behind keeps its GPU process rendering in software at full CPU (journal#2037).
+const killChrome = () => { try { process.kill(-chrome.pid, "SIGKILL"); } catch {} try { rmSync(profile, { recursive: true, force: true }); } catch {} };
+process.on("exit", killChrome);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(1));
+process.on("uncaughtException", (e) => { console.error(e); process.exit(1); });
+process.on("unhandledRejection", (e) => { console.error(e); process.exit(1); });
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let target;
 for (let i = 0; i < 50 && !target; i++) {
@@ -117,5 +126,5 @@ results.ok = results.snapshot.entries > 1000 && results.snapshot.maps > 100 && r
   && results.feed.same_origin === 2 && results.feed.other_origin_rows === 0 && results.feed.sockets === 0 && errors.length === 0;
 writeFileSync(join(proofDir, "modes.json"), JSON.stringify(results, null, 1));
 console.log(JSON.stringify(results, null, 1));
-chrome.kill(); server.close(); foreign.close();
+killChrome(); server.close(); foreign.close();
 process.exit(results.ok ? 0 : 1);

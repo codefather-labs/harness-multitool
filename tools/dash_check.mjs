@@ -16,7 +16,14 @@ const url = readFileSync(urlFile, "utf8").trim();
 const changes = urlFile.replace(/(\.[^./]*)?$/, ".changes");
 const profile = mkdtempSync(join(tmpdir(), "mt-dash-chrome"));
 const port = 9300 + Math.floor(Math.random() * 500);
-const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--window-size=1440,900", "--no-first-run", "--disable-gpu", "about:blank"], { stdio: "ignore" });
+const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--window-size=1440,900", "--no-first-run", "--disable-gpu", "about:blank"], { stdio: "ignore", detached: true });
+// Chrome runs in a process group of its own, ended whole however this script ends: a browser left
+// behind keeps its GPU process rendering in software at full CPU (journal#2037).
+const killChrome = () => { try { process.kill(-chrome.pid, "SIGKILL"); } catch {} };
+process.on("exit", killChrome);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(1));
+process.on("uncaughtException", (e) => { console.error(e); process.exit(1); });
+process.on("unhandledRejection", (e) => { console.error(e); process.exit(1); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const log = [];
 const say = (s) => { console.log(s); log.push(s); };
@@ -530,5 +537,5 @@ await shot("svg-file-card.png");
 results.console_errors = consoleErrors;
 writeFileSync(join(proofDir, "results.json"), JSON.stringify(results, null, 2));
 say(JSON.stringify({ svg_file_card: results.svg_file_card }));
-ws.close(); chrome.kill(); await sleep(500);
+ws.close(); killChrome(); await sleep(500);
 rmSync(profile, { recursive: true, force: true });

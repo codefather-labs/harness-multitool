@@ -7,7 +7,7 @@
 // the same order and the same linked; the lit nodes exactly those whose refs meet them; the raw
 // answer the same JSON; Esc clears; a hostile query stays text.
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,7 +15,16 @@ const [urlFile, proofDir, wordArg] = process.argv.slice(2);
 mkdirSync(proofDir, { recursive: true });
 const url = readFileSync(urlFile, "utf8").trim();
 const port = 9200 + Math.floor(Math.random() * 400);
-const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${mkdtempSync(join(tmpdir(), "dsearch"))}`, "--hide-scrollbars", "--enable-unsafe-swiftshader", "about:blank"], { stdio: "ignore" });
+const profile = mkdtempSync(join(tmpdir(), "dsearch"));
+const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--hide-scrollbars", "--enable-unsafe-swiftshader", "about:blank"], { stdio: "ignore", detached: true });
+// Chrome runs in a process group of its own, ended whole however this script ends: a browser left
+// behind keeps its GPU process rendering in software at full CPU (journal#2037).
+const killChrome = () => { try { process.kill(-chrome.pid, "SIGKILL"); } catch {} try { rmSync(profile, { recursive: true, force: true }); } catch {} };
+process.on("exit", killChrome);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(1));
+process.on("uncaughtException", (e) => { console.error(e); process.exit(1); });
+process.on("unhandledRejection", (e) => { console.error(e); process.exit(1); });
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let t;
 for (let i = 0; i < 50 && !t; i++) { try { t = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((x) => x.type === "page"); } catch {} if (!t) await sleep(200); }
@@ -82,4 +91,4 @@ res.errors = errors;
 res.ok = res.box_shown && res.direct.entries.length > 0 && res.same_entries && res.same_linked && res.raw_same && res.lit.want === res.lit.got && res.lit.got > 0 && res.esc_clears && res.hostile.pwned === false && res.phone_sheet && res.embed_has_no_box && errors.length === 0;
 writeFileSync(join(proofDir, "search.json"), JSON.stringify(res, null, 1));
 console.log(JSON.stringify(res, null, 1));
-chrome.kill(); process.exit(res.ok ? 0 : 1);
+killChrome(); process.exit(res.ok ? 0 : 1);

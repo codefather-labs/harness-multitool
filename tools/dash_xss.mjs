@@ -7,7 +7,7 @@
 // Every payload would set window.__pwned (or a frame's parent's) if it ran. Each tab, each opened
 // view and each sheet is visited; the payloads' text must show literally.
 import { spawn } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync, mkdirSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -15,7 +15,16 @@ const [urlFile, proofDir] = process.argv.slice(2);
 mkdirSync(proofDir, { recursive: true });
 const url = readFileSync(urlFile, "utf8").trim();
 const port = 9100 + Math.floor(Math.random() * 400);
-const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${mkdtempSync(join(tmpdir(), "mt-xss"))}`, "--window-size=1440,900", "about:blank"], { stdio: "ignore" });
+const profile = mkdtempSync(join(tmpdir(), "mt-xss"));
+const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--window-size=1440,900", "about:blank"], { stdio: "ignore", detached: true });
+// Chrome runs in a process group of its own, ended whole however this script ends: a browser left
+// behind keeps its GPU process rendering in software at full CPU (journal#2037).
+const killChrome = () => { try { process.kill(-chrome.pid, "SIGKILL"); } catch {} try { rmSync(profile, { recursive: true, force: true }); } catch {} };
+process.on("exit", killChrome);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(1));
+process.on("uncaughtException", (e) => { console.error(e); process.exit(1); });
+process.on("unhandledRejection", (e) => { console.error(e); process.exit(1); });
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let target;
 for (let i = 0; i < 50 && !target; i++) { try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((x) => x.type === "page"); } catch {} await sleep(200); }
@@ -108,5 +117,5 @@ const shot = async (name) => { const r = await send("Page.captureScreenshot", { 
 await js(`showTab("journal"); true`); await sleep(300); await shot("xss-journal.png");
 writeFileSync(join(proofDir, "xss-results.json"), JSON.stringify(results, null, 2));
 console.log(JSON.stringify(results, null, 1));
-chrome.kill();
+killChrome();
 process.exit(results.ok ? 0 : 1);

@@ -16,7 +16,14 @@ const [W, H] = vertical ? [1080, 1920] : [1920, 1080];
 const profile = mkdtempSync(join(tmpdir(), "mt-rec-chrome"));
 const frames = mkdtempSync(join(tmpdir(), "mt-rec-frames"));
 const port = 9800 + Math.floor(Math.random() * 100);
-const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", "about:blank"], { stdio: "ignore" });
+const chrome = spawn("google-chrome", ["--headless=new", `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`, "--no-first-run", "about:blank"], { stdio: "ignore", detached: true });
+// Chrome runs in a process group of its own, ended whole however this script ends: a browser left
+// behind keeps its GPU process rendering in software at full CPU (journal#2037).
+const killChrome = () => { try { process.kill(-chrome.pid, "SIGKILL"); } catch {} };
+process.on("exit", killChrome);
+for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(sig, () => process.exit(1));
+process.on("uncaughtException", (e) => { console.error(e); process.exit(1); });
+process.on("unhandledRejection", (e) => { console.error(e); process.exit(1); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let target;
 for (let i = 0; i < 50 && !target; i++) { try { target = (await (await fetch(`http://127.0.0.1:${port}/json/list`)).json()).find((t) => t.type === "page"); } catch {} await sleep(200); }
@@ -51,7 +58,7 @@ while (await js(`updates.play.on`) && Date.now() - started < 180000) await sleep
 await sleep(2500);
 await send("Page.stopScreencast");
 const frameMs = await js(`Math.round(updates.frameMs * 10) / 10`);
-ws.close(); chrome.kill();
+ws.close(); killChrome();
 const seconds = stamps.length > 1 ? stamps[stamps.length - 1] - stamps[0] : 1;
 const fps = Math.max(10, Math.min(60, Math.round(stamps.length / seconds)));
 const made = spawnSync("ffmpeg", ["-loglevel", "error", "-y", "-framerate", String(fps), "-i", join(frames, "f%05d.jpg"), "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", out], { stdio: "inherit" });
