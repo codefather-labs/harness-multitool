@@ -1281,6 +1281,7 @@ fn dashboard(daemon: &Daemon, requester: &Requester, key: Key, bound: Option<&st
     }
     let site = tunnel.kind == "site";
     let app = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.kept.mini_apps.get(&project).or_else(|| if site { c.kept.mini_apps.get("site") } else { None }).cloned());
+    let named = username.as_deref().map(|b| format!(", @{b}")).unwrap_or_default();
     match (username, app) {
         (Some(bot), Some(app)) => {
             let link = if site { format!("https://t.me/{bot}/{app}?startapp={}", tunnel.id) } else { format!("https://t.me/{bot}/{app}") };
@@ -1292,7 +1293,10 @@ fn dashboard(daemon: &Daemon, requester: &Requester, key: Key, bound: Option<&st
                 daemon,
                 requester,
                 key,
-                &format!("📊 In a group or a topic Telegram opens a dashboard only as the bot's Mini App, made once in @BotFather:\n1. /newapp, choose this bot;\n2. give a title, a description and a picture;\n3. as its URL give {app_url}\n4. give a short name, such as dashboard.\nThen tell me here: /miniapp <short name>. In the private chat with the bot 📊 Dashboard works with no setup."),
+                &format!(
+                    "📊 The dashboard's tunnel works. One step is left, and only you can do it: in a group or a topic Telegram opens a page only as the bot's own Mini App, which its owner registers once in @BotFather (a bot cannot do it itself). About two minutes:\n\n1. Open @BotFather and send /newapp\n2. Choose this bot{}\n3. Title: Multitool Dashboard\n4. Description: anything, such as Project dashboard\n5. Photo: any picture (640×360 is asked)\n6. GIF: send /empty\n7. Web App URL: {app_url}\n8. Short name: dashboard\n\nThen send here: /miniapp dashboard\nand press 📊 Dashboard again.\n\nWith no setup: in the private chat with the bot 📊 Dashboard opens the page at once.",
+                    named
+                ),
                 None,
             );
         }

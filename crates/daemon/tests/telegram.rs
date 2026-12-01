@@ -949,7 +949,7 @@ fn the_dashboard_button_opens_the_project_through_its_tunnel() {
     tunnels::save(w.data.path(), &all).unwrap();
     // A group, before the Mini App is made: the BotFather steps with the site's entry.
     w.fake.lock().unwrap().updates.push(message(3, -100, Some(7), "/dashboard"));
-    until("steps", || said(&w.fake).iter().any(|t| t.contains("/newapp") && t.contains("https://harness-multitool.dev/tg") && t.contains("/miniapp")));
+    until("steps", || said(&w.fake).iter().any(|t| t.contains("/newapp") && t.contains("@test_multitool_bot") && t.contains("/empty") && t.contains("https://harness-multitool.dev/tg") && t.contains("/miniapp dashboard")));
     // Named: a link to the Mini App with the tunnel as its start parameter.
     w.fake.lock().unwrap().updates.push(message(4, -100, Some(7), "/miniapp dashboard"));
     until("named", || said(&w.fake).iter().any(|t| t.contains("Mini App is dashboard")));
