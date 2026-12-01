@@ -99,6 +99,21 @@ pub fn button(f: &mut Frame, area: Rect, t: &Theme, label: &str, shortcut: &str)
     f.render_widget(Paragraph::new(lines).centered().block(block), area);
 }
 
+/// The top line of a button drawn on the bottom of the one above it: its corners become the
+/// joints of one divider (├ … ┤).
+pub fn divider_ends(f: &mut Frame, area: Rect, t: &Theme) {
+    if area.width < 2 {
+        return;
+    }
+    let style = Style::default().fg(t.border_subtle).bg(t.background);
+    let buf = f.buffer_mut();
+    for (x, joint) in [(area.x, "├"), (area.x + area.width - 1, "┤")] {
+        if let Some(cell) = buf.cell_mut((x, area.y)) {
+            cell.set_symbol(joint).set_style(style);
+        }
+    }
+}
+
 /// The input box: accent border, placeholder in muted text, a block cursor.
 pub fn composer(f: &mut Frame, area: Rect, t: &Theme, c: &Composer) {
     let border = if c.focused { t.accent_line } else { t.border_subtle };

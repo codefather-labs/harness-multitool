@@ -134,8 +134,9 @@ fn draw_all(f: &mut Frame, s: &AppState, t: &Theme) -> Drawn {
     out
 }
 
-/// The height of the Dashboard and Settings buttons together, the least the composer's row is.
-const BUTTONS_HEIGHT: u16 = 6;
+/// The height of the Dashboard and Settings buttons together, the least the composer's row is:
+/// two boxes of three rows that share the line between them.
+const BUTTONS_HEIGHT: u16 = 5;
 
 fn inset(r: Rect) -> Rect {
     Rect { x: r.x + 1, width: r.width.saturating_sub(2), ..r }
@@ -220,14 +221,17 @@ fn workspace(f: &mut Frame, area: Rect, s: &AppState, w: &Workspace, t: &Theme, 
     let [input, _, button] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(14)]).areas(inset(bottom));
     widgets::composer(f, input, t, &v.composer);
-    // Two buttons, one above the other (CON-206): Dashboard, then Settings. The shortcut line
-    // shows when there is room for it.
-    let each = (button.height / 2).clamp(3, 4);
+    // Two buttons, one above the other (CON-206): Dashboard, then Settings, sharing the line
+    // between them, so they stand close and the composer beside them stays low. The shortcut
+    // line shows when there is room for it.
+    let each = button.height.div_ceil(2).clamp(3, 4);
     let dashboard = Rect { height: each, ..button };
-    let settings = Rect { y: button.y + each, height: each, ..button };
+    let settings = Rect { y: button.y + each - 1, height: each, ..button };
     widgets::button(f, dashboard, t, "▦ Dashboard", if each > 3 { "/dashboard" } else { "" });
     widgets::button(f, settings, t, "⚙ Settings", if each > 3 { "Ctrl+," } else { "" });
-    out.hits.push(Hit { rect: dashboard, target: Target::Dashboard });
+    widgets::divider_ends(f, settings, t);
+    // The shared line is Settings' to click.
+    out.hits.push(Hit { rect: Rect { height: each - 1, ..dashboard }, target: Target::Dashboard });
     out.hits.push(Hit { rect: settings, target: Target::Settings });
     // An overlay takes the clicks: only its own targets stay live.
     if let Some(o) = &w.overlay {

@@ -546,9 +546,13 @@ mod tests {
         let settings = drawn.hits.iter().find(|h| matches!(h.target, Target::Settings)).expect("the settings button").rect;
         assert_eq!((dashboard.x, dashboard.width), (settings.x, settings.width), "one column");
         assert_eq!(dashboard.y + dashboard.height, settings.y, "Dashboard right above Settings");
-        assert!(dashboard.height >= 3 && settings.height >= 3);
+        assert!(dashboard.height >= 2 && settings.height >= 3);
         let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("Dashboard") && screen.contains("Settings"));
+        // One divider between them, its ends joined; the composer as low as the two buttons.
+        let buf = term.backend().buffer();
+        assert_eq!((buf[(settings.x, settings.y)].symbol(), buf[(settings.x + settings.width - 1, settings.y)].symbol()), ("├", "┤"));
+        assert_eq!(settings.y + settings.height - dashboard.y, 5, "two buttons in five rows");
         click(&mut s, &drawn, dashboard.x + 1, dashboard.y + 1);
         let Mode::Session(w) = &mut s.mode else { unreachable!() };
         assert!(w.outbox.contains(&crate::model::Outgoing::OpenDashboard { tab }), "{:?}", w.outbox);
