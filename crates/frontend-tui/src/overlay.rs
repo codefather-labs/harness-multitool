@@ -878,7 +878,9 @@ fn pipelines_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color
     let focus = s.focus == SettingsPane::Page;
     let muted = Style::default().fg(t.text_muted);
     let strong = Style::default().fg(t.text);
-    let accent = Style::default().fg(t.accent_text);
+    // A header on the page's own background: the accent itself, not the text drawn on an accent.
+    let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let width = r.width.saturating_sub(1) as usize;
     let mut y = r.y + 1;
     let mut line = |spans: Vec<Span<'static>>, under: bool| {
         if y < r.y + r.height {
@@ -886,14 +888,20 @@ fn pipelines_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color
         }
         y += 1;
     };
+    // Long text wraps at the page's width, every row with the same indent.
+    let wrapped = |s: &str, indent: usize| -> Vec<String> { wrap_words(s, width.saturating_sub(indent).max(10)).into_iter().map(|row| format!("{}{row}", " ".repeat(indent))).collect() };
     line(vec![Span::styled(" PASM ", accent), Span::styled("· Prompt-Augmented State Machine", muted)], false);
     let days = if p.editing { format!("{}█", p.typed) } else { p.keep_days.to_string() };
     line(vec![Span::styled("   Keep closed runs  ", muted), Span::styled(format!("[ {days} ]"), strong), Span::styled(" days", muted)], focus);
     if p.pipelines.is_empty() {
-        line(vec![Span::styled("   No pipeline in this project yet: an agent makes one with pasm_create.", muted)], false);
+        for row in wrapped("No pipeline in this project yet: an agent makes one with pasm_create.", 3) {
+            line(vec![Span::styled(row, muted)], false);
+        }
     } else {
         for name in &p.pipelines {
-            line(vec![Span::styled(format!("   {name}"), strong)], false);
+            for row in wrapped(name, 3) {
+                line(vec![Span::styled(row, strong)], false);
+            }
         }
     }
     line(vec![], false);
@@ -901,12 +909,42 @@ fn pipelines_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color
     line(vec![], false);
     for note in [
         p.status.as_str(),
-        "A client app drives runs of a flowchart by callbacks; a pool of agents answers each node",
-        "with the project's instruction for it (.harness/pasm/<pipeline>/states/). docs/pipelines.md.",
+        "A client app drives runs of a flowchart by callbacks; a pool of agents answers each node with the project's instruction for it (.harness/pasm/<pipeline>/states/). See docs/pipelines.md.",
         "Type a number of days and Ctrl+S saves it; older closed runs are deleted hourly.",
     ] {
-        line(vec![Span::styled(format!(" {note}"), muted)], false);
+        for row in wrapped(note, 1) {
+            line(vec![Span::styled(row, muted)], false);
+        }
     }
+}
+
+/// Words in rows of at most `width` characters; a word longer than a row is cut.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut rows: Vec<String> = Vec::new();
+    let mut row = String::new();
+    for word in text.split_whitespace() {
+        let mut word: String = word.to_string();
+        while word.chars().count() > width {
+            if !row.is_empty() {
+                rows.push(std::mem::take(&mut row));
+            }
+            let head: String = word.chars().take(width).collect();
+            word = word.chars().skip(width).collect();
+            rows.push(head);
+        }
+        let fits = row.is_empty() || row.chars().count() + 1 + word.chars().count() <= width;
+        if !fits {
+            rows.push(std::mem::take(&mut row));
+        }
+        if !row.is_empty() {
+            row.push(' ');
+        }
+        row.push_str(&word);
+    }
+    if !row.is_empty() || rows.is_empty() {
+        rows.push(row);
+    }
+    rows
 }
 
 /// The settings section of the project's tracker (ADR 0028).
@@ -2564,6 +2602,13 @@ fn parse_users(typed: &str) -> Result<Vec<i64>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn wrap_words_keeps_words_whole() {
+        assert_eq!(super::wrap_words("one two three four", 9), vec!["one two", "three", "four"]);
+        assert_eq!(super::wrap_words("abcdefghijkl", 5), vec!["abcde", "fghij", "kl"]);
+        assert_eq!(super::wrap_words("", 5), vec![""]);
+    }
+
     /// CON-173: a click on a conversation shows its Dump button and a click on that dumps it; Load
     /// is there with no row opened; the keys do the same. No copy box (CON-175).
     #[test]
@@ -3703,6 +3748,17 @@ mod tests {
         term.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
         let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
         assert!(screen.contains("PASM") && screen.contains("Reliability monitoring") && screen.contains("orders: 2 in the pool"), "both kinds and the project's pipeline");
+        // Nothing cut at the edge at a narrow width, and the headers in the accent (journal#1923).
+        let mut narrow = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 40)).unwrap();
+        narrow.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
+        let buf = narrow.backend().buffer().clone();
+        let rows: Vec<String> = (0..40).map(|y| (0..90).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let joined = rows.iter().map(|r| r.trim()).collect::<Vec<_>>().join(" ");
+        for words in ["deleted hourly.", "docs/pipelines.md."] {
+            assert!(joined.contains(words), "{words} wraps whole: {joined}");
+        }
+        let (hy, hx) = rows.iter().enumerate().find_map(|(y, r)| r.find(" PASM ").map(|x| (y, r[..x].chars().count() + 1))).expect("the PASM header");
+        assert_eq!(buf[(hx as u16, hy as u16)].fg, theme.accent, "the header is drawn in the accent");
         for k in [Key::Char('4'), Key::Char('5'), Key::Ctrl('s')] {
             key(&mut w, k);
         }

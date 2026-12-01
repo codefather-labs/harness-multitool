@@ -24,6 +24,7 @@ pub const ALL: &[Fixture] = &[
     Fixture { name: "reasoning", mockup: "reasoning", build: reasoning },
     Fixture { name: "flow-instances", mockup: "tool-calls", build: flow_instances },
     Fixture { name: "pasm-run", mockup: "tool-calls", build: pasm_run },
+    Fixture { name: "settings-pipelines", mockup: "settings-overlay", build: settings_pipelines },
     Fixture { name: "settings-callbacks", mockup: "settings-callbacks", build: settings_callbacks },
     Fixture { name: "settings-auth", mockup: "settings-overlay", build: settings_auth },
     Fixture { name: "queued-messages", mockup: "main-session", build: queued_messages },
@@ -124,6 +125,14 @@ pub fn pasm_run() -> AppState {
 
 /// The flow event the daemon sends a PASM agent's tab at Check card (crates/daemon/tests/pasm.rs).
 const PASM_FLOW_EVENT: &str = r#"{"event":"flow","instance":"k1","map":{"direction":"right","edges":[{"from":2,"label":"","refs":[],"to":3},{"from":3,"label":"","refs":[],"to":4}],"id":1,"kind":"flowchart","nodes":[{"id":1,"kind":"topic","parent":null,"refs":[],"state":"open","text":"orders"},{"id":2,"kind":"start","parent":1,"refs":[],"state":"open","text":"Order placed"},{"id":3,"kind":"process","parent":1,"refs":[],"state":"open","text":"Check card"},{"id":4,"kind":"end","parent":1,"refs":[],"state":"open","text":"Shipped"}],"root":1,"title":"orders"},"node":3,"off_chart":false,"path":[2,3],"run":null,"state":"Check card"}"#;
+
+/// Settings > Pipelines (CON-216) with no pipeline yet, as a new project has it.
+pub fn settings_pipelines() -> AppState {
+    let mut s = crate::overlay::sample_settings();
+    s.section = s.sections.iter().position(|n| n == crate::overlay::PIPELINES_SECTION).unwrap_or(0);
+    s.focus = crate::model::SettingsPane::Page;
+    with_overlay(crate::model::Overlay::Settings(s))
+}
 
 /// The settings on the Callbacks tab (settings-callbacks-*).
 pub fn settings_callbacks() -> AppState {
