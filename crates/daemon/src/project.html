@@ -430,6 +430,17 @@ const tgApp = window.Telegram && window.Telegram.WebApp;
 const tgInit = (tgApp && tgApp.initData) || "";
 if (tgApp) { try { tgApp.ready(); tgApp.expand(); } catch (e) {} }
 const query = location.search + (tgInit ? `${location.search ? "&" : "?"}init=${encodeURIComponent(tgInit)}` : "");
+// Through a tunnel but not from Telegram (a link opened as a web page), or Telegram's launch
+// refused: the data is not for this page, and it says how to open it.
+function refused() {
+  document.getElementById("dot").className = "dot off";
+  document.getElementById("conn").textContent = "not from Telegram";
+  const b = document.getElementById("banner");
+  b.textContent = tgInit
+    ? "Telegram's launch was refused: open the dashboard again from the bot (🛠 Service → 📊 Dashboard → Open the dashboard). A launch lasts a day, and only the Telegram account allowed on this daemon opens it."
+    : "This dashboard opens only inside Telegram: in the bot's chat, 🛠 Service → 📊 Dashboard → Open the dashboard. Opened as a web page, it has no Telegram signature, so the daemon sends it nothing.";
+  b.hidden = false;
+}
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };
@@ -1953,6 +1964,7 @@ function apply(item) {
 }
 let applying = false, failures = 0;
 function connect() {
+  if (tgApp && !tgInit) { refused(); return; }
   const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/ws${query}`);
   sock.onopen = () => { failures = 0; $("dot").className = "dot on"; $("conn").textContent = "live"; $("banner").hidden = true; };
   sock.onmessage = (ev) => {
@@ -1985,7 +1997,10 @@ function connect() {
       }
     }
   };
-  sock.onclose = async () => {
+  sock.onclose = async (ev) => {
+    // Through a tunnel the daemon opens the data only to Telegram's signed launch (CON-215): a
+    // refusal is said, not retried for ever.
+    if (tgApp && ev.code === 4401) { refused(); return; }
     $("dot").className = "dot off"; $("conn").textContent = "reconnecting…";
     failures++;
     // Once, not on a timer: is it the daemon's token that is gone?
@@ -2158,6 +2173,7 @@ const name = a => a.nick || a.title || a.id;
 // address any more (journal#1054); the page says so and still tries, in case it comes back here.
 let failures = 0;
 function connect() {
+  if (tgApp && !tgInit) return;
   const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/games/ws${query}`);
   ws.onopen = () => { failures = 0; $("gconn").textContent = "live"; $("gconn").className = "live"; };
   ws.onmessage = m => {
