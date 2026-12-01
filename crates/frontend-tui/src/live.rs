@@ -510,11 +510,16 @@ fn mind_map(m: &MapData, newest_changed: bool) -> MindMap {
 
 fn flowchart(m: &MapData, newest_changed: bool) -> Flowchart {
     let newest = m.nodes.iter().map(|n| n.id).max();
+    // The root is the chart's title. It stands for the start only on a chart with no start node of
+    // its own; on one with a start node it is not drawn, as the journal's own drawing does not
+    // (mindmap.rs) and a PASM template has one (CON-216).
+    let own_start = m.nodes.iter().any(|n| n.id != m.root && n.kind == "start");
     Flowchart {
         direction: if m.direction == "down" { FlowDirection::Down } else { FlowDirection::Right },
         nodes: m
             .nodes
             .iter()
+            .filter(|n| !(own_start && n.id == m.root && n.kind == "topic"))
             .map(|n| FlowNode {
                 id: node_id(n.id),
                 text: n.text.clone(),
@@ -967,6 +972,30 @@ mod activity_tests {
 
 #[cfg(test)]
 mod tests {
+    /// CON-216: a chart with its own start node does not draw its root (the title) as a node; one
+    /// with none keeps the root as its start.
+    #[test]
+    fn a_chart_with_its_own_start_does_not_draw_its_root() {
+        use harness_api::{MapData, MapEdge, MapNode};
+        let node = |id, parent, kind: &str, text: &str| MapNode { id, parent, kind: kind.into(), text: text.into(), state: "open".into(), refs: vec![] };
+        let mut map = MapData {
+            id: 1,
+            title: "orders".into(),
+            kind: harness_api::MapKind::Flowchart,
+            direction: "right".into(),
+            root: 1,
+            nodes: vec![node(1, None, "topic", "orders"), node(2, Some(1), "start", "Order placed"), node(3, Some(1), "end", "Shipped")],
+            edges: vec![MapEdge { from: 2, to: 3, label: String::new(), refs: vec![] }],
+            links: vec![],
+        };
+        let card = super::flow_card(&map, "k1", 2, "Order placed", false, &[2], "now");
+        assert!(!card.chart.nodes.iter().any(|n| n.text == "orders"), "the title is not a node");
+        assert!(card.chart.nodes.iter().any(|n| n.text == "Order placed" && n.active));
+        map.nodes[1].kind = "process".into();
+        let card = super::flow_card(&map, "k1", 2, "Order placed", false, &[2], "now");
+        assert!(card.chart.nodes.iter().any(|n| n.text == "orders"), "no start of its own: the root is the start");
+    }
+
     use super::*;
     use harness_api::Usage;
     use harness_api::event::HookPointKind;
