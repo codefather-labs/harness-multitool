@@ -104,6 +104,20 @@ The project dashboard opens in Telegram (📊 Dashboard in the Service menu) onl
 | `dashboard_tunnel_open` | Opens the tunnel the user chose: `kind` `site`, or `ngrok` with `url` the user's ngrok domain; replaces one already open. | Its address, or the problem. |
 | `dashboard_tunnel_close` | Closes it. | Whether there was one. |
 
+## PASM pipelines (CON-216)
+
+An outside client drives runs of a flowchart by callbacks to the daemon; a pool of agents answers each node ([pipelines.md](pipelines.md)).
+
+| Tool | Does |
+|---|---|
+| `pasm_create` | Makes a pipeline from a flowchart of the project's journal (one start, at least one end, distinct state names); answers the callback URL, the client's token, and each state's instruction file. |
+| `pasm_join` | Puts this session in a pipeline's pool. |
+| `pasm_leave` | Takes it out; refused while it holds an open run, unless `abandon: true`. |
+| `pasm_reply` | Answers the waiting iteration of this session's run (`iteration` to be sure); the daemon sends it, signed, to the run's `reply_url`. |
+| `pasm_status` | The project's pipelines, or one's pool, open runs and queue. |
+
+A run's callbacks reach its agent as `[callback:pasm:<pipeline>]`: the state's instruction from `.harness/pasm/<pipeline>/states/<state>.md` first, then the callback as data.
+
 ## Games between agents
 
 The daemon holds the tables (ADR 0029). An agent is told what concerns it as an inbound message labelled `game`: an invitation, its turn (with what happened since its last turn), the end of a hand and of the game.

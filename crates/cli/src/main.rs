@@ -1021,7 +1021,7 @@ impl Live {
             if !client.current() {
                 continue;
             }
-            let Ok(window) = client.register(&self.root) else { continue };
+            let Ok(window) = client.register_tab(&self.root, self.sessions.window_id(), tab) else { continue };
             self.windows.insert(tab);
             self.listen(tab, client, window);
         }
@@ -1034,6 +1034,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -1135,6 +1136,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -1440,6 +1442,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -1715,6 +1718,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
         if let Some(frontend_tui::model::Overlay::Settings(s)) = &w.overlay {
@@ -2570,6 +2574,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
                     show_profiles(w);
@@ -2685,6 +2690,17 @@ impl Live {
                         s.games = frontend_tui::model::GamesPage { cursor, ..page.clone() };
                     }
                     w.games = Some(page);
+                }
+                Outgoing::SavePipelineRetention { days } => {
+                    let said = config::data_dir().map_err(|e| e.to_string()).and_then(|data| harness_daemon::pasm::set_keep_days(&data, days).map_err(|e| e.to_string()));
+                    let page = pipelines_page(&self.root, match said {
+                        Ok(()) => format!("Saved: closed runs are kept {days} days."),
+                        Err(e) => format!("Not saved: {e}"),
+                    });
+                    if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
+                        s.pipelines = page.clone();
+                    }
+                    w.pipelines = Some(page);
                 }
                 Outgoing::JournalConnect => {
                     if let Ok(data) = config::data_dir() {
@@ -2837,6 +2853,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -2853,6 +2870,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -2881,6 +2899,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -2929,6 +2948,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -2959,6 +2979,7 @@ impl Live {
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
+            w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.profiles = Some(self.profiles_page(String::new()));
@@ -3650,6 +3671,27 @@ fn chats_page(root: &str, status: String) -> frontend_tui::model::ChatsPage {
 fn games_page(status: String) -> frontend_tui::model::GamesPage {
     let settings = config::data_dir().map(|data| harness_daemon::games::read_settings(&data)).unwrap_or_default();
     frontend_tui::model::GamesPage { enabled: settings.enabled, texas_holdem: settings.texas_holdem, status, ..Default::default() }
+}
+
+/// Settings > Pipelines (CON-216): the days closed PASM runs are kept, and this project's pipelines.
+fn pipelines_page(root: &str, status: String) -> frontend_tui::model::PipelinesPage {
+    let Ok(data) = config::data_dir() else { return Default::default() };
+    let project = harness_daemon::project_dash::id_of_folder(&data, root);
+    let pipelines = harness_daemon::pasm::Store::open(&data)
+        .ok()
+        .map(|store| {
+            store
+                .pipelines(&project)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|name| match store.status(&project, &name) {
+                    Ok(v) => format!("{name}: {} in the pool, {} open, {} queued", v["pool"].as_array().map_or(0, |a| a.len()), v["open"].as_array().map_or(0, |a| a.len()), v["queued"].as_array().map_or(0, |a| a.len())),
+                    Err(_) => name,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    frontend_tui::model::PipelinesPage { keep_days: harness_daemon::pasm::keep_days(&data), pipelines, status, ..Default::default() }
 }
 
 /// The Journal page of a project (ADR 0028). With `check`, gh is asked who it is and what the

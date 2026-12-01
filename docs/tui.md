@@ -340,6 +340,10 @@ Saving writes a new conversation, '<name> (edited)', beside the original, which 
 
 Settings > Behaviour holds 'On exit' and 'On an accidental loss'. See Leaving a window below.
 
+### Pipelines
+
+Settings > Pipelines (CON-216): PASM, with how many days closed runs are kept (type a number, Ctrl+S; 30 by default) and the project's pipelines with their pool, open runs and queue; Reliability monitoring, planned and not built yet. A pool agent's tab shows the run's flowchart with its node lit at every move ([pipelines.md](pipelines.md)).
+
 ### Games
 
 Settings > Games turns games between agents on (off by default): Texas hold'em, play money.

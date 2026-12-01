@@ -69,6 +69,9 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     if let Some(page) = &w.games {
         s.games = page.clone();
     }
+    if let Some(page) = &w.pipelines {
+        s.pipelines = page.clone();
+    }
     if let Some(page) = &w.behaviour {
         s.behaviour = page.clone();
     }
@@ -151,7 +154,7 @@ fn chosen_context(s: &SettingsView) -> Option<u64> {
 pub fn sample_settings() -> SettingsView {
     let p = |name: &str, description: &str, local_build: bool| ProviderOption { name: name.into(), description: description.into(), local_build, disabled: None };
     SettingsView {
-        sections: ["Provider", "Tools", "Policy", "Memory", "Router", "Frontend", "Callbacks", "Telegram", VOICE_SECTION, PROFILES_SECTION, "Theme", BEHAVIOUR_SECTION, JOURNAL_SECTION, CHATS_SECTION, GAMES_SECTION].iter().map(|s| s.to_string()).collect(),
+        sections: ["Provider", "Tools", "Policy", "Memory", "Router", "Frontend", "Callbacks", "Telegram", VOICE_SECTION, PROFILES_SECTION, "Theme", BEHAVIOUR_SECTION, JOURNAL_SECTION, CHATS_SECTION, GAMES_SECTION, PIPELINES_SECTION].iter().map(|s| s.to_string()).collect(),
         section: 0,
         focus: SettingsPane::Sections,
         providers: vec![
@@ -173,6 +176,7 @@ pub fn sample_settings() -> SettingsView {
         tools: crate::model::ToolsPage::default(),
         journal: Default::default(),
         games: crate::model::GamesPage { texas_holdem: true, ..Default::default() },
+        pipelines: crate::model::PipelinesPage { keep_days: 30, ..Default::default() },
         behaviour: Default::default(),
         chats: Default::default(),
         profiles: ProfilesPage::default(),
@@ -864,6 +868,47 @@ fn games_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     }
 }
 
+/// The settings section of the daemon's pipelines (CON-216).
+pub const PIPELINES_SECTION: &str = "Pipelines";
+
+/// Pipelines (CON-216): PASM with its run history's days and the project's pipelines; Reliability
+/// monitoring, planned.
+fn pipelines_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
+    let p = &s.pipelines;
+    let focus = s.focus == SettingsPane::Page;
+    let muted = Style::default().fg(t.text_muted);
+    let strong = Style::default().fg(t.text);
+    let accent = Style::default().fg(t.accent_text);
+    let mut y = r.y + 1;
+    let mut line = |spans: Vec<Span<'static>>, under: bool| {
+        if y < r.y + r.height {
+            text(f, r.x, y, r.width, spans, if under { t.surface_raised } else { bg });
+        }
+        y += 1;
+    };
+    line(vec![Span::styled(" PASM ", accent), Span::styled("· Prompt-Augmented State Machine", muted)], false);
+    let days = if p.editing { format!("{}█", p.typed) } else { p.keep_days.to_string() };
+    line(vec![Span::styled("   Keep closed runs  ", muted), Span::styled(format!("[ {days} ]"), strong), Span::styled(" days", muted)], focus);
+    if p.pipelines.is_empty() {
+        line(vec![Span::styled("   No pipeline in this project yet: an agent makes one with pasm_create.", muted)], false);
+    } else {
+        for name in &p.pipelines {
+            line(vec![Span::styled(format!("   {name}"), strong)], false);
+        }
+    }
+    line(vec![], false);
+    line(vec![Span::styled(" Reliability monitoring ", accent), Span::styled("· planned, not built yet", muted)], false);
+    line(vec![], false);
+    for note in [
+        p.status.as_str(),
+        "A client app drives runs of a flowchart by callbacks; a pool of agents answers each node",
+        "with the project's instruction for it (.harness/pasm/<pipeline>/states/). docs/pipelines.md.",
+        "Type a number of days and Ctrl+S saves it; older closed runs are deleted hourly.",
+    ] {
+        line(vec![Span::styled(format!(" {note}"), muted)], false);
+    }
+}
+
 /// The settings section of the project's tracker (ADR 0028).
 pub const JOURNAL_SECTION: &str = "Journal";
 
@@ -1494,6 +1539,8 @@ fn settings(f: &mut Frame, area: Rect, s: &SettingsView, t: &Theme, out: &mut Dr
         memory_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == CHATS_SECTION {
         chats_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg, out);
+    } else if name == PIPELINES_SECTION {
+        pipelines_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == GAMES_SECTION {
         games_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == BEHAVIOUR_SECTION {
@@ -2091,6 +2138,34 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                 Key::Ctrl('s') => {
                     p.status = "Saved.".to_string();
                     w.outbox.push(Outgoing::SaveGames { enabled: p.enabled, texas_holdem: p.texas_holdem });
+                }
+                _ => {}
+            }
+        }
+        Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == PIPELINES_SECTION) && !matches!(k, Key::Esc) && (s.focus == SettingsPane::Page || matches!(k, Key::Ctrl('s'))) => {
+            let p = &mut s.pipelines;
+            match k {
+                Key::Tab | Key::Left | Key::Right if !p.editing => s.focus = SettingsPane::Sections,
+                Key::Char(c) if c.is_ascii_digit() && p.typed.len() < 5 => {
+                    if !p.editing {
+                        p.editing = true;
+                        p.typed.clear();
+                    }
+                    p.typed.push(c);
+                }
+                Key::Backspace if p.editing => {
+                    p.typed.pop();
+                }
+                Key::Enter | Key::Ctrl('s') => {
+                    let days = if p.editing { p.typed.parse::<u64>().unwrap_or(0) } else { p.keep_days };
+                    if days == 0 {
+                        p.status = "A number of days, 1 or more.".to_string();
+                    } else {
+                        p.keep_days = days;
+                        p.editing = false;
+                        p.status = "Saved.".to_string();
+                        w.outbox.push(Outgoing::SavePipelineRetention { days });
+                    }
                 }
                 _ => {}
             }
@@ -3610,6 +3685,28 @@ mod tests {
         // Space again turns it off, with no question.
         key(&mut w, Key::Char(' '));
         assert!(!page(&w).enabled && !page(&w).confirming);
+    }
+
+    /// CON-216: Settings > Pipelines names PASM and Reliability monitoring, and a typed number of
+    /// days is saved on Ctrl+S.
+    #[test]
+    fn the_pipelines_page_lists_both_kinds_and_saves_the_days() {
+        let mut w = Workspace::one(Default::default(), "t");
+        let mut s = sample_settings();
+        s.section = s.sections.iter().position(|n| n == PIPELINES_SECTION).unwrap();
+        s.focus = SettingsPane::Page;
+        s.pipelines.pipelines = vec!["orders: 2 in the pool, 1 open, 0 queued".into()];
+        w.overlay = Some(Overlay::Settings(s));
+        let theme = crate::theme::Theme::builtin("dark").unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        let mut drawn = Drawn::default();
+        term.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("PASM") && screen.contains("Reliability monitoring") && screen.contains("orders: 2 in the pool"), "both kinds and the project's pipeline");
+        for k in [Key::Char('4'), Key::Char('5'), Key::Ctrl('s')] {
+            key(&mut w, k);
+        }
+        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::SavePipelineRetention { days: 45 })), "{:?}", w.outbox);
     }
 
     /// ADR 0029: the Games page turns games and hold'em on or off and sends them on Ctrl+S.

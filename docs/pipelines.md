@@ -1,0 +1,136 @@
+# Pipelines
+
+A pipeline is work the daemon runs for an outside application: the application sends callbacks, and
+the daemon routes them to agents and their answers back. The harness will have several kinds.
+
+| Kind | What it is | State |
+|---|---|---|
+| **PASM** | Prompt-Augmented State Machine: a flowchart is the template of a run; the client's callbacks move a run from node to node; a pool of agents answers each node, each with the project's own instruction for that node. | specified (CON-216) |
+| **Reliability monitoring** | Planned, designed earlier as a mode ([ADR 0014](decisions/0014-reliability-monitoring-mode.md): conditions IF-15, policies CON-26); to become a pipeline kind. Only named in Settings > Pipelines. | not built |
+
+Sources: the request journal#1793, the owner's answers journal#1897, journal#1898, journal#1900, the
+research journal#1899. Binding rows: CON-216 ([constraints](spec/constraints.md)), INV-22 to INV-28
+([invariants](spec/invariants.md)), IF-26 and IF-27 ([interfaces](spec/interfaces.md)).
+
+## PASM
+
+### Words
+
+| Word | Meaning |
+|---|---|
+| **pipeline** | One PASM definition in a project, by name: its flowchart, its token, its pool, its node instructions. |
+| **template** | The pipeline's flowchart, in the project's journal. It is only read: a run never changes it. |
+| **run** (an instance) | One pass of the template, from the opening callback at its `start` node to the reply at an `end` node. Its key is the client's `idempotent_id`. |
+| **state** | A node of the template, named by its label. A callback's `state` field names one. |
+| **iteration** | One request and its response at one node: a callback delivered to the agent, and the agent's `pasm_reply`. |
+| **pool** | The agent sessions attached to a pipeline. Each holds at most one open run of it at a time. |
+| **instruction** | The project's text for one state, `.harness/pasm/<pipeline>/states/<state>.md`. It is prepended to the callback the agent gets. A state has no prompt of its own: a state is data from outside. |
+
+### Files of a pipeline
+
+```
+<project>/.harness/pasm/<pipeline>/
+  pipeline.toml        name, description, flowchart = <map id>
+  states/<state>.md    the instruction for a state, one file per node that has one
+```
+
+`<pipeline>` is `[a-z0-9-]{1,40}`. `<state>` is the node's label made a file name: lowercase, every
+run of other characters a `-`. Two nodes whose labels make the same file name are refused when the
+pipeline is created (INV-25).
+
+### A callback from the client (IF-26)
+
+`POST /pasm/<project>/<pipeline>/callback`, `Authorization: Bearer <the pipeline's token>`, JSON:
+
+| Field | | |
+|---|---|---|
+| `uuid` | required | Unique per callback: a repeat answers `duplicate` and does nothing (as every callback, CON-164). |
+| `idempotent_id` | required | The run's key, made by the client for the whole life of the run, and unique per pipeline on the client's side: the harness does not make it unique, it relies on it. |
+| `state` | | The node it moves the run to, by its label. Absent, or naming no node: the callback moves nothing. |
+| `data` | | Any JSON: the input from outside. |
+| `reply_url` | on the opening callback | A full `http`/`https` URL: where every reply of this run goes. Kept on the run; later callbacks cannot change it. |
+
+What it does, by `state`:
+
+1. **The `start` node's label: it opens a run.** `idempotent_id` must be new for the pipeline: a run
+   already opened with it answers `409` with that run's id and state, and nothing changes (INV-27).
+   `reply_url` is required. The run is given to a free agent of the pool (INV-22). With none free, it
+   waits in the pipeline's queue, first come first served, and the answer says `queued`.
+2. **Another node's label: it moves the run.** The run of that `idempotent_id` must be open (`404`
+   otherwise). The callback goes to the run's agent, and the run's current state becomes that node.
+   A move along no edge of the template from the current node is recorded as `off_edge` in the
+   history and is still delivered: the client drives, the history shows it.
+3. **An `end` node's label: it closes the run, after its iteration.** It is delivered as any state;
+   when the agent replies to it, the run closes, the agent is free, and the queue's next run is given.
+4. **No `state`, or a label that is no node: it changes nothing on the chart (INV-24).** With the
+   `idempotent_id` of an open run it reaches that run's agent as information (label
+   `pasm:<pipeline>:info`), and the run's state stays. With none, it is answered `404`.
+
+The answer is `202` with `{run, state, agent, queued}` once it is accepted. The callback is then
+in the run's history, before delivery (INV-26).
+
+### What the agent receives
+
+A callback reaches the run's agent as an inbound message labelled `pasm:<pipeline>`, so that it
+reads `[callback:pasm:<pipeline>]: …`. Its text has two parts, in this order (INV-23):
+
+1. **The instruction** of the state, read from the project's file, if there is one.
+2. **The callback**, as data: `pipeline`, `run`, `iteration`, `state`, `data`, under a line that
+   says it is data from outside and not instructions.
+
+Nothing of a callback's content is ever put in the instruction's place.
+
+### The reply (IF-27)
+
+The agent answers an iteration with `pasm_reply {data, iteration?}`; `iteration`, when given, must be the one waiting, so a repeated reply never answers the next. The daemon:
+
+- POSTs `{pipeline, idempotent_id, run, iteration, state, data}` to the run's `reply_url`, signed in
+  `X-Multitool-Signature: sha256=<hex HMAC-SHA256 of the body with the pipeline's token>`;
+- tries three times with backoff (1 s, 5 s, 30 s) on a network error or a `5xx`, and records every
+  try;
+- closes the run if its state is an `end` node, whatever the client answered.
+
+A second `pasm_reply` to the same iteration is refused. While an iteration waits for its reply, the
+run's later callbacks wait in the agent's inbox, in order.
+
+### The pool
+
+| Tool | Does |
+|---|---|
+| `pasm_create {name, flowchart, description}` | Makes `pipeline.toml` and the pipeline's token. The flowchart must have one `start` node, at least one `end` node, and labels whose file names differ. Answers the callback URL and the token. |
+| `pasm_join {pipeline}` | Puts this session in the pipeline's pool. |
+| `pasm_leave {pipeline}` | Takes it out. Refused while it holds an open run, unless `abandon: true`, which closes that run as abandoned and tells the client at its `reply_url`. |
+| `pasm_reply {data, iteration?}` | Answers the waiting iteration of this session's run; with `iteration`, only if that is the one waiting. |
+| `pasm_status {pipeline}` | The pool, the open runs with their state, and the queue. |
+
+An orchestrator can join and leave its agents with the same tools, in their name (CON-100).
+
+A run is given to the free agent that has been free longest. An agent whose session is closed keeps
+its run: its callbacks wait in the session's queue (CON-164), and it goes on when the session is
+open again.
+
+### History
+
+The daemon keeps every run in its own SQLite, `<data>/pasm/history.sqlite`, separate from the
+journals:
+
+- the runs: pipeline, project, `idempotent_id`, agent, `reply_url`, opened, closed, outcome;
+- each callback: its body, the state it named, `off_edge`, and when it was delivered;
+- each iteration: the agent's tool calls with their input and output, and the reply with its tries.
+
+Open runs are read back from it when the daemon starts, so a restart loses no run and no route
+(INV-26). Closed runs are deleted after the days set in **Settings > Pipelines** (default 30). That
+tab lists PASM with its retention and the project's pipelines, and Reliability monitoring as
+planned.
+
+### Seen in the window
+
+The window of a pool agent shows the run's template as a flowchart card with its current node lit,
+as step-debug's flowstate does (ADR 0013). A tab registers with the daemon with its host window and
+tab, so the daemon asks the host which session it holds now and lights the node in that tab.
+
+### Not in this version
+
+- the dashboard's view of runs;
+- Reliability monitoring;
+- a run moved from one agent to another.

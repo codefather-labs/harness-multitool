@@ -400,7 +400,12 @@ impl Client {
     }
 
     pub fn register(&self, root: &str) -> Result<Registered, String> {
-        let body = self.ok("POST", "/register", &json!({"root": root}).to_string()).map_err(|e| format!("registering with the daemon: {e}"))?;
+        self.register_tab(root, None, 0)
+    }
+
+    /// A tab's window, with its host window and tab: the daemon can then ask which session it holds.
+    pub fn register_tab(&self, root: &str, host: Option<&str>, tab: u64) -> Result<Registered, String> {
+        let body = self.ok("POST", "/register", &json!({"root": root, "host": host, "tab": tab}).to_string()).map_err(|e| format!("registering with the daemon: {e}"))?;
         match (body["window"].as_str(), body["url"].as_str()) {
             (Some(window), Some(url)) => Ok(Registered { window: window.to_string(), url: url.to_string() }),
             _ => Err(format!("the daemon refused: {body}")),

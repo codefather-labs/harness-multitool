@@ -35,6 +35,9 @@ pub mod bot_server;
 pub mod project_dash;
 pub mod webapp;
 pub mod tunnels;
+pub mod pasm;
+mod pasm_route;
+pub use pasm_route::signature as pasm_signature;
 
 /// A window that polled within this long is still there.
 const LISTENING: std::time::Duration = std::time::Duration::from_secs(60);
@@ -87,6 +90,9 @@ struct Window {
     project: conditions::ProjectCallbacks,
     /// A session's own URL (CON-164): what it brings goes to that conversation wherever it is open.
     session: Option<String>,
+    /// A window's tab: its host window and tab, so the session it holds now can be asked of the
+    /// host (a PASM run's node is lit there, CON-216).
+    tab: Option<(String, u64)>,
 }
 
 impl Window {
@@ -96,7 +102,7 @@ impl Window {
             Ok(armed) => (armed, None),
             Err(message) => (Vec::new(), Some(message)),
         };
-        let window = Window { id, off: off_types(&root), project: conditions::read_project(&root).unwrap_or_default(), root, events: Vec::new(), instances: HashMap::new(), step_debug: false, cycles: HashMap::new(), conditions, session };
+        let window = Window { id, off: off_types(&root), project: conditions::read_project(&root).unwrap_or_default(), root, events: Vec::new(), instances: HashMap::new(), step_debug: false, cycles: HashMap::new(), conditions, session, tab: None };
         (window, problem)
     }
 }
@@ -262,6 +268,10 @@ pub struct Daemon {
     public_server: std::sync::Weak<tiny_http::Server>,
     /// The dashboards' tunnels running now, by project (CON-215).
     tunnels: Mutex<HashMap<String, tunnels::Running>>,
+    /// PASM pipelines' runs, routes and history (CON-216); None when its file cannot be opened.
+    pasm: Mutex<Option<pasm::Store>>,
+    /// When closed PASM runs were last swept.
+    pasm_swept: Mutex<Option<std::time::Instant>>,
     /// Memory calls served, for `multitool daemon --status`.
     memory_ops: std::sync::atomic::AtomicU64,
     telegram: Mutex<Option<telegram::Channel>>,
@@ -457,6 +467,8 @@ impl Daemon {
             public_port,
             public_server: Arc::downgrade(&public),
             tunnels: Mutex::new(HashMap::new()),
+            pasm: Mutex::new(pasm::Store::open(data_dir).map_err(|e| eprintln!("pasm: {e}")).ok()),
+            pasm_swept: Mutex::new(None),
             memory_ops: std::sync::atomic::AtomicU64::new(0),
             telegram: Mutex::new(None),
             telegram_generation: Default::default(),
@@ -482,6 +494,8 @@ impl Daemon {
                     }
                     // What waited for a session goes once it is open (CON-164).
                     daemon.flush_sessions();
+                    // PASM runs waiting for an agent or a delivery, and old runs swept (CON-216).
+                    daemon.pasm_tick();
                     // The register of conversations, from the ones open now (CON-167).
                     daemon.note_known();
                 }
@@ -606,6 +620,12 @@ impl Daemon {
         if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("dashboard_tunnel_")) {
             let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
             return self.tunnel_op(op, root, &input);
+        }
+        // PASM pipelines (CON-216): the agent's tools.
+        if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("pasm_")) {
+            let Some(session) = input["tab"].as_u64().and_then(|tab| host.session_of(window, tab)) else { return (400, json!({"error": "this tab has no conversation yet"})) };
+            let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
+            return self.pasm_op(op, &session, root, &input);
         }
         // An agent checks its own callbacks (CON-165).
         if input["op"] == "callback_check" {
@@ -1339,6 +1359,15 @@ impl Daemon {
             let _ = request.respond(response);
             return;
         }
+        // A PASM pipeline's client (CON-216): its token is the pipeline's, not the daemon's.
+        if method == "POST" && path.starts_with("/pasm/") {
+            let (status, reply) = self.pasm_callback(path, bearer.as_deref(), &body);
+            let response = tiny_http::Response::from_string(reply.to_string())
+                .with_status_code(status)
+                .with_header(tiny_http::Header::from_bytes(&b"content-type"[..], &b"application/json"[..]).expect("a valid header"));
+            let _ = request.respond(response);
+            return;
+        }
         // Over HTTP only what comes from outside: callbacks, and the health check. Windows, session
         // servers and the command line talk over the local socket (CON-130).
         let outside = (method == "GET" && path == "/health") || (method == "POST" && (path.starts_with("/callback/") || path.starts_with("/callback-result/")));
@@ -1410,7 +1439,8 @@ impl Daemon {
         let Ok(input) = serde_json::from_str::<Value>(body) else { return (400, json!({"error": "not JSON"})) };
         let Some(root) = input["root"].as_str() else { return (400, json!({"error": "root is required"})) };
         let id = uuid::Uuid::new_v4().to_string();
-        let (window, problem) = Window::new(id.clone(), root.to_string(), None);
+        let (mut window, problem) = Window::new(id.clone(), root.to_string(), None);
+        window.tab = input["host"].as_str().zip(input["tab"].as_u64()).map(|(h, t)| (h.to_string(), t));
         {
             let mut state = self.state.lock().expect("daemon state");
             state.windows.insert(id.clone(), window);
@@ -2000,6 +2030,26 @@ impl Daemon {
 
     /// ADR 0012: a pass is an instance of the reference chart, keyed by the client's pipeline id.
     /// An event naming a node the chart lacks is recorded as off-chart, never added to it.
+    /// The registered windows of the tabs that hold `session` now (CON-216).
+    pub(crate) fn tab_windows_of(&self, session: &str) -> Vec<String> {
+        let Some(host) = self.host() else { return Vec::new() };
+        let tabs: Vec<(String, String, u64)> = self.state.lock().expect("daemon state").windows.values().filter_map(|w| w.tab.clone().map(|(h, t)| (w.id.clone(), h, t))).collect();
+        tabs.into_iter().filter(|(_, h, t)| host.session_of(h, *t).as_deref() == Some(session)).map(|(id, _, _)| id).collect()
+    }
+
+    /// A PASM run's move, lit on the chart in the tabs of its agent (CON-216): as a flowstate is.
+    pub(crate) fn pasm_light(&self, session: &str, root: &str, lit: pasm_route::Lit) {
+        let windows = self.tab_windows_of(session);
+        if windows.is_empty() {
+            return;
+        }
+        let Ok(memory) = self.memory(root) else { return };
+        let Ok(Some(map)) = now_ready(memory.map_read(lit.map)) else { return };
+        for window in windows {
+            self.deliver(&window, WindowEvent::Flow { map: map.clone(), instance: lit.instance.clone(), node: lit.node, state: lit.state.clone(), off_chart: false, path: lit.path.clone(), run: None });
+        }
+    }
+
     fn flow(&self, window: &str, root: &str, input: &Value) -> Result<Value, String> {
         let map_id = input["map"].as_u64().ok_or("a flowstate_update needs map")?;
         let node = input["node"].as_u64().ok_or("a flowstate_update needs node")?;
@@ -2093,7 +2143,7 @@ fn log_tail(path: &Path) -> Vec<Value> {
 /// Windows are kept in a file, so callback URLs survive a daemon's restart.
 fn save_windows(dir: &Path, windows: &HashMap<String, Window>) {
     // A session's URL is kept with its session's (CON-164).
-    let list: Vec<Value> = windows.values().filter(|w| w.session.is_none()).map(|w| json!({"id": w.id, "root": w.root, "step_debug": w.step_debug})).collect();
+    let list: Vec<Value> = windows.values().filter(|w| w.session.is_none()).map(|w| json!({"id": w.id, "root": w.root, "step_debug": w.step_debug, "tab": w.tab})).collect();
     let _ = write_private(&dir.join("windows.json"), &Value::Array(list).to_string());
 }
 
@@ -2106,6 +2156,7 @@ fn restore_windows(dir: &Path, sessions: &session_callbacks::Store) -> HashMap<S
             let (id, root) = (w["id"].as_str()?.to_string(), w["root"].as_str()?.to_string());
             let (mut window, _) = Window::new(id.clone(), root, None);
             window.step_debug = w["step_debug"] == true;
+            window.tab = serde_json::from_value(w["tab"].clone()).ok().flatten();
             Some((id, window))
         })
         .collect();

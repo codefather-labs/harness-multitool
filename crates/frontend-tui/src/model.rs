@@ -113,6 +113,7 @@ pub struct Workspace {
     pub journal_issues: Option<JournalPage>,
     /// The Games page (ADR 0029).
     pub games: Option<GamesPage>,
+    pub pipelines: Option<PipelinesPage>,
     /// Settings > Behaviour (CON-181), as the running harness reads it.
     pub behaviour: Option<BehaviourPage>,
     /// What an exit does without asking, when 'On exit' is set (CON-181).
@@ -157,6 +158,8 @@ pub enum Outgoing {
     JournalCheck,
     /// Games between agents on or off, and which games (ADR 0029).
     SaveGames { enabled: bool, texas_holdem: bool },
+    /// Settings > Pipelines (CON-216): how many days closed PASM runs are kept.
+    SavePipelineRetention { days: u64 },
     /// A conversation of this project packed into a .zip in its folder (CON-171).
     ChatDump { session: String },
     /// Open the editor on a conversation of this project (CON-189).
@@ -337,6 +340,7 @@ pub struct SettingsView {
     pub tools: ToolsPage,
     pub journal: JournalPage,
     pub games: GamesPage,
+    pub pipelines: PipelinesPage,
     pub behaviour: BehaviourPage,
     pub chats: ChatsPage,
     pub profiles: ProfilesPage,
@@ -514,7 +518,7 @@ pub struct ProviderOption {
 
 impl Workspace {
     pub fn one(view: SessionView, title: &str) -> Workspace {
-        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, profiles: None }
+        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, profiles: None }
     }
 
     pub fn view(&self) -> &SessionView {
@@ -1236,6 +1240,20 @@ pub struct GamesPage {
     pub texas_holdem: bool,
     /// 0 games on or off, 1 Texas hold'em.
     pub cursor: usize,
+    pub status: String,
+}
+
+/// The settings' Pipelines page (CON-216): PASM's run history, the project's pipelines, and the
+/// kinds still to come.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelinesPage {
+    /// Days closed runs are kept.
+    pub keep_days: u64,
+    /// The number being typed, while editing.
+    pub typed: String,
+    pub editing: bool,
+    /// This project's PASM pipelines, each a line: its name, pool, open runs and queue.
+    pub pipelines: Vec<String>,
     pub status: String,
 }
 
