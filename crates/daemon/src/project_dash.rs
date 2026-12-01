@@ -693,3 +693,42 @@ mod tests {
         assert_eq!(next[0]["t"], "map");
     }
 }
+
+/// How big a part of a feed's frame may grow (CON-215): well under the 4 MB a tunnel's relay passes.
+pub const PART_BYTES: usize = 1 << 20;
+
+/// Items as JSON, joined by commas into parts of at most `max` bytes each (one item bigger than that
+/// is a part alone). Always at least one part, empty when there are no items.
+pub fn in_parts(items: &[Value], max: usize) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    for item in items {
+        let text = item.to_string();
+        let last = parts.last_mut().expect("one part");
+        if !last.is_empty() && last.len() + 1 + text.len() > max {
+            parts.push(text);
+        } else {
+            if !last.is_empty() {
+                last.push(',');
+            }
+            last.push_str(&text);
+        }
+    }
+    parts
+}
+
+#[cfg(test)]
+mod parts {
+    use super::*;
+
+    #[test]
+    fn items_go_in_parts_under_the_limit_and_come_back_whole() {
+        let items: Vec<Value> = (0..1000).map(|i| serde_json::json!({"t": "entry", "entry": {"id": i, "body": "x".repeat(i % 50)}})).collect();
+        let parts = in_parts(&items, 4096);
+        assert!(parts.len() > 5 && parts.iter().all(|p| p.len() <= 4096));
+        let back: Vec<Value> = parts.iter().flat_map(|p| serde_json::from_str::<Vec<Value>>(&format!("[{p}]")).unwrap()).collect();
+        assert_eq!(back, items);
+        assert_eq!(in_parts(&[], 4096), vec![String::new()], "an empty state is one empty part");
+        let big = serde_json::json!({"t": "map", "pad": "y".repeat(5000)});
+        assert_eq!(in_parts(&[big.clone(), big], 4096).len(), 2, "a big item is a part of its own");
+    }
+}

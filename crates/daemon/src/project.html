@@ -1967,8 +1967,17 @@ function connect() {
   if (tgApp && !tgInit) { refused(); return; }
   const sock = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}${base}/ws${query}`);
   sock.onopen = () => { failures = 0; $("dot").className = "dot on"; $("conn").textContent = "live"; $("banner").hidden = true; };
+  let parts = [];
   sock.onmessage = (ev) => {
-    const m = JSON.parse(ev.data);
+    let m = JSON.parse(ev.data);
+    // A state comes in parts (CON-215: a relay passes no frame over 4 MB); it is drawn once whole.
+    if (m.t === "state" && m.parts > 1) {
+      if (m.part === 1) parts = [];
+      parts.push(...m.items);
+      if (m.part < m.parts) return;
+      m = { t: "state", items: parts };
+      parts = [];
+    }
     if (m.t === "hello") {
       $("project").textContent = m.project.name; $("root").textContent = m.project.root;
       projectWeb = m.project.web || null;

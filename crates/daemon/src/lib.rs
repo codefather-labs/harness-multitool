@@ -1223,8 +1223,17 @@ impl Daemon {
         let mut items = feed.commit_changes();
         items.extend(feed.journal_changes());
         items.extend(feed.session_changes(online(&root)));
-        if ws::send_text(&mut *stream, &hello.to_string()).and_then(|_| ws::send_text(&mut *stream, &json!({"t": "state", "items": items}).to_string())).is_err() {
+        if ws::send_text(&mut *stream, &hello.to_string()).is_err() {
             return;
+        }
+        // In parts of at most a megabyte: a big project's state is more than a tunnel's relay passes
+        // in one frame (4 MB, CON-215); the page draws it once every part is in.
+        let parts = project_dash::in_parts(&items, project_dash::PART_BYTES);
+        let n = parts.len();
+        for (i, part) in parts.iter().enumerate() {
+            if ws::send_text(&mut *stream, &format!(r#"{{"t":"state","part":{},"parts":{n},"items":[{part}]}}"#, i + 1)).is_err() {
+                return;
+            }
         }
         let mut seen = self.wait_dashboards(u64::MAX, std::time::Duration::ZERO);
         let mut pinged = std::time::Instant::now();
@@ -1237,8 +1246,12 @@ impl Daemon {
             let mut items = feed.commit_changes();
             items.extend(feed.journal_changes());
             items.extend(feed.session_changes(online(&root)));
-            if !items.is_empty() && ws::send_text(&mut *stream, &json!({"t": "delta", "items": items}).to_string()).is_err() {
-                return;
+            if !items.is_empty() {
+                for part in project_dash::in_parts(&items, project_dash::PART_BYTES) {
+                    if ws::send_text(&mut *stream, &format!(r#"{{"t":"delta","items":[{part}]}}"#)).is_err() {
+                        return;
+                    }
+                }
             }
             if pinged.elapsed() > std::time::Duration::from_secs(15) {
                 if stream.write_all(&ws::frame(0x9, b"")).and_then(|_| stream.flush()).is_err() {
