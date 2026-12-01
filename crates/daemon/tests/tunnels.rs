@@ -84,14 +84,17 @@ fn a_tunnel_opens_by_the_agents_tool_and_relays_only_what_the_launch_data_opens(
     assert!(none["tunnel"].is_null() && none["options"].as_str().unwrap().contains("ask_user"), "{none}");
     assert!(daemon.tunnel_op("dashboard_tunnel_open", &root, &json!({"kind": "ngrok", "url": "not a domain"})).0 == 400);
 
-    // ngrok: run at the public port, its address kept.
-    let (status, opened) = daemon.tunnel_op("dashboard_tunnel_open", &root, &json!({"kind": "ngrok", "url": "https://me.ngrok-free.dev"}));
-    assert_eq!(status, 200, "{opened}");
-    assert_eq!(opened["url"], format!("https://me.ngrok-free.dev/dashboard/project/{project}/"));
-    wait_for("ngrok to start", || std::fs::read_to_string(&said).is_ok_and(|s| !s.is_empty()));
-    let args = std::fs::read_to_string(&said).unwrap();
-    assert!(args.contains("http") && args.contains("--url https://me.ngrok-free.dev") && args.contains(&daemon.public_port().to_string()), "{args}");
-    assert_eq!(tunnels::load(data.path())[&project].kind, "ngrok");
+    // ngrok: run at the public port, its address kept. The fake ngrok is a shell script.
+    #[cfg(unix)]
+    {
+        let (status, opened) = daemon.tunnel_op("dashboard_tunnel_open", &root, &json!({"kind": "ngrok", "url": "https://me.ngrok-free.dev"}));
+        assert_eq!(status, 200, "{opened}");
+        assert_eq!(opened["url"], format!("https://me.ngrok-free.dev/dashboard/project/{project}/"));
+        wait_for("ngrok to start", || std::fs::read_to_string(&said).is_ok_and(|s| !s.is_empty()));
+        let args = std::fs::read_to_string(&said).unwrap();
+        assert!(args.contains("http") && args.contains("--url https://me.ngrok-free.dev") && args.contains(&daemon.public_port().to_string()), "{args}");
+        assert_eq!(tunnels::load(data.path())[&project].kind, "ngrok");
+    }
 
     // The site: the daemon connects out, registers its page by hash, and gets its address.
     let opener = std::thread::spawn({
@@ -110,7 +113,6 @@ fn a_tunnel_opens_by_the_agents_tool_and_relays_only_what_the_launch_data_opens(
     let (status, opened) = opener.join().unwrap();
     assert_eq!(status, 200, "{opened}");
     assert_eq!(opened["url"], format!("https://site.test/d/{tunnel}/"));
-    // ngrok, replaced, has stopped.
     assert_eq!(tunnels::load(data.path())[&project].kind, "site");
 
     // A browser socket with the owner's launch data: relayed from the daemon's own listener.
