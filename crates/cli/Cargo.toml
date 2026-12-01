@@ -43,4 +43,5 @@ default = ["claude-code"]
 claude-code = ["harness-session/claude-code"]
 
 [dev-dependencies]
+harness-memory-journal = { version = "0.1.0-dev", path = "../memory-journal" }
 tempfile = "3"

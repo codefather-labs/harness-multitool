@@ -117,6 +117,45 @@ enum CallbackAction {
     List,
 }
 
+/// What .harness/graph/README.md says, made when a project turns the graph on.
+const GRAPH_README: &str = "# The project's knowledge graph\n\nThis folder holds the project's journal, mind maps, flowcharts and commits as `multitool graph export` writes them before a push of main (CON-217 of harness-multitool): a public snapshot, with emails, addresses, home paths, token-like strings and this machine's private words (its user and host, the other projects, the Telegram bot, `~/.harness/public-deny`) replaced by marks such as ‹project›. The export is refused when one is left.\n\nOne item a line, sorted, so git keeps each version as a small change. The site of harness-multitool shows its own from here.\n";
+
+/// The repository's top folder of a path, if it is in one.
+fn git_toplevel(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    out.status.success().then(|| std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
+}
+
+/// A snapshot as the repository keeps it: valid JSON, its items one a line, sorted by kind and then
+/// by when and which, so a new export changes only the lines that changed.
+fn graph_lines(snapshot: &serde_json::Value) -> String {
+    let mut items: Vec<serde_json::Value> = snapshot["items"].as_array().cloned().unwrap_or_default();
+    let rank = |t: &str| match t { "commit" => 0, "entry" => 1, "map" => 2, "flowchart" => 3, _ => 4 };
+    let key = |i: &serde_json::Value| -> (u8, i64, String) {
+        let t = i["t"].as_str().unwrap_or("");
+        // A flowchart's item keeps its map under "map", beside its drawing.
+        let body = if i[t].is_object() { &i[t] } else { &i["map"] };
+        let at = body["at"].as_i64().or_else(|| body["id"].as_i64()).unwrap_or(0);
+        let id = body["hash"].as_str().map(str::to_string).unwrap_or_else(|| body["id"].to_string());
+        (rank(t), at, id)
+    };
+    items.sort_by_key(|i| key(i));
+    let mut head = snapshot.clone();
+    if let Some(obj) = head.as_object_mut() {
+        obj.remove("items");
+    }
+    let head = head.to_string();
+    let mut out = String::with_capacity(snapshot.to_string().len() + items.len() * 2);
+    out.push_str(&head[..head.len() - 1]);
+    out.push_str(",\"items\":[\n");
+    for (n, item) in items.iter().enumerate() {
+        out.push_str(&item.to_string());
+        out.push_str(if n + 1 < items.len() { ",\n" } else { "\n" });
+    }
+    out.push_str("]}\n");
+    out
+}
+
 /// A project's snapshot (CON-217): whole, or fit to publish, with every private word of this
 /// machine masked (journal#1953) and refused when one is still in it.
 fn public_or_whole_snapshot(data: &std::path::Path, root: &str, public: bool) -> Result<serde_json::Value> {
@@ -136,6 +175,17 @@ fn public_or_whole_snapshot(data: &std::path::Path, root: &str, public: bool) ->
         return Err(anyhow!("the public snapshot still holds private words ({}): not written", kinds.join(", ")));
     }
     Ok(out)
+}
+
+#[derive(Subcommand)]
+enum GraphAction {
+    /// Write .harness/graph/graph.json, one item a line, before a push of main. Only in a project
+    /// that turned it on (the folder .harness/graph is there); refused when a private word is left.
+    Export {
+        /// Turn it on for this project first: make .harness/graph with its README.
+        #[arg(long)]
+        enable: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -331,6 +381,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The project's knowledge graph kept in its repository (CON-217, journal#1957): a public
+    /// snapshot, with nothing private, at .harness/graph/graph.json.
+    Graph {
+        #[command(subcommand)]
+        action: GraphAction,
+    },
     /// The address of this folder's project dashboard (CON-212, CON-213): its journal, maps, flowcharts,
     /// agents, updates and games; it keeps working across daemon restarts.
     Dashboard {
@@ -503,6 +559,36 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Import { source, id } => import_conversation(&source, id.as_deref()),
+        Command::Graph { action: GraphAction::Export { enable } } => {
+            let data = config::data_dir()?;
+            let here = std::env::current_dir()?;
+            let root = git_toplevel(&here).unwrap_or(here);
+            let root_s = root.to_string_lossy().into_owned();
+            if !harness_daemon::project_dash::has_journal(&data, &root_s) {
+                return Err(anyhow!("this folder's project has no journal yet"));
+            }
+            let dir = root.join(".harness").join("graph");
+            if !dir.is_dir() {
+                if !enable {
+                    return Err(anyhow!("the graph in the repository is off for this project: `multitool graph export --enable` turns it on (it makes .harness/graph)"));
+                }
+                std::fs::create_dir_all(&dir)?;
+                std::fs::write(dir.join("README.md"), GRAPH_README)?;
+            }
+            let snapshot = public_or_whole_snapshot(&data, &root_s, true)?;
+            let text = graph_lines(&snapshot);
+            let file = dir.join("graph.json");
+            if std::fs::read_to_string(&file).ok().as_deref() == Some(text.as_str()) {
+                println!("{} is up to date", file.display());
+                return Ok(());
+            }
+            let partial = file.with_extension("json.partial");
+            std::fs::write(&partial, &text)?;
+            std::fs::rename(&partial, &file)?;
+            let items = snapshot["items"].as_array().map_or(0, Vec::len);
+            println!("{} written: {items} items, {} bytes; commit it on its own before the push", file.display(), text.len());
+            Ok(())
+        }
         Command::Dashboard { action: Some(DashboardAction::Snapshot { public }), .. } => {
             let data = config::data_dir()?;
             let root = std::env::current_dir()?.to_string_lossy().into_owned();

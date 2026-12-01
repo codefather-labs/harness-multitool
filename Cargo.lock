@@ -1985,6 +1985,7 @@ dependencies = [
  "harness-core",
  "harness-daemon",
  "harness-docs-mirror",
+ "harness-memory-journal",
  "harness-platform-native",
  "harness-provider-anthropic",
  "harness-provider-ollama",
