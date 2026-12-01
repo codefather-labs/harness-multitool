@@ -156,6 +156,11 @@ pub struct Callback {
     pub iteration: Option<i64>,
 }
 
+/// Where the history is: `<data>/pasm/history.sqlite`.
+pub fn history_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("pasm").join("history.sqlite")
+}
+
 /// The history and the routes: `<data>/pasm/history.sqlite`.
 pub struct Store {
     conn: Connection,
@@ -238,9 +243,8 @@ type Sql<T> = rusqlite::Result<T>;
 
 impl Store {
     pub fn open(data_dir: &Path) -> Sql<Store> {
-        let dir = data_dir.join("pasm");
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("history.sqlite");
+        let path = history_path(data_dir);
+        let _ = std::fs::create_dir_all(path.parent().expect("a folder"));
         let conn = Connection::open(&path)?;
         #[cfg(unix)]
         {

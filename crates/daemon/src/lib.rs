@@ -268,7 +268,7 @@ pub struct Daemon {
     public_server: std::sync::Weak<tiny_http::Server>,
     /// The dashboards' tunnels running now, by project (CON-215).
     tunnels: Mutex<HashMap<String, tunnels::Running>>,
-    /// PASM pipelines' runs, routes and history (CON-216); None when its file cannot be opened.
+    /// PASM pipelines' runs, routes and history (CON-216); None until PASM is first used.
     pasm: Mutex<Option<pasm::Store>>,
     /// When closed PASM runs were last swept.
     pasm_swept: Mutex<Option<std::time::Instant>>,
@@ -467,7 +467,9 @@ impl Daemon {
             public_port,
             public_server: Arc::downgrade(&public),
             tunnels: Mutex::new(HashMap::new()),
-            pasm: Mutex::new(pasm::Store::open(data_dir).map_err(|e| eprintln!("pasm: {e}")).ok()),
+            // Opened when PASM is first used: an open file would keep the data folder from being
+            // removed on Windows (CON-155's stop when the folder goes).
+            pasm: Mutex::new(None),
             pasm_swept: Mutex::new(None),
             memory_ops: std::sync::atomic::AtomicU64::new(0),
             telegram: Mutex::new(None),

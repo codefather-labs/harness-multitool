@@ -44,14 +44,24 @@ impl Daemon {
 
     fn with_pasm<T>(&self, f: impl FnOnce(&mut pasm::Store) -> rusqlite::Result<T>) -> Result<T, String> {
         let mut guard = self.pasm.lock().expect("pasm");
-        let store = guard.as_mut().ok_or("the PASM store could not be opened")?;
-        f(store).map_err(|e| format!("the PASM store: {e}"))
+        if guard.is_none() {
+            *guard = Some(pasm::Store::open(&self.data_dir).map_err(|e| format!("opening the PASM store: {e}"))?);
+        }
+        f(guard.as_mut().expect("opened above")).map_err(|e| format!("the PASM store: {e}"))
+    }
+
+    /// Whether PASM was ever used here: until then nothing outside opens its store.
+    fn pasm_used(&self) -> bool {
+        self.pasm.lock().expect("pasm").is_some() || pasm::history_path(&self.data_dir).exists()
     }
 
     /// `POST /pasm/<project>/<pipeline>/callback` (IF-26).
     pub(crate) fn pasm_callback(&self, path: &str, bearer: Option<&str>, body: &str) -> (u16, Value) {
         let parts: Vec<&str> = path.trim_start_matches("/pasm/").split('/').collect();
         let [project, pipeline, "callback"] = parts[..] else { return (404, json!({"error": "POST /pasm/<project>/<pipeline>/callback"})) };
+        if !self.pasm_used() {
+            return (404, json!({"error": "no such pipeline"}));
+        }
         let Ok(Some(token)) = self.with_pasm(|s| s.token(project, pipeline)) else { return (404, json!({"error": "no such pipeline"})) };
         if !bearer.is_some_and(|b| same(b, &token)) {
             return (401, json!({"error": "a pipeline's callbacks carry its token: Authorization: Bearer <token>"}));
@@ -148,6 +158,9 @@ impl Daemon {
     /// Every 5 s: runs waiting for an agent, deliveries left by a restart (INV-26), and closed runs
     /// past their days swept, once an hour.
     pub(crate) fn pasm_tick(&self) {
+        if !self.pasm_used() {
+            return;
+        }
         for (project, pipeline) in self.with_pasm(|s| s.queued_pipelines()).unwrap_or_default() {
             self.pasm_assign(&project, &pipeline);
         }

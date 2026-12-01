@@ -22,8 +22,12 @@ fn stops_within(daemon: &Arc<Daemon>, limit: Duration) -> bool {
 fn a_daemon_whose_folder_is_removed_stops() {
     let data = tempfile::tempdir().unwrap();
     let daemon = Daemon::start(data.path(), 0).unwrap();
+    // A few ticks first: nothing the daemon keeps open by itself holds the folder (Windows refuses
+    // to remove an open file).
+    std::thread::sleep(Duration::from_secs(6));
     std::fs::remove_dir_all(data.path()).unwrap();
     assert!(stops_within(&daemon, Duration::from_secs(15)), "it lived on with its folder gone");
+    assert!(!harness_daemon::pasm::history_path(data.path()).exists(), "an unused PASM made no store");
     assert!(!data.path().join("daemon").join("address.json").exists(), "and did not bring its address back");
 }
 
