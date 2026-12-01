@@ -2079,7 +2079,8 @@ fn a_conversation_moved_to_codex_is_resumed_from_its_codex_form() {
     assert_eq!(ends, vec!["AwaitingInput"]);
 
     let called = std::fs::read_to_string(&args).unwrap();
-    assert!(!called.contains("cc-1"), "Claude Code's id went to Codex: {called}");
+    // A word, not a substring: a fresh UUID may hold "cc-1" (01a231cc-1140-…).
+    assert!(!called.split_whitespace().any(|w| w == "cc-1"), "Claude Code's id went to Codex: {called}");
     let id = called.split_whitespace().skip_while(|w| *w != "resume").nth(1).unwrap_or_else(|| panic!("not resumed: {called}")).to_string();
     let form = harness_backend_codex::conversations::CodexConversations::new(&codex_home);
     let written = form.read("", &id).unwrap();
