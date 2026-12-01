@@ -215,6 +215,29 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   .maprow .mid { color: var(--accent); font-size: 11px; } .maprow .mcount { margin-left: auto; color: var(--muted); font-size: 11px; }
   .maprow.closedmap { opacity: .55; }
   .maps-toggle { display: none; }
+  /* The agent's search (CON-218): top left of the graph; its answer below it. */
+  .gsearch { position: absolute; left: 16px; top: 12px; z-index: 3; display: flex; gap: 6px; align-items: center; width: min(460px, calc(100% - 330px));
+    background: var(--glass); backdrop-filter: blur(8px); border: 1px solid var(--border); border-radius: 10px; padding: 5px 6px; }
+  .gsearch input { flex: 1; min-width: 0; background: transparent; border: 0; color: var(--text); font: inherit; font-size: 13px; padding: 4px 6px; outline: none; }
+  .gsearch select, .gsearch button { background: var(--raised); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 12px; padding: 3px 6px; cursor: pointer; }
+  .gsearch:focus-within { border-color: var(--accent); }
+  .gsearch:not([hidden]) ~ .legend { top: auto; bottom: 14px; }
+  .gresults:not([hidden]) ~ .legend { display: none; }
+  .gresults { position: absolute; left: 16px; top: 58px; bottom: 16px; z-index: 3; width: min(420px, calc(100% - 330px)); overflow-y: auto;
+    background: var(--glass); backdrop-filter: blur(10px); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; font-size: 13px; }
+  .gresults .gr-head { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .gresults .gr-head button { background: var(--raised); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 11.5px; padding: 2px 8px; cursor: pointer; }
+  .gresults h4 { margin: 12px 0 6px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
+  .gresults .gr-item { border-left: 2px solid var(--accent); padding: 4px 0 6px 10px; margin: 0 0 8px; cursor: pointer; }
+  .gresults .gr-item.linked { border-left-color: var(--border); }
+  .gresults .gr-item:hover { background: var(--raised); }
+  .gresults .gr-meta { display: flex; flex-wrap: wrap; gap: 6px; color: var(--muted); font-size: 11.5px; }
+  .gresults .gr-meta b { color: var(--accent); }
+  .gresults .gr-text { margin-top: 3px; color: var(--text); overflow-wrap: anywhere; }
+  .gresults .gr-off { color: var(--muted); font-style: italic; }
+  .gresults mark { background: var(--selection); color: inherit; border-radius: 3px; padding: 0 1px; }
+  .gresults pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11.5px; background: var(--raised); border-radius: 8px; padding: 10px; margin: 6px 0 0; }
+  .gresults .gr-none { color: var(--muted); }
   /* An opened map unfolds in the 3D graph itself (CON-210 as amended, journal#1825): the view is a bar over it. */
   .mapview { position: absolute; left: 0; right: 0; top: 0; z-index: 5; animation: appear .25s ease-out; }
   .mv-head { display: flex; align-items: center; gap: 12px; padding: 10px 16px; border-bottom: 1px solid var(--border); background: var(--glass); backdrop-filter: blur(10px); }
@@ -224,6 +247,8 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   .mv-head .mv-zoom button { border-radius: 6px; padding: 3px 9px; }
   @media (max-width: 719px) {
     .maplist { display: none; left: 8px; right: 8px; width: auto; top: 54px; bottom: 8px; }
+    .gsearch { left: 8px; right: 96px; width: auto; top: 10px; }
+    .gresults { left: 0; right: 0; bottom: 0; top: auto; width: auto; max-height: 55%; border-radius: 14px 14px 0 0; }
     body.show-maps .maplist { display: flex; }
     .maps-toggle { display: block; position: absolute; right: 12px; top: 12px; z-index: 4; background: var(--glass); border: 1px solid var(--border); border-radius: 999px; padding: 5px 12px; }
     .mv-head { padding: 8px 10px; } .mv-head strong { font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -408,6 +433,13 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   </section>
   <section id="mindmaps" class="stage" hidden>
     <canvas id="graph"></canvas>
+    <!-- The agent's search, seen (CON-218): the answer journal_search gives, its nodes lit. -->
+    <form class="gsearch" id="gsearch" role="search" hidden>
+      <input id="gq" type="search" placeholder="Search the journal as an agent does" aria-label="Search the journal as an agent does" maxlength="500" autocomplete="off">
+      <select id="gdepth" title="How many hops of links the answer follows" aria-label="Depth"><option value="1">depth 1</option><option value="2" selected>depth 2</option><option value="3">depth 3</option></select>
+      <button type="button" id="gclear" title="Clear (Esc)" aria-label="Clear the search">×</button>
+    </form>
+    <aside class="gresults" id="gresults" hidden></aside>
     <div class="legend">Drag to rotate · wheel to zoom · Shift+drag to pan · click a map to open it</div>
     <button class="maps-toggle" id="maps-toggle">Maps</button>
     <div class="maplist" id="maplist"><input id="mapq" type="search" placeholder="Find a map"><div id="maprows"></div></div>
@@ -1053,6 +1085,26 @@ const graph = (() => {
     }
     return lines.map((l) => { while (cx.measureText(l).width > max + 20 && l.length > 4) l = l.slice(0, -2) + "…"; return l; });
   }
+  // 2: a node that refers to an entry the search found; 1: to one its links reach; 0: neither.
+  function searchRank(n) {
+    const sr = graph.search;
+    if (!sr || !n.refs) return 0;
+    let best = 0;
+    for (const r of n.refs) { if (sr.found.has(r)) return 2; if (sr.linked.has(r)) best = 1; }
+    return best;
+  }
+  // The camera eases to frame these nodes, as it does an opened map.
+  function frameNodes(list) {
+    if (!list.length) return;
+    let x = 0, y = 0, z = 0;
+    for (const n of list) { x += n.x; y += n.y; z += n.z; }
+    x /= list.length; y /= list.length; z /= list.length;
+    let r = 60;
+    for (const n of list) r = Math.max(r, Math.hypot(n.x - x, n.y - y, n.z - z));
+    const side = Math.max(160, Math.min(w, h) / 2 - 60);
+    goal = { tx: x, ty: y, tz: z, px: 0, py: 0, dist: Math.max(300, Math.min(9000, r * 900 / side + r)) };
+    wake();
+  }
   function draw() {
     if (!w || !h) return;
     cx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -1063,7 +1115,8 @@ const graph = (() => {
       const a = at.get(e.a), b = at.get(e.b);
       if (!a || !b) continue;
       // While a map is open, what is not its own is drawn faint around it.
-      const near = Math.min(1, 1600 / ((a.depth + b.depth) / 2)) * (focus === null ? 1 : e.map === focus || inFocus(e.a) || inFocus(e.b) ? 2.2 : 0.15);
+      const near = Math.min(1, 1600 / ((a.depth + b.depth) / 2)) * (focus === null ? 1 : e.map === focus || inFocus(e.a) || inFocus(e.b) ? 2.2 : 0.15)
+        * (graph.search ? (searchRank(e.a) && searchRank(e.b) ? 1.6 : 0.12) : 1);
       const on = selected && selected.edge === e;
       cx.strokeStyle = on ? "#ffffff" : e.kind === "cross" ? `rgba(252,196,25,${0.7 * near})` : e.kind === "edge" ? `rgba(218,119,242,${0.7 * near})` : e.kind === "root" ? `rgba(122,162,247,${0.35 * near})` : `rgba(160,170,190,${0.45 * near})`;
       cx.lineWidth = on ? 2.5 : e.kind === "cross" ? 1.4 : 1;
@@ -1075,9 +1128,17 @@ const graph = (() => {
     for (const [n, p] of order) {
       // The open map's nodes are drawn larger, to read as the subject (journal#1825).
       const r = Math.max(2, (n.kind === "project" ? 16 : n.root ? 9 : 5.5) * p.s * (inFocus(n) ? 2.2 : 1));
-      cx.globalAlpha = ((n.state === "dropped" || n.mapState === "closed") ? 0.35 : Math.min(1, 0.35 + 1200 / p.depth * 0.5)) * (focus !== null && !inFocus(n) ? 0.15 : 1);
+      const rank = graph.search ? searchRank(n) : 0;
+      cx.globalAlpha = ((n.state === "dropped" || n.mapState === "closed") ? 0.35 : Math.min(1, 0.35 + 1200 / p.depth * 0.5)) * (focus !== null && !inFocus(n) ? 0.15 : 1)
+        * (graph.search ? (rank ? 1 : 0.12) : 1);
       cx.fillStyle = KIND_COLOR[n.kind] || "#adb5bd";
       cx.beginPath(); cx.arc(p.x, p.y, r, 0, Math.PI * 2); cx.fill();
+      // What the agent's search found (CON-218): a ring in the accent, softer for what links reach.
+      if (rank) {
+        cx.save(); cx.globalAlpha = rank === 2 ? 1 : 0.6;
+        cx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#F5A623";
+        cx.lineWidth = rank === 2 ? 2.5 : 1.5; cx.beginPath(); cx.arc(p.x, p.y, r + (rank === 2 ? 5 : 3), 0, Math.PI * 2); cx.stroke(); cx.restore();
+      }
       if (n.state === "done") { cx.strokeStyle = "#51cf66"; cx.lineWidth = 1.5; cx.stroke(); }
       if (n === hover || (selected && selected.node === n)) { cx.strokeStyle = "#fff"; cx.lineWidth = 2; cx.beginPath(); cx.arc(p.x, p.y, r + 3, 0, Math.PI * 2); cx.stroke(); }
       p.r = r;
@@ -1283,7 +1344,7 @@ const graph = (() => {
   });
   // Turning by itself, `speed` radians a frame (the site's first screen, CON-217); 0 stops it.
   const turn = (speed) => { spin = speed; wake(); };
-  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, turn, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
+  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, turn, frameNodes, searchRank, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
 })();
 
 function entriesHtml(ids) {
@@ -2495,6 +2556,108 @@ if (embedGraph) {
   if (!still) graph.turn(0.00044);
 }
 showTab(tab);
+// ---- The agent's search, seen (CON-218) ----
+// The daemon's …/search (with this page's token), or the site's copy of it in snapshot mode; none in
+// the site's first screen or its playground. The answer is journal_search's own, drawn as text.
+const searchUrl = embedGraph || fedByParent ? null : snapshotUrl ? modes.get("search") : `${base}/search`;
+let searchState = null;
+function searchWords(q) { return q.toLowerCase().split(/[^\p{L}\p{N}]+/u).filter((w) => w.length > 0); }
+// A text with the query's words marked, as text nodes and <mark>s.
+function marked(parent, text, words) {
+  const s = String(text || "");
+  if (!words.length) { parent.append(s); return; }
+  const re = new RegExp("(" + words.map((w) => w.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|") + ")", "giu");
+  let last = 0;
+  for (const m of s.matchAll(re)) {
+    if (m.index > last) parent.append(s.slice(last, m.index));
+    const mk = document.createElement("mark"); mk.textContent = m[0]; parent.append(mk);
+    last = m.index + m[0].length;
+  }
+  if (last < s.length) parent.append(s.slice(last));
+}
+function nodesOf(ids) { return [...graph.nodes.values()].filter((n) => n.kind !== "project" && (n.refs || []).some((r) => ids.has(r))); }
+function clearSearch() {
+  searchState = null; graph.search = null;
+  $("gresults").hidden = true; $("gq").value = ""; graph.wake();
+}
+async function runSearch(offset = 0) {
+  const q = $("gq").value.trim();
+  if (!q) return clearSearch();
+  const params = new URLSearchParams(snapshotUrl ? "" : location.search);
+  params.set("q", q); params.set("depth", $("gdepth").value);
+  if (offset) params.set("offset", String(offset)); else params.delete("offset");
+  let answer;
+  try {
+    const r = await fetch(`${searchUrl}?${params}`, { cache: "no-store" });
+    answer = await r.json();
+    if (!r.ok) throw new Error(answer.error || r.status);
+  } catch (e) { return showSearch({ error: String(e.message || e) }, q); }
+  const found = new Set((answer.entries || []).map((e) => e.id));
+  const linked = new Set((answer.linked || []).map((e) => e.id));
+  if (offset && searchState) for (const id of searchState.linked) linked.add(id);
+  searchState = { q, answer, found, linked, offset };
+  graph.search = found.size ? { found, linked } : null;
+  graph.frameNodes(nodesOf(found).length ? nodesOf(found) : nodesOf(linked));
+  showSearch(answer, q);
+}
+function showSearch(answer, q) {
+  const box = $("gresults");
+  box.replaceChildren(); box.hidden = false;
+  const el2 = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; };
+  if (answer.error) { box.append(el2("div", "gr-none", `The search failed: ${answer.error}`)); return; }
+  const words = searchWords(q);
+  const entries = answer.entries || [], linked = answer.linked || [];
+  const head = el2("div", "gr-head");
+  head.append(el2("span", null, entries.length ? `What the agent gets: ${entries.length} found, ${answer.linked_total ?? linked.length} linked` : "The agent would get nothing for these words"));
+  const rawBtn = el2("button", null, "Raw answer"); rawBtn.type = "button";
+  head.append(rawBtn); box.append(head);
+  if (snapshotUrl) box.append(el2("div", "gr-none", "Run on the public, scrubbed copy of this journal."));
+  const raw = el2("pre"); raw.hidden = true; raw.textContent = JSON.stringify(answer, null, 2);
+  rawBtn.onclick = () => { raw.hidden = !raw.hidden; };
+  box.append(raw);
+  const onMap = (id) => nodesOf(new Set([id])).length > 0;
+  if (entries.length) box.append(el2("h4", null, "Found"));
+  for (const e of entries) {
+    const item = el2("div", "gr-item"); item.dataset.id = e.id;
+    const meta = el2("div", "gr-meta");
+    meta.append(el2("b", null, `#${e.id}`), el2("span", null, e.category), el2("span", null, String(e.created || "").slice(0, 10)));
+    for (const f of e.flags || []) meta.append(el2("span", "chip", f));
+    if (!onMap(e.id)) meta.append(el2("span", "gr-off", "not on any map"));
+    const text = el2("div", "gr-text");
+    const body = String(e.body || ""); marked(text, plain(body.length > 280 ? body.slice(0, 280) + "…" : body), words);
+    item.append(meta, text); box.append(item);
+  }
+  if (linked.length) box.append(el2("h4", null, "Linked, nearest first"));
+  for (const l of linked) {
+    const item = el2("div", "gr-item linked"); item.dataset.id = l.id;
+    const meta = el2("div", "gr-meta");
+    meta.append(el2("b", null, `#${l.id}`), el2("span", null, plain(l.via || "")));
+    if (!onMap(l.id)) meta.append(el2("span", "gr-off", "not on any map"));
+    item.append(meta, el2("div", "gr-text", plain(l.title || "")));
+    box.append(item);
+  }
+  if (answer.next_offset) {
+    const more = el2("button", null, "Next page of linked"); more.type = "button";
+    more.onclick = () => runSearch(answer.next_offset);
+    box.append(more);
+  }
+}
+if (searchUrl) {
+  $("gsearch").hidden = false;
+  $("gsearch").addEventListener("submit", (e) => { e.preventDefault(); runSearch(0); });
+  $("gdepth").addEventListener("change", () => { if (searchState) runSearch(0); });
+  $("gclear").onclick = clearSearch;
+  $("gq").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); clearSearch(); } });
+  $("gresults").addEventListener("click", (e) => {
+    const item = e.target.closest(".gr-item");
+    if (!item) return;
+    const id = +item.dataset.id, ns = nodesOf(new Set([id]));
+    // On a map: its node is selected and framed, with its entries below; else the entry in the journal.
+    if (ns.length) { graph.selected = { node: ns[0] }; graph.frameNodes(ns); showPanel({ node: ns[0] }); }
+    else if (store.entries.has(id)) openEntry(id);
+  });
+}
+
 // The first screen's tour (CON-217, journal#1963, journal#1965): every `tour` seconds the next
 // node in the project's own order of time is lit, with a small caption, and a pulse of energy runs
 // to it from the one before. The tour opens nothing: only a person's click on a node sends its
