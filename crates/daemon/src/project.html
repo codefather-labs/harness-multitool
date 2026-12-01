@@ -229,6 +229,7 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   .gresults { position: absolute; left: 16px; top: 58px; bottom: 16px; z-index: 3; width: min(420px, calc(100% - 330px)); overflow-y: auto;
     background: var(--glass); backdrop-filter: blur(10px); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; font-size: 13px; }
   .gresults .gr-head { display: flex; gap: 8px; align-items: baseline; justify-content: space-between; color: var(--muted); font-size: 12px; margin-bottom: 8px; }
+  .gresults .gr-tools { display: flex; gap: 6px; flex: none; }
   .gresults .gr-head button { background: var(--raised); color: var(--text); border: 1px solid var(--border); border-radius: 6px; font: inherit; font-size: 11.5px; padding: 2px 8px; cursor: pointer; }
   .gresults h4 { margin: 12px 0 6px; font-size: 11.5px; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); }
   .gresults .gr-item { border-left: 2px solid var(--accent); padding: 4px 0 6px 10px; margin: 0 0 8px; cursor: pointer; }
@@ -440,6 +441,7 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
     <form class="gsearch" id="gsearch" role="search" hidden>
       <input id="gq" type="search" placeholder="Search the journal as an agent does" aria-label="Search the journal as an agent does" maxlength="500" autocomplete="off">
       <select id="gdepth" title="How many hops of links the answer follows" aria-label="Depth"><option value="1">depth 1</option><option value="2" selected>depth 2</option><option value="3">depth 3</option></select>
+      <button type="button" id="glist" title="Show the answer's list" aria-label="Show the answer's list" hidden>☰</button>
       <button type="button" id="gclear" title="Clear (Esc)" aria-label="Clear the search">×</button>
     </form>
     <aside class="gresults" id="gresults" hidden></aside>
@@ -957,6 +959,8 @@ const graph = (() => {
         if (a && b) edges.push({ a, b, kind: "cross", label: l.label, map: map.id });
       }
     }
+    // The edges are new objects: a search showing keeps its way to the centre.
+    if (typeof graph !== "undefined" && graph.search) searchPath();
   }
   function reheat(a) { alpha = Math.max(alpha, a); wake(); }
   function wake() { if (!frame && tab === "mindmaps") frame = requestAnimationFrame(tick); }
@@ -1128,7 +1132,9 @@ const graph = (() => {
     fit(calmMotion ? 1 : 1.35);
   }
   function fit(spread = 1) {
-    let r = 0;
+    // At least the ring the maps' roots start on and a branch beyond it: a graph that begins with
+    // one small map still has room for the next ones (CON-219, the playground).
+    let r = 560;
     for (const n of nodes.values()) r = Math.max(r, Math.hypot(n.x, n.y, n.z) * spread);
     const side = Math.max(200, Math.min(w, h) / 2 - 30);
     cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
@@ -1156,6 +1162,32 @@ const graph = (() => {
       else { lines[1] += " …"; break; }
     }
     return lines.map((l) => { while (cx.measureText(l).width > max + 20 && l.length > 4) l = l.slice(0, -2) + "…"; return l; });
+  }
+  // The edges from the search's nodes up to their map's root and on to the centre (CON-218): lit,
+  // so the answer reads as branches of the graph, not as points in the air.
+  function searchPath() {
+    const sr = graph.search;
+    for (const e of edges) e.strong = false;
+    if (!sr) return;
+    const up = new Map();
+    for (const e of edges) if (e.kind === "tree" || e.kind === "root") up.set(e.b, e);
+    const path = new Set(), held = new Set();
+    // The found nodes' ways first, so a way they share with a linked one stays bold.
+    for (const want of [2, 1]) {
+      for (const n of nodes.values()) {
+        if (searchRank(n) !== want) continue;
+        let at = n;
+        while (at && !held.has(at)) {
+          held.add(at);
+          const e = up.get(at);
+          if (!e) break;
+          path.add(e);
+          e.strong = want === 2;
+          at = e.a;
+        }
+      }
+    }
+    sr.path = path; sr.held = held;
   }
   // 2: a node that refers to an entry the search found; 1: to one its links reach; 0: neither.
   function searchRank(n) {
@@ -1190,9 +1222,17 @@ const graph = (() => {
       const a = at.get(e.a), b = at.get(e.b);
       if (!a || !b) continue;
       // While a map is open, what is not its own is drawn faint around it.
+      const onPath = graph.search && graph.search.path && graph.search.path.has(e);
       const near = Math.min(1, 1600 / ((a.depth + b.depth) / 2)) * (focus === null ? 1 : e.map === focus || inFocus(e.a) || inFocus(e.b) ? 2.2 : 0.15)
-        * (graph.search ? (searchRank(e.a) && searchRank(e.b) ? 1.6 : 0.12) : 1);
+        * (graph.search ? (onPath || (searchRank(e.a) && searchRank(e.b)) ? 1.6 : 0.12) : 1);
       const on = selected && selected.edge === e;
+      if (onPath) {
+        // A branch of the answer: in the accent, the found ones' bolder, up to the centre.
+        cx.strokeStyle = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#F5A623";
+        cx.globalAlpha = e.strong ? 0.9 : 0.5; cx.lineWidth = e.strong ? 2 : 1.3; cx.setLineDash([]);
+        cx.beginPath(); cx.moveTo(a.x, a.y); cx.lineTo(b.x, b.y); cx.stroke(); cx.globalAlpha = 1;
+        continue;
+      }
       cx.strokeStyle = on ? "#ffffff" : e.kind === "cross" ? `rgba(252,196,25,${0.7 * near})` : e.kind === "edge" ? `rgba(218,119,242,${0.7 * near})` : e.kind === "root" ? `rgba(122,162,247,${0.35 * near})` : `rgba(160,170,190,${0.45 * near})`;
       cx.lineWidth = on ? 2.5 : e.kind === "cross" ? 1.4 : 1;
       cx.setLineDash(e.kind === "cross" ? [5, 4] : []);
@@ -1205,7 +1245,7 @@ const graph = (() => {
       const r = Math.max(2, (n.kind === "project" ? 16 : n.root ? 9 : 5.5) * p.s * (inFocus(n) ? 2.2 : 1));
       const rank = graph.search ? searchRank(n) : 0;
       cx.globalAlpha = ((n.state === "dropped" || n.mapState === "closed") ? 0.35 : Math.min(1, 0.35 + 1200 / p.depth * 0.5)) * (focus !== null && !inFocus(n) ? 0.15 : 1)
-        * (graph.search ? (rank ? 1 : 0.12) : 1);
+        * (graph.search ? (rank || (graph.search.held && graph.search.held.has(n)) ? 1 : 0.12) : 1);
       cx.fillStyle = KIND_COLOR[n.kind] || "#adb5bd";
       cx.beginPath(); cx.arc(p.x, p.y, r, 0, Math.PI * 2); cx.fill();
       // What the agent's search found (CON-218): a ring in the accent, softer for what links reach.
@@ -1432,7 +1472,7 @@ const graph = (() => {
   });
   // Turning by itself, `speed` radians a frame (the site's first screen, CON-217); 0 stops it.
   const turn = (speed) => { spin = speed; wake(); };
-  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, turn, frameNodes, searchRank, placeOnce, get hotCount() { return hotCount; }, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
+  return { cam, setMap, dropMap, wake, resize, reheat, open, close, fitFocus, zoomBy, turn, frameNodes, searchRank, searchPath, placeOnce, get hotCount() { return hotCount; }, get focus() { return focus; }, get easing() { return !!goal; }, get busy() { return alpha > 0 || !!goal || (focus !== null && focusFitted === 1); }, get selected() { return selected; }, set selected(v) { selected = v; }, nodes, lastProjection: null, labelRects: [], labelsDrawn: 0 };
 })();
 
 function entriesHtml(ids) {
@@ -2243,6 +2283,8 @@ function receive(m) {
     window.stateAt = performance.now();
   } else if (m.t === "delta") {
     for (const it of m.items) apply(it);
+    // A page that began with no map (the playground) places its camera when the first one comes.
+    if (m.items.some((i) => i.t === "map")) graph.placeOnce();
     if (graph.selected && $("panel").hidden === false && m.items.some((i) => i.t === "entry" || i.t === "map")) {
       const sel = graph.selected;
       if (sel.node && !graph.nodes.has(sel.node.key)) { graph.selected = null; showPanel(null); } else showPanel(sel);
@@ -2667,7 +2709,7 @@ function marked(parent, text, words) {
 function nodesOf(ids) { return [...graph.nodes.values()].filter((n) => n.kind !== "project" && (n.refs || []).some((r) => ids.has(r))); }
 function clearSearch() {
   searchState = null; graph.search = null;
-  $("gresults").hidden = true; $("gq").value = ""; graph.wake();
+  $("gresults").hidden = true; $("glist").hidden = true; $("gq").value = ""; graph.wake();
 }
 async function runSearch(offset = 0) {
   const q = $("gq").value.trim();
@@ -2686,6 +2728,7 @@ async function runSearch(offset = 0) {
   if (offset && searchState) for (const id of searchState.linked) linked.add(id);
   searchState = { q, answer, found, linked, offset };
   graph.search = found.size ? { found, linked } : null;
+  graph.searchPath();
   graph.frameNodes(nodesOf(found).length ? nodesOf(found) : nodesOf(linked));
   showSearch(answer, q);
 }
@@ -2699,7 +2742,12 @@ function showSearch(answer, q) {
   const head = el2("div", "gr-head");
   head.append(el2("span", null, entries.length ? `What the agent gets: ${entries.length} found, ${answer.linked_total ?? linked.length} linked` : "The agent would get nothing for these words"));
   const rawBtn = el2("button", null, "Raw answer"); rawBtn.type = "button";
-  head.append(rawBtn); box.append(head);
+  // The list can step aside, so the answer's graph is seen whole; ☰ by the search brings it back.
+  const hide = el2("button", "gr-hide", "×"); hide.type = "button"; hide.title = "Hide the list"; hide.setAttribute("aria-label", "Hide the list");
+  hide.onclick = () => { box.hidden = true; $("glist").hidden = false; };
+  const tools = el2("span", "gr-tools"); tools.append(rawBtn, hide);
+  head.append(tools); box.append(head);
+  $("glist").hidden = true;
   if (snapshotUrl) box.append(el2("div", "gr-none", "Run on the public, scrubbed copy of this journal."));
   const raw = el2("pre"); raw.hidden = true; raw.textContent = JSON.stringify(answer, null, 2);
   rawBtn.onclick = () => { raw.hidden = !raw.hidden; };
@@ -2736,6 +2784,7 @@ if (searchUrl) {
   $("gsearch").addEventListener("submit", (e) => { e.preventDefault(); runSearch(0); });
   $("gdepth").addEventListener("change", () => { if (searchState) runSearch(0); });
   $("gclear").onclick = clearSearch;
+  $("glist").onclick = () => { $("gresults").hidden = false; $("glist").hidden = true; };
   $("gq").addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); clearSearch(); } });
   $("gresults").addEventListener("click", (e) => {
     const item = e.target.closest(".gr-item");
