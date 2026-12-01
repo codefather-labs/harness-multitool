@@ -151,6 +151,12 @@ pub fn composer(f: &mut Frame, area: Rect, t: &Theme, c: &Composer) {
         })
         .collect();
     lines.push(hint_line(t, &c.hints));
+    // Down at the bottom: when the box is taller than its text (beside the two buttons), the
+    // empty rows go above, and the hint keeps the last row.
+    let inner = area.height.saturating_sub(2) as usize;
+    if lines.len() < inner {
+        lines.splice(0..0, std::iter::repeat_n(Line::default(), inner - lines.len()));
+    }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 

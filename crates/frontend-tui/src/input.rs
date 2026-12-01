@@ -553,6 +553,9 @@ mod tests {
         let buf = term.backend().buffer();
         assert_eq!((buf[(settings.x, settings.y)].symbol(), buf[(settings.x + settings.width - 1, settings.y)].symbol()), ("├", "┤"));
         assert_eq!(settings.y + settings.height - dashboard.y, 5, "two buttons in five rows");
+        // The composer's text at its bottom: the hint on its last row, the empty row above.
+        let row = |y: u16| (0..100).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        assert!(row(dashboard.y + 3).contains("Enter send") && row(dashboard.y + 1).trim_matches(|c: char| c == ' ' || c == '│').is_empty(), "{}\n{}\n{}", row(dashboard.y + 1), row(dashboard.y + 2), row(dashboard.y + 3));
         click(&mut s, &drawn, dashboard.x + 1, dashboard.y + 1);
         let Mode::Session(w) = &mut s.mode else { unreachable!() };
         assert!(w.outbox.contains(&crate::model::Outgoing::OpenDashboard { tab }), "{:?}", w.outbox);
