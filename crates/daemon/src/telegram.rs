@@ -1299,8 +1299,29 @@ fn dashboard(daemon: &Daemon, requester: &Requester, key: Key, bound: Option<&st
                 ),
                 None,
             );
+            send_mini_app_picture(daemon, requester, key);
         }
     }
+}
+
+/// The picture @BotFather asks for a Mini App (640×360): the site's logo, made by
+/// tools/miniapp/card.html.
+pub const MINI_APP_PICTURE: &[u8] = include_bytes!("../assets/miniapp-640x360.png");
+
+/// The Mini App's picture, sent with its setup steps, to forward to @BotFather at its Photo step.
+fn send_mini_app_picture(daemon: &Daemon, requester: &Requester, key: Key) {
+    let path = daemon.data_dir.join("telegram").join("miniapp-640x360.png");
+    if std::fs::read(&path).ok().as_deref() != Some(MINI_APP_PICTURE) {
+        let _ = std::fs::create_dir_all(path.parent().expect("a folder"));
+        if std::fs::write(&path, MINI_APP_PICTURE).is_err() {
+            return;
+        }
+    }
+    let mut fields = vec![("chat_id", key.0.to_string()), ("caption", "🖼 The Mini App's picture, 640×360: forward it to @BotFather when it asks for a photo.".to_string())];
+    if let Some(thread) = key.1 {
+        fields.push(("message_thread_id", thread.to_string()));
+    }
+    let _ = requester.upload("sendPhoto", &fields, "photo", &path);
 }
 
 /// The persistent reply keyboard with the one Service button.

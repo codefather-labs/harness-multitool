@@ -950,6 +950,10 @@ fn the_dashboard_button_opens_the_project_through_its_tunnel() {
     // A group, before the Mini App is made: the BotFather steps with the site's entry.
     w.fake.lock().unwrap().updates.push(message(3, -100, Some(7), "/dashboard"));
     until("steps", || said(&w.fake).iter().any(|t| t.contains("/newapp") && t.contains("@test_multitool_bot") && t.contains("/empty") && t.contains("https://harness-multitool.dev/tg") && t.contains("/miniapp dashboard")));
+    // With the picture BotFather asks for, ready to forward: the site's logo at 640×360.
+    until("picture", || w.fake.lock().unwrap().uploads.iter().any(|(method, fields, _, bytes)| method == "sendPhoto" && fields["message_thread_id"] == "7" && bytes.as_slice() == harness_daemon::telegram::MINI_APP_PICTURE));
+    let png = harness_daemon::telegram::MINI_APP_PICTURE;
+    assert_eq!((u32::from_be_bytes(png[16..20].try_into().unwrap()), u32::from_be_bytes(png[20..24].try_into().unwrap())), (640, 360));
     // Named: a link to the Mini App with the tunnel as its start parameter.
     w.fake.lock().unwrap().updates.push(message(4, -100, Some(7), "/miniapp dashboard"));
     until("named", || said(&w.fake).iter().any(|t| t.contains("Mini App is dashboard")));
