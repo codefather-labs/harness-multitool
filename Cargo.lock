@@ -1301,6 +1301,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-protocols"
+version = "0.1.0-dev"
+
+[[package]]
 name = "harness-provider-anthropic"
 version = "0.1.0-dev"
 dependencies = [
@@ -1363,6 +1367,7 @@ dependencies = [
  "harness-memory-journal",
  "harness-platform-native",
  "harness-policy-default",
+ "harness-protocols",
  "harness-provider-anthropic",
  "harness-provider-ollama",
  "harness-provider-openai",
@@ -1378,6 +1383,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "toml",
+ "ureq",
  "uuid",
  "zip",
 ]

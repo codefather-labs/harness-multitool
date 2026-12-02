@@ -224,6 +224,21 @@ enum TelegramServerAction {
 }
 
 #[derive(Subcommand)]
+enum ProtocolAction {
+    /// The protocols here: the project's .harness/protocols and your ~/.harness/protocols (CON-223).
+    List,
+    /// One protocol whole, by its name or a file's path.
+    Show { name: String },
+    /// A new protocol's skeleton in this project's .harness/protocols, to fill in.
+    New { name: String },
+    /// Check a file: is it a protocol this multitool reads, and if not, why.
+    Check { file: PathBuf },
+    /// Download a protocol by its link (https://harness-multitool.dev/protocols/<name>) into this
+    /// project's .harness/protocols.
+    Get { link: String },
+}
+
+#[derive(Subcommand)]
 enum ChatAction {
     /// Pack a conversation of this project, with its Claude Code form and the project's journal,
     /// mind maps and flowcharts, into a .zip in this folder; with none named, the newest. An
@@ -337,6 +352,11 @@ enum Command {
     Callback {
         #[command(subcommand)]
         action: CallbackAction,
+    },
+    /// Protocols: files of rules and a result a person hands an agent for one action (CON-223).
+    Protocol {
+        #[command(subcommand)]
+        action: ProtocolAction,
     },
     /// A conversation dumped to a .zip and loaded back, here or on another machine (CON-171).
     Chat {
@@ -634,6 +654,7 @@ fn main() -> Result<()> {
         },
         Command::Callback { action } => callback(action),
         Command::Chat { action } => chat(action),
+        Command::Protocol { action } => protocol(action),
         Command::Journal { action } => {
             let root = std::env::current_dir()?.to_string_lossy().into_owned();
             let data = config::data_dir()?.to_string_lossy().into_owned();
@@ -3979,6 +4000,49 @@ fn callback(action: CallbackAction) -> Result<()> {
                 let state = f.problem.as_deref().unwrap_or("ready");
                 println!("{}\t{}\t{}", f.name, f.types.join(","), state);
             }
+        }
+    }
+    Ok(())
+}
+
+fn protocol(action: ProtocolAction) -> Result<()> {
+    use harness_session::protocols;
+    let root = std::env::current_dir()?.to_string_lossy().into_owned();
+    let users = protocols::users_dir(&|name| std::env::var(name).ok());
+    match action {
+        ProtocolAction::List => {
+            let all = protocols::library(&root, users.as_deref());
+            if all.is_empty() {
+                println!("no protocols in {} or {}", protocols::project_dir(&root).display(), users.as_deref().map_or_else(|| "~/.harness/protocols".into(), |u| u.display().to_string()));
+            }
+            for f in all {
+                println!("{}\t{}\t{}\t{}", f.protocol.name, f.from, f.protocol.title, f.protocol.description);
+            }
+        }
+        ProtocolAction::Show { name } => {
+            let f = protocols::find(&root, users.as_deref(), &name).map_err(|e| anyhow!(e))?;
+            println!("# {} ({}, {})\n", f.protocol.name, f.from, f.path.display());
+            print!("{}", f.protocol.text);
+        }
+        ProtocolAction::New { name } => {
+            protocols::valid_name(&name).map_err(|e| anyhow!(e))?;
+            let path = protocols::project_dir(&root).join(format!("{name}{}", protocols::SUFFIX));
+            if path.exists() {
+                bail!("{} is there already", path.display());
+            }
+            std::fs::create_dir_all(protocols::project_dir(&root))?;
+            std::fs::write(&path, protocols::skeleton(&name))?;
+            println!("wrote {}: fill in its sections; `multitool protocol check {}` says what is missing", path.display(), path.display());
+        }
+        ProtocolAction::Check { file } => {
+            let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
+            let p = protocols::parse(&text).map_err(|e| anyhow!("{}: {e}", file.display()))?;
+            println!("{}: a protocol, format {}: {} ({}), {} result items", file.display(), protocols::FORMAT, p.name, p.title, p.result.len());
+        }
+        ProtocolAction::Get { link } => {
+            let (p, url) = protocols::fetch(&link).map_err(|e| anyhow!(e))?;
+            let (path, written) = protocols::install(&root, &p).map_err(|e| anyhow!(e))?;
+            println!("{} {} ({}) from {url} at {}", if written { "saved" } else { "already had" }, p.name, p.title, path.display());
         }
     }
     Ok(())

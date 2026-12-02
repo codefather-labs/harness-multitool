@@ -9,6 +9,8 @@ repository.workspace = true
 [dependencies]
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 harness-api = { version = "0.1.0-dev", path = "../api" }
+harness-protocols = { version = "0.1.0-dev", path = "../protocols" }
+ureq = "3"
 harness-core = { version = "0.1.0-dev", path = "../core" }
 harness-platform-native = { version = "0.1.0-dev", path = "../platform-native" }
 harness-auth-chatgpt = { version = "0.1.0-dev", path = "../auth-chatgpt" }

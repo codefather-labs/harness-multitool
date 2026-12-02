@@ -1,0 +1,9 @@
+[package]
+name = "harness-protocols"
+description = "Protocols of harness-multitool (CON-223): the format of a .protocol.md file, read and checked from a string. No I/O."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]

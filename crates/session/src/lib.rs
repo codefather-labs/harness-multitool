@@ -18,6 +18,7 @@ mod wire;
 
 pub mod mcp;
 pub mod skills;
+pub mod protocols;
 
 pub mod remote;
 pub mod rooms;
@@ -729,6 +730,17 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             selection.tools.push(name.to_string());
             let places = skill_places.clone();
             registry.tool(name, move |_| Ok(Rc::new(skills::SkillWrite { name, places: places.clone() })));
+        }
+        // Protocols (CON-223): the library's tools, on every adapter.
+        let protocol_places = Arc::new(protocols::Places::from_env(&|name| read(name), &root, sandboxed.as_deref()));
+        for name in protocols::READ_TOOLS.into_iter().chain(protocols::WRITE_TOOLS) {
+            selection.tools.push(name.to_string());
+            let places = protocol_places.clone();
+            registry.tool(name, move |_| match name {
+                "protocol_list" => Ok(Rc::new(protocols::ProtocolList { places: places.clone() }) as Rc<dyn harness_api::Tool>),
+                "protocol_show" => Ok(Rc::new(protocols::ProtocolShow { places: places.clone() }) as Rc<dyn harness_api::Tool>),
+                _ => Ok(Rc::new(protocols::ProtocolWrite { name, places: places.clone() }) as Rc<dyn harness_api::Tool>),
+            });
         }
         // What a session runs on its own loop can leave running; a delegate has its own.
         let background = (!settings.runs_delegate()).then(|| Rc::new(harness_tools_builtin::Background::new(&data_dir.join("background").to_string_lossy())));
@@ -1620,6 +1632,12 @@ mod every_tool {
         tools.push(Rc::new(host_tools::PermissionAsk { client: client.clone(), window: String::new(), tab: 0 }));
         for name in harness_tools_memory::NAMES.into_iter().chain(harness_tools_memory::MORE) {
             tools.push(Rc::new(harness_tools_memory::tool(memory.clone(), name, 0, 0).unwrap()));
+        }
+        let places = Arc::new(protocols::Places::default());
+        tools.push(Rc::new(protocols::ProtocolList { places: places.clone() }));
+        tools.push(Rc::new(protocols::ProtocolShow { places: places.clone() }));
+        for name in protocols::WRITE_TOOLS {
+            tools.push(Rc::new(protocols::ProtocolWrite { name, places: places.clone() }));
         }
         let specs = tools.iter().map(|t| t.spec()).chain(harness_core::engine::own_tool_specs()).collect();
         let _ = std::fs::remove_dir_all(&dir);
