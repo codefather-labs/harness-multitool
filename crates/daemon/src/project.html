@@ -1139,7 +1139,9 @@ const graph = (() => {
     const side = Math.max(200, Math.min(w, h) / 2 - 30);
     cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
     // The site's first screen fills itself with the graph, once: a later resize keeps the zoom.
-    if (embedGraph && !embedZoomed) { cam.dist *= 0.55; embedZoomed = true; }
+    // The site's first screen: a little closer than the whole graph, but every branch in the frame,
+    // so the tour's comet never runs out of sight (the owner's word, 2026-12-02).
+    if (embedGraph && !embedZoomed) { cam.dist *= 0.9; embedZoomed = true; }
     // On the site's first screen the graph runs under the whole width, its text on the left: the
     // centre sits right of the middle, so the text lies over its edge, not its heart.
     cam.px = embedGraph ? Math.round(w * 0.17) : 0; cam.py = 0;
@@ -2828,7 +2830,12 @@ if (tourSeconds > 0) {
     if (overlayOpen || performance.now() < tourHeldUntil) return;
     const order = tourOrder();
     if (!order.length) return;
-    const n = order[tourStep++ % order.length];
+    // In the order of time, but only a node in the frame: one out of sight is passed over, so the
+    // comet always runs where it is seen. If none is in sight, the next one all the same.
+    const seen = (x) => { const p = graph.lastProjection && graph.lastProjection.get(x); const c = document.getElementById("graph"); return p && p.x > 40 && p.x < c.clientWidth - 40 && p.y > 40 && p.y < c.clientHeight - 40; };
+    let n = order[tourStep % order.length];
+    for (let k = 0; k < order.length && !seen(order[(tourStep + k) % order.length]); k++) n = order[(tourStep + k + 1) % order.length];
+    tourStep = order.indexOf(n) + 1;
     const e = newestEntry(n);
     graph.caption = { node: n, title: n.text, line: e ? `#${e.id} ${entryTitle(e)}` : "" };
     if (!calm && tourLast && tourLast !== n) graph.pulse = { a: tourLast, b: n, t0: performance.now() };
