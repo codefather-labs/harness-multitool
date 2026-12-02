@@ -1,0 +1,544 @@
+{
+ "errors": [],
+ "first": {
+  "slide": "knowledge-graph",
+  "kind": "graph",
+  "tabs": 12,
+  "title": "Knowledge graph by design",
+  "titleSize": 44.64,
+  "frames": [],
+  "stage": false,
+  "scene": false,
+  "steps": 0,
+  "on": -1,
+  "caption": "",
+  "actions": [],
+  "t": 0,
+  "overflowX": false,
+  "scrollY": 0,
+  "track": {
+   "full": true,
+   "caption_above": true
+  },
+  "bar": {
+   "before": {
+    "p": 0.1312282986111111,
+    "track": 0.13122014450658923,
+    "under_header": true,
+    "full_width": true
+   },
+   "after": {
+    "p": 0.19789496527777778,
+    "track": 0.1978924122038455,
+    "under_header": true,
+    "full_width": true
+   },
+   "grows": true,
+   "same_as_track": true
+  },
+  "graph_turns": true
+ },
+ "callbacks": {
+  "slide": "callbacks",
+  "kind": "engine",
+  "tabs": 12,
+  "title": "Callbacks by design",
+  "titleSize": 44.64,
+  "frames": [],
+  "stage": false,
+  "scene": true,
+  "steps": 6,
+  "on": 0,
+  "caption": "Every conversation has its own URL",
+  "actions": [
+   "POST a callback"
+  ],
+  "t": 0.15,
+  "overflowX": false,
+  "scrollY": 0,
+  "bar_restart": 0.004448784722222222,
+  "graph_still": true,
+  "plays": true,
+  "hash": "#slide-callbacks",
+  "det": {
+   "same_seek": true,
+   "still_paused": true
+  },
+  "theme": {
+   "differ": true
+  },
+  "frame_ms": 0.7,
+  "step3": {
+   "slide": "callbacks",
+   "kind": "engine",
+   "tabs": 12,
+   "title": "Callbacks by design",
+   "titleSize": 44.64,
+   "frames": [],
+   "stage": false,
+   "scene": true,
+   "steps": 6,
+   "on": 3,
+   "caption": "Your bot's order",
+   "actions": [
+    "POST a callback"
+   ],
+   "t": 13.033399999999993,
+   "overflowX": false,
+   "scrollY": 0
+  },
+  "step3_at": 12.6,
+  "action_adds": true
+ },
+ "transfer": {
+  "slide": "conversation-transfer",
+  "kind": "clip",
+  "tabs": 12,
+  "title": "Conversation transfer by design",
+  "titleSize": 44.64,
+  "frames": [
+   "02-one-conversation"
+  ],
+  "stage": true,
+  "scene": false,
+  "steps": 6,
+  "on": 0,
+  "caption": "It starts on Claude Code",
+  "actions": [],
+  "t": 13.549999999999985,
+  "overflowX": false,
+  "scrollY": 0,
+  "engine_paused": true,
+  "clip_plays": true
+ },
+ "back": {
+  "slide": "knowledge-graph",
+  "graph_turns": true
+ },
+ "autoplay": "conversation-transfer",
+ "sizes": {
+  "2160x1215:knowledge-graph": {
+   "overlap": null,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 64,
+     "y": 204.65625,
+     "w": 620,
+     "h": 591.484375
+    },
+    "slider": {
+     "x": 64,
+     "y": 949.8125,
+     "w": 2032,
+     "h": 241.1875
+    },
+    "area": null,
+    "actions": null,
+    "head": 55,
+    "vh": 1215,
+    "vw": 2160
+   }
+  },
+  "2160x1215:callbacks": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 64,
+     "y": 204.65625,
+     "w": 620,
+     "h": 591.484375
+    },
+    "slider": {
+     "x": 64,
+     "y": 949.8125,
+     "w": 2032,
+     "h": 241.1875
+    },
+    "area": {
+     "x": 708,
+     "y": 73,
+     "w": 1412,
+     "h": 858.8125
+    },
+    "actions": {
+     "x": 1944.59375,
+     "y": 902.8125,
+     "w": 151.40625,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 1215,
+    "vw": 2160
+   }
+  },
+  "2160x1215:pipelines": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 64,
+     "y": 204.65625,
+     "w": 620,
+     "h": 591.484375
+    },
+    "slider": {
+     "x": 64,
+     "y": 949.8125,
+     "w": 2032,
+     "h": 241.1875
+    },
+    "area": {
+     "x": 708,
+     "y": 73,
+     "w": 1412,
+     "h": 858.8125
+    },
+    "actions": {
+     "x": 1960.25,
+     "y": 902.8125,
+     "w": 135.75,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 1215,
+    "vw": 2160
+   }
+  },
+  "1440x900:knowledge-graph": {
+   "overlap": null,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 46.078125,
+     "y": 62.484375,
+     "w": 604.796875,
+     "h": 570.109375
+    },
+    "slider": {
+     "x": 46.078125,
+     "y": 644.078125,
+     "w": 1347.84375,
+     "h": 231.921875
+    },
+    "area": null,
+    "actions": null,
+    "head": 55,
+    "vh": 900,
+    "vw": 1440
+   }
+  },
+  "1440x900:callbacks": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 46.078125,
+     "y": 62.484375,
+     "w": 604.796875,
+     "h": 570.109375
+    },
+    "slider": {
+     "x": 46.078125,
+     "y": 644.078125,
+     "w": 1347.84375,
+     "h": 231.921875
+    },
+    "area": {
+     "x": 674.875,
+     "y": 73,
+     "w": 725.125,
+     "h": 553.078125
+    },
+    "actions": {
+     "x": 1242.515625,
+     "y": 597.078125,
+     "w": 151.40625,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 900,
+    "vw": 1440
+   }
+  },
+  "1440x900:pipelines": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 46.078125,
+     "y": 62.484375,
+     "w": 604.796875,
+     "h": 570.109375
+    },
+    "slider": {
+     "x": 46.078125,
+     "y": 644.078125,
+     "w": 1347.84375,
+     "h": 231.921875
+    },
+    "area": {
+     "x": 674.875,
+     "y": 73,
+     "w": 725.125,
+     "h": 553.078125
+    },
+    "actions": {
+     "x": 1258.171875,
+     "y": 597.078125,
+     "w": 135.75,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 900,
+    "vw": 1440
+   }
+  },
+  "1366x768:knowledge-graph": {
+   "overlap": null,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 43.703125,
+     "y": 64.515625,
+     "w": 573.71875,
+     "h": 439.90625
+    },
+    "slider": {
+     "x": 43.703125,
+     "y": 517.9375,
+     "w": 1278.59375,
+     "h": 226.0625
+    },
+    "area": null,
+    "actions": null,
+    "head": 55,
+    "vh": 768,
+    "vw": 1366
+   }
+  },
+  "1366x768:callbacks": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 43.703125,
+     "y": 64.515625,
+     "w": 573.71875,
+     "h": 439.90625
+    },
+    "slider": {
+     "x": 43.703125,
+     "y": 517.9375,
+     "w": 1278.59375,
+     "h": 226.0625
+    },
+    "area": {
+     "x": 641.421875,
+     "y": 73,
+     "w": 684.578125,
+     "h": 426.9375
+    },
+    "actions": {
+     "x": 1170.890625,
+     "y": 470.9375,
+     "w": 151.40625,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 768,
+    "vw": 1366
+   }
+  },
+  "1366x768:pipelines": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 43.703125,
+     "y": 64.515625,
+     "w": 573.71875,
+     "h": 439.90625
+    },
+    "slider": {
+     "x": 43.703125,
+     "y": 517.9375,
+     "w": 1278.59375,
+     "h": 226.0625
+    },
+    "area": {
+     "x": 641.421875,
+     "y": 73,
+     "w": 684.578125,
+     "h": 426.9375
+    },
+    "actions": {
+     "x": 1186.546875,
+     "y": 470.9375,
+     "w": 135.75,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 768,
+    "vw": 1366
+   }
+  },
+  "390x844:knowledge-graph": {
+   "overlap": null,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 20,
+     "y": 115,
+     "w": 350,
+     "h": 500.3125
+    },
+    "slider": {
+     "x": 16,
+     "y": 635.3125,
+     "w": 358,
+     "h": 321.765625
+    },
+    "area": null,
+    "actions": null,
+    "head": 55,
+    "vh": 844,
+    "vw": 390
+   }
+  },
+  "390x844:callbacks": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 20,
+     "y": 115,
+     "w": 350,
+     "h": 500.3125
+    },
+    "slider": {
+     "x": 16,
+     "y": 1105.5,
+     "w": 358,
+     "h": 269.78125
+    },
+    "area": {
+     "x": 8,
+     "y": 643.3125,
+     "w": 374,
+     "h": 405.1875
+    },
+    "actions": {
+     "x": 119.296875,
+     "y": 1060.5,
+     "w": 151.40625,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 844,
+    "vw": 390
+   }
+  },
+  "390x844:pipelines": {
+   "overlap": false,
+   "centred": true,
+   "slider_in_view": true,
+   "overflowX": false,
+   "L": {
+    "copy": {
+     "x": 20,
+     "y": 115,
+     "w": 350,
+     "h": 500.3125
+    },
+    "slider": {
+     "x": 16,
+     "y": 1105.5,
+     "w": 358,
+     "h": 269.78125
+    },
+    "area": {
+     "x": 8,
+     "y": 643.3125,
+     "w": 374,
+     "h": 405.1875
+    },
+    "actions": {
+     "x": 127.125,
+     "y": 1060.5,
+     "w": 135.75,
+     "h": 33
+    },
+    "head": 55,
+    "vh": 844,
+    "vw": 390
+   }
+  }
+ },
+ "phone_swipe": "pipelines",
+ "hash": {
+  "slide": "telegram",
+  "kind": "clip",
+  "tabs": 12,
+  "title": "Telegram by design",
+  "titleSize": 44.64,
+  "frames": [
+   "10-telegram"
+  ],
+  "stage": true,
+  "scene": false,
+  "steps": 6,
+  "on": 0,
+  "caption": "Your own bot, your user id only",
+  "actions": [],
+  "t": 0,
+  "overflowX": false,
+  "scrollY": 0
+ },
+ "calm": {
+  "slide": "callbacks",
+  "kind": "engine",
+  "tabs": 12,
+  "title": "Callbacks by design",
+  "titleSize": 44.64,
+  "frames": [],
+  "stage": false,
+  "scene": true,
+  "steps": 6,
+  "on": 4,
+  "caption": "A type of your own goes to your handler first",
+  "actions": [
+   "POST a callback"
+  ],
+  "t": 19.6,
+  "overflowX": false,
+  "scrollY": 0,
+  "poster": 19.6,
+  "still": true,
+  "bar_still": true
+ },
+ "ok": true
+}
