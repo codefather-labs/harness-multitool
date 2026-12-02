@@ -5,7 +5,7 @@ the daemon routes them to agents and their answers back. The harness will have s
 
 | Kind | What it is | State |
 |---|---|---|
-| **PASM** | Prompt-Augmented State Machine: a flowchart is the template of a run; the client's callbacks move a run from node to node; a pool of agents answers each node, each with the project's own instruction for that node. | specified (CON-216) |
+| **PASM** | Prompt-Augmented State Machine: a flowchart is the template of a run; the client's callbacks move a run from node to node; a pool of agents answers each node, each with the project's own instruction for that node. | built (CON-216; run end to end, journal#1918) |
 | **Reliability monitoring** | Planned, designed earlier as a mode ([ADR 0014](decisions/0014-reliability-monitoring-mode.md): conditions IF-15, policies CON-26); to become a pipeline kind. Only named in Settings > Pipelines. | not built |
 
 Sources: the request journal#1793, the owner's answers journal#1897, journal#1898, journal#1900, the
