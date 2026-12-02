@@ -42,7 +42,7 @@ const server = createServer((req, res) => {
 await new Promise((r) => server.listen(0, "127.0.0.1", r));
 const http = `http://127.0.0.1:${server.address().port}`;
 // Another origin: a second server, on another port, hosting a page that frames the first.
-const foreign = createServer((req, res) => { res.writeHead(200, { "content-type": "text/html" }); res.end(`<!doctype html><body><iframe id="d" src="${http}/index.html?feed=parent" style="width:800px;height:600px;border:0"></iframe></body>`); });
+const foreign = createServer((req, res) => { res.writeHead(200, { "content-type": "text/html" }); const src = req.url.includes("embed") ? `${http}/index.html?snapshot=snap.json&embed=graph` : `${http}/index.html?feed=parent`; res.end(`<!doctype html><body><iframe id="d" src="${src}" style="width:800px;height:600px;border:0"></iframe></body>`); });
 await new Promise((r) => foreign.listen(0, "127.0.0.1", r));
 const other = `http://127.0.0.1:${foreign.address().port}`;
 
@@ -179,12 +179,38 @@ for (let i = 0; i < 2; i++) { await wheel(2); await sleep(120); }
 await sleep(600);
 results.wheel.dist_ctrl = await inFrame(`Math.round(graph.cam.dist)`);
 results.wheel.y_ctrl = await js(`scrollY`);
+
+// 6. Paused by the page around it (CON-224): no frame drawn, then on again; another origin's word ignored.
+console.error('step pause', JSON.stringify(results.wheel));
+const frameHash = () => js(`(() => { const d = document.getElementById("d").contentDocument.getElementById("graph").toDataURL(); let h = 0; for (let i = 0; i < d.length; i++) h = (h * 31 + d.charCodeAt(i)) | 0; return d.length + ":" + h; })()`);
+await js(`scrollTo(0, 0); true`);
+const turning0 = await frameHash(); await sleep(800); const turning1 = await frameHash();
+await js(`document.getElementById("d").contentWindow.postMessage({ t: "pause" }, location.origin); true`);
+await sleep(300);
+const p0 = await frameHash(); await sleep(2000); const p1 = await frameHash();
+results.pause = { turning: turning0 !== turning1, still_when_paused: p0 === p1, paused: await inFrame(`graph.paused`) };
+await js(`document.getElementById("d").contentWindow.postMessage({ t: "resume" }, location.origin); true`);
+await sleep(300);
+const r0 = await frameHash(); await sleep(800); const r1 = await frameHash();
+results.pause.turns_again = r0 !== r1;
+// Another origin frames the graph and says pause: it goes on turning.
+await send("Page.navigate", { url: `${other}/embed` });
+await sleep(5000);
+await js(`document.getElementById("d").contentWindow.postMessage({ t: "pause" }, "*"); true`);
+await sleep(500);
+const fw = await send("Page.getFrameTree");
+const inner = (fw.result.frameTree.childFrames || [])[0];
+const iw = await send("Page.createIsolatedWorld", { frameId: inner.frame.id });
+const fh = () => js(`(() => { const d = document.getElementById("graph").toDataURL(); let h = 0; for (let i = 0; i < d.length; i++) h = (h * 31 + d.charCodeAt(i)) | 0; return d.length + ":" + h; })()`, iw.result.executionContextId);
+const f0 = await fh(); await sleep(1000); const f1 = await fh();
+results.pause.other_origin_ignored = f0 !== f1;
 results.errors = errors;
 results.ok = results.snapshot.entries > 1000 && results.snapshot.maps > 100 && results.snapshot.sockets === 0 && results.snapshot.conn === "snapshot"
   && results.embed.header === "none" && results.embed.nav === "none" && results.embed.turns && results.embed.still_when_reduced
   && results.feed.same_origin === 2 && results.feed.other_origin_rows === 0 && results.feed.sockets === 0
   && results.extra.before_show === 0 && results.extra.src_before === null && results.extra.after_show === 1 && /theme=(dark|light)$/.test(results.extra.src)
   && results.extra.visible && results.extra.theme.frame === results.extra.theme.page && results.extra.loads_once && results.extra.by_query && results.extra.daemon_page_falls_back && results.extra.none_when_fed
+  && results.pause.turning && results.pause.still_when_paused && results.pause.paused === true && results.pause.turns_again && results.pause.other_origin_ignored
   && results.wheel.dist_plain === results.wheel.dist0 && results.wheel.y_plain > 100 && results.wheel.dist_ctrl !== results.wheel.dist0 && results.wheel.y_ctrl === 0
   && errors.length === 0;
 writeFileSync(join(proofDir, "modes.json"), JSON.stringify(results, null, 1));
