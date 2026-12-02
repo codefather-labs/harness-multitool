@@ -19,8 +19,15 @@ const res = {};
 for (const [wd, h] of [[2160,1350],[1440,900]]) {
   await send("Emulation.setDeviceMetricsOverride",{width:wd,height:h,deviceScaleFactor:1,mobile:false});
   ctxs.clear(); await send("Page.navigate",{url:base+"/"}); await sleep(3000);
-  const tree=(await send("Page.getFrameTree")).result.frameTree; const live=(tree.childFrames||[]).find(f=>f.frame.url.includes("embed=graph"));
-  const ctx = ctxs.get(live.frame.id);
+  // The live frame comes once the page has looked at its width: wait for it and its context.
+  let live, ctx;
+  for (let i = 0; i < 60 && !ctx; i++) {
+    const tree = (await send("Page.getFrameTree")).result.frameTree;
+    live = (tree.childFrames || []).find((f) => f.frame.url.includes("embed=graph"));
+    ctx = live && ctxs.get(live.frame.id);
+    if (!ctx) await sleep(250);
+  }
+  for (let i = 0; i < 60 && !(await js(`typeof graph !== "undefined" && graph.nodes.size > 100`, ctx)); i++) await sleep(250);
   await js(`window.__seen = []; addEventListener("tour", () => { const c = graph.caption && graph.caption.node; const p = c && graph.lastProjection.get(c); const cv = document.getElementById("graph"); __seen.push(p ? (p.x > 0 && p.x < cv.clientWidth && p.y > 0 && p.y < cv.clientHeight) : false); }); true`, ctx);
   await sleep(31000);
   const seen = await js(`__seen`, ctx);
