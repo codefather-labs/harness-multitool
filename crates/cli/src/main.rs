@@ -1965,7 +1965,7 @@ impl Live {
         let shown = file.file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
         self.start_chat_job(w, format!("Loading {shown}"), move |progress| match config::data_dir() {
             Ok(data) => match harness_session::chat_archive::load_progress(&data.to_string_lossy(), &root, &file, &harness_session::chat_archive::LoadOptions { name: None }, progress) {
-                Ok(l) => format!("Loaded {} as {}: paths moved from {}; journal {} written, {} already here. It is on the start page.", l.name, l.session, l.moved_from, l.journal_written, l.journal_merged),
+                Ok(l) => format!("Loaded {} as {}: paths moved from {}; journal {} written, {} already here; {} proof files written. It is on the start page.", l.name, l.session, l.moved_from, l.journal_written, l.journal_merged, l.proofs_written),
                 Err(e) => format!("Not loaded: {e}"),
             },
             Err(e) => format!("Not loaded: {e}"),
@@ -2723,7 +2723,7 @@ impl Live {
                     let name = w.chats.as_ref().and_then(|p| p.rows.iter().find(|r| r.session == session)).map_or_else(|| session.clone(), |r| r.name.clone());
                     self.start_chat_job(w, format!("Dumping {name}"), move |progress| match config::data_dir() {
                         Ok(data) => match harness_session::chat_archive::dump_progress(&data.to_string_lossy(), &root, &session, None, progress) {
-                            Ok(d) => format!("Dumped {} to {}: {:.1} MB{}.", d.name, d.path.display(), d.bytes as f64 / 1e6, if d.journal { ", with the journal and its maps" } else { ", without the journal (none could be read)" }),
+                            Ok(d) => format!("Dumped {} to {}: {:.1} MB{}.", d.name, d.path.display(), d.bytes as f64 / 1e6, if d.journal { format!(", with the journal, its maps and {} proof files{}", d.proofs, if d.proofs_missing > 0 { format!(" ({} named but not there)", d.proofs_missing) } else { String::new() }) } else { ", without the journal (none could be read)".to_string() }),
                             Err(e) => format!("Not dumped: {e}"),
                         },
                         Err(e) => format!("Not dumped: {e}"),
@@ -3998,6 +3998,9 @@ fn chat(action: ChatAction) -> Result<()> {
             end_progress_line();
             let dumped = dumped.map_err(|e| anyhow!(e))?;
             println!("dumped {} ({session}) to {}: {:.1} MB, {} files{}", dumped.name, dumped.path.display(), dumped.bytes as f64 / 1e6, dumped.files, if dumped.journal { ", the journal with its maps in it" } else { "; the journal is NOT in it (none could be read)" });
+            if dumped.journal {
+                println!("proofs: {} files in it{}", dumped.proofs, if dumped.proofs_missing > 0 { format!(", {} named under .harness/proofs/ but not there", dumped.proofs_missing) } else { String::new() });
+            }
             println!("on the other machine, from the project's folder: multitool chat load {}", dumped.path.file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned()));
         }
         ChatAction::Load { archive, name } => {
@@ -4006,7 +4009,7 @@ fn chat(action: ChatAction) -> Result<()> {
             let loaded = loaded.map_err(|e| anyhow!(e))?;
             println!("loaded {} as {}{}", loaded.name, loaded.session, loaded.claude_id.as_deref().map_or_else(String::new, |id| format!(", Claude Code's {id}")));
             println!("project paths moved from {} to {root}", loaded.moved_from);
-            println!("journal: {} entries written, {} already here", loaded.journal_written, loaded.journal_merged);
+            println!("journal: {} entries written, {} already here; {} proof files written", loaded.journal_written, loaded.journal_merged, loaded.proofs_written);
             println!("open it from the start page here, or: multitool --resume {}", loaded.session);
         }
         ChatAction::List => {

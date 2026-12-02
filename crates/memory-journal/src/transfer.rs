@@ -47,6 +47,8 @@ pub fn import_at(file: &Path, key: &Path, text: &str, aside: bool) -> Result<Rep
     for map in &maps {
         mindmap::import_exact(&mut conn, map, journal::now_secs())?;
     }
+    // The links between maps, once every map is in (CON-196, journal#2069).
+    mindmap::import_links(&mut conn, &maps)?;
     report.maps = maps.len();
     Ok(report)
 }

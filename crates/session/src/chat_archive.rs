@@ -7,13 +7,16 @@
 //! - `multitool/<session>.jsonl`: the harness's own log of the conversation;
 //! - `claude/<id>.jsonl` and `claude/<id>/…` (subagents, spilled tool results), and
 //!   `claude-file-history/<id>/…` (the /rewind backups): the linked Claude Code form, whole;
-//! - `journal.jsonl`: the project's journal with its mind maps and flowcharts, as
-//!   `multitool journal export` writes it.
+//! - `journal.jsonl`: the project's journal with its mind maps and flowcharts and the links
+//!   between them, as `multitool journal export` writes it;
+//! - `proofs/.harness/proofs/…`: the proof files its entries name, as files (CON-171 amended,
+//!   journal#2069), so the whole knowledge graph goes.
 //!
 //! A dump never writes over a file: its default name carries the time of the dump, and `-2`, `-3`… when
 //! that is taken. A load gives the conversation new ids, always (CON-175), moves `cwd` fields
 //! under the dumped project to the folder it is loaded in, and brings the journal in once: new ids
-//! here, its maps' references moved with them.
+//! here, its maps' references and links moved with them, its proof files put back under this
+//! project's .harness/proofs/, never over another file.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -55,6 +58,10 @@ pub struct Dumped {
     pub name: String,
     /// Whether the project's journal went in.
     pub journal: bool,
+    /// The proof files that went in, and those its entries name under .harness/proofs/ that were
+    /// not there to pack.
+    pub proofs: usize,
+    pub proofs_missing: usize,
 }
 
 /// What a load did.
@@ -66,6 +73,9 @@ pub struct Loaded {
     pub moved_from: String,
     pub journal_written: usize,
     pub journal_merged: usize,
+    /// Proof files written under this project's .harness/proofs/ (one already there with the same
+    /// bytes is not counted).
+    pub proofs_written: usize,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -256,6 +266,17 @@ fn dump_with(data_dir: &str, root: &str, session: &str, out: Option<&Path>, clau
     }
     // The project's journal, with its mind maps and flowcharts (CON-171).
     let journal = crate::journal_export(data_dir, root).ok();
+    // The proof files its entries name, kept in the project's .harness/proofs/ (journal#2069).
+    let (mut proofs, mut proofs_missing) = (0, 0);
+    for rel in journal.as_deref().map(proof_names).unwrap_or_default() {
+        let file = Path::new(root).join(&rel);
+        if file.is_file() {
+            sources.push((format!("{PROOFS_IN_ARCHIVE}{rel}"), file));
+            proofs += 1;
+        } else {
+            proofs_missing += 1;
+        }
+    }
     let total = sources.iter().map(|(_, p)| std::fs::metadata(p).map_or(0, |m| m.len())).sum::<u64>() + journal.as_ref().map_or(0, |j| j.len() as u64);
     let counter = Counter::new(total, progress);
     let partial = path.with_extension("zip.partial");
@@ -284,7 +305,61 @@ fn dump_with(data_dir: &str, root: &str, session: &str, out: Option<&Path>, clau
     std::fs::rename(&partial, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     counter.finish();
     let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
-    Ok(Dumped { path, bytes, files, name, journal: journal.is_some() })
+    Ok(Dumped { path, bytes, files, name, journal: journal.is_some(), proofs, proofs_missing })
+}
+
+/// Where a proof file sits in an archive: under this, by its path in the project.
+const PROOFS_IN_ARCHIVE: &str = "proofs/";
+/// Where a project keeps its proofs (journal#928).
+const PROOFS_DIR: &str = ".harness/proofs/";
+
+/// A proof's path in the project as the journal keeps it, when it is a file of .harness/proofs/
+/// with nothing in it that leaves that folder ('..', a root, a drive).
+fn proof_path(rel: &str) -> Option<&str> {
+    let rest = rel.strip_prefix(PROOFS_DIR)?;
+    let fine = !rest.is_empty() && Path::new(rest).components().all(|c| matches!(c, std::path::Component::Normal(_)));
+    fine.then_some(rel)
+}
+
+/// The proof files a journal stream's entries name, each once, in order.
+fn proof_names(stream: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for doc in serde_json::Deserializer::from_str(stream).into_iter::<serde_json::Value>().flatten() {
+        for e in doc["entries"].as_array().into_iter().flatten() {
+            for p in e["proofs"].as_array().into_iter().flatten().filter_map(|p| p.as_str()) {
+                if let Some(rel) = proof_path(p.trim())
+                    && !out.iter().any(|o| o == rel)
+                {
+                    out.push(rel.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A proof file of an archive into this project: at its path when nothing is there or the same
+/// bytes are; else beside it, `-2`, `-3`…, never over another file. Answers the path it is at and
+/// whether it was written now.
+fn place_proof(root: &str, rel: &str, bytes: &[u8]) -> Result<(String, bool), String> {
+    let (stem, extension) = match rel.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.contains('/') => (stem.to_string(), format!(".{ext}")),
+        _ => (rel.to_string(), String::new()),
+    };
+    for n in 1.. {
+        let candidate = if n == 1 { rel.to_string() } else { format!("{stem}-{n}{extension}") };
+        let target = Path::new(root).join(&candidate);
+        match std::fs::read(&target) {
+            Ok(there) if there == bytes => return Ok((candidate, false)),
+            Ok(_) => continue,
+            Err(_) if target.exists() => continue,
+            Err(_) => {
+                write(&target, bytes)?;
+                return Ok((candidate, true));
+            }
+        }
+    }
+    unreachable!("a free name is found")
 }
 
 pub(crate) fn new_uuid() -> String {
@@ -403,24 +478,42 @@ fn load_with(data_dir: &str, root: &str, archive_path: &Path, options: &LoadOpti
             std::fs::OpenOptions::new().append(true).open(&transcript).and_then(|mut f| f.write_all(line.as_bytes())).map_err(|e| format!("{}: {e}", transcript.display()))?;
         }
     }
+    // The proof files, before the journal: where one goes beside a file of other bytes, its entries
+    // name the copy.
+    let mut proofs_written = 0;
+    let mut proof_renames: Vec<(String, String)> = Vec::new();
+    let names: Vec<String> = archive.file_names().map(str::to_string).collect();
+    for entry in names {
+        let Some(rel) = entry.strip_prefix(PROOFS_IN_ARCHIVE).and_then(proof_path) else { continue };
+        let bytes = read_entry(&mut archive, &entry, &counter)?.unwrap_or_default();
+        let (at, written) = place_proof(root, rel, &bytes)?;
+        proofs_written += usize::from(written);
+        if at != rel {
+            proof_renames.push((rel.to_string(), at));
+        }
+    }
     // The journal: once, with new ids here.
     let (mut journal_written, mut journal_merged) = (0, 0);
     if let Some(journal) = read_entry(&mut archive, "journal.jsonl", &counter)? {
-        (journal_written, journal_merged) = merge_journal(data_dir, root, &String::from_utf8_lossy(&journal))?;
+        (journal_written, journal_merged) = merge_journal(data_dir, root, &String::from_utf8_lossy(&journal), &proof_renames)?;
     }
     counter.finish();
-    Ok(Loaded { session, name, claude_id, moved_from: manifest.project, journal_written, journal_merged })
+    Ok(Loaded { session, name, claude_id, moved_from: manifest.project, journal_written, journal_merged, proofs_written })
 }
 
 /// A journal stream into this project's journal: its entries once (what is here already is merged,
-/// not written twice), under new ids, and its maps with their references moved to them.
-pub fn merge_journal(data_dir: &str, root: &str, stream: &str) -> Result<(usize, usize), String> {
+/// not written twice), under new ids, and its maps with their references moved to them. A proof in
+/// `proof_renames` is named by the path it was put at here.
+pub fn merge_journal(data_dir: &str, root: &str, stream: &str, proof_renames: &[(String, String)]) -> Result<(usize, usize), String> {
     use harness_memory_journal::journal;
     let scratch = std::env::temp_dir().join(format!("mt-chat-load-{}-{}", std::process::id(), now_ms()));
     let key = Path::new("chat-archive");
     let result = (|| -> Result<(usize, usize), String> {
         harness_memory_journal::transfer::import(&scratch, key, stream, false).map_err(|e| format!("the archive's journal: {e:#}"))?;
         let src = journal::open(&scratch, key, false).map_err(|e| e.to_string())?.ok_or("the archive's journal did not open")?;
+        for (from, to) in proof_renames {
+            src.execute("UPDATE entry_proofs SET proof = ?2 WHERE proof = ?1", [from, to]).map_err(|e| e.to_string())?;
+        }
         let here = crate::journal_place(data_dir, root);
         let mut dst = journal::open_at(&here.file, &here.key, true).map_err(|e| e.to_string())?.ok_or("this project's journal did not open")?;
         journal::merge_into(&mut dst, &src).map_err(|e| format!("{e:#}"))
@@ -597,6 +690,82 @@ mod tests {
         let copied = std::fs::read_to_string(folder_b.join(format!("{}.jsonl", copy.claude_id.unwrap()))).unwrap();
         assert!(!copied.contains(cid) && copied.contains("\"customTitle\":\"the copy\""));
         assert!(crate::recent(&data_b, &root_b_s).iter().any(|s| s.title == "the copy"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// CON-171 amended (journal#2069): the whole knowledge graph goes and comes: two maps joined by a
+    /// link between maps, a flowchart with its arrow, and the proof files under .harness/proofs/; a
+    /// second load doubles nothing.
+    #[test]
+    fn the_whole_graph_goes_and_comes_once() {
+        use harness_memory_journal::{journal, mindmap};
+        let base = std::env::temp_dir().join(format!("mt-chat-graph-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (data_a, root_a, data_b, root_b) = (base.join("a/data"), base.join("a/proj"), base.join("b/data"), base.join("b/proj"));
+        for d in [&data_a, &root_a, &data_b, &root_b] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let (data_a, root_a_s, data_b, root_b_s) = (data_a.to_string_lossy().into_owned(), root_a.to_string_lossy().into_owned(), data_b.to_string_lossy().into_owned(), root_b.to_string_lossy().into_owned());
+        let log = harness_api::event::to_line(&harness_api::LogEntry { seq: 0, at_ms: 1, event: Event::UserMessage { text: "hello".into() } });
+        write(&log_path(&data_a, &root_a_s, "s-1"), (log + "\n").as_bytes()).unwrap();
+        // A proof file, in A's .harness/proofs/, and one named there that is not.
+        write(&root_a.join(".harness/proofs/7/run.txt"), b"passed").unwrap();
+        let place = crate::journal_place(&data_a, &root_a_s);
+        let mut conn = journal::open_at(&place.file, &place.key, true).unwrap().unwrap();
+        let (_, e1) = journal::add(&mut conn, &journal::NewEntry { body: "verified with a run".into(), category: "verification".into(), tags: vec!["t".into()], proofs: vec![".harness/proofs/7/run.txt".into(), ".harness/proofs/7/gone.txt".into(), "the test passes".into()], ..Default::default() }, 100).unwrap();
+        let owner = mindmap::Owner { nick: "nick-a".into(), host: None };
+        let (m1, r1) = mindmap::create_map(&mut conn, &mindmap::NewMap { title: "plan", layout: "mindmap", direction: "right", shared: true }, &owner, 101).unwrap();
+        let n1 = mindmap::add(&mut conn, m1, &mindmap::NewNode { kind: "fact", text: "rests on e1", parent: Some(r1), refs: &[e1], ..Default::default() }, 102).unwrap();
+        let (m2, _) = mindmap::create_map(&mut conn, &mindmap::NewMap { title: "a flow", layout: "flowchart", direction: "down", shared: true }, &owner, 103).unwrap();
+        let s1 = mindmap::add(&mut conn, m2, &mindmap::NewNode { kind: "start", text: "begin", ..Default::default() }, 104).unwrap();
+        let s2 = mindmap::add(&mut conn, m2, &mindmap::NewNode { kind: "end", text: "done", after: Some(s1), label: "then", ..Default::default() }, 105).unwrap();
+        mindmap::add_cross_link(&mut conn, m1, n1, m2, s2, "is done by", 106).unwrap();
+        drop(conn);
+
+        let dumped = dump_with(&data_a, &root_a_s, "s-1", None, None, &|_, _| {}).unwrap();
+        assert_eq!((dumped.proofs, dumped.proofs_missing), (1, 1), "{dumped:?}");
+        {
+            let zip = zip::ZipArchive::new(std::fs::File::open(&dumped.path).unwrap()).unwrap();
+            assert!(zip.file_names().any(|n| n == "proofs/.harness/proofs/7/run.txt"), "{:?}", zip.file_names().collect::<Vec<_>>());
+        }
+        // B has a file of another content where A's proof goes.
+        write(&root_b.join(".harness/proofs/7/run.txt"), b"B's own").unwrap();
+        let place_b = crate::journal_place(&data_b, &root_b_s);
+        let mut conn = journal::open_at(&place_b.file, &place_b.key, true).unwrap().unwrap();
+        journal::add(&mut conn, &journal::NewEntry { body: "B first".into(), category: "note".into(), tags: vec!["t".into()], ..Default::default() }, 50).unwrap();
+        drop(conn);
+        let loaded = load_with(&data_b, &root_b_s, &dumped.path, &LoadOptions::default(), None, &|_, _| {}).unwrap();
+        assert_eq!((loaded.journal_written, loaded.proofs_written), (1, 1), "{loaded:?}");
+        assert_eq!(std::fs::read(root_b.join(".harness/proofs/7/run.txt")).unwrap(), b"B's own", "B's file is never written over");
+        assert_eq!(std::fs::read(root_b.join(".harness/proofs/7/run-2.txt")).unwrap(), b"passed", "A's goes beside it");
+        let graph = || {
+            let conn = journal::open_at(&place_b.file, &place_b.key, false).unwrap().unwrap();
+            let maps = mindmap::export_all(&conn).unwrap();
+            let flow = maps.iter().find(|m| m.summary.title == "a flow").cloned().unwrap();
+            let plan = maps.iter().find(|m| m.summary.title == "plan").cloned().unwrap();
+            (maps.len(), plan, flow)
+        };
+        let (count, plan, flow) = graph();
+        assert_eq!(count, 2);
+        assert_eq!(flow.edges.len(), 1, "the flowchart's arrow: {:?}", flow.edges);
+        let fact = plan.nodes.iter().find(|n| n.text == "rests on e1").unwrap().id;
+        let end = flow.nodes.iter().find(|n| n.text == "done").unwrap().id;
+        assert_eq!(plan.links.len(), 1, "the link between the maps: {:?}", plan.links);
+        let l = &plan.links[0];
+        assert_eq!((l.from_map, l.from_node, l.to_map, l.to_node, l.label.as_str()), (plan.summary.id, fact, flow.summary.id, end, "is done by"));
+        let conn = journal::open_at(&place_b.file, &place_b.key, false).unwrap().unwrap();
+        let (_, page) = journal::list(&conn, &journal::Filter::default(), 0, 10).unwrap();
+        let moved = page.iter().find(|e| e.body == "verified with a run").unwrap();
+        let proofs = journal::proofs_of(&conn, moved.id).unwrap();
+        assert!(proofs.contains(&".harness/proofs/7/run-2.txt".to_string()) && !proofs.contains(&".harness/proofs/7/run.txt".to_string()) && proofs.contains(&"the test passes".to_string()), "{proofs:?}");
+        drop(conn);
+
+        // Again: nothing doubles, not an entry, a map, a link nor a proof file.
+        let again = load_with(&data_b, &root_b_s, &dumped.path, &LoadOptions::default(), None, &|_, _| {}).unwrap();
+        assert_eq!((again.journal_written, again.journal_merged, again.proofs_written), (0, 1, 0), "{again:?}");
+        let (count, plan, flow) = graph();
+        assert_eq!((count, plan.nodes.len(), flow.nodes.len(), flow.edges.len(), plan.links.len()), (2, 2, 3, 1, 1));
+        assert!(!root_b.join(".harness/proofs/7/run-3.txt").exists());
         let _ = std::fs::remove_dir_all(&base);
     }
 

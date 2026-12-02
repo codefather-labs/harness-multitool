@@ -1061,6 +1061,25 @@ pub fn import_exact(conn: &mut Connection, map: &Map, now: i64) -> Result<()> {
     Ok(())
 }
 
+/// The links between maps (CON-196) of maps put in by [`import_exact`], once all of them are in:
+/// each link is written where both its ends are there.
+pub fn import_links(conn: &mut Connection, maps: &[Map]) -> Result<usize> {
+    let t = tx(conn)?;
+    let mut written = 0;
+    for l in maps.iter().flat_map(|m| m.links.iter()) {
+        let both: bool = t.query_row(
+            "SELECT (SELECT COUNT(*) FROM mindmap_nodes WHERE id = ?1 AND map_id = ?2) + (SELECT COUNT(*) FROM mindmap_nodes WHERE id = ?3 AND map_id = ?4) = 2",
+            params![l.from_node, l.from_map, l.to_node, l.to_map],
+            |r| r.get(0),
+        )?;
+        if both {
+            written += t.execute("INSERT OR IGNORE INTO mindmap_xlinks(from_map, from_node, to_map, to_node, label) VALUES (?1, ?2, ?3, ?4, ?5)", params![l.from_map, l.from_node, l.to_map, l.to_node, l.label])?;
+        }
+    }
+    t.commit()?;
+    Ok(written)
+}
+
 /// Every map of the journal, whole — what a conversation archive carries.
 pub fn export_all(conn: &Connection) -> Result<Vec<Map>> {
     let ids: Vec<i64> = {
@@ -1097,7 +1116,12 @@ pub fn renumber(map: &mut Map, entries: &HashMap<i64, i64>) {
 
 /// Copy every map of `src` into `dst` (journal share), journal references
 /// renumbered through `entries` (src id -> dst id). A reference whose entry
-/// did not come along is dropped; a chain that loses a step is skipped.
+/// did not come along is dropped; a chain that loses a step is skipped. The
+/// links between maps (CON-196) come too, both ends renumbered.
+///
+/// A map `dst` has already (the same title, layout, owner and creation time, as a
+/// second load of the same archive brings) is not copied again: what of it is new
+/// is added to it, node by node (journal#2074).
 pub fn merge(dst: &mut Connection, src: &Connection, entries: &HashMap<i64, i64>) -> Result<usize> {
     let ids: Vec<i64> = {
         let mut stmt = src.prepare("SELECT id FROM mindmaps ORDER BY id")?;
@@ -1105,6 +1129,9 @@ pub fn merge(dst: &mut Connection, src: &Connection, entries: &HashMap<i64, i64>
         rows.collect::<rusqlite::Result<_>>()?
     };
     let t = tx(dst)?;
+    // src id -> dst id, over every map, for the links between maps.
+    let mut maps_to: HashMap<i64, i64> = HashMap::new();
+    let mut nodes_to: HashMap<i64, i64> = HashMap::new();
     for old in &ids {
         let (title, nick, host, state, created, updated): (String, String, Option<String>, String, i64, i64) = src.query_row(
             "SELECT title, owner_nick, owner_host, state, created_at, updated_at FROM mindmaps WHERE id = ?1",
@@ -1116,12 +1143,25 @@ pub fn merge(dst: &mut Connection, src: &Connection, entries: &HashMap<i64, i64>
             params![old],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
-        t.execute(
-            "INSERT INTO mindmaps(title, owner_nick, owner_host, state, view_token, created_at, updated_at, shared, layout, direction) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-            params![title, nick, host, state, view_token(), created, updated, shared, layout, direction],
-        )?;
-        let map = t.last_insert_rowid();
+        let here: Option<i64> = t
+            .query_row(
+                "SELECT id FROM mindmaps WHERE title = ?1 AND layout = ?2 AND owner_nick = ?3 AND created_at = ?4 ORDER BY id LIMIT 1",
+                params![title, layout, nick, created],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let map = match here {
+            Some(id) => id,
+            None => {
+                t.execute(
+                    "INSERT INTO mindmaps(title, owner_nick, owner_host, state, view_token, created_at, updated_at, shared, layout, direction) \
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![title, nick, host, state, view_token(), created, updated, shared, layout, direction],
+                )?;
+                t.last_insert_rowid()
+            }
+        };
+        maps_to.insert(*old, map);
         let map_of = |e: &i64| entries.get(e).copied();
         let mut nodes: HashMap<i64, i64> = HashMap::new();
         {
@@ -1151,6 +1191,20 @@ pub fn merge(dst: &mut Connection, src: &Connection, entries: &HashMap<i64, i64>
                             None => return true,
                         },
                     };
+                    // The same node, there already (a map merged before), is the one meant.
+                    let same: Option<i64> = t
+                        .query_row(
+                            "SELECT id FROM mindmap_nodes WHERE map_id = ?1 AND parent_id IS ?2 AND kind = ?3 AND text = ?4 AND created_at = ?5 ORDER BY id LIMIT 1",
+                            params![map, new_parent, kind, text, created],
+                            |r| r.get(0),
+                        )
+                        .optional()
+                        .ok()
+                        .flatten();
+                    if let Some(same) = same {
+                        nodes.insert(*id, same);
+                        return false;
+                    }
                     let ok = t.execute(
                         "INSERT INTO mindmap_nodes(map_id, parent_id, kind, text, state, ord, created_at, author) \
                          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
@@ -1189,7 +1243,9 @@ pub fn merge(dst: &mut Connection, src: &Connection, entries: &HashMap<i64, i64>
                 "INSERT OR IGNORE INTO mindmap_edges(map_id, from_node, to_node, label) VALUES (?1, ?2, ?3, ?4)",
                 params![map, f, to, label],
             )?;
-            let new_edge = t.last_insert_rowid();
+            // The arrow's id whether it was written now or was there (an ignored insert leaves
+            // last_insert_rowid at an older row).
+            let new_edge: i64 = t.query_row("SELECT id FROM mindmap_edges WHERE from_node = ?1 AND to_node = ?2 AND label = ?3", params![f, to, label], |r| r.get(0))?;
             let refs = refs_of(src, "SELECT entry_id FROM mindmap_edge_refs WHERE edge_id = ?1", old_edge)?;
             for e in refs.iter().filter_map(map_of) {
                 t.execute("INSERT OR IGNORE INTO mindmap_edge_refs(edge_id, entry_id) VALUES (?1, ?2)", params![new_edge, e])?;
@@ -1206,14 +1262,30 @@ pub fn merge(dst: &mut Connection, src: &Connection, entries: &HashMap<i64, i64>
             if mapped.len() != steps.len() {
                 continue;
             }
-            t.execute(
+            let written = t.execute(
                 "INSERT OR IGNORE INTO mindmap_chains(map_id, name, signature, created_at) VALUES (?1, ?2, ?3, ?4)",
                 params![map, name, signature(&mapped), created],
             )?;
+            if written == 0 {
+                // There already, by its name or its steps.
+                continue;
+            }
             let chain = t.last_insert_rowid();
             for (pos, e) in mapped.iter().enumerate() {
                 t.execute("INSERT OR IGNORE INTO mindmap_chain_steps(chain_id, pos, entry_id) VALUES (?1, ?2, ?3)", params![chain, pos as i64, e])?;
             }
+        }
+        nodes_to.extend(nodes);
+    }
+    // The links between maps, both ends renumbered; one whose end did not come is left out.
+    let links: Vec<(i64, i64, i64, i64, String)> = {
+        let mut stmt = src.prepare("SELECT from_map, from_node, to_map, to_node, label FROM mindmap_xlinks ORDER BY id")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (fm, fnode, tm, tnode, label) in links {
+        if let (Some(fm), Some(fnode), Some(tm), Some(tnode)) = (maps_to.get(&fm), nodes_to.get(&fnode), maps_to.get(&tm), nodes_to.get(&tnode)) {
+            t.execute("INSERT OR IGNORE INTO mindmap_xlinks(from_map, from_node, to_map, to_node, label) VALUES (?1, ?2, ?3, ?4, ?5)", params![fm, fnode, tm, tnode, label])?;
         }
     }
     t.commit()?;
@@ -1544,5 +1616,60 @@ mod tests {
         assert_eq!(map.edges[0].label, "refines");
         assert_eq!(map.chains[0].entries.len(), 2);
         assert_eq!(map.summary.owner_nick, "mira");
+    }
+
+    /// CON-171 amended (journal#2069, journal#2074): a merge carries the links between maps, renumbered,
+    /// and a second merge of the same journal doubles no map, node, arrow or link.
+    #[test]
+    fn merge_carries_links_between_maps_and_twice_is_once() {
+        let (_d, mut src) = journal();
+        let e1 = entry(&mut src, "the finding a node rests on");
+        let (m, root) = create(&mut src, "plan", &mira(), 1).unwrap();
+        let a = add_node(&mut src, m, Some(root), "fact", "a", &[e1], 2).unwrap();
+        let spec = NewMap { title: "flow", layout: "flowchart", direction: "down", shared: true };
+        let (f, _) = create_map(&mut src, &spec, &mira(), 3).unwrap();
+        let s1 = add(&mut src, f, &NewNode { kind: "start", text: "go", ..Default::default() }, 4).unwrap();
+        let s2 = add(&mut src, f, &NewNode { kind: "end", text: "stop", after: Some(s1), label: "then", ..Default::default() }, 5).unwrap();
+        add_cross_link(&mut src, m, a, f, s2, "is built by", 6).unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut dst = journal::open(dir.path(), Path::new("/work/other"), true).unwrap().unwrap();
+        entry(&mut dst, "an entry the destination already had");
+        // An unrelated map first, so the ids differ.
+        create(&mut dst, "theirs", &mira(), 1).unwrap();
+        let shape = |dst: &Connection| {
+            let maps = export_all(dst).unwrap();
+            let plan = maps.iter().find(|x| x.summary.title == "plan").cloned().unwrap();
+            let flow = maps.iter().find(|x| x.summary.title == "flow").cloned().unwrap();
+            (maps.len(), plan, flow)
+        };
+        journal::merge_into(&mut dst, &src).unwrap();
+        let (count, plan, flow) = shape(&dst);
+        assert_eq!(count, 3);
+        let na = plan.nodes.iter().find(|n| n.text == "a").unwrap().id;
+        let nstop = flow.nodes.iter().find(|n| n.text == "stop").unwrap().id;
+        assert_eq!(plan.links, vec![CrossLink { from_map: plan.summary.id, from_node: na, to_map: flow.summary.id, to_node: nstop, label: "is built by".into() }]);
+        assert_eq!(flow.links.len(), 1, "both maps show it");
+        journal::merge_into(&mut dst, &src).unwrap();
+        let (count, plan, flow) = shape(&dst);
+        assert_eq!((count, plan.nodes.len(), flow.nodes.len(), flow.edges.len(), plan.links.len()), (3, 2, 3, 1, 1), "a second merge doubles nothing");
+    }
+
+    /// An export read back by import_exact keeps its links between maps.
+    #[test]
+    fn import_exact_keeps_links_between_maps() {
+        let (_d, mut src) = journal();
+        let (m, root) = create(&mut src, "plan", &mira(), 1).unwrap();
+        let a = add_node(&mut src, m, Some(root), "fact", "a", &[], 2).unwrap();
+        let (m2, root2) = create(&mut src, "other", &mira(), 3).unwrap();
+        let b = add_node(&mut src, m2, Some(root2), "fact", "b", &[], 4).unwrap();
+        add_cross_link(&mut src, m, a, m2, b, "crosses", 5).unwrap();
+        let maps = export_all(&src).unwrap();
+        let (_d2, mut dst) = journal();
+        for map in &maps {
+            import_exact(&mut dst, map, 10).unwrap();
+        }
+        import_links(&mut dst, &maps).unwrap();
+        assert_eq!(load(&dst, m).unwrap().unwrap().links, vec![CrossLink { from_map: m, from_node: a, to_map: m2, to_node: b, label: "crosses".into() }]);
     }
 }

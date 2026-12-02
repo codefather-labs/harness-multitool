@@ -158,7 +158,7 @@ Each becomes a mark: ‹user› ‹host› ‹project› ‹bot› ‹private›
 
 - **A window over ssh.** A window is a terminal program, so it can run on the daemon's machine over ssh. A dropped ssh is an accidental loss, and the agents go on (CON-181).
 
-- **Moving work by hand.** `multitool chat dump` writes a conversation, its Claude Code form and the project's journal with its maps into a .zip, and `multitool chat load` brings it into a project on another machine, under new ids (CON-171, CON-175). `multitool journal export` and `journal import` carry a journal and its maps.
+- **Moving work by hand.** `multitool chat dump` writes a conversation, its Claude Code form and the project's whole knowledge graph into a .zip: the journal, its mind maps and flowcharts, the links between maps, and the proof files under `.harness/proofs/`. `multitool chat load` brings it into a project on another machine, under new ids (CON-171, CON-175): links renumbered, a proof file never written over another (a `-2` copy beside it, the entry naming it), and a second load of the same archive doubles no entry and no map. The `journal#N` in an entry's text stays as written; its links carry the new ids. `multitool journal export` and `journal import` carry a journal and its maps.
 
 `crates/session/src/remote.rs` is the window's side of the local daemon, `RemoteSessions`, not a network client (`crates/session/src/remote.rs:1`).
 
