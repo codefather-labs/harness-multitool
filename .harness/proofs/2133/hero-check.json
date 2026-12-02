@@ -1,0 +1,40 @@
+{
+ "tour": {
+  "steps": 6,
+  "times": [
+   1793558056,
+   1793558500,
+   1793558500,
+   1793558500,
+   1793558501,
+   1793558501
+  ],
+  "ascending": true,
+  "opened": false
+ },
+ "pulse": {
+  "during_step": true
+ },
+ "synthetic_click_opens": false,
+ "click": {
+  "node": "Own selection on the drawn frame; copy by wl-copy/xclip/pbcopy/clip + OSC 52",
+  "refs": 2,
+  "open": true,
+  "entries": 2,
+  "h1_covered": true,
+  "pills": 0
+ },
+ "empty_click_closes": true,
+ "esc_and_page_click": {
+  "reopened": true,
+  "esc_closed": true,
+  "page_click_closed": true
+ },
+ "foreign_or_self_message_opens": false,
+ "zoom": {
+  "dark": 2117.4435816173054,
+  "light": 2102.5171964352544
+ },
+ "errors": [],
+ "ok": true
+}
