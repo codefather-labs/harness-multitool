@@ -156,6 +156,10 @@ results.extra.by_query = await js(`tab === "extra" && !document.getElementById("
 await send("Page.navigate", { url: `${http}/index.html?snapshot=snap.json&tab=extra` });
 await sleep(1000);
 results.extra.daemon_page_falls_back = await js(`tab === "updates" && !document.querySelector('[data-tab="extra"]')`);
+// Fed by its parent (the playground's dashboard), the page offers no framed tab, nor its group.
+await send("Page.navigate", { url: `${http}/extra.html?feed=parent&tab=extra` });
+await sleep(1000);
+results.extra.none_when_fed = await js(`tab === "updates" && !document.querySelector('[data-tab="extra"]') && !document.getElementById("extra") && ![...document.querySelectorAll("nav .group")].some((g) => g.textContent === "Site")`);
 await js(`localStorage.removeItem("mt-theme"); true`);
 
 // 5. The wheel over embed=graph in a taller page (CON-222).
@@ -180,7 +184,7 @@ results.ok = results.snapshot.entries > 1000 && results.snapshot.maps > 100 && r
   && results.embed.header === "none" && results.embed.nav === "none" && results.embed.turns && results.embed.still_when_reduced
   && results.feed.same_origin === 2 && results.feed.other_origin_rows === 0 && results.feed.sockets === 0
   && results.extra.before_show === 0 && results.extra.src_before === null && results.extra.after_show === 1 && /theme=(dark|light)$/.test(results.extra.src)
-  && results.extra.visible && results.extra.theme.frame === results.extra.theme.page && results.extra.loads_once && results.extra.by_query && results.extra.daemon_page_falls_back
+  && results.extra.visible && results.extra.theme.frame === results.extra.theme.page && results.extra.loads_once && results.extra.by_query && results.extra.daemon_page_falls_back && results.extra.none_when_fed
   && results.wheel.dist_plain === results.wheel.dist0 && results.wheel.y_plain > 100 && results.wheel.dist_ctrl !== results.wheel.dist0 && results.wheel.y_ctrl === 0
   && errors.length === 0;
 writeFileSync(join(proofDir, "modes.json"), JSON.stringify(results, null, 1));

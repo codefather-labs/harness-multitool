@@ -522,6 +522,13 @@ const shown = { entries: new Map() }; // the JSON each row was drawn from
 // ---- Tabs ----
 // The tab: the address's #fragment, or `tab=` for a page framed by another (a fragment in a frame
 // scrolls the page around it to the frame, CON-217).
+// A page fed by the page around it is itself in a tab of a site's page (the playground's dashboard):
+// it offers no framed tab, which would put the site in it again (CON-222).
+if (fedByParent) for (const sec of document.querySelectorAll("main > section.framed")) {
+  const b = document.querySelector(`nav button[data-tab="${sec.id}"]`);
+  if (b) { const g = b.previousElementSibling; b.remove(); if (g && g.classList.contains("group") && !(g.nextElementSibling && g.nextElementSibling.matches("button"))) g.remove(); }
+  sec.remove();
+}
 let tab = (location.hash || (modes.get("tab") ? "#" + modes.get("tab") : "") || "#updates").slice(1);
 function showTab(name) {
   // A tab is any sidebar button there is: the daemon's six, and what a page serving this one adds at
@@ -545,7 +552,9 @@ function showTab(name) {
 // A framed tab follows the theme switch: the page in it is of the same site, so it is reached.
 function themeFrames(t) {
   for (const f of document.querySelectorAll("main > section.framed > iframe")) {
-    try { if (f.contentDocument) f.contentDocument.documentElement.dataset.theme = t; } catch (e) {}
+    // The page in it is told too, with the event its own switch would send, so what it draws in
+    // script (a terminal on a canvas) follows.
+    try { const d = f.contentDocument; if (d) { d.documentElement.dataset.theme = t; d.dispatchEvent(new f.contentWindow.CustomEvent("themechange", { detail: t })); } } catch (e) {}
   }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => showTab(b.dataset.tab);
