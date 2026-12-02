@@ -8,6 +8,11 @@
 //     under prefers-reduced-motion it does not turn;
 //   feed=parent: a delta posted by a same-origin parent adds an entry; one posted from another
 //     origin is ignored.
+// CON-222 (journal#2071):
+//   an extra tab, filled in at the page's markers as the site does: tab=<it> opens it, its frame loads
+//   only on its first showing, with the theme, and follows the theme switch;
+//   embed=graph in a taller page: a plain wheel over the graph scrolls the page and leaves the zoom;
+//   Ctrl+wheel zooms.
 import { spawn } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, copyFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
@@ -20,7 +25,15 @@ const dir = mkdtempSync(join(tmpdir(), "mt-modes"));
 copyFileSync(pagePath, join(dir, "index.html"));
 copyFileSync(snapPath, join(dir, "snap.json"));
 writeFileSync(join(dir, "parent.html"), `<!doctype html><body style="margin:0"><iframe id="d" src="/index.html?feed=parent" style="width:1200px;height:800px;border:0"></iframe></body>`);
-const files = { "/index.html": "text/html", "/snap.json": "application/json", "/parent.html": "text/html" };
+// The page as a site serves it, with a tab of its own at the markers (CON-222).
+const page = readFileSync(pagePath, "utf8");
+if (!page.includes("<!-- extra tabs -->") || !page.includes("<!-- extra sections -->")) throw new Error("the page has no markers");
+writeFileSync(join(dir, "extra.html"), page
+  .replace("<!-- extra tabs -->", `<div class="group">Site</div><button data-tab="extra" title="Extra"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg><span class="label">Extra</span></button>`)
+  .replace("<!-- extra sections -->", `<section id="extra" class="framed" hidden><iframe title="extra" data-src="/child.html?x=1"></iframe></section>`));
+writeFileSync(join(dir, "child.html"), `<!doctype html><html><body>child</body></html>`);
+writeFileSync(join(dir, "hero.html"), `<!doctype html><body style="margin:0"><iframe id="d" src="/index.html?snapshot=snap.json&embed=graph" style="width:1200px;height:700px;border:0;display:block"></iframe><div style="height:1500px">below</div></body>`);
+const files = { "/index.html": "text/html", "/snap.json": "application/json", "/parent.html": "text/html", "/extra.html": "text/html", "/child.html": "text/html", "/hero.html": "text/html" };
 const server = createServer((req, res) => {
   const path = req.url.split("?")[0];
   if (!files[path]) { res.writeHead(404); return res.end(); }
@@ -120,10 +133,56 @@ const world = await send("Page.createIsolatedWorld", { frameId: frames[0].frame.
 // An isolated world cannot see the page's variables: count the journal rows in the DOM instead.
 results.feed.other_origin_rows = await js(`document.querySelectorAll("#entries .entry").length`, world.result.executionContextId);
 results.feed.sockets = sockets.length - before;
+
+// 4. An extra tab (CON-222).
+console.error('step extra tab', JSON.stringify(results.feed));
+const childLoads = () => js(`performance.getEntriesByType("resource").filter((r) => r.name.includes("/child.html")).length`);
+await send("Page.navigate", { url: `${http}/extra.html?snapshot=snap.json&tab=mindmaps` });
+for (let i = 0; i < 60 && !(await js(`store.maps.size > 0`).catch(() => false)); i++) await sleep(250);
+results.extra = { before_show: await childLoads(), src_before: await js(`document.querySelector("#extra iframe").getAttribute("src")`) };
+await js(`showTab("extra"); true`); await sleep(1200);
+results.extra.after_show = await childLoads();
+results.extra.src = await js(`document.querySelector("#extra iframe").getAttribute("src")`);
+results.extra.visible = await js(`!document.getElementById("extra").hidden && document.getElementById("mindmaps").hidden && document.querySelector("#extra iframe").getBoundingClientRect().height > 300`);
+const was = await js(`document.querySelector("#extra iframe").contentDocument.documentElement.dataset.theme || ""`);
+await js(`document.getElementById("theme").click(); true`); await sleep(300);
+results.extra.theme = { page: await js(`document.documentElement.dataset.theme`), frame: await js(`document.querySelector("#extra iframe").contentDocument.documentElement.dataset.theme`), was };
+await js(`showTab("journal"); showTab("extra"); true`); await sleep(500);
+results.extra.loads_once = (await childLoads()) === 1;
+await shot("extra-tab.png");
+await send("Page.navigate", { url: `${http}/extra.html?snapshot=snap.json&tab=extra` });
+await sleep(1500);
+results.extra.by_query = await js(`tab === "extra" && !document.getElementById("extra").hidden`);
+await send("Page.navigate", { url: `${http}/index.html?snapshot=snap.json&tab=extra` });
+await sleep(1000);
+results.extra.daemon_page_falls_back = await js(`tab === "updates" && !document.querySelector('[data-tab="extra"]')`);
+await js(`localStorage.removeItem("mt-theme"); true`);
+
+// 5. The wheel over embed=graph in a taller page (CON-222).
+console.error('step wheel', JSON.stringify(results.extra));
+await send("Page.navigate", { url: `${http}/hero.html` });
+const inFrame = (expr) => js(`document.getElementById("d").contentWindow.eval(${JSON.stringify(expr)})`);
+for (let i = 0; i < 60 && !(await inFrame(`store.maps.size > 0`).catch(() => false)); i++) await sleep(250);
+await sleep(2000);
+const wheel = (mods) => send("Input.dispatchMouseEvent", { type: "mouseWheel", x: 600, y: 350, deltaX: 0, deltaY: 120, modifiers: mods });
+results.wheel = { dist0: await inFrame(`Math.round(graph.cam.dist)`), y0: await js(`scrollY`) };
+for (let i = 0; i < 4; i++) { await wheel(0); await sleep(120); }
+await sleep(600);
+results.wheel.dist_plain = await inFrame(`Math.round(graph.cam.dist)`);
+results.wheel.y_plain = await js(`scrollY`);
+await js(`scrollTo(0, 0); true`); await sleep(300);
+for (let i = 0; i < 2; i++) { await wheel(2); await sleep(120); }
+await sleep(600);
+results.wheel.dist_ctrl = await inFrame(`Math.round(graph.cam.dist)`);
+results.wheel.y_ctrl = await js(`scrollY`);
 results.errors = errors;
 results.ok = results.snapshot.entries > 1000 && results.snapshot.maps > 100 && results.snapshot.sockets === 0 && results.snapshot.conn === "snapshot"
   && results.embed.header === "none" && results.embed.nav === "none" && results.embed.turns && results.embed.still_when_reduced
-  && results.feed.same_origin === 2 && results.feed.other_origin_rows === 0 && results.feed.sockets === 0 && errors.length === 0;
+  && results.feed.same_origin === 2 && results.feed.other_origin_rows === 0 && results.feed.sockets === 0
+  && results.extra.before_show === 0 && results.extra.src_before === null && results.extra.after_show === 1 && /theme=(dark|light)$/.test(results.extra.src)
+  && results.extra.visible && results.extra.theme.frame === results.extra.theme.page && results.extra.loads_once && results.extra.by_query && results.extra.daemon_page_falls_back
+  && results.wheel.dist_plain === results.wheel.dist0 && results.wheel.y_plain > 100 && results.wheel.dist_ctrl !== results.wheel.dist0 && results.wheel.y_ctrl === 0
+  && errors.length === 0;
 writeFileSync(join(proofDir, "modes.json"), JSON.stringify(results, null, 1));
 console.log(JSON.stringify(results, null, 1));
 killChrome(); server.close(); foreign.close();

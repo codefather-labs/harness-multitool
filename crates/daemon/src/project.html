@@ -74,6 +74,9 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   nav .foot a { color: var(--accent); text-decoration: none; }
 
   main { position: relative; overflow: hidden; }
+  /* A framed tab (CON-222): a page of the same site filling the tab; the daemon's page has none. */
+  main > section.framed { height: 100%; }
+  main > section.framed > iframe { display: block; width: 100%; height: 100%; border: 0; background: var(--bg); }
   section { position: absolute; inset: 0; overflow: auto; animation: appear .18s ease-out; }
   @keyframes appear { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
   .banner { position: absolute; z-index: 9; top: 12px; left: 50%; transform: translateX(-50%); box-shadow: var(--shadow);
@@ -392,6 +395,7 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   <button data-tab="flowcharts" title="Flowcharts"><svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="1"/><path d="M12 8v3M12 11l-5 3M12 11l5 3"/><rect x="3" y="14" width="8" height="5" rx="1"/><rect x="13" y="14" width="8" height="5" rx="1"/></svg><span class="label">Flowcharts</span><span class="count" id="n-flowcharts"></span></button>
   <button data-tab="games" title="Games"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="6"/><path d="M9 12h6M12 9v6"/></svg><span class="label">Games</span><span class="count" id="n-games"></span></button>
   <button data-tab="agents" title="Agents"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg><span class="label">Agents</span><span class="count" id="n-agents"></span></button>
+  <!-- extra tabs -->
   <div class="foot">Live from the daemon: nothing here polls.<br><a href="https://harness-multitool.dev/docs/daemon" target="_blank" rel="noopener">How the dashboard works</a></div>
 </nav>
 <main>
@@ -468,6 +472,7 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
     <div id="sessions"></div>
     <div id="conversation-pane"><button id="back" class="back">← Sessions</button><div id="conversation"><div class="empty">Choose a session to read its conversation.</div></div></div>
   </section>
+  <!-- extra sections -->
 </main>
 <script>
 "use strict";
@@ -519,7 +524,9 @@ const shown = { entries: new Map() }; // the JSON each row was drawn from
 // scrolls the page around it to the frame, CON-217).
 let tab = (location.hash || (modes.get("tab") ? "#" + modes.get("tab") : "") || "#updates").slice(1);
 function showTab(name) {
-  if (!["updates", "journal", "mindmaps", "flowcharts", "games", "agents"].includes(name)) name = "updates";
+  // A tab is any sidebar button there is: the daemon's six, and what a page serving this one adds at
+  // its markers (CON-222: the site's Playground and Docs).
+  if (![...document.querySelectorAll("nav button[data-tab]")].some((b) => b.dataset.tab === name) || !document.getElementById(name)) name = "updates";
   tab = name;
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("active", b.dataset.tab === name);
   for (const s of document.querySelectorAll("main > section")) s.hidden = s.id !== name;
@@ -528,6 +535,18 @@ function showTab(name) {
   if (window.parent === window) history.replaceState(null, "", "#" + name);
   if (name === "mindmaps") { graph.resize(); graph.wake(); }
   if (name === "updates") { updates.resize(); updates.wake(); }
+  // A framed tab loads its page on its first showing, in the page's theme.
+  for (const f of document.querySelectorAll(`#${name}.framed > iframe[data-src]`)) {
+    if (f.getAttribute("src")) continue;
+    const t = document.documentElement.dataset.theme || (window.matchMedia && matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
+    f.src = f.dataset.src + (f.dataset.src.includes("?") ? "&" : "?") + "theme=" + t;
+  }
+}
+// A framed tab follows the theme switch: the page in it is of the same site, so it is reached.
+function themeFrames(t) {
+  for (const f of document.querySelectorAll("main > section.framed > iframe")) {
+    try { if (f.contentDocument) f.contentDocument.documentElement.dataset.theme = t; } catch (e) {}
+  }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => showTab(b.dataset.tab);
 function counts() {
@@ -1466,7 +1485,9 @@ const graph = (() => {
     if (hit && hit.node && hit.node.map) openMap(hit.node.map, hit.node.id); else showPanel(hit);
   }
   const zoomBy = (f) => { if (goal) delete goal.dist; cam.dist = Math.max(150, Math.min(9000, cam.dist * f)); wake(); };
-  canvas.addEventListener("wheel", (ev) => { ev.preventDefault(); zoomBy(ev.deltaY < 0 ? 0.88 : 1.14); }, { passive: false });
+  // In embed=graph the plain wheel is the page's around it (it chains out of the frame and scrolls
+  // it); Ctrl+wheel, which a trackpad's pinch also sends, zooms (CON-222).
+  canvas.addEventListener("wheel", (ev) => { if (embedGraph && !ev.ctrlKey) return; ev.preventDefault(); zoomBy(ev.deltaY < 0 ? 0.88 : 1.14); }, { passive: false });
   window.addEventListener("resize", () => tab === "mindmaps" && resize());
   touchGestures(canvas, {
     rotate: (dx, dy) => { cam.yaw += dx * 0.006; cam.pitch = Math.max(-1.5, Math.min(1.5, cam.pitch + dy * 0.006)); wake(); },
@@ -2673,6 +2694,7 @@ $("theme").onclick = () => {
   document.documentElement.dataset.theme = next;
   try { localStorage.setItem("mt-theme", next); } catch (e) {}
   showThemeSwitch();
+  themeFrames(next);
   // The daemon's drawings are drawn again with their dark rules on or off.
   for (const item of store.flows.values()) putFlow(item);
   if (flowOpen !== null) drawFlowView(false);
@@ -2824,7 +2846,9 @@ function newestEntry(n) {
   return best;
 }
 if (tourSeconds > 0) {
-  for (const kind of ["pointerdown", "wheel", "touchstart"]) $("graph").addEventListener(kind, tourPause, { passive: true });
+  for (const kind of ["pointerdown", "touchstart"]) $("graph").addEventListener(kind, tourPause, { passive: true });
+  // A wheel that only scrolls the page past the graph (CON-222) does not hold the tour.
+  $("graph").addEventListener("wheel", (ev) => { if (!embedGraph || ev.ctrlKey) tourPause(); }, { passive: true });
   const calm = window.matchMedia && matchMedia("(prefers-reduced-motion: reduce)").matches;
   const tourNext = () => {
     if (overlayOpen || performance.now() < tourHeldUntil) return;
