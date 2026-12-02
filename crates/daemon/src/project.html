@@ -1140,7 +1140,9 @@ const graph = (() => {
     cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
     // The site's first screen fills itself with the graph, once: a later resize keeps the zoom.
     if (embedGraph && !embedZoomed) { cam.dist *= 0.55; embedZoomed = true; }
-    cam.px = 0; cam.py = 0;
+    // On the site's first screen the graph runs under the whole width, its text on the left: the
+    // centre sits right of the middle, so the text lies over its edge, not its heart.
+    cam.px = embedGraph ? Math.round(w * 0.17) : 0; cam.py = 0;
   }
   function project(p) {
     const cy = Math.cos(cam.yaw), sy = Math.sin(cam.yaw), cp = Math.cos(cam.pitch), sp = Math.sin(cam.pitch);
