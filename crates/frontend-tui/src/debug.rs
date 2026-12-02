@@ -41,6 +41,8 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/tab [name]", "open a session tab"),
     ("/tabs", "list the open tabs with their adapters and models"),
     ("/skills", "the harness's skills here: the project's and yours (.harness/skills)"),
+    ("/protocols", "the protocols here: the project's and yours (.harness/protocols)"),
+    ("/protocol name|file|link [off]", "propose a protocol for this conversation: you approve its card; off stops it"),
     ("/clear", "empty the transcript"),
     ("/exit, /quit", "close the harness (also Ctrl+C twice)"),
 ];
@@ -663,6 +665,25 @@ fn command(w: &mut Workspace, cmd: &str) {
             };
             w.view_mut().transcript.push(Item::Tips { label: "SKILLS".into(), lines });
         }
+        "protocols" => {
+            let lines = match &w.protocols {
+                None => vec!["The protocols are listed in a live window, where the project is known.".to_string()],
+                Some(list) if list.is_empty() => vec!["No protocols here: add one as .harness/protocols/<name>/PROTOCOL.md, or give a protocol's link with /protocol.".to_string()],
+                Some(list) => list.iter().map(|(name, title, from)| format!("{name:<28} {from:<8} {title}")).collect(),
+            };
+            w.view_mut().transcript.push(Item::Tips { label: "PROTOCOLS".into(), lines });
+        }
+        "protocol" => {
+            let arg = arg.trim();
+            if arg.is_empty() {
+                w.view_mut().transcript.push(Item::Tips { label: "PROTOCOL".into(), lines: vec!["/protocol <name, PROTOCOL.md or link> proposes one; /protocol off stops it; /protocols lists them.".into()] });
+            } else if w.live {
+                let tab = w.tabs[w.active].id;
+                w.outbox.push(Outgoing::Protocol { tab, name: (arg != "off").then(|| arg.to_string()) });
+            } else {
+                w.view_mut().transcript.push(Item::Tips { label: "PROTOCOL".into(), lines: vec!["Only a live session takes a protocol.".into()] });
+            }
+        }
         "clear" => v.transcript.clear(),
         _ => v.transcript.push(Item::Tips { label: "UNKNOWN COMMAND".into(), lines: vec![format!("/{name} - /help lists the commands")] }),
     }
@@ -763,6 +784,21 @@ mod tests {
         open_tab(&mut w, "third");
         assert!(w.view().status.fields.iter().any(|(k, v)| k == "ADAPTER" && v == "chatgpt"));
         assert!(w.view().status.fields.iter().any(|(k, v)| k == "MODEL" && v == "gpt-x"));
+    }
+
+    /// CON-223: /protocol proposes one, /protocol off stops it, /protocols lists them.
+    #[test]
+    fn protocol_commands_go_to_a_live_session() {
+        let mut w = workspace();
+        send(&mut w, "/protocol one-page");
+        assert!(w.outbox.is_empty(), "the fixture has no session");
+        w.live = true;
+        send(&mut w, "/protocol https://harness-multitool.dev/protocols/one-page");
+        send(&mut w, "/protocol off");
+        assert!(matches!(&w.outbox[..], [Outgoing::Protocol { name: Some(link), .. }, Outgoing::Protocol { name: None, .. }] if link.ends_with("/one-page")), "{:?}", w.outbox);
+        w.protocols = Some(vec![("one-page".into(), "A page of your own".into(), "project".into())]);
+        send(&mut w, "/protocols");
+        assert!(matches!(w.view().transcript.last(), Some(Item::Tips { label, lines }) if label == "PROTOCOLS" && lines[0].contains("one-page") && lines[0].contains("A page of your own")));
     }
 
     #[test]

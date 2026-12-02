@@ -1429,6 +1429,88 @@ fn a_plan_card_answered_on_telegram_is_withdrawn_and_approves() {
     assert!(harness_daemon::ConversationHost::approve_plan(&*host, &session, false).unwrap_err().contains("уже решено"));
 }
 
+/// CON-223: a protocol proposed by the agent shows as a card; approved on Telegram it binds the
+/// conversation (its rules and text in the next request); its result shown and accepted in the
+/// window ends it. A second press changes nothing; an unknown protocol is refused.
+#[test]
+fn a_protocol_is_approved_bound_and_its_result_accepted() {
+    use harness_session::remote::{DaemonHost, MakeHost, RemoteSessions, SessionLink};
+    let root = temp_dir("protocol");
+    let data = temp_dir("protocol-data");
+    std::fs::create_dir_all(format!("{root}/.harness/protocols/one-page")).unwrap();
+    std::fs::write(format!("{root}/.harness/protocols/one-page/PROTOCOL.md"), "---\nprotocol: 1\nname: one-page\ntitle: A page of your own\ndescription: One page, yours.\n---\n\n## Goal\nOne page, the person's own.\n\n## Ask first\n- What it is for.\n\n## Result\n- [ ] A screenshot.\n").unwrap();
+    let (url, seen) = fake_endpoint(vec![
+        anthropic_turn(Some(("q0", "mode__protocol", json!({"name": "nope"}))), "Trying."),
+        anthropic_turn(Some(("q1", "mode__protocol", json!({"name": "one-page"}))), "Proposing."),
+        anthropic_turn(None, "Waiting for your answer."),
+        anthropic_turn(Some(("q2", "mode__protocol_done", json!({"report": "- [x] A screenshot: site.png"}))), "Showing the result."),
+        anthropic_turn(None, "Waiting."),
+        anthropic_turn(None, "Thank you."),
+    ]);
+    let daemon = harness_daemon::Daemon::start(std::path::Path::new(&data), 0).unwrap();
+    let make_host: MakeHost = Arc::new(|_, note, reload| Host { note, plugins: Arc::new(|| json!({})), reload, environment: None, window: None, choices: Default::default() });
+    let host = DaemonHost::new(std::path::Path::new(&data), make_host);
+    daemon.host_conversations(host.clone());
+    let client = harness_daemon::client::Client::find(std::path::Path::new(&data)).unwrap();
+    let mut s = settings(&url, "k");
+    s.plan_first = Some("off".into());
+    let mut link = SessionLink::Remote(RemoteSessions::open(client.clone(), &root, &s, Default::default()).unwrap());
+    link.prompt(1, "make me a page by the one-page protocol".to_string());
+    let link = link;
+    let mut entries: Vec<LogEntry> = Vec::new();
+    let mut cards: Vec<(u64, ToolCall)> = Vec::new();
+    let mut withdrawn = Vec::new();
+    type Until<'a> = &'a dyn Fn(&[LogEntry], &[(u64, ToolCall)]) -> bool;
+    let mut pump = |until: Until, entries: &mut Vec<LogEntry>, cards: &mut Vec<(u64, ToolCall)>| {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while !until(entries, cards) && std::time::Instant::now() < deadline {
+            for message in link.drain() {
+                match message {
+                    FromSession::Entry { entry, .. } => entries.push(entry),
+                    FromSession::Ask { tab, call, .. } => cards.push((tab, call)),
+                    FromSession::AskWithdrawn { call_id, approved, .. } => withdrawn.push((call_id, approved)),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    pump(&|_, cards| cards.iter().any(|(_, c)| c.name == "mode__protocol"), &mut entries, &mut cards);
+    let (tab, card) = cards.iter().find(|(_, c)| c.name == "mode__protocol").cloned().expect("the protocol's card reached the window");
+    assert_eq!(card.input["title"], "A page of your own");
+    let show = card.input["show"].as_str().unwrap();
+    assert!(show.contains("Goal: One page, the person's own.") && show.contains("- A screenshot.") && show.contains("It asks first"), "{show}");
+    // Its run goes on to its end: the call answered, and the protocol shown in the log.
+    pump(&|entries, _| entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, .. } if id == "q1")) && entries.iter().any(|e| matches!(&e.event, Event::Protocol { .. })), &mut entries, &mut cards);
+    let received: Vec<String> = entries.iter().filter_map(|e| if let Event::Protocol { state, .. } = &e.event { Some(state.clone()) } else { None }).collect();
+    assert_eq!(received, ["received"], "shown, and nothing bound yet");
+    assert!(entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, output, is_error } if id == "q0" && *is_error && output.contains("no protocol \"nope\""))), "an unknown one is refused");
+    // The press on Telegram, as the daemon's button handler makes it.
+    let session = harness_daemon::ConversationHost::open_sessions(&*host).into_iter().next().expect("open").id;
+    let said = harness_daemon::ConversationHost::approve_protocol(&*host, &session, false, true).unwrap();
+    assert!(said.contains("Взят в работу"), "{said}");
+    assert!(harness_daemon::ConversationHost::approve_protocol(&*host, &session, false, true).unwrap_err().contains("уже решено"), "decided: a second press changes nothing");
+    pump(&|_, cards| cards.iter().any(|(_, c)| c.name == "mode__protocol_done"), &mut entries, &mut cards);
+    let bound = entries.iter().find_map(|e| if let Event::Protocol { state, text, by, .. } = &e.event { (state == "bound").then(|| (text.clone(), by.clone())) } else { None });
+    assert!(matches!(&bound, Some((Some(text), by)) if text.contains("## Goal") && by == "user"), "bound by the person, with its whole text: {bound:?}");
+    // The request after the approval carries the protocol in its instructions.
+    let requests = seen.lock().unwrap().clone();
+    let after: Vec<&String> = requests.iter().filter(|r| r.contains("Протокол «A page of your own» одобрен в Telegram")).collect();
+    assert!(!after.is_empty() && after.iter().all(|r| r.contains("A PROTOCOL binds this conversation") && r.contains("One page, the person's own.")), "the agent is told, and bound");
+    assert!(!requests[0].contains("A PROTOCOL binds"), "not before");
+    // The result, accepted in the window.
+    let (done_tab, done_card) = cards.iter().find(|(_, c)| c.name == "mode__protocol_done").cloned().unwrap();
+    assert_eq!(done_tab, tab);
+    assert!(done_card.input["show"].as_str().unwrap().contains("A screenshot: site.png"));
+    link.answer(tab, Answer::AllowOnce);
+    pump(&|entries, _| entries.iter().any(|e| matches!(&e.event, Event::Protocol { state, .. } if state == "accepted")), &mut entries, &mut cards);
+    let states: Vec<String> = entries.iter().filter_map(|e| if let Event::Protocol { state, .. } = &e.event { Some(state.clone()) } else { None }).collect();
+    assert_eq!(states, ["received", "bound", "submitted", "accepted"]);
+    assert!(withdrawn.iter().any(|(id, yes)| id == &card.id && *yes), "the first card left the window when Telegram decided: {withdrawn:?}");
+    let state = harness_api::SessionState::fold(entries.iter().map(|e| &e.event));
+    assert!(state.protocol.is_none(), "accepted: it binds no more");
+}
+
 /// ADR 0024: a conversation run by the daemon, its window a client with the same operations.
 #[test]
 fn a_conversation_runs_in_the_daemon_and_its_window_is_a_client() {

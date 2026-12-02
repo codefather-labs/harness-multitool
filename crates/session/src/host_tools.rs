@@ -526,6 +526,10 @@ impl Tool for AskUser {
     }
 }
 
+/// A protocol's binding (CON-223), on every adapter: the daemon shows it to the person, who
+/// approves it in the window or on Telegram; the result is shown the same way.
+pub const PROTOCOL_MODE_TOOLS: [&str; 2] = ["mode__protocol", "mode__protocol_done"];
+
 /// The plan and debug modes over MCP: on a native loop the engine answers them itself.
 pub const DELEGATE_MODE_TOOLS: [&str; 3] = ["mode__plan_enter", "mode__plan_exit", "mode__debug"];
 
@@ -631,6 +635,14 @@ impl Tool for ModeTool {
             "mode__room_open" => (
                 "HARNESS MODE, orchestration only. Open a room: a group chat with agents of your orchestra, for a brainstorm, a plan or a problem taken apart together (CON-203). Every message in it reaches every member; each member is invited with how to take part. It shows to the user as a tab (R), where the user may write too. Post in it with room_post. Answers its id.",
                 json!({"type": "object", "properties": {"topic": {"type": "string"}, "members": {"type": "array", "items": {"type": "string"}, "description": "Nicks of your agents to invite, at most 8."}, "goal": {"type": "string", "description": "What the room is to come to."}}, "required": ["topic", "members"]}),
+            ),
+            "mode__protocol" => (
+                "HARNESS MODE, not a utility. Propose a protocol to the person (CON-223), when they ask for one: `name` from protocol_list, the path of a PROTOCOL.md (or its folder) they sent, or its link (https://harness-multitool.dev/protocols/<name>, downloaded into .harness/protocols/<name>/PROTOCOL.md). It is checked and shown to them as a card in their window and on their Telegram; it binds this conversation only when they approve it, and then its whole text and its rules are in your instructions every turn. End your turn and wait for their answer. `off: true` ends a bound protocol when the person asks to stop it.",
+                json!({"type": "object", "properties": {"name": {"type": "string", "description": "A name, a file's path or a link."}, "off": {"type": "boolean"}}}),
+            ),
+            "mode__protocol_done" => (
+                "HARNESS MODE, while a protocol is bound. Show the person its Result: `report` goes through every Result item, each with its evidence (a file's path, a link, a screenshot sent with telegram_send when they are on Telegram). It is shown as a card for them to accept; accepted, the protocol ends; if not, they say what is missing and you go on, still bound. End your turn and wait.",
+                json!({"type": "object", "properties": {"report": {"type": "string"}}, "required": ["report"]}),
             ),
             "mode__room_close" => (
                 "HARNESS MODE, orchestration only. Close a room you opened, with its summary: what it came to, the ideas kept and dropped and why, open points. The summary becomes a journal entry naming the room, and every member is told.",

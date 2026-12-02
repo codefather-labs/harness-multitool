@@ -877,6 +877,20 @@ fn tool_card(cv: &mut Canvas, x: u16, y: u16, w: u16, c: &ToolCall, bg: Color, t
     h
 }
 
+/// How a protocol's state reads on its card (CON-223).
+pub fn protocol_state(state: &str) -> String {
+    match state {
+        "received" => "received: waiting for approval",
+        "declined" => "not approved",
+        "bound" => "in work",
+        "submitted" => "result shown: waiting for acceptance",
+        "accepted" => "done: result accepted",
+        "stopped" => "stopped",
+        other => other,
+    }
+    .to_string()
+}
+
 /// The kind's colour, label, icon and meta line of an inbound card.
 fn inbound_style(m: &Inbound, t: &Theme) -> (Color, &'static str, Icon, Tint) {
     match &m.kind {
@@ -887,6 +901,7 @@ fn inbound_style(m: &Inbound, t: &Theme) -> (Color, &'static str, Icon, Tint) {
         InboundKind::Reminder { .. } => (t.agent, "REMINDER", Icon::Calendar, Tint::Agent),
         InboundKind::System => (t.warning, "HARNESS", Icon::Bolt, Tint::Agent),
         InboundKind::Game { .. } => (t.warning, "GAME", Icon::Callback, Tint::Accent),
+        InboundKind::Protocol { .. } => (t.success, "PROTOCOL", Icon::File, Tint::Success),
     }
 }
 
@@ -955,6 +970,14 @@ fn inbound(width: u16, t: &Theme, m: &Inbound) -> Drawn {
         }
         InboundKind::Callback { status, .. } => {
             cv.pill(x, 0, status, t.success, tint(t.success, bg, 0.18), bg);
+        }
+        InboundKind::Protocol { state } => {
+            let color = match state.as_str() {
+                "declined" | "stopped" => t.text_muted,
+                "accepted" => t.success,
+                _ => t.warning,
+            };
+            cv.pill(x, 0, &protocol_state(state), color, tint(color, bg, 0.18), bg);
         }
         _ => {}
     }

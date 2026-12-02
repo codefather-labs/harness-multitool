@@ -1,8 +1,8 @@
 # Protocols (planned, CON-223)
 
-A **protocol** is one Markdown file you hand to an agent to get one concrete result, done the right way: one action, for one person, with its end result written down. It is written once, for a case, and anyone with the same case can run it again: a person who is not an engineer or a prompt engineer gets the result from their own agent subscription, without a middleman, and without drifting on the way.
+A **protocol** is one Markdown file, `PROTOCOL.md` in a folder named after it, that you hand to an agent to get one concrete result, done the right way: one action, for one person, with its end result written down. It is written once, for a case, and anyone with the same case can run it again: a person who is not an engineer or a prompt engineer gets the result from their own agent subscription, without a middleman, and without drifting on the way.
 
-Status: specified and planned (journal entries 2087 to 2094), not built yet.
+Status: built (journal entries 2087 to 2102): the format, the library, the tools, binding a session with its cards in the window and on Telegram, and the site's Protocols tab with a link per protocol.
 
 ## Not a skill
 
@@ -45,16 +45,18 @@ One page about you, with your links and a payment button, published under your o
 
 ## Where protocols live
 
-- `.harness/protocols/<name>.protocol.md` in a project, and `~/.harness/protocols/` for every project; the project's wins on a name.
+- `.harness/protocols/<name>/PROTOCOL.md` in a project, and `~/.harness/protocols/<name>/PROTOCOL.md` for every project, then multitool's own public ones, built into it; the project's wins on a name, then yours. The folder is the protocol, as a skill's folder holds its SKILL.md.
+- The public ones are in harness-multitool's repository, `protocols/<name>/PROTOCOL.md`, and on the site: https://harness-multitool.dev/protocols/<name> is a protocol's link to share, its file at `<link>/PROTOCOL.md`.
 - Agents list, read, write, change and delete them with `protocol_list`, `protocol_show`, `protocol_create`, `protocol_edit`, `protocol_delete`.
 
 ## Running one
 
-- In the window: `/protocol <name or file>`; `/protocol off` stops it.
-- From the command line: `multitool --protocol <name or file>`.
-- On Telegram: send the `.protocol.md` file to the bot.
+- In the window: `/protocol <name, file or link>`; `/protocol off` stops it; `/protocols` lists them.
+- From the command line: `multitool protocol list`, `show`, `new <name>`, `check <file>`, `get <link>` (a flag that starts a window with one is planned).
+- On Telegram: send its link, or the `PROTOCOL.md` file, to the bot.
+- Give the agent a protocol's link: it downloads it into `.harness/protocols/<name>/PROTOCOL.md` (`protocol_get`, or `multitool protocol get <link>`), and shows it to you.
 
-You see the protocol first and approve it, in the window or on Telegram. Then the agent asks what it needs, one thing at a time, works by the protocol's rules, and shows you each result item with its evidence. It ends when you accept.
+You see the protocol first, as a card: its goal, what it will ask you, what you get, and where it came from. You approve it in the window or with its Telegram buttons; the first answer decides. Then the agent asks what it needs, one thing at a time, works by the protocol's rules, and shows you each result item with its evidence. It ends when you accept that result, on its own card. While it runs, the status line says PROTOCOL and its title, and each step shows in the conversation as a card.
 
 The protocol holds against drift. When something you ask is not in its goal, rules or alternatives, the agent says so plainly and offers the nearest alternative, finishing the result first, or stopping the protocol; it does not quietly follow, nor lower the quality the rules set.
 

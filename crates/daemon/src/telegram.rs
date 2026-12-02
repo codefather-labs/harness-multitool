@@ -889,16 +889,20 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
     let _ = requester.call("answerCallbackQuery", &json!({"callback_query_id": query["id"]}));
     let (Some(data), Some(chat)) = (query["data"].as_str(), query["message"]["chat"]["id"].as_i64()) else { return };
     let key: Key = (chat, query["message"]["message_thread_id"].as_i64());
-    // A plan's buttons (CON-161): 'plan:y:<session>' approves, 'plan:n:<session>' does not.
-    if let Some(rest) = data.strip_prefix("plan:") {
+    // A plan's buttons (CON-161): 'plan:y:<session>' approves, 'plan:n:<session>' does not; a
+    // protocol's ('proto:', 'protodone:', CON-223) the same way.
+    if let Some((kind, rest)) = data.split_once(':').filter(|(kind, _)| ASK_KINDS.contains(kind)) {
         let (yes, session) = match rest.split_once(':') {
             Some(("y", session)) => (true, session),
             Some(("n", session)) => (false, session),
             _ => return,
         };
-        let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| host.approve_plan(session, yes));
+        let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| match kind {
+            "plan" => host.approve_plan(session, yes),
+            _ => host.approve_protocol(session, kind == "protodone", yes),
+        });
         // The message says how it was decided and loses its buttons: decided now, or before.
-        let kept = daemon.telegram.lock().expect("telegram").as_mut().and_then(|c| c.plans.remove(session));
+        let kept = daemon.telegram.lock().expect("telegram").as_mut().and_then(|c| c.plans.remove(&ask_key(kind, session)));
         let plan = kept.unwrap_or(PlanMessage { chat, message_id: query["message"]["message_id"].as_i64().unwrap_or_default(), text: query["message"]["text"].as_str().unwrap_or_default().to_string() });
         match outcome {
             Ok(_) => close_plan(requester, &plan, if yes { "✅ Одобрено в Telegram" } else { "✏️ Не одобрено в Telegram" }),
@@ -1429,9 +1433,22 @@ fn send_word(daemon: &Daemon, requester: &Requester, key: Key, text: &str, keybo
     daemon.with_channel(|c| c.say_error = if let Answer::Failed(message) = answer { Some(message) } else { None });
 }
 
-/// A delegate's plan for the user to approve with a press (CON-161): into its session's chat.
-/// `title` is the caller's: this runs while the host may hold its windows, so it asks it nothing.
-pub(crate) fn ask_plan(daemon: &Daemon, session: &str, title: &str, plan: &str) -> Result<(), String> {
+/// What a press decides, by the prefix of its buttons: a plan (CON-161), a protocol to take into
+/// work or its result to accept (CON-223).
+const ASK_KINDS: [&str; 3] = ["plan", "proto", "protodone"];
+
+/// Where a kind's message is kept: a plan by its session, as before; the others by kind too.
+fn ask_key(kind: &str, session: &str) -> String {
+    if kind == "plan" { session.to_string() } else { format!("{kind}:{session}") }
+}
+
+/// A question with two buttons for the user (`kind` one of [`ASK_KINDS`]): a delegate's plan to
+/// approve (CON-161), a protocol (CON-223), into its session's chat. `title` is the caller's: this
+/// runs while the host may hold its windows, so it asks it nothing.
+pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan: &str) -> Result<(), String> {
+    if !ASK_KINDS.contains(&kind) {
+        return Err(format!("no question of kind {kind}"));
+    }
     let (requester, target) = {
         let channel = daemon.telegram.lock().expect("telegram");
         let channel = channel.as_ref().ok_or("the Telegram channel is off")?;
@@ -1439,13 +1456,17 @@ pub(crate) fn ask_plan(daemon: &Daemon, session: &str, title: &str, plan: &str) 
     };
     let key = target.ok_or("no chat to send the plan to yet")?;
     let plan: String = plan.chars().take(3500).collect();
-    let text = format!("📋 План агента {title} ждёт одобрения:\n\n{plan}");
-    let (yes, no) = (format!("plan:y:{session}"), format!("plan:n:{session}"));
+    let (text, yes_label, no_label) = match kind {
+        "proto" => (format!("📜 Протокол для агента {title} ждёт одобрения:\n\n{plan}"), "✅ Взять в работу", "✖️ Не надо"),
+        "protodone" => (format!("📜 Результат протокола у агента {title}:\n\n{plan}"), "✅ Принять", "✏️ Не всё"),
+        _ => (format!("📋 План агента {title} ждёт одобрения:\n\n{plan}"), "✅ Одобрить", "✏️ Изменить"),
+    };
+    let (yes, no) = (format!("{kind}:y:{session}"), format!("{kind}:n:{session}"));
     if yes.len() > 64 {
         say(daemon, &requester, key, &format!("{text}\n\n(Кнопок нет: у этой сессии слишком длинный id. Ответь словами.)"), None);
         return Ok(());
     }
-    let keyboard = json!({"inline_keyboard": [[{"text": "✅ Одобрить", "callback_data": yes}, {"text": "✏️ Изменить", "callback_data": no}]]});
+    let keyboard = json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": no_label, "callback_data": no}]]});
     let mut body = json!({"chat_id": key.0, "text": text, "reply_markup": keyboard});
     if let Some(topic) = key.1 {
         body["message_thread_id"] = json!(topic);
@@ -1454,7 +1475,7 @@ pub(crate) fn ask_plan(daemon: &Daemon, session: &str, title: &str, plan: &str) 
     // Kept, so an answer in the window can say so here (CON-163).
     if let Some(message_id) = sent["message_id"].as_i64() {
         daemon.with_channel(|c| {
-            c.plans.insert(session.to_string(), PlanMessage { chat: key.0, message_id, text: text.clone() });
+            c.plans.insert(ask_key(kind, session), PlanMessage { chat: key.0, message_id, text: text.clone() });
         });
     }
     Ok(())
@@ -1465,12 +1486,13 @@ fn close_plan(requester: &Requester, plan: &PlanMessage, outcome: &str) {
     let _ = requester.call("editMessageText", &json!({"chat_id": plan.chat, "message_id": plan.message_id, "text": format!("{}\n\n{outcome}", plan.text), "reply_markup": {"inline_keyboard": []}}));
 }
 
-/// A plan decided in the window (CON-163): its Telegram message follows.
-pub(crate) fn plan_done(daemon: &Daemon, session: &str, approved: bool) -> Result<(), String> {
+/// A question of `kind` answered in the window (a plan, CON-163; a protocol): its Telegram message
+/// follows.
+pub(crate) fn ask_done(daemon: &Daemon, kind: &str, session: &str, approved: bool) -> Result<(), String> {
     let (requester, plan) = {
         let mut channel = daemon.telegram.lock().expect("telegram");
         let channel = channel.as_mut().ok_or("the Telegram channel is off")?;
-        (channel.request(), channel.plans.remove(session))
+        (channel.request(), channel.plans.remove(&ask_key(kind, session)))
     };
     let Some(plan) = plan else { return Ok(()) };
     close_plan(&requester, &plan, if approved { "✅ Одобрено в терминале" } else { "✏️ Не одобрено в терминале" });

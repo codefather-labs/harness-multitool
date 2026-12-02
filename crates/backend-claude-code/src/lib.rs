@@ -520,7 +520,7 @@ impl ClaudeCode {
             let _ = stderr.read_to_string(&mut text);
             text
         });
-        Ok(Live { child, stdin, lines, errors: Some(errors), session: request.session.map(str::to_string), plan_mode: self.program_plans(request), prompt_seen: false, echoes: false, peeked: Default::default() })
+        Ok(Live { child, stdin, lines, errors: Some(errors), session: request.session.map(str::to_string), plan_mode: self.program_plans(request), protocol: request.protocol.map(str::to_string), prompt_seen: false, echoes: false, peeked: Default::default() })
     }
 
     fn run_blocking(&self, request: &BackendRequest<'_>, sink: &mut dyn FnMut(Event) -> bool) -> PluginResult<BackendEnd> {
@@ -532,7 +532,7 @@ impl ClaudeCode {
             return self.run_rest(slot, request, sink, mapper, None);
         }
         let goes_on = slot.as_mut().is_some_and(|live| {
-            matches!(live.child.try_wait(), Ok(None)) && live.plan_mode == self.program_plans(request) && !request.fork && (request.session.is_none() || live.session.as_deref() == request.session)
+            matches!(live.child.try_wait(), Ok(None)) && live.plan_mode == self.program_plans(request) && live.protocol.as_deref() == request.protocol && !request.fork && (request.session.is_none() || live.session.as_deref() == request.session)
         });
         if !goes_on {
             // A run stopped already (a shutdown) starts no delegate: that would be a model call
@@ -718,6 +718,8 @@ struct Live {
     /// The conversation it holds.
     session: Option<String>,
     plan_mode: bool,
+    /// The protocol bound when it started (CON-223): it read its instructions then.
+    protocol: Option<String>,
     /// This run's prompt has come back.
     prompt_seen: bool,
     /// It says when it takes a message.
@@ -1022,7 +1024,7 @@ mod tests {
     }
 
     fn request<'a>(session: Option<&'a str>, system: Option<&'a str>, plan_mode: bool, stopped: &'a dyn Fn() -> bool) -> BackendRequest<'a> {
-        BackendRequest { woken: false, prompt: "secret prompt", session, system, plan_mode, fork: false, cost_total_micro_usd: 0, turn: 1, stopped, next_message: &|| None }
+        BackendRequest { woken: false, prompt: "secret prompt", session, system, plan_mode, protocol: None, fork: false, cost_total_micro_usd: 0, turn: 1, stopped, next_message: &|| None }
     }
 
     #[test]
@@ -1066,7 +1068,7 @@ mod tests {
     #[test]
     fn a_conversation_from_elsewhere_is_forked_and_its_row_opens_what_it_needs() {
         let stopped = || false;
-        let request = BackendRequest { woken: false, prompt: "p", session: Some("s1"), system: None, plan_mode: false, fork: true, cost_total_micro_usd: 0, turn: 1, stopped: &stopped, next_message: &|| None };
+        let request = BackendRequest { woken: false, prompt: "p", session: Some("s1"), system: None, plan_mode: false, protocol: None, fork: true, cost_total_micro_usd: 0, turn: 1, stopped: &stopped, next_message: &|| None };
         let isolated = ClaudeCode::new("m", "/r", &serde_json::json!({})).args(&request);
         assert!(isolated.iter().any(|a| a == "--fork-session") && isolated.iter().any(|a| a == "--strict-mcp-config"));
         assert!(!isolated.iter().any(|a| a == "--dangerously-skip-permissions"), "never by default");

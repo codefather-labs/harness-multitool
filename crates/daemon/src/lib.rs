@@ -163,6 +163,11 @@ pub trait ConversationHost: Send + Sync {
     fn approve_plan(&self, _session: &str, _yes: bool) -> Result<String, String> {
         Err("no conversations are hosted here".to_string())
     }
+    /// The user's answer on Telegram to a protocol (CON-223): to take it into work, or, `done`, to
+    /// accept its result. What the chat is told.
+    fn approve_protocol(&self, _session: &str, _done: bool, _yes: bool) -> Result<String, String> {
+        Err("no conversations are hosted here".to_string())
+    }
     /// Something the agent of this session is told with its next message, starting no run of its
     /// own (journal#456). False if it is not open.
     fn remind(&self, _session: &str, _hook: &str, _text: &str) -> bool {
@@ -841,7 +846,7 @@ impl Daemon {
             return (400, json!({"error": "session and plan are required"}));
         };
         let title = input["title"].as_str().unwrap_or(session);
-        match telegram::ask_plan(self, session, title, plan) {
+        match telegram::ask(self, input["kind"].as_str().unwrap_or("plan"), session, title, plan) {
             Ok(()) => (200, json!({"ok": true})),
             Err(error) => (500, json!({"error": error})),
         }
@@ -851,7 +856,7 @@ impl Daemon {
     fn telegram_plan_done(&self, body: &str) -> (u16, Value) {
         let input = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
         let Some(session) = input["session"].as_str() else { return (400, json!({"error": "session is required"})) };
-        match telegram::plan_done(self, session, input["approved"] == true) {
+        match telegram::ask_done(self, input["kind"].as_str().unwrap_or("plan"), session, input["approved"] == true) {
             Ok(()) => (200, json!({"ok": true})),
             Err(error) => (500, json!({"error": error})),
         }

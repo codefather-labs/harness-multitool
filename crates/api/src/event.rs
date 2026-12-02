@@ -210,6 +210,22 @@ pub enum Event {
     PlanMode { on: bool, by: String },
     /// Step-debug mode on or off (IF-0.5), and who did it.
     StepDebug { on: bool, by: String },
+    /// A protocol of this conversation (CON-223): `state` is `received` (shown, waiting for the
+    /// person's approval), `declined`, `bound` (in work: `text` is its whole file then),
+    /// `submitted` (its result shown, waiting for the person to accept), `accepted` or `stopped`;
+    /// `source` is where it came from (its library, a file, a link); `by` is `user` or `agent`.
+    Protocol {
+        name: String,
+        title: String,
+        state: String,
+        #[serde(default)]
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text: Option<String>,
+        by: String,
+    },
     /// Messages before `upto` no longer go to the model; the log keeps them.
     Compacted { upto: usize, tokens_before: u64, tokens_after: u64 },
     /// A plugin failed; the task's state says what it meant for the task.

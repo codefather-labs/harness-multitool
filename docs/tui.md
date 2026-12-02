@@ -200,6 +200,8 @@ A click without a drag acts as before, and a drag that starts on a map still pan
 
 The agent is told to plan before it builds ([ADR 0021](decisions/0021-agent-behaviour.md)). `session.plan_first` says what happens if it writes with no plan made: `remind`, `enforce` or `off`.
 
+A protocol (CON-223) picked up shows in the conversation as a card drawn like a callback's, PROTOCOL and its title, with its state as a pill: received, in work, result shown, done, stopped. While one binds, the status line's MODE says `protocol` and a PROTOCOL field names it.
+
 `/plan` puts the session in plan mode. The agent reads, searches and writes to its journal and maps, and nothing in the project can change. The agent can also enter it when asked to plan. It leaves only when you approve its plan, or with `/plan off`.
 
 ### Tasks
@@ -545,6 +547,8 @@ Plain text in the composer becomes a USER turn. Commands publish the other items
 | `/hook start\|compact\|block\|fail\|timeout\|run` · `/hooks` | hooks firing on a loop event (session start and compaction run `fact-check-cognitive-protocol.sh` and `harness-lookup.sh`) · every hook outcome |
 | `/toast [text]` · `/tab [name]` · `/clear` | a toast · a new session tab · an empty transcript |
 | `/skills` | the harness's skills here, the project's and the user's (`.harness/skills`, ADR 0030) |
+| `/protocols` | the protocols here: the project's, yours and multitool's own (CON-223, [protocols.md](protocols.md)) |
+| `/protocol name\|file\|link` | propose a protocol for this conversation: its card asks you to approve it (here or on Telegram); `/protocol off` stops the one bound |
 | `/tabs` | a TABS card: one row per open tab, in order, with its title, its own ADAPTER and MODEL (a dash when none is set), the active tab marked (CON-107; local, no model request) |
 | `/exit`, `/quit`, `/q` | quit |
 | `/help`, `/?` | the list of commands |

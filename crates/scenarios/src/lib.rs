@@ -245,6 +245,7 @@ pub fn line(entry: &LogEntry) -> String {
         Event::AgentName { name, by } => format!("agent name  {name} by {by}"),
         Event::StepDebug { on, by } => format!("step-debug  {} by {by}", if *on { "on" } else { "off" }),
         Event::PlanMode { on, by } => format!("plan mode   {} by {by}", if *on { "on" } else { "off" }),
+        Event::Protocol { name, state, by, .. } => format!("protocol    {name} {state} by {by}"),
         Event::Compacted { upto, tokens_before, tokens_after } => format!("compacted   before message {upto}: {tokens_before} -> {tokens_after} tokens"),
         Event::Error { source, message } => format!("error       {source}: {message}"),
         Event::BackendSessionLost => "backend     session lost to another provider".to_string(),

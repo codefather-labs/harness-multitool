@@ -52,8 +52,23 @@ pub type Inbox = Arc<std::sync::Mutex<std::collections::VecDeque<harness_api::Pe
 pub enum ModeChange {
     Plan(bool),
     StepDebug(bool),
+    /// A protocol's state changed (CON-223): proposed, approved, shown done, accepted, stopped.
+    Protocol(ProtocolChange),
     /// A nick set from outside the engine, as an agent's set_nick through its window (journal#816).
     Nick(String),
+}
+
+/// A protocol's change of state (CON-223), as the log records it (`Event::Protocol`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ProtocolChange {
+    pub name: String,
+    pub title: String,
+    pub state: String,
+    pub source: String,
+    pub description: Option<String>,
+    /// Its whole text, when it binds.
+    pub text: Option<String>,
+    pub by: String,
 }
 
 /// Mode changes waiting for the run to read them.
@@ -553,8 +568,17 @@ impl Engine {
         match change {
             ModeChange::Plan(on) => self.set_plan_mode(on, "user").await,
             ModeChange::StepDebug(on) => self.set_step_debug(on, "user").await,
+            ModeChange::Protocol(change) => self.set_protocol(change).await,
             ModeChange::Nick(name) => self.set_agent_name_by_user(&name).await,
         }
+    }
+
+    /// A protocol's state (CON-223): bound, its text goes into every turn; accepted or stopped, it
+    /// leaves; the other states are for the person to see. Each is in the log.
+    pub async fn set_protocol(&self, change: ProtocolChange) {
+        let ProtocolChange { name, title, state, source, description, text, by } = change;
+        self.emit(Event::Protocol { name, title, state, source, description, text, by });
+        let _ = self.flush().await;
     }
 
     /// Switches plan mode (ADR 0016). `by` is who did it, for the log.
@@ -861,7 +885,7 @@ impl Engine {
             // the message.
             let prompt = if state.reminders.is_empty() || prompt.is_empty() || prompt.starts_with("[from the harness] ") { prompt } else { format!("[from the harness] {}\n\n{prompt}", state.reminders.join(" ")) };
             let compacted = Cell::new(false);
-            let request = harness_api::BackendRequest { prompt: &prompt, session: state.backend_session.as_deref(), fork: state.backend_fork, next_message: &next_message, cost_total_micro_usd: state.backend_cost_total, system: system.as_deref(), plan_mode: state.plan_mode, turn: state.turns + 1, stopped: &stopped, woken };
+            let request = harness_api::BackendRequest { prompt: &prompt, session: state.backend_session.as_deref(), fork: state.backend_fork, next_message: &next_message, cost_total_micro_usd: state.backend_cost_total, system: system.as_deref(), plan_mode: state.plan_mode, protocol: state.protocol.as_ref().map(|p| p.name.as_str()), turn: state.turns + 1, stopped: &stopped, woken };
             let mut sink = |event: Event| {
                 match &event {
                     Event::ToolRequested { call, .. } => open_calls.borrow_mut().push(call.id.clone()),

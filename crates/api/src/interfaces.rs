@@ -54,6 +54,9 @@ pub struct BackendRequest<'a> {
     /// What the harness adds to the backend's own instructions.
     pub system: Option<&'a str>,
     pub plan_mode: bool,
+    /// The protocol the conversation is bound to (CON-223), by name: a backend that read its
+    /// instructions once, at its start, starts again or is told again when this changes.
+    pub protocol: Option<&'a str>,
     /// `session` is someone else's: go on in a copy of it, under a new id (ADR 0022).
     pub fork: bool,
     /// What it said its session has cost so far.

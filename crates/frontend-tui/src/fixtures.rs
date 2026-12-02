@@ -649,6 +649,7 @@ pub fn session_tabs() -> AppState {
         journal_issues: None,
         chats: None, games: None, pipelines: None, behaviour: None, on_exit: None, in_daemon: false,
         skills: None,
+        protocols: None,
         profiles: None,
         auth: None,
     };

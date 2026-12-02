@@ -124,6 +124,8 @@ pub struct Workspace {
     pub chats: Option<ChatsPage>,
     /// The harness's skills here, for /skills (ADR 0030): name, description, project or user.
     pub skills: Option<Vec<(String, String, String)>>,
+    /// The protocols here, as protocol_list sees them: name, title, from (CON-223).
+    pub protocols: Option<Vec<(String, String, String)>>,
     /// The profiles, as the running harness reads them (CON-125).
     pub profiles: Option<ProfilesPage>,
     /// The sign-in state as the running harness knows it.
@@ -211,6 +213,9 @@ pub enum Outgoing {
     Nick { tab: u64, name: String },
     /// `/plan`: plan mode on or off.
     Plan { tab: u64, on: bool },
+    /// `/protocol <name|file|link>`: a protocol proposed for its card; `/protocol off` (None) stops
+    /// the one bound (CON-223).
+    Protocol { tab: u64, name: Option<String> },
     /// `/task trust`: approve the project's checks as last shown.
     ApproveChecks { tab: u64 },
     /// The answer to a permission prompt: 0 allow once, 1 always allow, 2 deny.
@@ -518,7 +523,7 @@ pub struct ProviderOption {
 
 impl Workspace {
     pub fn one(view: SessionView, title: &str) -> Workspace {
-        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, profiles: None }
+        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, protocols: None, profiles: None }
     }
 
     pub fn view(&self) -> &SessionView {
@@ -721,6 +726,8 @@ pub struct SessionView {
     pub plan_on: bool,
     /// Debug mode is on.
     pub debug_on: bool,
+    /// The title of the protocol the conversation is bound to (CON-223).
+    pub protocol: Option<String>,
     /// Its place in an orchestra: `master` or `slave` (CON-100).
     pub orchestra: Option<String>,
     /// What the agent asked and the user has not answered, with the option under the cursor.
@@ -855,6 +862,8 @@ pub enum InboundKind {
     System,
     /// A game between agents (ADR 0029): drawn as a callback, in its own colour.
     Game { table: String },
+    /// A protocol picked up (CON-223, journal#2097): drawn as a callback, its state as a pill.
+    Protocol { state: String },
 }
 
 #[derive(Debug, Clone)]

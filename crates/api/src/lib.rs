@@ -20,7 +20,7 @@ pub mod tool_names;
 pub use event::{CLAUDE_SUBSCRIPTION_REFUSED, Event, HARNESS_LABEL, LogEntry, MISSING_SPEECH_BACKEND, TELEGRAM_LABEL, TELEGRAM_VOICE_LABEL};
 pub use interfaces::*;
 pub use model::*;
-pub use state::{SessionState, TaskState};
+pub use state::{BoundProtocol, SessionState, TaskState};
 
 /// One pending message in the shared CON-83/CON-116 FIFO. Outside data never becomes
 /// a user message, including when a session is handed to another window.

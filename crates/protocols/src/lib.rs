@@ -2,15 +2,15 @@
 //! engineer hands to an agent, to get one concrete result done the right way. This crate reads and
 //! checks one from its text, with no I/O, so the harness and the site use the same rules.
 //!
-//! `<name>.protocol.md` starts with YAML frontmatter between `---` lines (`protocol: 1`, `name`,
+//! `<name>/PROTOCOL.md` starts with YAML frontmatter between `---` lines (`protocol: 1`, `name`,
 //! `title`, `description`, optional `author` and `version`), then plain sections, each a `## `
 //! heading: Goal and Result (a checklist) are required; Ask first, Rules, Steps and Alternatives
 //! (what to offer when the person does not like something) are not.
 
 /// The format this harness reads.
 pub const FORMAT: u32 = 1;
-/// A protocol's file ends so.
-pub const SUFFIX: &str = ".protocol.md";
+/// A protocol is a folder named after it holding this file (journal#2101), as a skill holds SKILL.md.
+pub const FILE: &str = "PROTOCOL.md";
 /// The largest protocol read: it goes whole into every turn's system prompt.
 pub const MAX_BYTES: usize = 64 * 1024;
 
@@ -181,11 +181,11 @@ mod tests {
         let dir = std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocols"));
         let mut n = 0;
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
-            let path = entry.path();
-            let file = path.file_name().unwrap().to_string_lossy().into_owned();
-            assert!(file.ends_with(SUFFIX), "only protocols in protocols/: {file}");
-            let p = parse(&std::fs::read_to_string(&path).unwrap()).unwrap_or_else(|e| panic!("{file}: {e}"));
-            assert_eq!(format!("{}{SUFFIX}", p.name), file, "a file is named after its protocol");
+            let folder = entry.path();
+            let file = folder.file_name().unwrap().to_string_lossy().into_owned();
+            assert!(folder.is_dir() && folder.join(FILE).is_file(), "only protocols in protocols/, each a folder with {FILE}: {file}");
+            let p = parse(&std::fs::read_to_string(folder.join(FILE)).unwrap()).unwrap_or_else(|e| panic!("{file}: {e}"));
+            assert_eq!(p.name, file, "a folder is named after its protocol");
             assert!(!p.rules.is_empty() && !p.ask_first.is_empty(), "{file}: a public protocol has Ask first and Rules");
             n += 1;
         }

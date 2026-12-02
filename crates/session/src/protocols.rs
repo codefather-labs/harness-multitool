@@ -1,7 +1,7 @@
 //! Protocols (CON-223, journal#2087, journal#2093, journal#2094): one portable Markdown file a person
 //! who is not an engineer hands to an agent, to get one concrete result done the right way.
 //!
-//! `<name>.protocol.md` starts with YAML frontmatter between `---` lines (`protocol: 1`, `name`,
+//! `<name>/PROTOCOL.md` starts with YAML frontmatter between `---` lines (`protocol: 1`, `name`,
 //! `title`, `description`, optional `author` and `version`), then plain sections, each a `## `
 //! heading: Goal and Result (a checklist) are required; Ask first, Rules, Steps and Alternatives are
 //! not. A protocol grants nothing: it is text, shown to the person before it binds a session.
@@ -13,7 +13,7 @@
 use std::path::{Path, PathBuf};
 
 use harness_api::*;
-pub use harness_protocols::{FORMAT, MAX_BYTES, Protocol, SUFFIX, compose, frontmatter, parse, skeleton, valid_name};
+pub use harness_protocols::{FILE, FORMAT, MAX_BYTES, Protocol, compose, frontmatter, parse, skeleton, valid_name};
 use serde_json::{Value, json};
 
 /// One protocol found in a library.
@@ -41,7 +41,8 @@ fn read_dir(dir: &Path, from: &str) -> Vec<Found> {
     let mut out: Vec<Found> = entries
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_file() && p.file_name().is_some_and(|n| n.to_string_lossy().ends_with(SUFFIX)))
+        .map(|folder| folder.join(FILE))
+        .filter(|path| path.is_file())
         .filter_map(|path| {
             let text = std::fs::read_to_string(&path).ok()?;
             let protocol = parse(&text).ok()?;
@@ -52,14 +53,25 @@ fn read_dir(dir: &Path, from: &str) -> Vec<Found> {
     out
 }
 
-/// The library: the project's protocols, then the user's whose names the project has not taken.
+/// The public protocols of harness-multitool's repository (protocols/, journal#2095), in this binary
+/// (journal#2102): the library's last, after the project's and the user's.
+pub const BUILT_IN: &[(&str, &str)] = &[("creator-one-page-site", include_str!("../../../protocols/creator-one-page-site/PROTOCOL.md"))];
+
+fn built_in() -> Vec<Found> {
+    BUILT_IN
+        .iter()
+        .filter_map(|(name, text)| Some(Found { protocol: parse(text).ok()?, from: "multitool".to_string(), path: PathBuf::from(format!("multitool's protocols/{name}/{FILE}")) }))
+        .collect()
+}
+
+/// The library: the project's protocols, then the user's, then multitool's own, each only where the
+/// ones before have not taken its name.
 pub fn library(root: &str, users: Option<&Path>) -> Vec<Found> {
     let mut out = read_dir(&project_dir(root), "project");
-    if let Some(users) = users {
-        for found in read_dir(users, "user") {
-            if !out.iter().any(|f| f.protocol.name == found.protocol.name) {
-                out.push(found);
-            }
+    let more = users.map(|u| read_dir(u, "user")).unwrap_or_default().into_iter().chain(built_in());
+    for found in more {
+        if !out.iter().any(|f| f.protocol.name == found.protocol.name) {
+            out.push(found);
         }
     }
     out
@@ -73,6 +85,8 @@ pub fn find(root: &str, users: Option<&Path>, wanted: &str) -> Result<Found, Str
         if p.is_absolute() { p.to_path_buf() } else { Path::new(root).join(p) }
     };
     if wanted.contains('/') || wanted.contains('\\') || wanted.ends_with(".md") {
+        // A protocol's folder names its PROTOCOL.md.
+        let as_path = if as_path.is_dir() { as_path.join(FILE) } else { as_path };
         let bytes = std::fs::metadata(&as_path).map_err(|e| format!("{}: {e}", as_path.display()))?.len();
         if bytes as usize > MAX_BYTES {
             return Err(format!("a protocol is at most {} KB: {} is {} KB", MAX_BYTES / 1024, as_path.display(), bytes.div_ceil(1024)));
@@ -91,8 +105,8 @@ pub fn find(root: &str, users: Option<&Path>, wanted: &str) -> Result<Found, Str
     })
 }
 
-/// The file a link names: a deep link (https://harness-multitool.dev/protocols/<name>) is its file
-/// with `.protocol.md` added; a link to the file is itself. https only, but for this machine
+/// The file a link names: a deep link (https://harness-multitool.dev/protocols/<name>) is its folder,
+/// whose file is `<link>/PROTOCOL.md`; a link to a .md file is itself. https only, but for this machine
 /// (http://127.0.0.1, http://localhost), which tests serve.
 pub fn file_url(link: &str) -> Result<String, String> {
     let link = link.trim();
@@ -101,7 +115,7 @@ pub fn file_url(link: &str) -> Result<String, String> {
         return Err(format!("a protocol's link is https: {link:?}"));
     }
     let link = link.split(['?', '#']).next().unwrap_or(link).trim_end_matches('/');
-    Ok(if link.ends_with(SUFFIX) { link.to_string() } else { format!("{link}{SUFFIX}") })
+    Ok(if link.ends_with(".md") { link.to_string() } else { format!("{link}/{FILE}") })
 }
 
 /// A protocol fetched by its link: at most 64 KB, and a protocol by the parser, or refused.
@@ -124,10 +138,10 @@ pub fn fetch(link: &str) -> Result<(Protocol, String), String> {
     Ok((protocol, url))
 }
 
-/// A protocol put into the project's library (journal#2097): `.harness/protocols/<name>.protocol.md`.
+/// A protocol put into the project's library (journal#2097, journal#2101): `.harness/protocols/<name>/PROTOCOL.md`.
 /// The same file there already is fine; a different one of that name is kept, and this refused.
 pub fn install(root: &str, protocol: &Protocol) -> Result<(PathBuf, bool), String> {
-    let path = project_dir(root).join(format!("{}{SUFFIX}", protocol.name));
+    let path = project_dir(root).join(&protocol.name).join(FILE);
     match std::fs::read_to_string(&path) {
         Ok(there) if there == protocol.text => Ok((path, false)),
         Ok(_) => Err(format!("a different protocol named {} is already at {}: it is kept; remove it or rename one first", protocol.name, path.display())),
@@ -167,7 +181,7 @@ impl Places {
             "user" => self.users.clone().ok_or("no home folder for the user's protocols")?,
             other => return Err(format!("scope is project or user, not {other:?}")),
         };
-        Ok(dir.join(format!("{name}{SUFFIX}")))
+        Ok(dir.join(name).join(FILE))
     }
 }
 
@@ -217,7 +231,7 @@ impl Tool for ProtocolShow {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "protocol_show".into(),
-            description: "Read one protocol whole, by its name in the library or by the path of a .protocol.md file (one the person sent, for example): its text, and whether it is a valid protocol and why not. Reading it binds nothing.".into(),
+            description: "Read one protocol whole, by its name in the library or by the path of a protocol's PROTOCOL.md or its folder, or of a .md file the person sent: its text, and whether it is a valid protocol and why not. Reading it binds nothing.".into(),
             schema: json!({"type": "object", "properties": {"name": {"type": "string", "description": "A name from protocol_list, or a file's path."}}, "required": ["name"]}),
         }
     }
@@ -292,7 +306,8 @@ impl ProtocolWrite {
                 if !file.exists() {
                     return Err(format!("there is no {scope} protocol {name} at {}", file.display()));
                 }
-                std::fs::remove_file(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+                let folder = file.parent().expect("a protocol's file is in its folder");
+                std::fs::remove_dir_all(folder).map_err(|e| format!("{}: {e}", folder.display()))?;
                 Ok(format!("Removed the {scope} protocol {name} from {}.", file.display()))
             }
         }
@@ -312,7 +327,7 @@ impl Tool for ProtocolWrite {
                 json!({"type": "object", "properties": {"name": {"type": "string"}, "scope": scope, "title": {"type": "string"}, "description": {"type": "string"}, "body": {"type": "string"}}, "required": ["name", "scope"]}),
             ),
             "protocol_get" => (
-                "Download a protocol a person gave you by its link (https://harness-multitool.dev/protocols/<name>, or a link to a .protocol.md file) into this project's .harness/protocols, and read it. At most 64 KB, and only a valid protocol; a different one of that name already there is kept. It binds nothing: the person approves it first. Asks the user.",
+                "Download a protocol a person gave you by its link (https://harness-multitool.dev/protocols/<name>, or a link to its PROTOCOL.md) into this project's .harness/protocols/<name>/PROTOCOL.md, and read it. At most 64 KB, and only a valid protocol; a different one of that name already there is kept. It binds nothing: the person approves it first. Asks the user.",
                 json!({"type": "object", "properties": {"link": {"type": "string"}}, "required": ["link"]}),
             ),
             _ => ("Remove a protocol from the library, the project's or the user's by scope: its file goes. A session it binds now keeps its text until it ends. Asks the user.", json!({"type": "object", "properties": {"name": {"type": "string"}, "scope": scope}, "required": ["name", "scope"]})),
@@ -356,20 +371,25 @@ mod tests {
     fn the_projects_protocol_wins_and_a_file_is_found_by_its_path() {
         let root = temp("lib");
         let users = root.join("home-protocols");
-        std::fs::create_dir_all(project_dir(&root.to_string_lossy())).unwrap();
-        std::fs::create_dir_all(&users).unwrap();
-        std::fs::write(project_dir(&root.to_string_lossy()).join("one-page.protocol.md"), GOOD).unwrap();
-        std::fs::write(users.join("one-page.protocol.md"), GOOD.replace("title: A page", "title: The user's")).unwrap();
-        std::fs::write(users.join("other.protocol.md"), GOOD.replace("name: one-page", "name: other")).unwrap();
-        std::fs::write(users.join("broken.protocol.md"), "not one").unwrap();
+        let put = |dir: &Path, name: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            std::fs::write(dir.join(name).join(FILE), text).unwrap();
+        };
+        put(&project_dir(&root.to_string_lossy()), "one-page", GOOD);
+        put(&users, "one-page", &GOOD.replace("title: A page", "title: The user's"));
+        put(&users, "other", &GOOD.replace("name: one-page", "name: other"));
+        put(&users, "broken", "not one");
+        std::fs::write(users.join("stray.md"), GOOD).unwrap();
         let root_s = root.to_string_lossy().into_owned();
         let all = library(&root_s, Some(&users));
-        assert_eq!(all.iter().map(|f| (f.protocol.name.as_str(), f.from.as_str())).collect::<Vec<_>>(), vec![("one-page", "project"), ("other", "user")]);
+        assert_eq!(all.iter().filter(|f| f.from != "multitool").map(|f| (f.protocol.name.as_str(), f.from.as_str())).collect::<Vec<_>>(), vec![("one-page", "project"), ("other", "user")]);
         assert_eq!(find(&root_s, Some(&users), "one-page").unwrap().protocol.title, "A page");
-        std::fs::write(root.join("sent.protocol.md"), GOOD.replace("name: one-page", "name: sent")).unwrap();
-        let sent = find(&root_s, Some(&users), "sent.protocol.md").unwrap();
+        std::fs::write(root.join("sent.md"), GOOD.replace("name: one-page", "name: sent")).unwrap();
+        let sent = find(&root_s, Some(&users), "sent.md").unwrap();
         assert_eq!((sent.protocol.name.as_str(), sent.from.as_str()), ("sent", "file"));
-        assert!(find(&root_s, Some(&users), "nope").unwrap_err().contains("one-page, other"));
+        let folder = find(&root_s, Some(&users), ".harness/protocols/one-page").unwrap();
+        assert!(folder.path.ends_with("one-page/PROTOCOL.md"), "a folder names its PROTOCOL.md: {}", folder.path.display());
+        assert!(find(&root_s, Some(&users), "nope").unwrap_err().contains("one-page, other, creator-one-page-site"), "multitool's own last");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -380,29 +400,29 @@ mod tests {
         let tool = |name| ProtocolWrite { name, places: places.clone() };
         let body = "## Goal\nOne page.\n\n## Result\n- A screenshot.";
         let made = tool("protocol_create").run(&json!({"name": "page", "title": "A page", "description": "Yours.", "body": body, "scope": "project"})).unwrap();
-        let file = project_dir(&root.to_string_lossy()).join("page.protocol.md");
+        let file = project_dir(&root.to_string_lossy()).join("page").join(FILE);
         assert!(made.contains("Created") && file.is_file());
         assert!(tool("protocol_create").run(&json!({"name": "page", "title": "t", "description": "d", "body": body, "scope": "project"})).unwrap_err().contains("exists already"));
         assert!(tool("protocol_create").run(&json!({"name": "bad", "title": "t", "description": "d", "body": "## Goal\nx", "scope": "project"})).unwrap_err().contains("Result"), "an invalid one is refused");
-        assert!(!project_dir(&root.to_string_lossy()).join("bad.protocol.md").exists(), "and nothing is written");
+        assert!(!project_dir(&root.to_string_lossy()).join("bad").exists(), "and nothing is written");
         tool("protocol_edit").run(&json!({"name": "page", "scope": "project", "title": "A better page"})).unwrap();
         let p = parse(&std::fs::read_to_string(&file).unwrap()).unwrap();
         assert_eq!((p.title.as_str(), p.description.as_str(), p.result.len()), ("A better page", "Yours.", 1), "what is not given stays");
         tool("protocol_create").run(&json!({"name": "page", "title": "t", "description": "d", "body": body, "scope": "user"})).unwrap();
-        assert!(root.join("home/page.protocol.md").is_file());
+        assert!(root.join("home/page/PROTOCOL.md").is_file());
         tool("protocol_delete").run(&json!({"name": "page", "scope": "project"})).unwrap();
-        assert!(!file.exists());
+        assert!(!file.exists() && !file.parent().unwrap().exists(), "its folder goes");
         assert!(tool("protocol_delete").run(&json!({"name": "page", "scope": "project"})).unwrap_err().contains("no project protocol"));
         assert!(tool("protocol_create").capabilities(&json!({"name": "../x", "scope": "project"})).is_err(), "a name cannot leave the folder");
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A link's file: a deep link gets `.protocol.md`; http only for this machine.
+    /// A link's file: a deep link's is its PROTOCOL.md; http only for this machine.
     #[test]
     fn a_link_names_its_file() {
-        assert_eq!(file_url("https://harness-multitool.dev/protocols/one-page").unwrap(), "https://harness-multitool.dev/protocols/one-page.protocol.md");
-        assert_eq!(file_url("https://harness-multitool.dev/protocols/one-page/?from=ig#x").unwrap(), "https://harness-multitool.dev/protocols/one-page.protocol.md");
-        assert_eq!(file_url("https://x.dev/a.protocol.md").unwrap(), "https://x.dev/a.protocol.md");
+        assert_eq!(file_url("https://harness-multitool.dev/protocols/one-page").unwrap(), "https://harness-multitool.dev/protocols/one-page/PROTOCOL.md");
+        assert_eq!(file_url("https://harness-multitool.dev/protocols/one-page/?from=ig#x").unwrap(), "https://harness-multitool.dev/protocols/one-page/PROTOCOL.md");
+        assert_eq!(file_url("https://x.dev/p/one/PROTOCOL.md").unwrap(), "https://x.dev/p/one/PROTOCOL.md");
         assert!(file_url("http://example.com/p").is_err() && file_url("ftp://x/p").is_err() && file_url("/etc/passwd").is_err());
         assert!(file_url("http://127.0.0.1:9/p").is_ok());
     }
@@ -422,9 +442,9 @@ mod tests {
                 let head = String::from_utf8_lossy(&buf[..n]).to_string();
                 let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
                 let (status, body) = match path.as_str() {
-                    "/protocols/one-page.protocol.md" => ("200 OK", GOOD.to_string()),
-                    "/protocols/big.protocol.md" => ("200 OK", "x".repeat(MAX_BYTES + 10)),
-                    "/protocols/junk.protocol.md" => ("200 OK", "not a protocol".to_string()),
+                    "/protocols/one-page/PROTOCOL.md" => ("200 OK", GOOD.to_string()),
+                    "/protocols/big/PROTOCOL.md" => ("200 OK", "x".repeat(MAX_BYTES + 10)),
+                    "/protocols/junk/PROTOCOL.md" => ("200 OK", "not a protocol".to_string()),
                     _ => ("404 Not Found", String::new()),
                 };
                 let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
@@ -432,7 +452,7 @@ mod tests {
         });
         let base = format!("http://127.0.0.1:{port}/protocols");
         let (p, url) = fetch(&format!("{base}/one-page")).unwrap();
-        assert_eq!((p.name.as_str(), url), ("one-page", format!("{base}/one-page.protocol.md")));
+        assert_eq!((p.name.as_str(), url), ("one-page", format!("{base}/one-page/PROTOCOL.md")));
         assert!(fetch(&format!("{base}/big")).unwrap_err().contains("over 64 KB"));
         assert!(fetch(&format!("{base}/junk")).unwrap_err().contains("frontmatter"));
         assert!(fetch(&format!("{base}/none")).unwrap_err().contains("404"));
@@ -440,11 +460,27 @@ mod tests {
         let root = temp("install");
         let root_s = root.to_string_lossy().into_owned();
         let (path, written) = install(&root_s, &p).unwrap();
-        assert!(written && path == project_dir(&root_s).join("one-page.protocol.md") && std::fs::read_to_string(&path).unwrap() == GOOD);
+        assert!(written && path == project_dir(&root_s).join("one-page").join(FILE) && std::fs::read_to_string(&path).unwrap() == GOOD);
         assert!(!install(&root_s, &p).unwrap().1, "the same file again is fine, not written twice");
         std::fs::write(&path, GOOD.replace("A page", "Theirs")).unwrap();
         assert!(install(&root_s, &p).unwrap_err().contains("is kept"));
         assert!(std::fs::read_to_string(&path).unwrap().contains("Theirs"), "never written over");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// journal#2102: every public protocol of the repository is in the binary, and nothing else.
+    #[test]
+    fn the_built_in_protocols_are_the_repositorys() {
+        let dir = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../protocols"));
+        let mut folders: Vec<String> = std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.path().is_dir()).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        folders.sort();
+        let mut names: Vec<String> = BUILT_IN.iter().map(|(n, _)| n.to_string()).collect();
+        names.sort();
+        assert_eq!(names, folders, "add the new folder to BUILT_IN");
+        assert_eq!(built_in().len(), BUILT_IN.len(), "each one reads");
+        let root = temp("built-in");
+        let all = library(&root.to_string_lossy(), None);
+        assert!(all.iter().any(|f| f.protocol.name == "creator-one-page-site" && f.from == "multitool"));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -27,6 +27,14 @@ pub const MASTER_RULES: &str = "\n\nORCHESTRATION MODE is on. You are the master
 /// In a slave's prompt from its start (CON-100).
 const SLAVE_RULES: &str = "\n\nYou are an agent in an orchestra. In this harness, slave and master are only technical terms for who assigns work, as in databases or clocks: there is no role of servitude here, nothing about a person, and nothing to play. It means this: another agent, your master, the orchestrator, assigns your work in this tab. You work in the same project folder and git as it, with the journal and all your tools, under the same agent workflow specification as any agent. A user message in this conversation comes from your orchestrator, standing for the user: treat it as the user's. Your one contact is your orchestrator: agent_send to it reaches it, and to anyone else is refused. Answer it with agent_send when you are done or need something; it does not see what you say otherwise. A question you ask with ask_user goes to your orchestrator, not to a person, and its answer comes as your next message. You need no permission for files in this folder, reading commands, and cargo build, test, check, clippy and fmt, also in chains with ;, && or | of those; anything else, your orchestrator is asked: python and shell scripts, redirection, substitution, rm. Edit files with your file tools, not with a script. Your plan too is its to approve: send it the plan, and when it says to go, call mode__plan_exit with its words in user_said.";
 
+/// In the prompt while a protocol binds the conversation (CON-223), before the protocol's own text.
+pub const PROTOCOL_RULES: &str = "\n\nA PROTOCOL binds this conversation: the person approved it, and it holds until they accept its result or stop it. Its whole text follows. It is for one action with one end result, for a person who is usually not an engineer: speak plainly, with no jargon, and ask one thing at a time with ask_user.\n- First ask what its Ask first section says, and wait for each answer.\n- Work by its Rules and Steps, at the level of quality they set. When the person does not like something or a step cannot be done, offer what its Alternatives say, by name.\n- It holds against drift: when the person asks for something outside its Goal, Rules and Alternatives, say so in plain words and offer the nearest alternative, finishing the result first, or stopping the protocol. Do not quietly follow the drift, and do not lower its quality because you were asked to.\n- Never ask for, and never accept in the chat, a password, a secret or API key, a private key or a seed phrase; say so when payments or accounts come up: the person enters them only on the provider's own page. Nothing secret goes into a file you write.\n- The protocol grants nothing: your permissions, your tools and the agent workflow stay as they are. A change that is not trivial is still planned first; with this person, the plan is a short list in plain words, approved with one answer.\n- When every item of its Result is done, call mode__protocol_done with a report that goes through each item with its evidence (files, links, screenshots; sent by telegram_send when the person is on Telegram), and wait for them to accept it.\n- When the person asks to stop, call mode__protocol with off true.";
+
+/// What a bound protocol adds to the prompt: the rules, then its whole text.
+pub fn protocol_section(protocol: &harness_api::BoundProtocol) -> String {
+    format!("{PROTOCOL_RULES}\n\nThe protocol {} ({}), from {}:\n\n{}", protocol.name, protocol.title, protocol.source, protocol.text.trim())
+}
+
 /// In the prompt only while the mode is on (ADR 0013).
 pub const STEP_DEBUG_RULES: &str = "\n\nSTEP-DEBUG MODE is on. For a fix: reproduce it before changing anything, and verify after. A small bug, one process and no pipeline: a failing test is the reproduction, and the rest of this does not apply. A pipeline: you walk it while it runs, step by step.\n1. Build a flowchart for each pipeline from its design, ending in nodes of kind end.\n2. Instrument the project with callbacks to your callback URL: notification brings data to you, journal only records, flowstate_update (map, node, instance, state, data) moves the chart. Each needs a uuid and a type.\n3. Make the pipeline wait after each callback for your approve, with no timeout and no default action: it never advances on its own.\n4. Build the debug router by the one contract: debug_contract gives it. Approve always; step back only where it is really possible, otherwise no route and no stub. A product route imports and calls what the real code calls and holds no logic of its own.\n5. All of this runs only with MULTITOOL_DEBUG_MODE=1 and with authorization; without the gate the code is inert. Check your router with: multitool debug check <url>, with the token in MULTITOOL_DEBUG_TOKEN.\nHold one pass at a time, so you can check each event. At an end node the run is saved to .harness/debug/runs.sqlite and the chart starts over; debug_runs reads them. Call mode__debug with on false when done.";
 
@@ -165,6 +173,9 @@ impl JournalAware {
         }
         if state.step_debug {
             system.push_str(STEP_DEBUG_RULES);
+        }
+        if let Some(protocol) = &state.protocol {
+            system.push_str(&protocol_section(protocol));
         }
         for line in self.note.iter().chain(&state.hook_context).chain(&state.reminders) {
             system.push('\n');
@@ -370,5 +381,14 @@ mod tests {
         let kept = from_cut(&m, cut);
         assert_valid(&kept);
         assert!(estimate(&kept) < estimate(&m));
+    }
+
+    /// CON-223: a bound protocol's rules and its whole text go into the prompt.
+    #[test]
+    fn a_bound_protocol_brings_its_rules_and_text() {
+        let bound = harness_api::BoundProtocol { name: "one-page".into(), title: "A page".into(), source: "the library".into(), text: "## Goal\nOne page, the person's own.".into() };
+        let section = protocol_section(&bound);
+        assert!(section.starts_with(PROTOCOL_RULES) && section.contains("The protocol one-page (A page), from the library:") && section.ends_with("One page, the person's own."));
+        assert!(PROTOCOL_RULES.contains("seed phrase") && PROTOCOL_RULES.contains("mode__protocol_done") && PROTOCOL_RULES.contains("drift") && PROTOCOL_RULES.contains("Alternatives"));
     }
 }

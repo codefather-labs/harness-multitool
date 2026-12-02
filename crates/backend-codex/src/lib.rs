@@ -158,8 +158,9 @@ pub struct Codex {
     running: std::cell::RefCell<Option<u32>>,
     /// Its sign-in, checked once before its first run (journal#976).
     signed_in: std::cell::Cell<bool>,
-    /// The plan mode each thread was last told of in this process (journal#1085).
-    told_plan: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+    /// The plan mode and the protocol (CON-223) each thread was last told of in this process
+    /// (journal#1085).
+    told_plan: std::cell::RefCell<std::collections::HashMap<String, (bool, Option<String>)>>,
 }
 
 /// What places the harness's folders and so its daemon. Codex gives an MCP server only HOME and
@@ -254,9 +255,13 @@ impl Codex {
     fn stdin(&self, request: &BackendRequest<'_>) -> String {
         match (request.system.filter(|s| !s.is_empty()), request.session) {
             (Some(system), None) => format!("{system}\n\n{}", request.prompt),
-            (Some(system), Some(thread)) if self.told_plan.borrow().get(thread) != Some(&request.plan_mode) => {
+            (Some(system), Some(thread)) if self.told_plan.borrow().get(thread) != Some(&(request.plan_mode, request.protocol.map(str::to_string))) => {
                 let mode = if request.plan_mode { "on" } else { "off: what was said of plan mode before no longer holds" };
-                format!("[from the harness] Plan mode is {mode}. The harness's instructions as they stand now:\n{system}\n\n{}", request.prompt)
+                let protocol = match request.protocol {
+                    Some(name) => format!(" The protocol {name} binds this conversation now."),
+                    None => " No protocol binds this conversation now: what was said of one before no longer holds.".to_string(),
+                };
+                format!("[from the harness] Plan mode is {mode}.{protocol} The harness's instructions as they stand now:\n{system}\n\n{}", request.prompt)
             }
             _ => request.prompt.to_string(),
         }
@@ -281,7 +286,7 @@ impl Codex {
         let mut stdin = child.stdin.take().expect("piped above");
         let text = self.stdin(request);
         if let Some(thread) = request.session {
-            self.told_plan.borrow_mut().insert(thread.to_string(), request.plan_mode);
+            self.told_plan.borrow_mut().insert(thread.to_string(), (request.plan_mode, request.protocol.map(str::to_string)));
         }
         std::thread::spawn(move || {
             let _ = stdin.write_all(text.as_bytes());
@@ -363,7 +368,7 @@ impl Codex {
                                 match &mut event {
                                     Event::BackendSession { id } => {
                                         if request.system.is_some_and(|s| !s.is_empty()) {
-                                            self.told_plan.borrow_mut().insert(id.clone(), request.plan_mode);
+                                            self.told_plan.borrow_mut().insert(id.clone(), (request.plan_mode, request.protocol.map(str::to_string)));
                                         }
                                         thread = Some(id.clone());
                                     }
@@ -496,7 +501,7 @@ mod tests {
     }
 
     fn request<'a>(session: Option<&'a str>, plan_mode: bool, never: &'a dyn Fn() -> bool, none: &'a dyn Fn() -> Option<String>) -> BackendRequest<'a> {
-        BackendRequest { prompt: "secret prompt", session, system: Some("note"), plan_mode, fork: false, cost_total_micro_usd: 0, turn: 1, stopped: never, next_message: none, woken: false }
+        BackendRequest { prompt: "secret prompt", session, system: Some("note"), plan_mode, protocol: None, fork: false, cost_total_micro_usd: 0, turn: 1, stopped: never, next_message: none, woken: false }
     }
 
     #[test]
@@ -520,10 +525,20 @@ mod tests {
         // journal#1085: a resumed thread is told of its plan mode once here, then of a change only.
         let told = c.stdin(&request(Some("t1"), false, &never, &none));
         assert!(told.starts_with("[from the harness] Plan mode is off") && told.ends_with("note\n\nsecret prompt"), "{told}");
-        c.told_plan.borrow_mut().insert("t1".into(), false);
+        c.told_plan.borrow_mut().insert("t1".into(), (false, None));
         assert_eq!(c.stdin(&request(Some("t1"), false, &never, &none)), "secret prompt", "unchanged: the prompt alone");
         let on = c.stdin(&request(Some("t1"), true, &never, &none));
         assert!(on.starts_with("[from the harness] Plan mode is on.") && on.contains("note"), "{on}");
+        // CON-223: a protocol bound or ended is told the same way.
+        c.told_plan.borrow_mut().insert("t1".into(), (false, None));
+        let mut bound = request(Some("t1"), false, &never, &none);
+        bound.protocol = Some("one-page");
+        let told = c.stdin(&bound);
+        assert!(told.contains("The protocol one-page binds this conversation now.") && told.ends_with("note\n\nsecret prompt"), "{told}");
+        c.told_plan.borrow_mut().insert("t1".into(), (false, Some("one-page".into())));
+        assert_eq!(c.stdin(&bound), "secret prompt", "the same protocol: the prompt alone");
+        let ended = c.stdin(&request(Some("t1"), false, &never, &none));
+        assert!(ended.contains("No protocol binds this conversation now"), "{ended}");
         // journal#1084: the harness's servers find their daemon where this run's environment says.
         let env: std::collections::BTreeMap<String, String> = [("XDG_DATA_HOME", "/d"), ("MULTITOOL_HOME", "/h"), ("MULTITOOL_TELEGRAM_TOKEN", "t0k")].into_iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
         let placed = Codex::new("m", "/r", &json!({})).with_environment(env.into()).with_mcp(r#"{"mcpServers":{"harness":{"command":"/bin/mt"},"mode":{"command":"/bin/mt"}}}"#.into()).args(&request(None, false, &never, &none));
@@ -550,7 +565,7 @@ mod tests {
         let c = Codex::new("m", &dir.path().to_string_lossy(), &json!({"binary": fake.to_string_lossy()}))
             .with_environment(std::sync::Arc::new([("CODEX_HOME".to_string(), "/p/codex".to_string()), ("PATH".to_string(), "/usr/bin:/bin".to_string())].into_iter().collect()));
         let (never, none) = (|| false, || None);
-        let req = BackendRequest { prompt: "hi", session: None, system: None, plan_mode: false, fork: false, cost_total_micro_usd: 0, turn: 1, stopped: &never, next_message: &none, woken: false };
+        let req = BackendRequest { prompt: "hi", session: None, system: None, plan_mode: false, protocol: None, fork: false, cost_total_micro_usd: 0, turn: 1, stopped: &never, next_message: &none, woken: false };
         let end = pollster::block_on(c.run(req, &mut |_| true));
         let message = end.unwrap_err().to_string();
         assert!(message.contains("not signed in") && message.contains("/p/codex") && message.contains("multitool login codex"), "{message}");
@@ -569,7 +584,7 @@ mod tests {
         let c = Codex::new("m", &dir.path().to_string_lossy(), &json!({"binary": fake.to_string_lossy()}));
         let (never, none) = (|| false, || None);
         let mut seen = Vec::new();
-        let req = BackendRequest { prompt: "hello", session: None, system: None, plan_mode: false, fork: false, cost_total_micro_usd: 0, turn: 1, stopped: &never, next_message: &none, woken: false };
+        let req = BackendRequest { prompt: "hello", session: None, system: None, plan_mode: false, protocol: None, fork: false, cost_total_micro_usd: 0, turn: 1, stopped: &never, next_message: &none, woken: false };
         let end = pollster::block_on(c.run(req, &mut |e| {
             seen.push(e);
             true
@@ -579,7 +594,7 @@ mod tests {
         assert!(seen.contains(&Event::TextDelta { text: "heard hello".into() }), "{seen:?}");
         let stop_at = Instant::now() + Duration::from_millis(300);
         let stopped = move || Instant::now() > stop_at;
-        let req = BackendRequest { prompt: "slow", session: Some("T9"), system: None, plan_mode: false, fork: false, cost_total_micro_usd: 0, turn: 2, stopped: &stopped, next_message: &none, woken: false };
+        let req = BackendRequest { prompt: "slow", session: Some("T9"), system: None, plan_mode: false, protocol: None, fork: false, cost_total_micro_usd: 0, turn: 2, stopped: &stopped, next_message: &none, woken: false };
         let began = Instant::now();
         let end = pollster::block_on(c.run(req, &mut |_| true));
         assert_eq!(end, Ok(BackendEnd::Stopped));

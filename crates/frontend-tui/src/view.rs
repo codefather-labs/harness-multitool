@@ -459,6 +459,7 @@ fn draw_toast(f: &mut Frame, area: Rect, toast: &crate::model::Toast, t: &Theme,
         InboundKind::Agent { .. } => ("Agent", t.agent, Icon::Bot, Tint::Agent),
         InboundKind::Callback { .. } => ("Callback", t.success, Icon::Callback, Tint::Success),
         InboundKind::Game { .. } => ("Game", t.warning, Icon::Callback, Tint::Accent),
+        InboundKind::Protocol { .. } => ("Protocol", t.success, Icon::File, Tint::Success),
         InboundKind::Reminder { .. } => ("Reminder", t.agent, Icon::Calendar, Tint::Agent),
         InboundKind::System => ("Harness", t.warning, Icon::Bolt, Tint::Agent),
     };

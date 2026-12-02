@@ -688,6 +688,12 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                 let (client, window) = (client.clone(), window.clone());
                 registry.tool(name, move |_| Ok(Rc::new(host_tools::ModeTool { name, client: client.clone(), window: window.clone(), tab })));
             }
+            // A protocol's binding (CON-223): the daemon asks the person.
+            selection.tools.extend(host_tools::PROTOCOL_MODE_TOOLS.iter().map(|name| name.to_string()));
+            for name in host_tools::PROTOCOL_MODE_TOOLS {
+                let (client, window) = (client.clone(), window.clone());
+                registry.tool(name, move |_| Ok(Rc::new(host_tools::ModeTool { name, client: client.clone(), window: window.clone(), tab })));
+            }
             let (list_client, list_window) = (client.clone(), window.clone());
             registry.tool("agent_list", move |_| Ok(Rc::new(host_tools::AgentList { client: list_client.clone(), window: list_window.clone() })));
             // A room's member tools (CON-203), deferred: found when an invitation names them.
@@ -905,6 +911,8 @@ enum Input {
     Task { text: String, protocol: Protocol },
     Plan(bool),
     StepDebug(bool),
+    /// A protocol's state (CON-223).
+    Protocol(harness_core::ProtocolChange),
     Nick(String),
     /// For the user to read; no run.
     Notice { label: String, text: String },
@@ -1326,6 +1334,18 @@ impl Sessions {
         }
     }
 
+    /// A protocol's state changes (CON-223): queued as a mode is, so a run going on takes it at its
+    /// next step, and the log keeps it.
+    pub fn protocol(&mut self, tab: u64, change: harness_core::ProtocolChange) {
+        if !self.handles.contains_key(&tab) {
+            self.start(tab, None);
+        }
+        if let Some(handle) = self.handles.get(&tab) {
+            self.modes.entry(tab).or_default().lock().expect("modes").push_back(harness_core::ModeChange::Protocol(change.clone()));
+            let _ = handle.prompts.send(Input::Protocol(change));
+        }
+    }
+
     /// The user switches plan mode. It takes effect when the running turn, if any, has ended.
     pub fn plan(&mut self, tab: u64, on: bool) {
         if !self.handles.contains_key(&tab) {
@@ -1513,6 +1533,20 @@ impl Sessions {
                     pollster::block_on(engine.set_step_debug(on, "user"));
                     continue;
                 }
+                if let Input::Protocol(change) = &input {
+                    // The change is queued too: a run that took it from the queue has logged it,
+                    // so here it is logged only while it is still waiting there (once, either way).
+                    let waiting = {
+                        let mut queue = modes.lock().expect("modes");
+                        let before = queue.len();
+                        queue.retain(|queued| queued != &harness_core::ModeChange::Protocol(change.clone()));
+                        queue.len() != before
+                    };
+                    if waiting {
+                        pollster::block_on(engine.set_protocol(change.clone()));
+                    }
+                    continue;
+                }
                 if let Input::Role { role, master, task } = &input {
                     if !retired_here.load(Ordering::SeqCst) {
                         pollster::block_on(engine.set_orchestra_role(role.clone(), master.clone(), *task));
@@ -1532,7 +1566,7 @@ impl Sessions {
                     continue;
                 }
                 let end = match input {
-                    Input::Plan(_) | Input::StepDebug(_) | Input::Nick(_) | Input::Notice { .. } | Input::Remind { .. } | Input::Role { .. } => unreachable!("handled above"),
+                    Input::Plan(_) | Input::StepDebug(_) | Input::Protocol(_) | Input::Nick(_) | Input::Notice { .. } | Input::Remind { .. } | Input::Role { .. } => unreachable!("handled above"),
                     Input::Next => {
                         let next = {
                             let mut inbox = inbox.lock().expect("inbox");
@@ -1626,7 +1660,7 @@ mod every_tool {
             Rc::new(host_tools::AgentList { client: client.clone(), window: String::new() }),
             Rc::new(host_tools::AgentSend { client: client.clone(), window: String::new(), tab: 0 }),
         ];
-        for name in host_tools::MODE_TOOLS {
+        for name in host_tools::MODE_TOOLS.into_iter().chain(host_tools::PROTOCOL_MODE_TOOLS) {
             tools.push(Rc::new(host_tools::ModeTool { name, client: client.clone(), window: String::new(), tab: 0 }));
         }
         tools.push(Rc::new(host_tools::PermissionAsk { client: client.clone(), window: String::new(), tab: 0 }));
@@ -1660,7 +1694,7 @@ mod every_tool {
         let modes: Vec<&ToolSpec> = specs.iter().filter(|s| s.name.starts_with("mode__")).collect();
         let mut names: Vec<&str> = modes.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["mode__agent_answer", "mode__agent_close", "mode__agent_models", "mode__agent_read", "mode__agent_spawn", "mode__debug", "mode__orchestrate", "mode__permission_ask", "mode__plan_enter", "mode__plan_exit", "mode__room_close", "mode__room_open"]);
+        assert_eq!(names, ["mode__agent_answer", "mode__agent_close", "mode__agent_models", "mode__agent_read", "mode__agent_spawn", "mode__debug", "mode__orchestrate", "mode__permission_ask", "mode__plan_enter", "mode__plan_exit", "mode__protocol", "mode__protocol_done", "mode__room_close", "mode__room_open"]);
         assert!(modes.iter().all(|s| s.description.starts_with("HARNESS MODE")), "an agent sees it is no utility");
         for old in ["plan_enter", "plan_exit", "debug_mode"] {
             assert!(!specs.iter().any(|s| s.name == old), "{old} is under mode__ now");

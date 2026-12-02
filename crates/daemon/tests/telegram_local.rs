@@ -143,13 +143,14 @@ fn a_local_server_moves_the_bot_and_takes_files_of_any_size() {
     daemon.start_telegram(config(&cloud_url, Some(server.clone())));
 
     // Started on 127.0.0.1 in local mode, the credentials only in its environment.
-    until("the server started", 20, || home.join("started.json").exists());
+    // Whole: the fake server's json.dump opens the file before it writes (journal#2104).
+    until("the server started", 20, || std::fs::read_to_string(home.join("started.json")).is_ok_and(|t| serde_json::from_str::<Value>(&t).is_ok()));
     let started: Value = serde_json::from_str(&std::fs::read_to_string(home.join("started.json")).unwrap()).unwrap();
     let argv: Vec<&str> = started["argv"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
     assert!(argv.contains(&"--local") && argv.contains(&"--http-ip-address=127.0.0.1"), "{argv:?}");
     assert_eq!(started["env_id"], "1234");
     assert_eq!(started["env_hash_set"], true);
-    until("its pid file", 20, || home.join("server.pid").exists());
+    until("its pid file", 20, || std::fs::read_to_string(home.join("server.pid")).is_ok_and(|p| p.trim().parse::<u32>().is_ok()));
     let pid: u32 = std::fs::read_to_string(home.join("server.pid")).unwrap().trim().parse().unwrap();
     let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap();
     assert!(!String::from_utf8_lossy(&cmdline).contains(HASH), "no api_hash on the command line");
@@ -191,7 +192,7 @@ fn a_local_server_moves_the_bot_and_takes_files_of_any_size() {
     // log-out. (telegram.json carries that across daemons.)
     std::fs::write(home.join("updates.json"), "[]").unwrap();
     daemon.start_telegram(config(&cloud_url, Some(server)));
-    until("the server started again", 20, || std::fs::read_to_string(home.join("server.pid")).is_ok_and(|p| p.trim() != pid.to_string()));
+    until("the server started again", 20, || std::fs::read_to_string(home.join("server.pid")).is_ok_and(|p| p.trim().parse::<u32>().is_ok_and(|p| p != pid)));
     until("polled again", 20, || calls(&home).iter().filter(|c| c["method"] == "getMe").count() >= 2);
     assert_eq!(logged_out(), 1, "logged out once only");
     daemon.stop_channels();

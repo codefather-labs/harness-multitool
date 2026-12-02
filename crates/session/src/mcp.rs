@@ -123,8 +123,15 @@ fn tools(serving: &Serving) -> Result<Vec<Rc<dyn Tool>>, String> {
     for name in crate::skills::WRITE_TOOLS {
         out.push(Rc::new(crate::skills::SkillWrite { name, places: places.clone() }));
     }
+    // Protocols (CON-223): the library's tools, as on the own loop.
+    let protocol_places = std::sync::Arc::new(crate::protocols::Places::from_env(&|name| std::env::var(name).ok(), &serving.root, sandboxed.as_deref()));
+    out.push(Rc::new(crate::protocols::ProtocolList { places: protocol_places.clone() }));
+    out.push(Rc::new(crate::protocols::ProtocolShow { places: protocol_places.clone() }));
+    for name in crate::protocols::WRITE_TOOLS {
+        out.push(Rc::new(crate::protocols::ProtocolWrite { name, places: protocol_places.clone() }));
+    }
     if let (Some(client), Some((window, tab))) = (client, &serving.window) {
-        for name in crate::host_tools::DELEGATE_MODE_TOOLS.into_iter().chain(crate::host_tools::MODE_TOOLS) {
+        for name in crate::host_tools::DELEGATE_MODE_TOOLS.into_iter().chain(crate::host_tools::MODE_TOOLS).chain(crate::host_tools::PROTOCOL_MODE_TOOLS) {
             out.push(Rc::new(crate::host_tools::ModeTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
         }
         out.push(Rc::new(crate::host_tools::PermissionAsk { client: client.clone(), window: window.clone(), tab: *tab }));

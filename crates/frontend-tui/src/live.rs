@@ -249,6 +249,24 @@ impl Feed {
                 };
                 v.transcript.push(Item::Tips { label: "STEP DEBUG".into(), lines: vec![line] });
             }
+            Event::Protocol { title, state, source, description, .. } => {
+                // A protocol picked up shows as a card, drawn as a callback's (journal#2097).
+                match state.as_str() {
+                    "bound" => v.protocol = Some(title.clone()),
+                    "accepted" | "stopped" => v.protocol = None,
+                    _ => {}
+                }
+                show_mode(v);
+                match v.protocol.clone() {
+                    Some(title) => set_status(v, "PROTOCOL", &title),
+                    None => v.status.fields.retain(|(key, _)| key != "PROTOCOL"),
+                }
+                let mut text = description.clone().unwrap_or_default();
+                if !source.is_empty() {
+                    text = if text.is_empty() { format!("from {source}") } else { format!("{text}\nfrom {source}") };
+                }
+                v.transcript.push(Item::Inbound(Inbound { kind: InboundKind::Protocol { state: state.clone() }, from: title.clone(), time, text }));
+            }
             Event::PlanMode { on, by } => {
                 v.plan_on = *on;
                 show_mode(v);
@@ -640,10 +658,22 @@ pub fn permission(tab: u64, call: &LogCall, capabilities: &[Capability], workdir
         .collect();
     // A plan waiting for approval reads as one, not as a tool (CON-163).
     let plan = call.name.ends_with("plan_exit");
+    // A protocol to take into work, or its result to accept (CON-223): it reads as one.
+    let protocol = call.name.ends_with("mode__protocol");
+    let protocol_done = call.name.ends_with("mode__protocol_done");
+    let title = call.input["title"].as_str().unwrap_or_default().to_string();
     PermissionView {
         tool: call.name.clone(),
-        summary: if plan { "The agent asks you to approve its plan: approve leaves plan mode and starts the work, deny keeps planning. It is asked on Telegram too; the first answer decides.".to_string() } else { format!("The agent wants to use the tool {}.", call.name) },
-        command: summary(&call.input),
+        summary: if plan {
+            "The agent asks you to approve its plan: approve leaves plan mode and starts the work, deny keeps planning. It is asked on Telegram too; the first answer decides.".to_string()
+        } else if protocol {
+            "Take this protocol into work? It is asked on Telegram too.".to_string()
+        } else if protocol_done {
+            "Accept this protocol's result? It is asked on Telegram too.".to_string()
+        } else {
+            format!("The agent wants to use the tool {}.", call.name)
+        },
+        command: if protocol || protocol_done { format!("{title}: {}", call.input["line"].as_str().unwrap_or_default()) } else { summary(&call.input) },
         workdir: workdir.to_string(),
         scope: if needs.is_empty() { "nothing declared".into() } else { needs.join(" · ") },
         policy: "approval required".into(),
@@ -804,6 +834,9 @@ pub fn show_mode(v: &mut SessionView) {
     if v.debug_on {
         modes.push("debug");
     }
+    if v.protocol.is_some() {
+        modes.push("protocol");
+    }
     let mode = if modes.is_empty() { "normal".to_string() } else { modes.join(" + ") };
     v.status.fields.retain(|(key, _)| key != "MODE");
     v.status.fields.insert(0, ("MODE".to_string(), mode));
@@ -914,6 +947,24 @@ mod activity_tests {
 
     fn at(at_ms: u64, event: Event) -> Entry {
         Entry { seq: 0, at_ms, event }
+    }
+
+    /// CON-223, journal#2097: a protocol picked up shows as a card with its state, and while it
+    /// binds the status line says PROTOCOL and its title; accepted, it goes.
+    #[test]
+    fn a_protocol_shows_as_a_card_and_in_the_status_line() {
+        let mut v = SessionView::default();
+        let mut feed = Feed::new(|_| "12:00".to_string(), 1000);
+        let event = |state: &str| LogEntry { seq: 1, at_ms: 0, event: Event::Protocol { name: "one-page".into(), title: "A page of your own".into(), state: state.into(), source: "https://harness-multitool.dev/protocols/one-page/PROTOCOL.md".into(), description: Some("One page, yours.".into()), text: None, by: "user".into() } };
+        feed.apply(&mut v, &event("received"));
+        assert!(matches!(v.transcript.last(), Some(Item::Inbound(m)) if m.kind == InboundKind::Protocol { state: "received".into() } && m.from == "A page of your own" && m.text.contains("One page, yours.") && m.text.contains("from https://harness-multitool.dev")));
+        assert!(!v.status.fields.iter().any(|(k, _)| k == "PROTOCOL"), "not bound yet");
+        feed.apply(&mut v, &event("bound"));
+        assert!(v.status.fields.iter().any(|(k, value)| k == "PROTOCOL" && value == "A page of your own"));
+        assert!(v.status.fields.iter().any(|(k, value)| k == "MODE" && value.contains("protocol")));
+        feed.apply(&mut v, &event("accepted"));
+        assert!(!v.status.fields.iter().any(|(k, _)| k == "PROTOCOL") && v.protocol.is_none());
+        assert_eq!(v.transcript.iter().filter(|i| matches!(i, Item::Inbound(m) if matches!(m.kind, InboundKind::Protocol { .. }))).count(), 3, "a card for each step");
     }
 
     #[test]

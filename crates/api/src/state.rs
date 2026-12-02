@@ -50,6 +50,15 @@ pub struct FormLink {
     pub digest: Option<Vec<u64>>,
 }
 
+/// A protocol a conversation is bound to (CON-223): its whole text goes into every turn.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoundProtocol {
+    pub name: String,
+    pub title: String,
+    pub source: String,
+    pub text: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SessionState {
     pub task: TaskState,
@@ -83,6 +92,10 @@ pub struct SessionState {
     pub step_debug: bool,
     /// Plan mode (ADR 0016).
     pub plan_mode: bool,
+    /// The protocol this conversation is bound to (CON-223), from its approval until its result is
+    /// accepted or it is stopped.
+    #[serde(default)]
+    pub protocol: Option<BoundProtocol>,
     /// What last_user_text answers.
     #[serde(default)]
     pub last_user_words: Option<String>,
@@ -195,6 +208,11 @@ impl SessionState {
             }
             Event::PlanMode { on, .. } => self.plan_mode = *on,
             Event::StepDebug { on, .. } => self.step_debug = *on,
+            Event::Protocol { name, title, state, source, text, .. } => match state.as_str() {
+                "bound" => self.protocol = Some(BoundProtocol { name: name.clone(), title: title.clone(), source: source.clone(), text: text.clone().unwrap_or_default() }),
+                "accepted" | "stopped" => self.protocol = None,
+                _ => {}
+            },
             Event::Compacted { upto, .. } => self.compacted_upto = *upto,
             Event::Error { .. } => {}
         }

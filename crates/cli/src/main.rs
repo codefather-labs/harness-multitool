@@ -229,9 +229,9 @@ enum ProtocolAction {
     List,
     /// One protocol whole, by its name or a file's path.
     Show { name: String },
-    /// A new protocol's skeleton in this project's .harness/protocols, to fill in.
+    /// A new protocol's skeleton in this project's .harness/protocols/<name>/PROTOCOL.md, to fill in.
     New { name: String },
-    /// Check a file: is it a protocol this multitool reads, and if not, why.
+    /// Check a file or a protocol's folder: is it a protocol this multitool reads, and if not, why.
     Check { file: PathBuf },
     /// Download a protocol by its link (https://harness-multitool.dev/protocols/<name>) into this
     /// project's .harness/protocols.
@@ -1192,6 +1192,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
             w.auth = Some(self.auth_page(w.auth.clone()));
             self.fetch_models();
@@ -1294,6 +1295,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
         state
     }
@@ -1600,6 +1602,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
             if w.auth.is_none() {
                 w.auth = Some(self.auth_page(None));
@@ -1876,6 +1879,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
         if let Some(frontend_tui::model::Overlay::Settings(s)) = &w.overlay {
             let (section, focus, profiles) = (s.section, s.focus, s.profiles.clone());
             let mut fresh = frontend_tui::overlay::settings_for(w);
@@ -2651,7 +2655,7 @@ impl Live {
         // at once and said so; a typed message goes back to the composer. Nothing waits for later.
         let down = self.sessions.client().is_some_and(|c| !c.current());
         for out in std::mem::take(&mut w.outbox) {
-            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Plan { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
+            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Plan { .. } | Outgoing::Protocol { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
             // CON-144: only a conversation being moved is held; what is sent into it is refused.
             let into = match &out {
                 Outgoing::Prompt { tab, .. } | Outgoing::Task { tab, .. } | Outgoing::Answer { tab, .. } | Outgoing::Plan { tab, .. } => Some(*tab),
@@ -2732,6 +2736,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
                     show_profiles(w);
                 }
                 Outgoing::ProfileClaude { name, login } => self.terminal_wanted = Some((name, if login { ClaudeStep::Login } else { ClaudeStep::Logout })),
@@ -2909,6 +2914,12 @@ impl Live {
                     self.update_auth(w, |a| a.message = vec![line]);
                 }
                 Outgoing::Plan { tab, on } => self.sessions.plan(tab, on),
+                Outgoing::Protocol { tab, name } => {
+                    let said = self.sessions.protocol(tab, name.as_deref()).unwrap_or_else(|why| format!("No protocol: {why}"));
+                    if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.view.transcript.push(frontend_tui::model::Item::Tips { label: "PROTOCOL".into(), lines: vec![said] });
+                    }
+                }
                 Outgoing::StepDebug { tab, on } => self.sessions.step_debug(tab, on),
                 Outgoing::Nick { tab, name } => self.sessions.nick(tab, name),
                 Outgoing::Unqueue { tab, text } => {
@@ -3011,6 +3022,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::SaveMapLimit { limit } => {
@@ -3028,6 +3040,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::SaveMcpServer { name, on } => {
@@ -3057,6 +3070,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::DownloadVoiceModel { model } => {
@@ -3106,6 +3120,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::StartVoiceTest { model, device } => {
@@ -3137,6 +3152,7 @@ impl Live {
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
+            w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
                     w.view_mut().transcript.push(frontend_tui::model::Item::Tips { label: "CALLBACKS".into(), lines: vec![note] });
                 }
@@ -3280,8 +3296,11 @@ impl Live {
                 FromSession::AskWithdrawn { tab, call_id, approved } => {
                     // Answered elsewhere (CON-163): its card goes, shown or queued, and a key
                     // pressed now answers nothing of it; a toast says how (journal#1188).
-                    withdraw_ask(&mut w.overlay, &mut self.asks, tab, &call_id);
-                    w.toast = Some(frontend_tui::model::Toast { kind: frontend_tui::model::InboundKind::System, from: "telegram".into(), text: withdrawn_toast(approved).to_string() });
+                    let tool = withdraw_ask(&mut w.overlay, &mut self.asks, tab, &call_id);
+                    // A card replaced by a newer one of the same protocol was answered nowhere: no toast.
+                    if let Some(text) = withdrawn_toast(tool.as_deref().unwrap_or("mode__plan_exit"), approved) {
+                        w.toast = Some(frontend_tui::model::Toast { kind: frontend_tui::model::InboundKind::System, from: "telegram".into(), text: text.to_string() });
+                    }
                     if let Some(a) = w.tabs.iter_mut().find(|t| t.id == tab).and_then(|t| t.view.activity.as_mut())
                         && a.state == "Waiting for your answer"
                     {
@@ -3551,19 +3570,33 @@ fn one_tab_handoff(session: Option<String>) -> Result<PathBuf> {
     Ok(path)
 }
 
-/// The toast of a plan answered on Telegram (CON-163, journal#1188).
-fn withdrawn_toast(approved: bool) -> &'static str {
-    if approved { "✅ План одобрен в Telegram" } else { "✏️ План не одобрен в Telegram" }
+/// The toast of a card answered on Telegram: a plan's (CON-163, journal#1188), a protocol's or its
+/// result's (CON-223). None for a protocol's card a newer one replaced, which nobody answered.
+fn withdrawn_toast(tool: &str, approved: bool) -> Option<&'static str> {
+    Some(match (tool, approved) {
+        ("mode__protocol", true) => "✅ Протокол взят в работу в Telegram",
+        ("mode__protocol", false) => return None,
+        ("mode__protocol_done", true) => "✅ Результат протокола принят в Telegram",
+        ("mode__protocol_done", false) => "✏️ Результат протокола не принят в Telegram",
+        (_, true) => "✅ План одобрен в Telegram",
+        (_, false) => "✏️ План не одобрен в Telegram",
+    })
 }
 
 /// A question answered elsewhere (CON-163): its card goes, shown or queued, and the next queued
 /// one shows in its place. Nothing else is touched.
-fn withdraw_ask(overlay: &mut Option<frontend_tui::model::Overlay>, asks: &mut std::collections::VecDeque<frontend_tui::model::PermissionView>, tab: u64, call_id: &str) {
+/// Answers the tool of the card it took away, if one was there.
+fn withdraw_ask(overlay: &mut Option<frontend_tui::model::Overlay>, asks: &mut std::collections::VecDeque<frontend_tui::model::PermissionView>, tab: u64, call_id: &str) -> Option<String> {
     let it = |v: &frontend_tui::model::PermissionView| v.tab == Some(tab) && v.call_id == call_id;
+    let mut tool = asks.iter().find(|v| it(v)).map(|v| v.tool.clone());
     asks.retain(|v| !it(v));
-    if matches!(overlay, Some(frontend_tui::model::Overlay::Permission(v)) if it(v)) {
+    if let Some(frontend_tui::model::Overlay::Permission(v)) = overlay.as_ref()
+        && it(v)
+    {
+        tool = Some(v.tool.clone());
         *overlay = asks.pop_front().map(frontend_tui::model::Overlay::Permission);
     }
+    tool
 }
 
 
@@ -4005,6 +4038,12 @@ fn callback(action: CallbackAction) -> Result<()> {
     Ok(())
 }
 
+/// The protocols here, for `/protocols` (CON-223): name, title, where from.
+fn protocol_list(root: &str) -> Vec<(String, String, String)> {
+    let users = harness_session::protocols::users_dir(&|name| std::env::var(name).ok());
+    harness_session::protocols::library(root, users.as_deref()).into_iter().map(|f| (f.protocol.name, f.protocol.title, f.from)).collect()
+}
+
 fn protocol(action: ProtocolAction) -> Result<()> {
     use harness_session::protocols;
     let root = std::env::current_dir()?.to_string_lossy().into_owned();
@@ -4026,15 +4065,16 @@ fn protocol(action: ProtocolAction) -> Result<()> {
         }
         ProtocolAction::New { name } => {
             protocols::valid_name(&name).map_err(|e| anyhow!(e))?;
-            let path = protocols::project_dir(&root).join(format!("{name}{}", protocols::SUFFIX));
+            let path = protocols::project_dir(&root).join(&name).join(protocols::FILE);
             if path.exists() {
                 bail!("{} is there already", path.display());
             }
-            std::fs::create_dir_all(protocols::project_dir(&root))?;
+            std::fs::create_dir_all(protocols::project_dir(&root).join(&name))?;
             std::fs::write(&path, protocols::skeleton(&name))?;
             println!("wrote {}: fill in its sections; `multitool protocol check {}` says what is missing", path.display(), path.display());
         }
         ProtocolAction::Check { file } => {
+            let file = if file.is_dir() { file.join(protocols::FILE) } else { file };
             let text = std::fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
             let p = protocols::parse(&text).map_err(|e| anyhow!("{}: {e}", file.display()))?;
             println!("{}: a protocol, format {}: {} ({}), {} result items", file.display(), protocols::FORMAT, p.name, p.title, p.result.len());
@@ -4661,7 +4701,9 @@ mod withdraw_tests {
     /// journal#1188: the toast says the answer given on Telegram.
     #[test]
     fn the_toast_says_the_answer() {
-        assert_eq!(withdrawn_toast(true), "✅ План одобрен в Telegram");
-        assert_eq!(withdrawn_toast(false), "✏️ План не одобрен в Telegram");
+        assert_eq!(withdrawn_toast("mode__plan_exit", true), Some("✅ План одобрен в Telegram"));
+        assert_eq!(withdrawn_toast("mode__plan_exit", false), Some("✏️ План не одобрен в Telegram"));
+        assert_eq!(withdrawn_toast("mode__protocol", true), Some("✅ Протокол взят в работу в Telegram"));
+        assert_eq!(withdrawn_toast("mode__protocol_done", true), Some("✅ Результат протокола принят в Telegram"));
     }
 }
