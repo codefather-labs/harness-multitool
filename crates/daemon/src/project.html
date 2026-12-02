@@ -935,6 +935,8 @@ const graph = (() => {
     dpr = window.devicePixelRatio || 1;
     w = canvas.clientWidth; h = canvas.clientHeight;
     canvas.width = Math.max(1, w * dpr); canvas.height = Math.max(1, h * dpr);
+    // A tab shown for the first time is fitted now, to its real size (CON-210 amended, journal#2158).
+    placeOnce();
     draw();
   }
   function around(id, r) { // a direction of its own for each map, spread evenly over a sphere
@@ -1160,8 +1162,10 @@ const graph = (() => {
   }
   // The camera's distance, set once from where the nodes start (CON-219): the layout spreads a
   // little as it settles, so a margin is kept for that instead of stepping back later.
+  // Never while the canvas has no size: a hidden tab would be fitted to nothing and open at half its
+  // size (journal#2157); resize() fits it once it is shown.
   function placeOnce() {
-    if (fitted || nodes.size < 2) return;
+    if (fitted || nodes.size < 2 || !w || !h) return;
     fitted = true;
     if (calmMotion) { alpha = 1; for (let i = 0; i < 300 && alpha > 0; i++) step(); }
     fit(calmMotion ? 1 : 1.35);
@@ -1173,10 +1177,10 @@ const graph = (() => {
     for (const n of nodes.values()) r = Math.max(r, Math.hypot(n.x, n.y, n.z) * spread);
     const side = Math.max(200, Math.min(w, h) / 2 - 30);
     cam.dist = Math.max(600, Math.min(9000, r * 900 / side + r));
-    // The site's first screen fills itself with the graph, once: a later resize keeps the zoom.
-    // The site's first screen: a little closer than the whole graph, but every branch in the frame,
-    // so the tour's comet never runs out of sight (the owner's word, 2026-12-02).
-    if (embedGraph && !embedZoomed) { cam.dist *= 0.9; embedZoomed = true; }
+    // The first fit, on the site's first screen and on the dashboard alike: a little closer than the
+    // whole graph, but every branch in the frame (the owner's words 2026-12-02, journal#2158). A
+    // later resize keeps the zoom.
+    if (!embedZoomed) { cam.dist *= 0.9; embedZoomed = true; }
     // On the site's first screen the graph runs under the whole width, its text on the left: the
     // centre sits right of the middle, so the text lies over its edge, not its heart.
     cam.px = embedGraph ? Math.round(w * 0.17) : 0; cam.py = 0;
@@ -1340,9 +1344,22 @@ const graph = (() => {
     }
     graph.labelRects = rects;
     graph.labelsDrawn = rects.length;
-    for (const [n, p] of order) {
+    // Names of the overview, nearest first, each where it touches no other name (CON-210 amended,
+    // journal#2158): a root with no free spot is named on hover and in the map list.
+    const named = rects.filter((r) => !r.faint).map((r) => ({ x: r.x, y: r.y, w: r.w, h: r.h }));
+    // What lies over the canvas is taken too: the map list, the search, the legend.
+    const box = canvas.getBoundingClientRect();
+    for (const sel of ["#maplist", "#gsearch", "#mindmaps .legend", "#gresults"]) {
+      const el = document.querySelector(sel);
+      if (!el || el.hidden || !el.offsetParent) continue;
+      const b = el.getBoundingClientRect();
+      if (b.width && b.height) named.push({ x: b.left - box.left - 4, y: b.top - box.top - 4, w: b.width + 8, h: b.height + 8 });
+    }
+    const free = (r) => !named.some((q) => r.x < q.x + q.w + 2 && q.x < r.x + r.w + 2 && r.y < q.y + q.h + 2 && q.y < r.y + r.h + 2);
+    const rootRects = [];
+    for (const [n, p] of [...order].reverse()) {
       if (focus !== null && inFocus(n)) continue;
-      // Every map's root is named (CON-210); a node only under the pointer.
+      // Roots are named where they fit; a node only under the pointer.
       if (!(n.kind === "project" || n.root || n === hover || (selected && selected.node === n) || (graph.search && searchRank(n) === 2))) continue;
       if (focus !== null && n !== hover) continue;
       // While a search shows its answer, only its nodes are named (CON-218).
@@ -1350,13 +1367,21 @@ const graph = (() => {
       // The site's first screen (CON-217) names only what the pointer is on: the graph is the picture.
       if (embedGraph && n !== hover && !(selected && selected.node === n)) continue;
       if (embedGraph && graph.caption && graph.caption.node === n && n !== hover) continue;
-      if (n.root) rootLabels++;
       const label = plain(n.kind === "project" ? $("project").textContent : (n.root ? `#${n.map} ${n.title}` : n.text));
       const text = label.length > 60 ? label.slice(0, 60) + "…" : label;
-      cx.fillStyle = "rgba(15,17,21,.8)"; const tw = cx.measureText(text).width;
-      cx.fillRect(p.x - tw / 2 - 4, p.y + p.r + 3, tw + 8, 16);
-      cx.fillStyle = n.kind === "project" ? "#fff" : "#e6e9ef"; cx.fillText(text, p.x, p.y + p.r + 15);
+      const tw = cx.measureText(text).width, bw = tw + 8, bh = 16;
+      // What the pointer or a selection is on is always named; the rest only where it fits.
+      const must = n === hover || (selected && selected.node === n) || (graph.search && searchRank(n) === 2);
+      const spots = [[p.x - bw / 2, p.y + p.r + 3], [p.x - bw / 2, p.y - p.r - 3 - bh], [p.x + p.r + 4, p.y - bh / 2], [p.x - p.r - 4 - bw, p.y - bh / 2]];
+      let at = spots.map(([x, y]) => ({ x, y, w: bw, h: bh })).find(free);
+      if (!at && !must) continue;
+      if (!at) at = { x: spots[0][0], y: spots[0][1], w: bw, h: bh };
+      named.push(at);
+      if (n.root) { rootLabels++; rootRects.push({ ...at, key: n.key }); }
+      cx.fillStyle = "rgba(15,17,21,.8)"; cx.fillRect(at.x, at.y, bw, bh);
+      cx.fillStyle = n.kind === "project" ? "#fff" : "#e6e9ef"; cx.fillText(text, at.x + bw / 2, at.y + 12);
     }
+    graph.rootRects = rootRects;
     if (embedGraph) drawTour(at);
     graph.lastProjection = at;
     graph.rootLabels = rootLabels;

@@ -1,0 +1,391 @@
+screenshot journal.png
+screenshot mindmaps.png
+screenshot mindmaps-rotated.png
+screenshot mindmaps-panel.png
+screenshot mindmaps-edge-panel.png
+screenshot mindmap-view.png
+screenshot mindmap-node.png
+screenshot flowcharts.png
+screenshot flowchart-hover.png
+screenshot flowchart-sheet.png
+screenshot flowchart-full.png
+screenshot games.png
+screenshot agents.png
+screenshot updates.png
+screenshot updates-commit-card.png
+screenshot updates-scrubbed.png
+screenshot updates-present-916.png
+changes made: entry 45 at 1796245319209; node 4 68 at 1796245322218; flowchart 10 at 1796245325227; log s-builder at 1796245328227; commit live at 1796245331238
+screenshot agents-after-live-line.png
+screenshot journal-after-live-entry.png
+screenshot mindmaps-after-live-node.png
+screenshot w900-updates.png
+screenshot w900-journal.png
+screenshot w900-agents.png
+screenshot phone-updates.png
+screenshot phone-journal.png
+screenshot phone-mindmaps.png
+screenshot phone-flowcharts.png
+screenshot phone-games.png
+screenshot phone-agents.png
+screenshot phone-flowchart.png
+screenshot phone-agents-chat.png
+screenshot phone-updates-card.png
+screenshot phone-mindmap.png
+screenshot theme-switched-light.png
+screenshot theme-switched-dark.png
+screenshot light-updates.png
+screenshot light-journal.png
+screenshot light-mindmaps.png
+screenshot light-flowcharts.png
+screenshot light-games.png
+screenshot light-agents.png
+{
+  "journal_rows": 44,
+  "state_applied_ms": 61,
+  "project_name": "demo-project7tJWdY",
+  "live": "live",
+  "graph_nodes": 57,
+  "graph_frame_ms": 0.9,
+  "rotated": true,
+  "click_at": [
+    836,
+    479
+  ],
+  "panel_entries": 2,
+  "panel_charts": 1,
+  "panel_title": "A decision",
+  "maps_debug": {
+    "maps": 8,
+    "edges": 1,
+    "graphNodes": 57
+  },
+  "edge_panel": 1,
+  "mm_root_labels": [
+    8,
+    8
+  ],
+  "mm_view_open": true,
+  "mm_target_at_root": true,
+  "mm_nodes": [
+    7,
+    7
+  ],
+  "mm_others_drawn_still": [
+    true,
+    true
+  ],
+  "mm_label_overlaps": [
+    0,
+    7
+  ],
+  "mm_all_in_view": 0,
+  "mm_rotates_around_map": [
+    true,
+    164
+  ],
+  "mm_zoom_button": true,
+  "mm_node_sheet": [
+    1,
+    1
+  ],
+  "mm_back": true,
+  "mm_live_cam_before": "{\"px\":-130.64,\"py\":166.41,\"dist\":2196.44,\"yaw\":1.32,\"pitch\":0.65,\"tx\":487.22,\"ty\":149.37,\"tz\":52.3}",
+  "charts": 2,
+  "chart_zoomed": true,
+  "chart_panned": true,
+  "fc_hover": {
+    "dimmed": true,
+    "litNodes": 4,
+    "expectedNodes": 4,
+    "litArrows": 4,
+    "expectedArrows": 4,
+    "litRightNodes": true
+  },
+  "fc_sheet": {
+    "open": true,
+    "arrows": 4,
+    "expectedArrows": 4,
+    "entries": 1,
+    "refs": 1,
+    "selected": true
+  },
+  "fc_ref_opens_journal": true,
+  "fc_full": {
+    "open": true,
+    "svgs": 1,
+    "zoomed": true,
+    "fits": true
+  },
+  "fc_back": true,
+  "fc_wheel_room": [
+    1215,
+    675,
+    1039,
+    842
+  ],
+  "fc_plain_wheel_scrolls": {
+    "scrolled": true,
+    "sameZoom": true
+  },
+  "fc_live_zoom_before": 1.2183544303797469,
+  "g_table": {
+    "seats": 3,
+    "players": 3,
+    "pot": 30,
+    "potShown": "Pot 30",
+    "board": 0,
+    "boardState": 0
+  },
+  "g_no_hole_faces": true,
+  "g_watch_only": true,
+  "g_state_note": "On · Texas hold'em, play money",
+  "g_in_place": [
+    true,
+    true,
+    true
+  ],
+  "sessions": 2,
+  "conversation_items": 6,
+  "u_commits": 15,
+  "u_nodes": 53,
+  "u_updates_named": 14,
+  "u_card_title": "A commit made live",
+  "u_card_updates": 5,
+  "u_play_counts": [
+    3,
+    11,
+    16,
+    24,
+    29,
+    37,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53,
+    53
+  ],
+  "u_play_monotonic": true,
+  "u_play_reached_all": true,
+  "u_play_first_date": "2026-12-02 21:02",
+  "u_scrub_half": [
+    19,
+    53
+  ],
+  "u_present_hides": true,
+  "u_frame_aspect": 0.563,
+  "u_commits_before_live": 15,
+  "svg_check": {
+    "error": false,
+    "circles": 53,
+    "visible": 53,
+    "titled": true,
+    "commitLinks": 15,
+    "githubLinks": 15,
+    "web": "https://github.com/demo-owner/demo-project"
+  },
+  "svg_bytes": 25642,
+  "exports": {
+    "1080x1920": {
+      "name": "demo-project7tJWdY-updates-1080x1920-2026-12-02.mp4",
+      "bytes": 1316363,
+      "codec": "h264",
+      "w": 1080,
+      "h": 1920,
+      "fps": "30/1",
+      "duration": 3
+    },
+    "1080x1350": {
+      "name": "demo-project7tJWdY-updates-1080x1350-2026-12-02.mp4",
+      "bytes": 948420,
+      "codec": "h264",
+      "w": 1080,
+      "h": 1350,
+      "fps": "240/1",
+      "duration": 3
+    },
+    "1080x1080": {
+      "name": "demo-project7tJWdY-updates-1080x1080-2026-12-02.mp4",
+      "bytes": 769003,
+      "codec": "h264",
+      "w": 1080,
+      "h": 1080,
+      "fps": "30/1",
+      "duration": 3
+    },
+    "1920x1080": {
+      "name": "demo-project7tJWdY-updates-1920x1080-2026-12-02.mp4",
+      "bytes": 1283957,
+      "codec": "h264",
+      "w": 1920,
+      "h": 1080,
+      "fps": "30/1",
+      "duration": 3
+    },
+    "gif": {
+      "name": "demo-project7tJWdY-updates-2026-12-02.gif",
+      "bytes": 1266973,
+      "codec": "gif",
+      "w": 600,
+      "h": 418,
+      "fps": "15/1",
+      "duration": 3
+    }
+  },
+  "fc_svg_download": {
+    "name": "demo-project7tJWdY-flowchart-9-2026-12-02.svg",
+    "error": false,
+    "symbols": 6,
+    "expected": 6
+  },
+  "u_commits_after_live": 15,
+  "u_live_commit": "A commit made live",
+  "fc_live_redrawn": {
+    "full": true,
+    "added": true,
+    "zoom": 1.2183544303797469,
+    "sheet": true
+  },
+  "mm_live_redrawn": [
+    true,
+    true,
+    true,
+    true
+  ],
+  "touched": {
+    "added": 1,
+    "removed": 0,
+    "entryRows": 1,
+    "charts": 0,
+    "chartSvgs": 1,
+    "entryAt": 1796245319215
+  },
+  "entry_to_row_ms": 6,
+  "old_rows_kept": true,
+  "journal_rows_after": 45,
+  "conversation_last": "It has a WebSocket already. And now a line came live.",
+  "graph_nodes_after": 58,
+  "w900_rail": true,
+  "phone_overflow": {
+    "updates": {
+      "tab": "updates",
+      "scroll": 390,
+      "view": 390
+    },
+    "journal": {
+      "tab": "journal",
+      "scroll": 390,
+      "view": 390
+    },
+    "mindmaps": {
+      "tab": "mindmaps",
+      "scroll": 390,
+      "view": 390
+    },
+    "flowcharts": {
+      "tab": "flowcharts",
+      "scroll": 390,
+      "view": 390
+    },
+    "games": {
+      "tab": "games",
+      "scroll": 390,
+      "view": 390
+    },
+    "agents": {
+      "tab": "agents",
+      "scroll": 390,
+      "view": 390
+    }
+  },
+  "fc_phone": {
+    "full": true,
+    "pinch": true,
+    "tapSheet": true,
+    "overflow": true
+  },
+  "phone_tabbar": true,
+  "phone_tabs_reached": true,
+  "phone_chat_open": true,
+  "phone_back_target": [
+    66,
+    76,
+    "<button id=\"back\" class=\"back\">← Sessions</button>"
+  ],
+  "phone_back": true,
+  "touch_rotate": true,
+  "touch_pinch_zoom": true,
+  "touch_two_finger_pan": true,
+  "touch_tap_at": [
+    213.45450919414247,
+    540.5477038714935
+  ],
+  "touch_tap_card": true,
+  "phone_maps_drawer": true,
+  "phone_map_open": true,
+  "phone_map_gestures": [
+    true,
+    true
+  ],
+  "phone_map_node": true,
+  "theme_switch": {
+    "start": {
+      "theme": null,
+      "bg": "#0B0E14",
+      "chartText": "rgb(226, 232, 240)",
+      "gamesCard": "rgb(23, 27, 35)",
+      "icon": "☀"
+    },
+    "switched": {
+      "theme": "light",
+      "bg": "#FBFAF8",
+      "chartText": "rgb(15, 23, 42)",
+      "gamesCard": "rgb(241, 240, 238)",
+      "icon": "☾"
+    },
+    "reloaded": {
+      "theme": "light",
+      "bg": "#FBFAF8",
+      "chartText": "rgb(15, 23, 42)",
+      "gamesCard": "rgb(241, 240, 238)",
+      "icon": "☾"
+    },
+    "back": {
+      "theme": "dark",
+      "bg": "#0B0E14",
+      "chartText": "rgb(226, 232, 240)",
+      "gamesCard": "rgb(23, 27, 35)",
+      "icon": "☀"
+    }
+  },
+  "theme_ok": true,
+  "theme_follows_system": true,
+  "requests_while_idle": [],
+  "sockets": [
+    "ws://127.0.0.1:43789/dashboard/project/32c2db8ad2d62a0e/games/ws?token=…",
+    "ws://127.0.0.1:43789/dashboard/project/32c2db8ad2d62a0e/ws?token=…",
+    "ws://127.0.0.1:43789/dashboard/project/32c2db8ad2d62a0e/log/s-builder/ws?token=…",
+    "ws://127.0.0.1:43789/dashboard/project/32c2db8ad2d62a0e/games/ws?token=…",
+    "ws://127.0.0.1:43789/dashboard/project/32c2db8ad2d62a0e/ws?token=…",
+    "ws://127.0.0.1:43789/dashboard/project/32c2db8ad2d62a0e/games/ws?token=…",
+    "ws://127.0.0.1:43789/dashboard/project/32c2db8ad2d62a0e/ws?token=…"
+  ],
+  "console_errors": []
+}
+svg file page: ["file:///tmp/dashproof/exports/updates.svg","image/svg+xml",53]
+screenshot svg-file-card.png
+{"svg_file_card":true}
