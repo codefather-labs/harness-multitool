@@ -324,6 +324,9 @@ pub struct JournalRecord {
     /// Where its evidence is kept, answered when one entry is read.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proofs: Vec<String>,
+    /// On a shared daemon, the member whose session wrote it (CON-225).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 /// The two map tools (ADR 0011).

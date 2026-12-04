@@ -242,7 +242,13 @@ fn connection(daemon: &Arc<Daemon>, socket: Socket) {
         conn.flush();
         return conn.close();
     }
-    conn.send(json!({"welcome": {"protocol": PROTOCOL, "pid": std::process::id(), "build": crate::build_id(), "port": daemon.port(), "instance": daemon.instance()}}));
+    // A shared daemon's member, as the remote relay stamped them (CON-225); on this socket, reached
+    // only by this machine's user, anyone else is that user.
+    let caller = match hello["hello"]["member"].as_str() {
+        Some(name) if hello["hello"]["remote"] == true => crate::Caller::Member { name: name.to_string(), admin: hello["hello"]["admin"] == true },
+        _ => crate::Caller::Local,
+    };
+    conn.send(json!({"welcome": {"protocol": PROTOCOL, "pid": std::process::id(), "build": crate::build_id(), "port": daemon.port(), "instance": daemon.instance(), "member": match &caller { crate::Caller::Member { name, .. } => json!(name), crate::Caller::Local => Value::Null }}}));
     for line in lines {
         let Ok(line) = line else { break };
         if !conn.alive.load(Ordering::SeqCst) {
@@ -251,14 +257,14 @@ fn connection(daemon: &Arc<Daemon>, socket: Socket) {
         let Ok(message) = serde_json::from_str::<Value>(&line) else { continue };
         let Some(id) = message["id"].as_u64() else { continue };
         if let Some(kind) = message["subscribe"].as_str() {
-            subscribe(daemon, &conn, id, kind, &message);
+            subscribe(daemon, &conn, id, kind, &message, &caller);
         } else if let Some(sub) = message["unsubscribe"].as_u64() {
             if let Some(flag) = conn.subs.lock().expect("subscriptions").remove(&sub) {
                 flag.store(false, Ordering::SeqCst);
             }
             conn.send(json!({"id": id, "status": 200, "reply": {"ok": true}}));
         } else {
-            let (daemon, conn) = (daemon.clone(), conn.clone());
+            let (daemon, conn, caller) = (daemon.clone(), conn.clone(), caller.clone());
             std::thread::spawn(move || {
                 let text = |key: &str| message[key].as_str().unwrap_or_default().to_string();
                 let body = match &message["body"] {
@@ -266,7 +272,7 @@ fn connection(daemon: &Arc<Daemon>, socket: Socket) {
                     Value::Null => String::new(),
                     other => other.to_string(),
                 };
-                let (status, reply) = daemon.route(&text("method"), &text("path"), &text("query"), &body, true);
+                let (status, reply) = daemon.route_as(&text("method"), &text("path"), &text("query"), &body, &caller);
                 conn.send(json!({"id": id, "status": status, "reply": reply}));
                 // The reply to a stop goes out before every connection closes.
                 if daemon.stopping() {
@@ -283,7 +289,7 @@ fn connection(daemon: &Arc<Daemon>, socket: Socket) {
 }
 
 /// Pushes a window's events to the connection as they come, from the same queues HTTP polls read.
-fn subscribe(daemon: &Arc<Daemon>, conn: &Arc<Conn>, id: u64, kind: &str, message: &Value) {
+fn subscribe(daemon: &Arc<Daemon>, conn: &Arc<Conn>, id: u64, kind: &str, message: &Value, caller: &crate::Caller) {
     let Some(window) = message["window"].as_str().map(str::to_string) else {
         conn.send(json!({"id": id, "status": 400, "reply": {"error": "window is required"}}));
         return;
@@ -299,10 +305,10 @@ fn subscribe(daemon: &Arc<Daemon>, conn: &Arc<Conn>, id: u64, kind: &str, messag
     let flag = Arc::new(AtomicBool::new(true));
     conn.subs.lock().expect("subscriptions").insert(id, flag.clone());
     let mut after = message["after"].as_u64().unwrap_or(0);
-    let (daemon, conn) = (daemon.clone(), conn.clone());
+    let (daemon, conn, caller) = (daemon.clone(), conn.clone(), caller.clone());
     std::thread::spawn(move || {
         while flag.load(Ordering::SeqCst) && conn.alive.load(Ordering::SeqCst) && !daemon.stopping() {
-            let (status, reply) = daemon.route("GET", path, &format!("window={window}&after={after}"), "", true);
+            let (status, reply) = daemon.route_as("GET", path, &format!("window={window}&after={after}"), "", &caller);
             // A daemon that stops ends no subscription: the client subscribes again in the next one.
             if !flag.load(Ordering::SeqCst) || daemon.stopping() {
                 break;

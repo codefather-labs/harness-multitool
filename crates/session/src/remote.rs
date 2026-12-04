@@ -153,6 +153,8 @@ pub type MakeHost = Arc<dyn Fn(&Settings, Arc<dyn Fn(u64) -> Option<String> + Se
 struct Window {
     sessions: Sessions,
     root: String,
+    /// The shared daemon's member who opened it (CON-225), as the daemon stamped its open.
+    member: Option<String>,
     events: VecDeque<(u64, Value)>,
     next: u64,
     reload: Arc<AtomicBool>,
@@ -1053,6 +1055,8 @@ impl DaemonHost {
                 }
                 let choice = stored.get(&session);
                 agents.push(json!({
+                    // On a shared daemon, whose agent it is (CON-225).
+                    "member": window.member,
                     "nick": nicks.get(&session),
                     "id": session,
                     "adapter": choice.map(|c| c.provider.as_str()),
@@ -1587,7 +1591,7 @@ impl DaemonHost {
             None => {
                 let sessions = Sessions::new(factory, root.clone()).with_data_dir(&self.data_dir.to_string_lossy());
                 let next = self.ended_seq.lock().expect("ended seq").remove(id).unwrap_or(0);
-                windows.insert(id.to_string(), Window { sessions, root, events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
+                windows.insert(id.to_string(), Window { sessions, root, member: op["member"].as_str().map(str::to_string), events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
             }
         }
         if let Some(window) = windows.get_mut(id) {

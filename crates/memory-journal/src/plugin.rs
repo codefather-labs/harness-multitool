@@ -50,6 +50,7 @@ fn record(e: journal::Entry) -> JournalRecord {
         blocked_by: e.blocked_by.iter().map(|id| *id as u64).collect(),
         blocker_dropped: e.blocker_dropped.iter().map(|id| *id as u64).collect(),
         proofs: Vec::new(),
+        member: e.member.clone(),
         // Only work items are open tasks: a mark (verified, specification, ...) never is (journal#587).
         open: e.flags.iter().any(|f| f.open && journal::closable(&f.flag)),
     }
@@ -83,6 +84,15 @@ impl JournalMemory {
         self.conn
             .borrow()
             .execute("UPDATE entries SET session_id = ?1 WHERE id = ?2 AND session_id IS NULL", rusqlite::params![session, id as i64])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// Notes the shared daemon's member whose session wrote entry `id`, once (CON-225).
+    pub fn set_member(&self, id: u64, member: &str) -> Result<(), String> {
+        self.conn
+            .borrow()
+            .execute("UPDATE entries SET member = ?1 WHERE id = ?2 AND member IS NULL", rusqlite::params![member, id as i64])
             .map(|_| ())
             .map_err(|e| e.to_string())
     }

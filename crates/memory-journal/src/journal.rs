@@ -1429,6 +1429,9 @@ pub struct Entry {
     pub feature: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_artifact: Option<String>,
+    /// The member of a shared daemon whose session wrote it (CON-225).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub flags: Vec<FlagState>,
     /// References to and from other entries.
@@ -1501,7 +1504,7 @@ pub struct FlagState {
 }
 
 const ENTRY_COLUMNS: &str = "e.id, e.created_at, e.category, e.salience, e.body, e.agent, \
-                             e.agent_id, e.session_id, e.feature, e.source_artifact";
+                             e.agent_id, e.session_id, e.feature, e.source_artifact, e.member";
 
 fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
     Ok(Entry {
@@ -1516,6 +1519,7 @@ fn entry_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Entry> {
         session_id: r.get(7)?,
         feature: r.get(8)?,
         source_artifact: r.get(9)?,
+        member: r.get(10)?,
         tags: Vec::new(),
         flags: Vec::new(),
         links: Vec::new(),

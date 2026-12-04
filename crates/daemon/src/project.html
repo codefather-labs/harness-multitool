@@ -577,7 +577,7 @@ function flagsHtml(e) {
 }
 function entryHead(e) {
   return `<span class="id">#${e.id}</span><span class="date">${esc((e.created || "").slice(0, 16).replace("T", " "))}</span>` +
-    `<span class="cat">${esc(e.category)}</span>${(e.tags || []).map((t) => `<span class="chip">${esc(t)}</span>`).join("")}${flagsHtml(e)}` +
+    `<span class="cat">${esc(e.category)}</span>${e.member ? `<span class="chip member" title="the member of a shared daemon who wrote it (CON-225)">@${esc(e.member)}</span>` : ""}${(e.tags || []).map((t) => `<span class="chip">${esc(t)}</span>`).join("")}${flagsHtml(e)}` +
     `<span class="title">${refsHtml(entryTitle(e))}</span>`;
 }
 function entryBody(e) {
@@ -644,7 +644,7 @@ function addOption(select, value) {
 function filterRow(row) {
   const e = store.entries.get(+row.dataset.id);
   const words = $("q").value.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = `#${e.id} ${e.category} ${(e.tags || []).join(" ")} ${e.body}`.toLowerCase();
+  const text = `#${e.id} ${e.category} ${e.member ? "@" + e.member : ""} ${(e.tags || []).join(" ")} ${e.body}`.toLowerCase();
   const ok = words.every((w) => text.includes(w)) && (!$("cat").value || e.category === $("cat").value) &&
     (!$("flag").value || (e.flags || []).some((f) => f.flag === $("flag").value));
   row.hidden = !ok;

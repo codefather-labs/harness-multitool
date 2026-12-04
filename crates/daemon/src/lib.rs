@@ -296,6 +296,8 @@ pub struct Daemon {
     local: Mutex<Option<Arc<socket::Server>>>,
     /// A shared daemon's listener for remote windows (CON-225), when it has members.
     remote: Mutex<Option<remote::Server>>,
+    /// Which member opened each window, on a shared daemon (CON-225): a member reaches only their own.
+    window_members: Mutex<HashMap<String, String>>,
     /// This daemon, apart from any other: a client knows by it that the daemon was replaced, even
     /// by one in the same process.
     instance: String,
@@ -351,6 +353,14 @@ pub struct Address {
     /// has no members, so nothing listens for them.
     #[serde(default)]
     pub remote_port: u16,
+}
+
+/// Who a request over the socket comes from (CON-225): this machine's own client, or a member of a
+/// shared daemon, as the remote relay stamped its hello.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    Local,
+    Member { name: String, admin: bool },
 }
 
 /// How often a daemon checks that its folder still publishes it (CON-155).
@@ -510,6 +520,7 @@ impl Daemon {
             channels_stopped: std::sync::atomic::AtomicBool::new(false),
             local: Mutex::new(Some(local.clone())),
             remote: Mutex::new(remote_server),
+            window_members: Mutex::new(HashMap::new()),
             instance: uuid::Uuid::new_v4().to_string(),
             games: games::Games::new(data_dir),
         });
@@ -1458,6 +1469,46 @@ impl Daemon {
 
     /// One request, by method and path, whichever way it came: HTTP, or the local socket, whose
     /// clients are admin since only this user can open it (CON-130).
+    /// A request of a connection's caller (CON-225 T2): this machine's own clients may do anything;
+    /// a member of a shared daemon may work in their own windows and the projects' journals, and
+    /// only an admin stops, reloads or reads the daemon's own state and its Telegram.
+    pub(crate) fn route_as(self: &Arc<Self>, method: &str, path: &str, query: &str, body: &str, caller: &Caller) -> (u16, Value) {
+        let Caller::Member { name, admin } = caller else { return self.route(method, path, query, body, true) };
+        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers") || path.starts_with("/telegram/");
+        if admin_only && !admin {
+            return (403, json!({"error": format!("{path} is an admin's on a shared daemon, and {name} is not one (CON-225)")}));
+        }
+        // The window a request names, in its body or its query.
+        let mut input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let named = input["window"].as_str().map(str::to_string).or_else(|| query.split('&').find_map(|kv| kv.strip_prefix("window=")).map(str::to_string));
+        if let Some(window) = &named {
+            let mut owners = self.window_members.lock().expect("window members");
+            match owners.get(window) {
+                Some(owner) if owner != name => return (403, json!({"error": "that window is another member's (CON-225)"})),
+                Some(_) => {}
+                // A window is its opener's from its first request on.
+                None => {
+                    owners.insert(window.clone(), name.clone());
+                }
+            }
+        }
+        // What a member's request writes is theirs: the member is stamped, never taken from them.
+        let body = if input.is_object() {
+            input["member"] = json!(name);
+            input.to_string()
+        } else {
+            body.to_string()
+        };
+        let (status, reply) = self.route(method, path, query, &body, true);
+        // A window registered now is its member's.
+        if status == 200
+            && let Some(window) = reply["window"].as_str()
+        {
+            self.window_members.lock().expect("window members").entry(window.to_string()).or_insert_with(|| name.clone());
+        }
+        (status, reply)
+    }
+
     fn route(self: &Arc<Self>, method: &str, path: &str, query: &str, body: &str, admin: bool) -> (u16, Value) {
         let body = body.to_string();
         let stopping = self.state.lock().expect("daemon state").shutting_down;
@@ -2046,6 +2097,15 @@ impl Daemon {
             Ok(result) => {
                 if let (memory::Call::JournalAdd { .. }, Some(session), Some(id)) = (&call, &writer, result["id"].as_u64()) {
                     let _ = store.set_session(id, session);
+                }
+                // On a shared daemon, the member who wrote it (CON-225): stamped on their own
+                // requests, else the member whose window the writing session is in (a delegate's
+                // tools reach the journal from a process on this machine).
+                let member = serde_json::from_str::<Value>(body).ok().and_then(|b| b["member"].as_str().map(str::to_string)).or_else(|| {
+                    request.window.as_deref().and_then(|w| self.window_members.lock().expect("window members").get(w).cloned())
+                });
+                if let (memory::Call::JournalAdd { .. }, Some(member), Some(id)) = (&call, &member, result["id"].as_u64()) {
+                    let _ = store.set_member(id, member);
                 }
                 let closed = match &call {
                     memory::Call::JournalClose { id, .. } => Some(*id),

@@ -94,11 +94,13 @@ CREATE TABLE IF NOT EXISTS mindmap_xlinks (
 /// Columns added after v0.23.1, whose journals already hold the tables:
 /// `CREATE TABLE IF NOT EXISTS` leaves an existing table as it is, so each is
 /// added here when missing (journal#108).
-const COLUMNS: [(&str, &str, &str); 4] = [
+const COLUMNS: [(&str, &str, &str); 5] = [
     ("mindmaps", "shared", "INTEGER NOT NULL DEFAULT 0"),
     ("mindmaps", "layout", "TEXT NOT NULL DEFAULT 'mindmap'"),
     ("mindmaps", "direction", "TEXT NOT NULL DEFAULT 'down'"),
     ("mindmap_nodes", "author", "TEXT"),
+    // A shared daemon's member who wrote an entry (CON-225 T2).
+    ("entries", "member", "TEXT"),
 ];
 
 /// Bring the mind-map tables of an opened journal up to date.
