@@ -17,6 +17,5 @@ Each page here is one task, shown live. On [harness-multitool.dev](https://harne
 | [Work from Telegram](telegram.md) | messages, files and plan approval from the phone |
 | [Keep the knowledge graph](knowledge-graph.md) | a work branch from todo to proof and close, and journal search |
 | [Rely on the daemon](daemon.md) | connecting, a lost daemon coming back, a conversation that went on meanwhile |
-| [A shared daemon for a team](shared-daemon.md) | one daemon on the project's server, members and their tokens, MULTITOOL_DAEMON_URL |
 | [Carry a conversation anywhere: dump and load](chats.md) | a conversation dumped with its journal and maps, loaded as a new one, and going on where it was |
 | [Work in tabs](tabs.md) | tabs, nicks, switching, and a busy tab behind |

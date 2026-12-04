@@ -1,7 +1,7 @@
 # A shared daemon for a team
 
 One multitool daemon on the project's server, and each developer's window connected to it
-(CON-225, [ADR 0032](../decisions/0032-shared-daemon.md)). This page covers what is built: the
+(CON-225, [ADR 0032](decisions/0032-shared-daemon.md)). This page covers what is built: the
 connection, its members, their worktrees, the team feed and Telegram per member. A server profile
 and sign-in per member are still to come: until then every member's agents run on the server's own
 Claude Code and Codex sign-in.
@@ -61,7 +61,7 @@ Claude Code and Codex sign-in.
    multitool team feed done wake       # plan_approved | spec | done, and wake | wait | off
    ```
 7. Telegram, optional: one bot for the daemon (Settings > Telegram, as on any machine, see
-   [Telegram](../telegram.md)). Each member sends `/id` to the bot, and an admin binds it:
+   [Telegram](telegram.md)). Each member sends `/id` to the bot, and an admin binds it:
 
    ```sh
    multitool members telegram alice 123456789

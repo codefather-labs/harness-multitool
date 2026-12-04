@@ -18,7 +18,7 @@ Only users listed in `allowed_users` are delivered (CON-52):
 - an empty list delivers nothing;
 - the list changes only in the configuration, never through the channel;
 - `/id` answers anyone with their own user id and nothing else, so you can learn yours before you are allowed.
-- On a shared daemon (CON-225), a member's id bound with `multitool members telegram <name> <id>` is allowed too, and reaches only that member's sessions; only an admin gets the Service menu ([A shared daemon for a team](how-to/shared-daemon.md)).
+- On a shared daemon (CON-225), a member's id bound with `multitool members telegram <name> <id>` is allowed too, and reaches only that member's sessions; only an admin gets the Service menu ([A shared daemon for a team](shared-daemon.md)).
 
 The bot token is the harness's own. It appears in no log, status or error, and the settings page never shows a saved token (CON-52, CON-87).
 
