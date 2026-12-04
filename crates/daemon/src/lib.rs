@@ -38,6 +38,7 @@ pub mod tunnels;
 pub mod pasm;
 pub mod members;
 pub mod remote;
+pub mod team;
 mod pasm_route;
 pub use pasm_route::signature as pasm_signature;
 
@@ -298,6 +299,9 @@ pub struct Daemon {
     remote: Mutex<Option<remote::Server>>,
     /// Which member opened each window, on a shared daemon (CON-225): a member reaches only their own.
     window_members: Mutex<HashMap<String, String>>,
+    /// Each member's project folders, as their machine names them, mapped to their worktrees here
+    /// (CON-225 T3).
+    member_roots: Mutex<HashMap<(String, String), String>>,
     /// This daemon, apart from any other: a client knows by it that the daemon was replaced, even
     /// by one in the same process.
     instance: String,
@@ -521,6 +525,7 @@ impl Daemon {
             local: Mutex::new(Some(local.clone())),
             remote: Mutex::new(remote_server),
             window_members: Mutex::new(HashMap::new()),
+            member_roots: Mutex::new(HashMap::new()),
             instance: uuid::Uuid::new_v4().to_string(),
             games: games::Games::new(data_dir),
         });
@@ -1491,6 +1496,26 @@ impl Daemon {
                     owners.insert(window.clone(), name.clone());
                 }
             }
+        }
+        // The project a member's request names, as it is on this server (CON-225 T3): found by its
+        // remote, and worked in the member's own worktree of the server's checkout.
+        if let Some(client_root) = input["root"].as_str().map(str::to_string) {
+            let key = (name.clone(), client_root.clone());
+            let server_root = if let Some(remote) = input["remote"].as_str() {
+                let Some(checkout) = team::checkout_for(&self.data_dir, remote) else {
+                    return (404, json!({"error": format!("this shared daemon serves no project of the remote {remote}: an admin maps it to the server's checkout with `multitool team project <remote> <checkout>`")}));
+                };
+                match team::worktree(&checkout, name) {
+                    Ok(dir) => dir.to_string_lossy().into_owned(),
+                    Err(e) => return (500, json!({"error": format!("{name}'s worktree of {}: {e}", checkout.display())})),
+                }
+            } else if let Some(known) = self.member_roots.lock().expect("member roots").get(&key) {
+                known.clone()
+            } else {
+                return (400, json!({"error": "a shared daemon knows a project by its git remote, and this window sent none: open multitool in a clone of the project (CON-225)"}));
+            };
+            self.member_roots.lock().expect("member roots").insert(key, server_root.clone());
+            input["root"] = json!(server_root);
         }
         // What a member's request writes is theirs: the member is stamped, never taken from them.
         let body = if input.is_object() {

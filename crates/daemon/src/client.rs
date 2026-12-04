@@ -458,7 +458,9 @@ impl Client {
 
     /// A tab's window, with its host window and tab: the daemon can then ask which session it holds.
     pub fn register_tab(&self, root: &str, host: Option<&str>, tab: u64) -> Result<Registered, String> {
-        let body = self.ok("POST", "/register", &json!({"root": root, "host": host, "tab": tab}).to_string()).map_err(|e| format!("registering with the daemon: {e}"))?;
+        // A shared daemon finds the project by its remote (CON-225 T3).
+        let remote = remote().and_then(|_| crate::git_origin(root));
+        let body = self.ok("POST", "/register", &json!({"root": root, "host": host, "tab": tab, "remote": remote}).to_string()).map_err(|e| format!("registering with the daemon: {e}"))?;
         match (body["window"].as_str(), body["url"].as_str()) {
             (Some(window), Some(url)) => Ok(Registered { window: window.to_string(), url: url.to_string() }),
             _ => Err(format!("the daemon refused: {body}")),

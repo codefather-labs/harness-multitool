@@ -194,6 +194,15 @@ enum MembersAction {
 }
 
 #[derive(Subcommand)]
+enum TeamAction {
+    /// Serve a project to the members: its remote (any form: git@host:org/repo.git, https://...)
+    /// and the server's checkout of it. Each member gets a worktree of it on first use.
+    Project { remote: String, checkout: PathBuf },
+    /// The projects served, and each member's worktree made so far.
+    List,
+}
+
+#[derive(Subcommand)]
 enum RemoteAction {
     /// Keep the member token for a shared daemon's address in ~/.harness/remotes.toml (0600). The
     /// token is read from standard input, so it is not left in the shell's history.
@@ -432,6 +441,12 @@ enum Command {
         #[command(subcommand)]
         action: MembersAction,
     },
+    /// A shared daemon's projects (CON-225): which checkout on this server each remote is. Its
+    /// members' windows name a project by its remote, and work in worktrees of that checkout.
+    Team {
+        #[command(subcommand)]
+        action: TeamAction,
+    },
     /// This machine's windows on a shared daemon (CON-225): keep or forget the member token for its
     /// address, used when MULTITOOL_DAEMON_URL names it.
     Remote {
@@ -644,6 +659,26 @@ fn main() -> Result<()> {
                     members.save(&data).map_err(|e| anyhow!(e))?;
                     println!("{name} is no longer a member: their token is refused from their next connection");
                 }
+            }
+            Ok(())
+        }
+        Command::Team { action: TeamAction::Project { remote, checkout } } => {
+            let checkout = checkout.canonicalize().map_err(|e| anyhow!("{}: {e}", checkout.display()))?;
+            if git_toplevel(&checkout).as_deref() != Some(checkout.as_path()) {
+                return Err(anyhow!("{} is not the top of a git checkout", checkout.display()));
+            }
+            harness_daemon::team::add_project(&config::data_dir()?, &remote, &checkout).map_err(|e| anyhow!(e))?;
+            println!("{} is served as {}: members' windows in a clone of it work in worktrees under {}/.harness/worktrees/", harness_daemon::team::normalize_remote(&remote), checkout.display(), checkout.display());
+            Ok(())
+        }
+        Command::Team { action: TeamAction::List } => {
+            let projects = harness_daemon::team::projects(&config::data_dir()?);
+            if projects.is_empty() {
+                println!("no projects: `multitool team project <remote> <checkout>` serves one to the members");
+            }
+            for (remote, checkout) in projects {
+                let worktrees: Vec<String> = std::fs::read_dir(checkout.join(".harness").join("worktrees")).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+                println!("{remote} → {}{}", checkout.display(), if worktrees.is_empty() { String::new() } else { format!(" (worktrees: {})", worktrees.join(", ")) });
             }
             Ok(())
         }

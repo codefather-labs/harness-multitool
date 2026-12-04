@@ -2,8 +2,8 @@
 
 One multitool daemon on the project's server, and each developer's window connected to it
 (CON-225, [ADR 0032](../decisions/0032-shared-daemon.md)). This page covers what is built: the
-connection and its members. The members' worktrees and profiles, the team feed and Telegram per
-member are still to come.
+connection, its members and their worktrees. A server profile and sign-in per member, the team feed
+and Telegram per member are still to come.
 
 ## On the server
 
@@ -19,10 +19,19 @@ member are still to come.
 
    Only each token's SHA-256 is kept. `multitool members remove bob` refuses bob's token from his
    next connection.
-3. Fix the port remote windows reach, in the daemon's environment (the service's unit):
+3. Serve the project: tell the daemon which checkout on the server each remote is.
+
+   ```sh
+   multitool team project git@github.com:acme/app.git /srv/app
+   multitool team list
+   ```
+
+   A member's window, opened in their own clone of it, works on the server in
+   `/srv/app/.harness/worktrees/<member>`, on the branch `team/<member>`; the journal is one for all.
+4. Fix the port remote windows reach, in the daemon's environment (the service's unit):
    `MULTITOOL_REMOTE_PORT=7070`. The daemon listens there on 127.0.0.1 only, and only while it has
    members; restart it after adding the first one (`multitool daemon restart`).
-4. Forward `/daemon/ws` to it from the server's web server, with TLS, as for any WebSocket. With
+5. Forward `/daemon/ws` to it from the server's web server, with TLS, as for any WebSocket. With
    nginx:
 
    ```nginx
@@ -40,6 +49,7 @@ member are still to come.
 
 ```sh
 multitool remote login https://dev.example.com      # paste the token; kept in ~/.harness/remotes.toml (0600)
+cd ~/code/app                                       # a clone of the project: its remote names it
 MULTITOOL_DAEMON_URL=https://dev.example.com multitool
 ```
 

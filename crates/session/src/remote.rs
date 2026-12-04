@@ -2096,11 +2096,13 @@ impl RemoteSessions {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let window = format!("conv-{}-{now}", std::process::id());
         let environment = window_environment(environment);
-        let open = json!({"root": root, "settings": settings, "env": environment});
+        // A shared daemon finds the project by its git remote, not by this machine's path (CON-225).
+        let remote = harness_daemon::client::remote_address().and_then(|_| harness_daemon::git_origin(root));
+        let open = json!({"root": root, "settings": settings, "env": environment, "remote": remote});
         // Not connected yet (a daemon of another protocol is waited for): the window opens itself
         // there from its hook once the connection is made.
         if client.current() {
-            client.conversation_op(&json!({"window": window, "op": "open", "root": root, "settings": settings, "env": environment}))?;
+            client.conversation_op(&json!({"window": window, "op": "open", "root": root, "settings": settings, "env": environment, "remote": remote}))?;
         }
         let link = Arc::new(Mutex::new(Link { client: client.clone(), open, sessions: Default::default(), generation: 0 }));
         {
