@@ -178,6 +178,31 @@ fn public_or_whole_snapshot(data: &std::path::Path, root: &str, public: bool) ->
 }
 
 #[derive(Subcommand)]
+enum MembersAction {
+    /// Add a member and print their token once: only its hash is kept. The daemon opens its port
+    /// for remote windows at its next start (multitool daemon restart).
+    Add {
+        name: String,
+        /// May restart the daemon and change its global settings.
+        #[arg(long)]
+        admin: bool,
+    },
+    /// The members, and who is an admin.
+    List,
+    /// Remove a member: their token is refused at their next connection.
+    Remove { name: String },
+}
+
+#[derive(Subcommand)]
+enum RemoteAction {
+    /// Keep the member token for a shared daemon's address in ~/.harness/remotes.toml (0600). The
+    /// token is read from standard input, so it is not left in the shell's history.
+    Login { url: String },
+    /// Forget the token for that address.
+    Logout { url: String },
+}
+
+#[derive(Subcommand)]
 enum GraphAction {
     /// Write .harness/graph/graph.json, one item a line, before a push of main. Only in a project
     /// that turned it on (the folder .harness/graph is there); refused when a private word is left.
@@ -401,6 +426,18 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The members of a shared daemon (CON-225): who connects a window to this machine's daemon
+    /// from another, with MULTITOOL_DAEMON_URL. Run on the daemon's machine.
+    Members {
+        #[command(subcommand)]
+        action: MembersAction,
+    },
+    /// This machine's windows on a shared daemon (CON-225): keep or forget the member token for its
+    /// address, used when MULTITOOL_DAEMON_URL names it.
+    Remote {
+        #[command(subcommand)]
+        action: RemoteAction,
+    },
     /// The project's knowledge graph kept in its repository (CON-217, journal#1957): a public
     /// snapshot, with nothing private, at .harness/graph/graph.json.
     Graph {
@@ -579,6 +616,54 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Import { source, id } => import_conversation(&source, id.as_deref()),
+        Command::Members { action } => {
+            use harness_daemon::members::Members;
+            let data = config::data_dir()?;
+            let mut members = Members::load(&data);
+            match action {
+                MembersAction::Add { name, admin } => {
+                    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                    let token = members.add(&name, admin, now).map_err(|e| anyhow!(e))?;
+                    members.save(&data).map_err(|e| anyhow!(e))?;
+                    println!("{name} is a member{}. Their token, shown this once:\n\n  {token}\n", if admin { " (admin)" } else { "" });
+                    println!("On their machine: MULTITOOL_DAEMON_URL=https://<this server> multitool, with the token in MULTITOOL_DAEMON_TOKEN or kept by `multitool remote login https://<this server>`.");
+                    println!("The daemon opens its port for remote windows at its next start if it had no member before: multitool daemon restart (CON-225).");
+                }
+                MembersAction::List => {
+                    if members.members.is_empty() {
+                        println!("no members: this daemon takes no remote windows");
+                    }
+                    for m in &members.members {
+                        println!("{}{}", m.name, if m.admin { " (admin)" } else { "" });
+                    }
+                }
+                MembersAction::Remove { name } => {
+                    if !members.remove(&name) {
+                        return Err(anyhow!("{name} is not a member"));
+                    }
+                    members.save(&data).map_err(|e| anyhow!(e))?;
+                    println!("{name} is no longer a member: their token is refused from their next connection");
+                }
+            }
+            Ok(())
+        }
+        Command::Remote { action: RemoteAction::Login { url } } => {
+            harness_daemon::remote::ws_url(&url).map_err(|e| anyhow!(e))?;
+            eprintln!("The member token for {url} (from `multitool members add` on the daemon's machine):");
+            let mut token = String::new();
+            std::io::stdin().read_line(&mut token)?;
+            if token.trim().is_empty() {
+                return Err(anyhow!("no token given"));
+            }
+            let file = harness_daemon::remote::remember(&url, &token).map_err(|e| anyhow!(e))?;
+            println!("kept in {}. Connect with: MULTITOOL_DAEMON_URL={url} multitool", file.display());
+            Ok(())
+        }
+        Command::Remote { action: RemoteAction::Logout { url } } => {
+            let gone = harness_daemon::remote::forget(&url).map_err(|e| anyhow!(e))?;
+            println!("{}", if gone { "forgotten" } else { "no token was kept for that address" });
+            Ok(())
+        }
         Command::Graph { action: GraphAction::Export { enable } } => {
             let data = config::data_dir()?;
             let here = std::env::current_dir()?;
@@ -1485,7 +1570,9 @@ impl Live {
             match event {
                 Connection::Connected { pid, again } => {
                     w.reconnecting = None;
-                    let mut said = if again { format!("Reconnected to the daemon, pid {pid}.") } else { format!("Connected to the daemon, pid {pid}.") };
+                    // A shared daemon is named by its address (CON-225): its pid is the server's.
+                    let which = harness_daemon::client::remote_address().map_or_else(|| format!("the daemon, pid {pid}"), |url| format!("the shared daemon at {url}"));
+                    let mut said = if again { format!("Reconnected to {which}.") } else { format!("Connected to {which}.") };
                     // Said with the first connection, which would cover a toast of its own (CON-183).
                     if !again && let Some(n) = self.callbacks_to_approve().filter(|n| *n > 0) {
                         said.push_str(&format!(" This project has {n} callback handler{} to approve: Settings > Callbacks.", if n == 1 { "" } else { "s" }));
@@ -1494,7 +1581,8 @@ impl Live {
                 }
                 Connection::Lost => {
                     w.reconnecting = Some(frontend_tui::model::Reconnecting { attempt: 0, reason: String::new(), now_ms });
-                    w.toast = Some(toast("Connection to the daemon lost: trying again every 2 s.".to_string()));
+                    let which = harness_daemon::client::remote_address().map_or_else(|| "the daemon".to_string(), |url| format!("the shared daemon at {url}"));
+                    w.toast = Some(toast(format!("Connection to {which} lost: trying again every 2 s.")));
                 }
                 Connection::Trying { attempt, reason } => {
                     w.reconnecting = Some(frontend_tui::model::Reconnecting { attempt, reason, now_ms });
@@ -1575,6 +1663,11 @@ impl Live {
                     .and_then(|client| harness_session::remote::RemoteSessions::open(client, &root, &link_settings, reload_asked.clone()));
                 match opened {
                     Ok(remote) => Some(remote),
+                    // A window told to use a shared daemon never runs its conversations itself
+                    // instead (CON-225): it stops, saying why (no token, a bad address).
+                    Err(why) if harness_daemon::client::remote_address().is_some() => {
+                        return Err(anyhow!("{}: {why}", harness_daemon::remote::URL_ENV));
+                    }
                     Err(why) => {
                         // Said once on screen, never silent (CON-130).
                         *LOCAL_REASON.lock().expect("reason") = Some(why);

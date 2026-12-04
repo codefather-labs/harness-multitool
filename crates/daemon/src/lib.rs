@@ -36,6 +36,8 @@ pub mod project_dash;
 pub mod webapp;
 pub mod tunnels;
 pub mod pasm;
+pub mod members;
+pub mod remote;
 mod pasm_route;
 pub use pasm_route::signature as pasm_signature;
 
@@ -292,6 +294,8 @@ pub struct Daemon {
     channels_stopped: std::sync::atomic::AtomicBool,
     /// The local socket's server, stopped with the daemon (CON-130).
     local: Mutex<Option<Arc<socket::Server>>>,
+    /// A shared daemon's listener for remote windows (CON-225), when it has members.
+    remote: Mutex<Option<remote::Server>>,
     /// This daemon, apart from any other: a client knows by it that the daemon was replaced, even
     /// by one in the same process.
     instance: String,
@@ -343,6 +347,10 @@ pub struct Address {
     /// opened by a Telegram Mini App's signed launch data.
     #[serde(default)]
     pub public_port: u16,
+    /// Where remote windows reach a shared daemon (CON-225), behind the server's proxy: 0 when it
+    /// has no members, so nothing listens for them.
+    #[serde(default)]
+    pub remote_port: u16,
 }
 
 /// How often a daemon checks that its folder still publishes it (CON-155).
@@ -455,7 +463,18 @@ impl Daemon {
         let admin = uuid::Uuid::new_v4().to_string();
         let view = dashboard_token(data_dir)?;
         let view_written = std::fs::metadata(dashboard_token_path(data_dir)).and_then(|m| m.modified()).ok();
-        let address = serde_json::to_string(&Address { port, admin: admin.clone(), pid: std::process::id(), socket: Some(local.path().to_path_buf()), protocol: socket::PROTOCOL, public_port }).expect("an address serialises");
+        // A shared daemon's windows from other machines (CON-225): only once it has members, on
+        // MULTITOOL_REMOTE_PORT (the port its proxy forwards to), else on the one it had.
+        let remote_server = if members::Members::load(data_dir).members.is_empty() {
+            None
+        } else {
+            let wanted = std::env::var("MULTITOOL_REMOTE_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or_else(|| {
+                std::fs::read_to_string(address_path(data_dir)).ok().and_then(|t| serde_json::from_str::<Address>(&t).ok()).map_or(0, |a| a.remote_port)
+            });
+            Some(remote::serve(data_dir, local.path(), wanted)?)
+        };
+        let remote_port = remote_server.as_ref().map_or(0, |r| r.port);
+        let address = serde_json::to_string(&Address { port, admin: admin.clone(), pid: std::process::id(), socket: Some(local.path().to_path_buf()), protocol: socket::PROTOCOL, public_port, remote_port }).expect("an address serialises");
         write_private(&address_path(data_dir), &address).map_err(|e| format!("publishing the address: {e}"))?;
 
         let daemon = Arc::new(Daemon {
@@ -490,6 +509,7 @@ impl Daemon {
             search_page_source: Mutex::new(None),
             channels_stopped: std::sync::atomic::AtomicBool::new(false),
             local: Mutex::new(Some(local.clone())),
+            remote: Mutex::new(remote_server),
             instance: uuid::Uuid::new_v4().to_string(),
             games: games::Games::new(data_dir),
         });
@@ -1026,6 +1046,9 @@ impl Daemon {
     pub(crate) fn stop_local(&self) {
         if let Some(local) = self.local.lock().expect("socket").take() {
             local.stop();
+        }
+        if let Some(remote) = self.remote.lock().expect("remote").take() {
+            remote.stop();
         }
         // The public listener's thread waits for a request: woken, it sees the stop and leaves,
         // and its port is free for the next daemon (CON-215).

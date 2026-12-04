@@ -1,0 +1,5 @@
+Reconnecting to the daemon… · attempt 12   
+Reconnecting to the daemon… · attempt 13   
+Reconnecting to the daemon… · attempt 14   
+Reconnecting to the daemon… · attempt 15   
+the shared daemon answered 401:            

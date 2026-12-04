@@ -85,9 +85,82 @@ pub fn read_frame(stream: &mut dyn Read) -> std::io::Result<Incoming> {
     })
 }
 
+/// A whole message from a client: a text (its fragments joined), a ping, a close, or another kind.
+#[derive(Debug, PartialEq)]
+pub enum Message {
+    Text(String),
+    Ping(Vec<u8>),
+    Close,
+    Other,
+}
+
+/// Reads one whole message from a client, unmasking it and joining its fragments, up to `limit`
+/// bytes: a remote window's requests (CON-225), which the one-way feed of [`read_frame`] drops.
+pub fn read_message(stream: &mut dyn Read, limit: u64) -> std::io::Result<Message> {
+    let mut text: Vec<u8> = Vec::new();
+    let mut kind = None;
+    loop {
+        let mut head = [0u8; 2];
+        stream.read_exact(&mut head)?;
+        let fin = head[0] & 0x80 != 0;
+        let opcode = head[0] & 0x0f;
+        let masked = head[1] & 0x80 != 0;
+        let mut len = u64::from(head[1] & 0x7f);
+        if len == 126 {
+            let mut b = [0u8; 2];
+            stream.read_exact(&mut b)?;
+            len = u64::from(u16::from_be_bytes(b));
+        } else if len == 127 {
+            let mut b = [0u8; 8];
+            stream.read_exact(&mut b)?;
+            len = u64::from_be_bytes(b);
+        }
+        if len + text.len() as u64 > limit {
+            return Ok(Message::Close);
+        }
+        let mut mask = [0u8; 4];
+        if masked {
+            stream.read_exact(&mut mask)?;
+        }
+        let mut payload = vec![0u8; len as usize];
+        stream.read_exact(&mut payload)?;
+        if masked {
+            for (i, b) in payload.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+        }
+        match opcode {
+            0x8 => return Ok(Message::Close),
+            0x9 => return Ok(Message::Ping(payload)),
+            0xA => continue,
+            0x1 | 0x2 => {
+                kind = Some(opcode);
+                text = payload;
+            }
+            0x0 => text.extend(payload),
+            _ => return Ok(Message::Other),
+        }
+        if fin {
+            return Ok(match kind {
+                Some(0x1) => Message::Text(String::from_utf8_lossy(&text).into_owned()),
+                _ => Message::Other,
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_whole_text_message_is_read_from_its_fragments() {
+        let mask = [1u8, 2, 3, 4];
+        let part = |fin: bool, op: u8, text: &[u8]| -> Vec<u8> { [if fin { 0x80 | op } else { op }, 0x80 | text.len() as u8].into_iter().chain(mask).chain(text.iter().enumerate().map(|(i, b)| b ^ mask[i % 4])).collect() };
+        let bytes: Vec<u8> = [part(false, 0x1, b"hel"), part(true, 0x0, b"lo")].concat();
+        assert_eq!(read_message(&mut &bytes[..], 100).unwrap(), Message::Text("hello".into()));
+        assert_eq!(read_message(&mut &part(true, 0x1, b"too long")[..], 3).unwrap(), Message::Close);
+    }
 
     /// RFC 6455 section 1.3's own example.
     #[test]

@@ -148,6 +148,8 @@ Each becomes a mark: ‹user› ‹host› ‹project› ‹bot› ‹private›
 
 - **One machine, one daemon.** The HTTP port binds `127.0.0.1` only (`crates/daemon/src/lib.rs:319`). The socket is a local AF_UNIX file readable only by its user (`crates/daemon/src/socket.rs:87`). Nothing listens on a network address.
 
+- **A shared daemon, its first part (CON-225, ADR 0032).** A daemon with members (`multitool members add <name> [--admin]`; only each token's SHA-256 is kept, in `<data dir>/daemon/members.json`) also listens for remote windows on 127.0.0.1 at `MULTITOOL_REMOTE_PORT` (kept in `address.json` as `remote_port`), for the server's TLS proxy to forward `/daemon/ws` to. Each WebSocket there, once its member's token checks, is relayed to the daemon's own local socket, a frame per line, so a remote window is served by the same code as a local one; its hello is stamped with its member (`crates/daemon/src/remote.rs`). A window with `MULTITOOL_DAEMON_URL` reaches it through a private relay socket of its own. Still to come, per ADR 0032: the members' roles and authorship, the project by its remote with a worktree and a profile per member, the team feed, and Telegram per member.
+
 - **Callback URLs are local.** They are `http://127.0.0.1:<port>/…` (`crates/daemon/src/lib.rs:1004`, CON-164). A program on another machine cannot reach them without a tunnel of your own; the harness has none built in.
 
 - **The dashboard is local.** `multitool dashboard` prints a `127.0.0.1` address and says to open it in a browser on this machine (`crates/cli/src/main.rs:435`).

@@ -1,6 +1,6 @@
 # ADR 0032: a shared daemon, one context for a project's team
 
-Status: proposed (CON-225, journal#2168). Not built: work items journal#2169 to journal#2175.
+Status: accepted by the owner 2026-12-04 (CON-225, journal#2168). Built: the connection and members (T1, journal#2170). To come: journal#2169, journal#2171 to journal#2175.
 
 ## Context
 

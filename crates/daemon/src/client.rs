@@ -177,6 +177,24 @@ thread_local! {
 /// The one connection of this process to each data directory's daemon.
 static SHARED: Mutex<Option<HashMap<PathBuf, Weak<Inner>>>> = Mutex::new(None);
 
+/// A shared daemon named by MULTITOOL_DAEMON_URL (CON-225): this process's relay to it, made once,
+/// or why it could not be. None when the env is not set: the local daemon, as ever.
+fn remote() -> Option<&'static Result<PathBuf, String>> {
+    static REMOTE: std::sync::OnceLock<Option<Result<PathBuf, String>>> = std::sync::OnceLock::new();
+    REMOTE
+        .get_or_init(|| {
+            let url = std::env::var(crate::remote::URL_ENV).ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty())?;
+            Some(crate::remote::relay(&url))
+        })
+        .as_ref()
+}
+
+/// The shared daemon's address when this process uses one, for a window to show.
+pub fn remote_address() -> Option<String> {
+    remote()?;
+    std::env::var(crate::remote::URL_ENV).ok()
+}
+
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
@@ -213,6 +231,16 @@ impl Client {
 
     /// The daemon of this data directory, if one answers now; its connection is the process's one.
     pub fn find(data_dir: &Path) -> Option<Client> {
+        // A shared daemon (CON-225): its connection if it is up now, never a wait. A window calls
+        // this on every turn of its loop, and a refused or unreachable daemon must not hold it, as a
+        // local socket that does not answer does not.
+        if remote().is_some() {
+            let client = Client::shared(data_dir, None);
+            if !client.current() {
+                client.inner.try_now();
+            }
+            return client.wait_ready(Duration::from_millis(150)).then_some(client);
+        }
         // Nothing listens: said at once, with no connection kept trying for it.
         let known = SHARED.lock().expect("clients").as_ref().and_then(|m| m.get(data_dir).and_then(Weak::upgrade)).is_some();
         if !known && !socket_answers(data_dir) {
@@ -226,6 +254,20 @@ impl Client {
     }
 
     fn shared(data_dir: &Path, program: Option<&Path>) -> Client {
+        // A shared daemon (CON-225): one connection to its relay, whatever the data directory, and
+        // never a daemon started here.
+        if let Some(relay) = remote() {
+            let key = PathBuf::from("remote:");
+            let mut shared = SHARED.lock().expect("clients");
+            let map = shared.get_or_insert_with(HashMap::new);
+            if let Some(inner) = map.get(&key).and_then(Weak::upgrade) {
+                return Client { inner };
+            }
+            let fixed = relay.as_ref().ok().cloned().unwrap_or_else(|| PathBuf::from("/nonexistent/multitool-remote"));
+            let client = Client::spawn(None, Some(fixed), None);
+            map.insert(key, Arc::downgrade(&client.inner));
+            return client;
+        }
         let key = data_dir.to_path_buf();
         let mut shared = SHARED.lock().expect("clients");
         let map = shared.get_or_insert_with(HashMap::new);
@@ -246,6 +288,17 @@ impl Client {
     /// Finds the daemon, or starts `program daemon` detached from this terminal and waits for it.
     /// From then on this process's connection starts it again whenever it is gone (CON-131).
     pub fn find_or_start(data_dir: &Path, program: &Path) -> Result<Client, String> {
+        if let Some(relay) = remote() {
+            let client = Client::shared(data_dir, None);
+            client.inner.try_now();
+            // Answered even when not connected yet: a window on a shared daemon never runs its
+            // conversations itself instead; it keeps trying and shows why it cannot connect (CON-225).
+            if let Err(why) = relay {
+                return Err(why.clone());
+            }
+            client.wait_ready(Duration::from_secs(10));
+            return Ok(client);
+        }
         let client = Client::shared(data_dir, Some(program));
         if !client.current() {
             client.inner.try_now();
@@ -637,6 +690,14 @@ fn keep_connected(weak: Weak<Inner>) {
         let Ok((writer, lines, welcome)) = attempt else {
             let program = inner.program.lock().expect("program").clone();
             let mut reason = "no daemon answers".to_string();
+            // A shared daemon's relay says why: no token, refused, not reachable (CON-225).
+            if let Some(relay) = remote().filter(|_| inner.dir.is_none()) {
+                reason = match (relay, &attempt) {
+                    (Err(why), _) => why.clone(),
+                    (Ok(_), Err(why)) => why.clone(),
+                    _ => reason,
+                };
+            }
             // A daemon of another protocol holds the directory: asked to stop if idle, every try;
             // while it runs other windows' conversations this window waits for it (CON-130).
             let other = inner.dir.as_deref().and_then(other_protocol);
