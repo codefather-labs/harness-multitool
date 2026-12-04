@@ -66,6 +66,42 @@ pub fn checkout_for(data_dir: &Path, remote: &str) -> Option<PathBuf> {
     projects(data_dir).into_iter().find(|(r, _)| *r == key).map(|(_, c)| c)
 }
 
+/// The team feed's kinds (CON-225 T4): what a member's session does that every colleague's agent
+/// should know.
+pub const FEED_KINDS: [&str; 3] = ["plan_approved", "spec", "done"];
+
+/// How a kind of the team feed reaches the other agents: `wake` (an inbound at their turn's end,
+/// which starts a turn), `wait` (told with their next message), or `off`. From `[feed]` in
+/// team.toml; by default a plan approved and a specification wake, a todo closed waits.
+pub fn feed_policy(data_dir: &Path, kind: &str) -> &'static str {
+    let set = std::fs::read_to_string(path(data_dir)).ok().and_then(|t| t.parse::<toml::Table>().ok()).and_then(|t| t.get("feed")?.get(kind)?.as_str().map(str::to_string));
+    match set.as_deref() {
+        Some("wake") => "wake",
+        Some("wait") => "wait",
+        Some("off") => "off",
+        _ if kind == "done" => "wait",
+        _ => "wake",
+    }
+}
+
+pub fn set_feed_policy(data_dir: &Path, kind: &str, how: &str) -> Result<(), String> {
+    if !FEED_KINDS.contains(&kind) {
+        return Err(format!("{kind}: the team feed's kinds are {}", FEED_KINDS.join(", ")));
+    }
+    if !matches!(how, "wake" | "wait" | "off") {
+        return Err(format!("{how}: wake, wait or off"));
+    }
+    let file = path(data_dir);
+    let mut table: toml::Table = std::fs::read_to_string(&file).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
+    let feed = table.entry("feed").or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let Some(feed) = feed.as_table_mut() else { return Err(format!("{}: [feed] is not a table", file.display())) };
+    feed.insert(kind.to_string(), toml::Value::String(how.to_string()));
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    std::fs::write(&file, toml::to_string(&table).map_err(|e| e.to_string())?).map_err(|e| format!("writing {}: {e}", file.display()))
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {

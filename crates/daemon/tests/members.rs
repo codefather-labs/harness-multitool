@@ -67,9 +67,18 @@ fn members_reach_their_own_and_write_as_themselves() {
     assert_eq!(b.request("GET", "/stats", "", Value::Null).0, 200);
 
     // A window is its member's: another member, even an admin, is refused it.
+    // A project the daemon serves: its checkout here, named by its remote (CON-225 T3).
     let folder = tempfile::tempdir().unwrap();
-    let root = folder.path().to_string_lossy().into_owned();
-    let (status, registered) = a.request("POST", "/register", "", json!({"root": root}));
+    let checkout = folder.path().join("app");
+    std::fs::create_dir_all(&checkout).unwrap();
+    let git = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&checkout).args(args).status().unwrap().success(), "{args:?}");
+    git(&["init", "-q", "-b", "main"]);
+    git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "first"]);
+    // The journal is keyed by the remote (CON-197), so every member's worktree shares it.
+    git(&["remote", "add", "origin", "git@example.com:acme/app.git"]);
+    harness_daemon::team::add_project(data.path(), "git@example.com:acme/app.git", &checkout).unwrap();
+    let root = "/home/alice/code/app".to_string();
+    let (status, registered) = a.request("POST", "/register", "", json!({"root": root, "remote": "git@example.com:acme/app.git"}));
     assert_eq!(status, 200, "{registered}");
     let window = registered["window"].as_str().unwrap().to_string();
     // (The window's events are a long poll; step-debug answers at once.)
@@ -83,7 +92,8 @@ fn members_reach_their_own_and_write_as_themselves() {
     assert_eq!(status, 200, "{added}");
     let id = added["result"]["id"].as_u64().unwrap();
     // Both read one journal, and see who wrote it.
-    let (status, got) = b.request("POST", "/memory", "", json!({"root": root, "owner": "t", "call": {"op": "journal_get", "id": id}}));
+    assert_eq!(b.request("POST", "/register", "", json!({"root": "/Users/bob/app", "remote": "https://example.com/acme/app"})).0, 200);
+    let (status, got) = b.request("POST", "/memory", "", json!({"root": "/Users/bob/app", "owner": "t", "call": {"op": "journal_get", "id": id}}));
     assert_eq!(status, 200, "{got}");
     let text = got.to_string();
     assert!(text.contains("\"member\":\"alice\"") && !text.contains("mallory"), "{text}");

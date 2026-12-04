@@ -297,6 +297,8 @@ impl Window {
 struct PlanAsk {
     session: String,
     call_id: String,
+    /// The plan shown, for the team feed once it is approved (CON-225 T4).
+    plan: String,
 }
 
 /// A protocol shown to the person as a card (CON-223): `done` asks to accept its result, else to take
@@ -564,7 +566,7 @@ impl DaemonHost {
                             let call = harness_api::ToolCall { id: call_id.clone(), name: "mode__plan_exit".to_string(), input: json!({"plan": plan}) };
                             let capabilities = vec![harness_api::Capability::Command("leave plan mode and start the work".into())];
                             window.say(json!({"kind": "ask", "tab": tab, "call": call, "capabilities": capabilities}));
-                            window.plan_asks.insert(tab, PlanAsk { session: session.clone(), call_id });
+                            window.plan_asks.insert(tab, PlanAsk { session: session.clone(), call_id, plan: plan.to_string() });
                         }
                     }
                     let sent = !slave && !plan.trim().is_empty() && harness_daemon::client::Client::find(&self.data_dir).is_some_and(|client| client.telegram_plan(&session, &title, plan).is_ok());
@@ -580,6 +582,8 @@ impl DaemonHost {
                     self.save_orchestra(&orchestra);
                 }
                 window.sessions.plan(tab, false);
+                // Approved by the user's own words: the colleagues' agents hear of it (CON-225 T4).
+                self.team_plan(window, &session, op["plan"].as_str().unwrap_or_default());
                 Ok(json!({"text": "The user approved the plan. Plan mode is off. A fix: call debug with on true now, reproduce it before changing anything, verify after. A feature: build it, run it, then debug it the same way."}))
             }
             _ => {
@@ -882,7 +886,27 @@ impl DaemonHost {
     /// What a conversation goes by, for other agents.
     /// A delegate's plan decided, by a press on Telegram or the window's card (CON-161, CON-163):
     /// approved, its session leaves plan mode; either way its agent is told, as the user's words.
-    fn decide_plan(&self, window: &mut Window, tab: u64, session: &str, yes: bool, from_telegram: bool) {
+    /// A plan approved, to the team feed of a shared daemon (CON-225 T4): every other agent of the
+    /// project hears whose plan it is and what it holds. Nothing on a daemon with no members.
+    fn team_plan(&self, window: &Window, session: &str, plan: &str) {
+        if plan.trim().is_empty() || window.member.is_none() {
+            return;
+        }
+        let who = format!("{}/{}", window.member.as_deref().unwrap_or_default(), self.name_of(window, session));
+        let text = format!("{who}: plan approved — {}", plan.chars().take(2000).collect::<String>());
+        let body = json!({"kind": "plan_approved", "root": window.root, "session": session, "text": text}).to_string();
+        let data = self.data_dir.clone();
+        std::thread::spawn(move || {
+            if let Some(client) = harness_daemon::client::Client::find(&data) {
+                let _ = client.request("POST", "/team/feed", "", &body);
+            }
+        });
+    }
+
+    fn decide_plan(&self, window: &mut Window, tab: u64, session: &str, yes: bool, from_telegram: bool, plan: &str) {
+        if yes {
+            self.team_plan(window, session, plan);
+        }
         if yes {
             {
                 let mut orchestra = self.orchestra.lock().expect("orchestra");
@@ -1678,15 +1702,18 @@ impl ConversationHost for DaemonHost {
         if let Some(ask) = window.plan_asks.get(&tab).filter(|ask| ask.session == session).cloned() {
             window.plan_asks.remove(&tab);
             window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": ask.call_id, "approved": yes}));
-            self.decide_plan(window, tab, session, yes, true);
+            self.decide_plan(window, tab, session, yes, true, &ask.plan);
         // The native loop's own card: its plan_exit gets the answer, and the card goes.
         } else if let Some(asked) = window.asking.get(&tab).filter(|asked| is_plan_ask(asked)).cloned() {
             window.asking.remove(&tab);
+            if yes {
+                self.team_plan(window, session, asked["call"]["input"]["plan"].as_str().unwrap_or_default());
+            }
             window.sessions.answer(tab, if yes { Answer::AllowOnce } else { Answer::Deny });
             window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": asked["call"]["id"], "approved": yes}));
         // Planning with no card (a daemon restarted since it asked): as CON-161 did.
         } else if self.orchestra.lock().expect("orchestra").planning.contains(session) {
-            self.decide_plan(window, tab, session, yes, true);
+            self.decide_plan(window, tab, session, yes, true, "");
         } else {
             return Err("уже решено: этот план больше не ждёт одобрения".to_string());
         }
@@ -1947,17 +1974,23 @@ impl ConversationHost for DaemonHost {
             && let Some(ask) = window.plan_asks.remove(&tab)
         {
             let yes = !matches!(answer_from_json(&op["answer"]), Answer::Deny);
-            self.decide_plan(window, tab, &ask.session, yes, false);
+            self.decide_plan(window, tab, &ask.session, yes, false, &ask.plan);
             self.plan_done(&ask.session, yes);
             self.wake.notify_all();
             return Ok(json!({"ok": true}));
         }
-        // The native loop's plan answered here: Telegram's message follows (CON-163).
+        // The native loop's plan answered here: Telegram's message follows (CON-163), and an approved
+        // one goes to the team feed (CON-225 T4).
         if name == "answer"
             && window.asking.get(&tab).is_some_and(is_plan_ask)
             && let Some(session) = window.sessions.session_of(tab).map(str::to_string)
         {
-            self.plan_done(&session, !matches!(answer_from_json(&op["answer"]), Answer::Deny));
+            let yes = !matches!(answer_from_json(&op["answer"]), Answer::Deny);
+            if yes {
+                let plan = window.asking.get(&tab).and_then(|a| a["call"]["input"]["plan"].as_str()).unwrap_or_default().to_string();
+                self.team_plan(window, &session, &plan);
+            }
+            self.plan_done(&session, yes);
         }
         // An answer to the program's own request (journal#814) is that request's, not the loop's.
         if name == "answer" && window.sessions.session_of(tab).is_some() && !window.sessions.running(tab) {

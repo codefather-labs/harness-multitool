@@ -200,6 +200,9 @@ enum TeamAction {
     Project { remote: String, checkout: PathBuf },
     /// The projects served, and each member's worktree made so far.
     List,
+    /// How a kind of the team feed reaches colleagues' agents: plan_approved, spec or done; wake
+    /// (starts a turn), wait (told with their next message) or off.
+    Feed { kind: String, how: String },
 }
 
 #[derive(Subcommand)]
@@ -669,6 +672,11 @@ fn main() -> Result<()> {
             }
             harness_daemon::team::add_project(&config::data_dir()?, &remote, &checkout).map_err(|e| anyhow!(e))?;
             println!("{} is served as {}: members' windows in a clone of it work in worktrees under {}/.harness/worktrees/", harness_daemon::team::normalize_remote(&remote), checkout.display(), checkout.display());
+            Ok(())
+        }
+        Command::Team { action: TeamAction::Feed { kind, how } } => {
+            harness_daemon::team::set_feed_policy(&config::data_dir()?, &kind, &how).map_err(|e| anyhow!(e))?;
+            println!("{kind}: {how}");
             Ok(())
         }
         Command::Team { action: TeamAction::List } => {
