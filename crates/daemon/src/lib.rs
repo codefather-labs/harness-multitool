@@ -214,6 +214,8 @@ pub struct OpenSession {
     pub nick: Option<String>,
     /// The project folder of the window it is open in (CON-167).
     pub root: String,
+    /// The member of a shared daemon whose window it is in; None for this machine's own (CON-225).
+    pub member: Option<String>,
 }
 
 /// The path to run this program by. A rebuild puts a new file at that path, after which the OS
@@ -872,7 +874,9 @@ impl Daemon {
         }
         // The session asking, if it says: it answers where it is bound.
         let session = input["window"].as_str().zip(input["tab"].as_u64()).and_then(|(window, tab)| self.conversations.lock().expect("conversations").as_ref()?.session_of(window, tab));
-        match telegram::send(self, &text, &files, session.as_deref()) {
+        // A member's session answers in their chat only (CON-225 T5).
+        let member = input["window"].as_str().and_then(|w| self.window_members.lock().expect("window members").get(w).cloned());
+        match telegram::send(self, &text, &files, session.as_deref(), member.as_deref()) {
             Ok(parts) => (200, json!({"parts": parts})),
             Err(error) => (500, json!({"error": error})),
         }
@@ -885,7 +889,7 @@ impl Daemon {
             return (400, json!({"error": "session and plan are required"}));
         };
         let title = input["title"].as_str().unwrap_or(session);
-        match telegram::ask(self, input["kind"].as_str().unwrap_or("plan"), session, title, plan) {
+        match telegram::ask(self, input["kind"].as_str().unwrap_or("plan"), session, title, plan, input["member"].as_str()) {
             Ok(()) => (200, json!({"ok": true})),
             Err(error) => (500, json!({"error": error})),
         }

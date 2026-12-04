@@ -2,6 +2,7 @@
 //! Who may speak, what a message may do and where the token may appear are specified under the
 //! feature `telegram`. A message is data: it reaches an agent as a marked notification (INV-12).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -105,6 +106,9 @@ struct Held {
     /// When it came; 0 for one kept before the time was (journal#1245).
     #[serde(default)]
     at_ms: u64,
+    /// The member of a shared daemon who wrote it: it goes only to their sessions (CON-225 T5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    member: Option<String>,
 }
 
 /// A held message older than this is not delivered: it is dropped, and the chat is told.
@@ -125,6 +129,9 @@ pub(crate) struct Channel {
     agent: ureq::Agent,
     kept: Kept,
     reply_to: Option<Key>,
+    /// The chat each member of a shared daemon last wrote from: their sessions' words go there,
+    /// never to the chat of another (CON-225 T5).
+    member_chats: HashMap<String, Key>,
     delivered: u64,
     ignored: u64,
     /// What polling last met; gone with the next poll that works.
@@ -184,7 +191,7 @@ impl Channel {
     pub(crate) fn new(config: Config) -> Channel {
         let timeout = Duration::from_secs(config.poll_timeout_s + 10);
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout)).build().into();
-        Channel { config, agent, kept: Kept::default(), reply_to: None, delivered: 0, ignored: 0, last_error: None, say_error: None, plans: Default::default(), picks: Default::default(), reloading: None, exiting: Vec::new(), naming_mini_app: None, server: None }
+        Channel { config, agent, kept: Kept::default(), reply_to: None, member_chats: HashMap::new(), delivered: 0, ignored: 0, last_error: None, say_error: None, plans: Default::default(), picks: Default::default(), reloading: None, exiting: Vec::new(), naming_mini_app: None, server: None }
     }
 
     pub(crate) fn status(&self) -> Value {
@@ -193,6 +200,18 @@ impl Channel {
 
     fn reply_target(&self) -> Option<Key> {
         self.reply_to.or(self.config.chat.map(|chat| (chat, None)))
+    }
+
+    /// Where a session's words go: the chat it is bound to; else, for a member's session, the chat
+    /// that member last wrote from, and never another's; else the last allowed chat.
+    fn target_of(&self, session: Option<&str>, member: Option<&str>) -> Option<Key> {
+        if let Some(key) = session.and_then(|id| self.key_of(id)) {
+            return Some(key);
+        }
+        match member {
+            Some(member) => self.member_chats.get(member).copied(),
+            None => self.reply_target(),
+        }
     }
 
     fn bound_session(&self, key: Key) -> Option<String> {
@@ -209,18 +228,19 @@ impl Channel {
         self.kept.bindings.push(Binding { chat: key.0, topic: key.1, session: session.to_string() });
     }
 
-    fn hold(&mut self, key: Key, text: &str) -> bool {
+    fn hold(&mut self, key: Key, text: &str, member: Option<&str>) -> bool {
         let of_key = self.kept.held.iter().filter(|h| (h.chat, h.topic) == key).count();
         let dropped = of_key >= MAX_HELD;
         if dropped && let Some(at) = self.kept.held.iter().position(|h| (h.chat, h.topic) == key) {
             self.kept.held.remove(at);
         }
-        self.kept.held.push(Held { chat: key.0, topic: key.1, text: text.to_string(), at_ms: now_ms() });
+        self.kept.held.push(Held { chat: key.0, topic: key.1, text: text.to_string(), at_ms: now_ms(), member: member.map(str::to_string) });
         dropped
     }
 
-    fn take_held(&mut self, key: Key) -> Vec<Held> {
-        let (taken, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.kept.held).into_iter().partition(|h| (h.chat, h.topic) == key);
+    /// What waited in this chat, of this member (None: this machine's own users).
+    fn take_held(&mut self, key: Key, member: Option<&str>) -> Vec<Held> {
+        let (taken, kept): (Vec<Held>, Vec<Held>) = std::mem::take(&mut self.kept.held).into_iter().partition(|h| (h.chat, h.topic) == key && h.member.as_deref() == member);
         self.kept.held = kept;
         taken
     }
@@ -571,6 +591,49 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
 }
 
 /// One update. False if it has to wait for a window.
+/// Who wrote or pressed, on a daemon that may be shared (CON-225 T5). A member of a shared daemon
+/// (their Telegram id bound by `multitool members telegram`) reaches only their own sessions and
+/// answers only their own plans; only an admin gets the Service menu. A user on the allowed list
+/// who is no member is this machine's own: they reach the sessions of no member, with everything,
+/// as on a daemon with no members.
+#[derive(Debug, Clone)]
+struct Who {
+    member: Option<String>,
+    admin: bool,
+}
+
+impl Who {
+    fn sees(&self, session: &OpenSession) -> bool {
+        session.member == self.member
+    }
+}
+
+fn who(daemon: &Daemon, user: Option<i64>, allowed: &[i64]) -> Option<Who> {
+    let user = user?;
+    if let Some(m) = crate::members::Members::load(&daemon.data_dir).by_telegram(user) {
+        return Some(Who { member: Some(m.name.clone()), admin: m.admin });
+    }
+    allowed.contains(&user).then_some(Who { member: None, admin: true })
+}
+
+/// The open sessions this one may reach.
+fn sessions(daemon: &Daemon, who: &Who) -> Vec<OpenSession> {
+    daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions()).into_iter().filter(|s| who.sees(s)).collect()
+}
+
+/// The session this chat is bound to, if this one may reach it while it is open; a bound session
+/// not open now is kept as it is, its member unknown until it opens.
+fn bound_for(daemon: &Daemon, key: Key, who: &Who) -> Option<String> {
+    let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key))?;
+    let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
+    match open.iter().find(|s| s.id == bound) {
+        Some(s) if !who.sees(s) => None,
+        _ => Some(bound),
+    }
+}
+
+const ADMIN_ONLY: &str = "Only the shared daemon's admin may do that. Yours here: /agents, /switch, /whoami, /nick.";
+
 fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, allowed: &[i64]) -> bool {
     if update["callback_query"].is_object() {
         button(daemon, requester, &update["callback_query"], allowed);
@@ -586,16 +649,20 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
         send_word(daemon, requester, (chat, message["message_thread_id"].as_i64()), &format!("Your user id: {user}"), None);
         return true;
     }
-    let from_allowed = message["from"]["id"].as_i64().is_some_and(|user| allowed.contains(&user));
-    if !from_allowed {
+    let Some(who) = who(daemon, message["from"]["id"].as_i64(), allowed) else {
         // A stranger's message is not kept anywhere, not even in the log, nor a voice note fetched.
         daemon.with_channel(|c| c.ignored += 1);
         daemon.trigger_log(&format!("telegram-{id}"), TELEGRAM_LABEL, "", "ignored", "");
         return true;
-    }
+    };
     let Some(chat) = message["chat"]["id"].as_i64() else { return true };
     let key: Key = (chat, message["message_thread_id"].as_i64());
-    daemon.with_channel(|c| c.reply_to = Some(key));
+    daemon.with_channel(|c| match &who.member {
+        Some(member) => {
+            c.member_chats.insert(member.clone(), key);
+        }
+        None => c.reply_to = Some(key),
+    });
     // A picture or a file, with its caption: fetched and kept, the agent told where (CON-160).
     let photo = message["photo"].as_array().and_then(|sizes| sizes.last()).and_then(|p| p["file_id"].as_str());
     let document = message["document"]["file_id"].as_str();
@@ -616,11 +683,11 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
             }
         }
         let text = lines.join("\n").trim().to_string();
-        return route(daemon, requester, key, &format!("telegram-{id}"), TELEGRAM_LABEL, &text);
+        return route(daemon, requester, key, &who, &format!("telegram-{id}"), TELEGRAM_LABEL, &text);
     }
     let Some(text) = message["text"].as_str() else {
         match message["voice"]["file_id"].as_str() {
-            Some(file) => voice(daemon, requester, key, id, file),
+            Some(file) => voice(daemon, requester, key, &who, id, file),
             None => say(daemon, requester, key, "Only text, voice, pictures and files reach an agent here.", None),
         }
         return true;
@@ -628,35 +695,35 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
     // The name /miniapp asked for: one word, taken as `/miniapp <word>` (journal#1889).
     let naming = daemon.telegram.lock().expect("telegram").as_mut().is_some_and(|c| c.naming_mini_app.take() == Some(key));
     if naming && !text.trim().is_empty() && !text.trim().contains(char::is_whitespace) && !text.trim().starts_with('/') {
-        return command(daemon, requester, key, &format!("/miniapp {}", text.trim()));
+        return command(daemon, requester, key, &who, &format!("/miniapp {}", text.trim()));
     }
-    if command(daemon, requester, key, text) {
+    if command(daemon, requester, key, &who, text) {
         return true;
     }
-    route(daemon, requester, key, &format!("telegram-{id}"), TELEGRAM_LABEL, text)
+    route(daemon, requester, key, &who, &format!("telegram-{id}"), TELEGRAM_LABEL, text)
 }
 
 /// A voice note, off this thread: other chats wait for nobody's transcribing.
-fn voice(daemon: &Arc<Daemon>, requester: &Requester, key: Key, id: i64, file: &str) {
+fn voice(daemon: &Arc<Daemon>, requester: &Requester, key: Key, who: &Who, id: i64, file: &str) {
     let transcriber = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.config.transcriber.clone());
     let Some(transcriber) = transcriber else {
-        no_speech_backend(daemon, requester, key, id);
+        no_speech_backend(daemon, requester, key, who, id);
         return;
     };
     let daemon = daemon.clone();
-    let (requester, file) = (requester.clone(), file.to_string());
+    let (requester, file, who) = (requester.clone(), file.to_string(), who.clone());
     std::thread::spawn(move || {
         let uuid = format!("telegram-{id}");
         let words = requester.fetch_file(&file).and_then(|note| transcriber(&note));
         match words {
             Ok(words) if words.trim().is_empty() => say(&daemon, &requester, key, "I heard no words in that voice note.", None),
             Ok(words) => {
-                if !route(&daemon, &requester, key, &uuid, TELEGRAM_VOICE_LABEL, &words) {
-                    hold(&daemon, &requester, key, &words, &[], false);
+                if !route(&daemon, &requester, key, &who, &uuid, TELEGRAM_VOICE_LABEL, &words) {
+                    hold(&daemon, &requester, key, &who, &words, &[], false);
                 }
             }
             // Set up when the channel started, and gone since.
-            Err(why) if why == MISSING_SPEECH_BACKEND => no_speech_backend(&daemon, &requester, key, id),
+            Err(why) if why == MISSING_SPEECH_BACKEND => no_speech_backend(&daemon, &requester, key, &who, id),
             Err(why) => {
                 say(&daemon, &requester, key, &format!("I could not transcribe that voice note: {why}"), None);
                 daemon.trigger_log(&uuid, TELEGRAM_VOICE_LABEL, "", "failed", &why);
@@ -667,11 +734,11 @@ fn voice(daemon: &Arc<Daemon>, requester: &Requester, key: Key, id: i64, file: &
 
 /// No engine to hear a note with. The user is told, in the chat and in the conversation it goes
 /// to; the agent is not, since setting one up is the user's own choice (CON-89).
-fn no_speech_backend(daemon: &Daemon, requester: &Requester, key: Key, id: i64) {
+fn no_speech_backend(daemon: &Daemon, requester: &Requester, key: Key, who: &Who, id: i64) {
     say(daemon, requester, key, MISSING_SPEECH_BACKEND, None);
     if let Some(host) = daemon.conversations() {
-        let open = host.open_sessions();
-        let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
+        let open = sessions(daemon, who);
+        let bound = bound_for(daemon, key, who);
         let only = (open.len() == 1).then(|| open[0].id.clone());
         if let Some(session) = bound.or(only) {
             host.notify(&session, TELEGRAM_VOICE_LABEL, MISSING_SPEECH_BACKEND);
@@ -681,10 +748,10 @@ fn no_speech_backend(daemon: &Daemon, requester: &Requester, key: Key, id: i64) 
 }
 
 /// A message for whichever session this chat goes to. False if it has to wait for a window.
-fn route(daemon: &Daemon, requester: &Requester, key: Key, uuid: &str, label: &str, text: &str) -> bool {
+fn route(daemon: &Daemon, requester: &Requester, key: Key, who: &Who, uuid: &str, label: &str, text: &str) -> bool {
     let host = daemon.conversations();
-    let open = host.as_ref().map_or_else(Vec::new, |h| h.open_sessions());
-    let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
+    let open = sessions(daemon, who);
+    let bound = bound_for(daemon, key, who);
     // Bound, or the only one there is to bind to.
     let only = (bound.is_none() && open.len() == 1).then(|| open[0].clone());
     if let Some(only) = &only {
@@ -700,12 +767,21 @@ fn route(daemon: &Daemon, requester: &Requester, key: Key, uuid: &str, label: &s
         return true;
     }
     if !open.is_empty() || bound.is_some() {
-        hold(daemon, requester, key, text, &open, bound.is_some());
+        hold(daemon, requester, key, who, text, &open, bound.is_some());
         daemon.trigger_log(uuid, label, "", "held", "");
         return true;
     }
-    // No session yet: the window that is there starts one with it.
-    let Some(window) = daemon.listening_window() else { return false };
+    // No session yet: the window that is there starts one with it, if it is this one's.
+    let window = daemon.listening_window().filter(|w| daemon.window_members.lock().expect("window members").get(w) == who.member.as_ref());
+    let Some(window) = window else {
+        // A member's word waits for a window of theirs; it holds up nobody else's (CON-225 T5).
+        if who.member.is_some() {
+            hold(daemon, requester, key, who, text, &open, false);
+            daemon.trigger_log(uuid, label, "", "held", "");
+            return true;
+        }
+        return false;
+    };
     daemon.deliver(&window, WindowEvent::Notification { uuid: uuid.to_string(), label: label.to_string(), text: text.to_string() });
     delivered(daemon, uuid, &window);
     true
@@ -716,9 +792,9 @@ fn delivered(daemon: &Daemon, uuid: &str, to: &str) {
     daemon.with_channel(|c| c.delivered += 1);
 }
 
-fn hold(daemon: &Daemon, requester: &Requester, key: Key, text: &str, open: &[OpenSession], was_bound: bool) {
+fn hold(daemon: &Daemon, requester: &Requester, key: Key, who: &Who, text: &str, open: &[OpenSession], was_bound: bool) {
     let mut dropped = false;
-    daemon.with_channel(|c| dropped = c.hold(key, text));
+    daemon.with_channel(|c| dropped = c.hold(key, text, who.member.as_deref()));
     save_kept(daemon);
     let why = if was_bound { "The session of this chat is not open." } else { "This chat goes to no session yet." };
     let keep = if dropped { format!(" At most {MAX_HELD} messages wait: the oldest was dropped.") } else { String::new() };
@@ -727,18 +803,27 @@ fn hold(daemon: &Daemon, requester: &Requester, key: Key, text: &str, open: &[Op
 }
 
 /// A bot command: never for a session. False if this is not one.
-fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool {
+fn command(daemon: &Daemon, requester: &Requester, key: Key, who: &Who, text: &str) -> bool {
     // The Service button's own text: never for a session (CON-169).
     if text.trim() == SERVICE {
-        service_menu(daemon, requester, key);
+        if who.admin {
+            service_menu(daemon, requester, key);
+        } else {
+            say(daemon, requester, key, ADMIN_ONLY, None);
+        }
         return true;
     }
     let mut words = text.split_whitespace();
     let Some(first) = words.next().filter(|w| w.starts_with('/')) else { return false };
     let name = first.split('@').next().unwrap_or(first);
     let rest = words.collect::<Vec<_>>().join(" ");
-    let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
-    let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
+    // A member who is no admin reaches their own sessions, and nothing of the daemon's own.
+    if !who.admin && matches!(name, "/dashboard" | "/miniapp" | "/reload" | "/restart" | "/open" | "/exit" | "/service" | "/new") {
+        say(daemon, requester, key, ADMIN_ONLY, None);
+        return true;
+    }
+    let open = sessions(daemon, who);
+    let bound = bound_for(daemon, key, who);
     let list = || {
         if open.is_empty() {
             return "No session is open.".to_string();
@@ -749,7 +834,9 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
     match name {
         "/start" => {
             say(daemon, requester, key, &list(), keyboard(&open));
-            service_button(daemon, requester, key);
+            if who.admin {
+                service_button(daemon, requester, key);
+            }
         }
         "/agents" => say(daemon, requester, key, &list(), keyboard(&open)),
         "/dashboard" => dashboard(daemon, requester, key, bound.as_deref(), &open),
@@ -843,7 +930,7 @@ fn switch(daemon: &Daemon, requester: &Requester, key: Key, session: &OpenSessio
     let mut held = Vec::new();
     daemon.with_channel(|c| {
         c.bind(key, &session.id);
-        held = c.take_held(key);
+        held = c.take_held(key, session.member.as_deref());
     });
     save_kept(daemon);
     // What waited goes with its time, so the agent knows it is not new (journal#1245); what
@@ -882,10 +969,10 @@ fn switch(daemon: &Daemon, requester: &Requester, key: Key, session: &OpenSessio
 
 /// A tap on a button. A stranger's does nothing.
 fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &[i64]) {
-    if !query["from"]["id"].as_i64().is_some_and(|user| allowed.contains(&user)) {
+    let Some(who) = who(daemon, query["from"]["id"].as_i64(), allowed) else {
         daemon.with_channel(|c| c.ignored += 1);
         return;
-    }
+    };
     let _ = requester.call("answerCallbackQuery", &json!({"callback_query_id": query["id"]}));
     let (Some(data), Some(chat)) = (query["data"].as_str(), query["message"]["chat"]["id"].as_i64()) else { return };
     let key: Key = (chat, query["message"]["message_thread_id"].as_i64());
@@ -897,6 +984,12 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
             Some(("n", session)) => (false, session),
             _ => return,
         };
+        // A plan is its member's to answer, whoever else sees its message (CON-225 T5).
+        let all = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
+        if all.iter().find(|s| s.id == session).is_some_and(|s| !who.sees(s)) {
+            say(daemon, requester, key, "Ничего не изменилось: это план не твоей сессии, его одобряет её участник.", None);
+            return;
+        }
         let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| match kind {
             "plan" => host.approve_plan(session, yes),
             _ => host.approve_protocol(session, kind == "protodone", yes),
@@ -913,17 +1006,22 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
         }
         return;
     }
+    // Only a switch to one's own session is a member's; the rest is the admin's (CON-225 T5).
+    if !who.admin && !data.starts_with("switch:") {
+        say(daemon, requester, key, ADMIN_ONLY, None);
+        return;
+    }
     // A Service menu button: its command, as if typed (CON-169).
     if let Some(name) = data.strip_prefix("svc:")
         && SERVICE_MENU.iter().flat_map(|row| row.iter()).any(|(_, n)| *n == name)
     {
-        command(daemon, requester, key, &format!("/{name}"));
+        command(daemon, requester, key, &who, &format!("/{name}"));
         return;
     }
     // A tunnel chosen under 📊 Dashboard (journal#1888).
     if let Some(choice) = data.strip_prefix("tun:") {
         let _ = requester.call("editMessageReplyMarkup", &json!({"chat_id": chat, "message_id": query["message"]["message_id"], "reply_markup": {"inline_keyboard": []}}));
-        tunnel_choice(daemon, requester, key, choice);
+        tunnel_choice(daemon, requester, key, &who, choice);
         return;
     }
     if let Some(answer) = data.strip_prefix("restart:") {
@@ -956,7 +1054,7 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
         return;
     }
     let Some(id) = data.strip_prefix("switch:") else { return };
-    let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
+    let open = sessions(daemon, &who);
     match open.iter().find(|s| s.id == id) {
         Some(session) => switch(daemon, requester, key, session),
         None => say(daemon, requester, key, "That session is not open any more.", keyboard(&open)),
@@ -1050,10 +1148,10 @@ fn say_done(daemon: &Daemon, requester: &Requester, started: std::time::Instant)
 /// session, open again, or the only one open for a chat bound to none. Nothing waits for the
 /// user to write again or to switch.
 fn release_held(daemon: &Daemon, requester: &Requester) {
-    let keys: Vec<Key> = {
+    let keys: Vec<(Key, Option<String>)> = {
         let channel = daemon.telegram.lock().expect("telegram");
         let Some(c) = channel.as_ref() else { return };
-        let mut keys: Vec<Key> = c.kept.held.iter().map(|h| (h.chat, h.topic)).collect();
+        let mut keys: Vec<(Key, Option<String>)> = c.kept.held.iter().map(|h| ((h.chat, h.topic), h.member.clone())).collect();
         keys.sort();
         keys.dedup();
         keys
@@ -1061,9 +1159,11 @@ fn release_held(daemon: &Daemon, requester: &Requester) {
     if keys.is_empty() {
         return;
     }
-    let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
-    for key in keys {
-        let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
+    for (key, member) in keys {
+        // Each member's waiting words go only to their own sessions (CON-225 T5).
+        let who = Who { member, admin: false };
+        let open = sessions(daemon, &who);
+        let bound = bound_for(daemon, key, &who);
         let target = match bound {
             Some(id) => open.iter().find(|s| s.id == id).cloned(),
             None if open.len() == 1 => Some(open[0].clone()),
@@ -1280,7 +1380,7 @@ fn root_of(daemon: &Daemon, bound: Option<&str>, open: &[crate::OpenSession]) ->
 /// A tunnel chosen by its button (journal#1888). The site's the daemon opens itself, then answers
 /// as 📊 Dashboard does; ngrok's goes to the chat's agent as the user's word, since it needs the
 /// user's token and domain; Cancel sets up nothing.
-fn tunnel_choice(daemon: &Arc<Daemon>, requester: &Requester, key: Key, choice: &str) {
+fn tunnel_choice(daemon: &Arc<Daemon>, requester: &Requester, key: Key, who: &Who, choice: &str) {
     let host = daemon.conversations();
     let open = host.as_ref().map_or_else(Vec::new, |h| h.open_sessions());
     let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
@@ -1316,7 +1416,7 @@ fn tunnel_choice(daemon: &Arc<Daemon>, requester: &Requester, key: Key, choice: 
                     say(daemon, requester, key, "🔌 Your agent sets it up: it will ask you for your ngrok authtoken and domain.", None);
                 }
                 _ => {
-                    route(daemon, requester, key, &format!("tun-ngrok-{}", now_ms()), TELEGRAM_LABEL, text);
+                    route(daemon, requester, key, who, &format!("tun-ngrok-{}", now_ms()), TELEGRAM_LABEL, text);
                 }
             }
         }
@@ -1445,14 +1545,14 @@ fn ask_key(kind: &str, session: &str) -> String {
 /// A question with two buttons for the user (`kind` one of [`ASK_KINDS`]): a delegate's plan to
 /// approve (CON-161), a protocol (CON-223), into its session's chat. `title` is the caller's: this
 /// runs while the host may hold its windows, so it asks it nothing.
-pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan: &str) -> Result<(), String> {
+pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan: &str, member: Option<&str>) -> Result<(), String> {
     if !ASK_KINDS.contains(&kind) {
         return Err(format!("no question of kind {kind}"));
     }
     let (requester, target) = {
         let channel = daemon.telegram.lock().expect("telegram");
         let channel = channel.as_ref().ok_or("the Telegram channel is off")?;
-        (channel.request(), channel.key_of(session).or(channel.reply_target()))
+        (channel.request(), channel.target_of(Some(session), member))
     };
     let key = target.ok_or("no chat to send the plan to yet")?;
     let plan: String = plan.chars().take(3500).collect();
@@ -1501,11 +1601,11 @@ pub(crate) fn ask_done(daemon: &Daemon, kind: &str, session: &str, approved: boo
 
 /// The agent's reply: to the chat its session is bound to, else that of the last allowed message,
 /// else the configured one.
-pub(crate) fn send(daemon: &Daemon, text: &str, files: &[PathBuf], session: Option<&str>) -> Result<usize, String> {
+pub(crate) fn send(daemon: &Daemon, text: &str, files: &[PathBuf], session: Option<&str>, member: Option<&str>) -> Result<usize, String> {
     let (requester, target) = {
         let channel = daemon.telegram.lock().expect("telegram");
         let channel = channel.as_ref().ok_or("the Telegram channel is off")?;
-        (channel.request(), session.and_then(|id| channel.key_of(id)).or(channel.reply_target()))
+        (channel.request(), channel.target_of(session, member))
     };
     let (chat, thread) = target.ok_or("no chat to reply to yet: nobody allowed has written and no chat is configured")?;
     // Every file is checked before anything goes (CON-159), against the server in use (CON-207).

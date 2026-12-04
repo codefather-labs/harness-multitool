@@ -82,7 +82,7 @@ mod tests {
     use super::*;
 
     fn open(id: &str, root: &str, title: &str) -> OpenSession {
-        OpenSession { id: id.into(), title: title.into(), nick: None, root: root.into() }
+        OpenSession { id: id.into(), title: title.into(), nick: None, root: root.into(), member: None }
     }
 
     /// A conversation open is kept, brought up to date, and stays when it closes.

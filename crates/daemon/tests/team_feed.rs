@@ -68,7 +68,7 @@ impl ConversationHost for Host {
         true
     }
     fn open_sessions(&self) -> Vec<OpenSession> {
-        self.open.iter().map(|(id, root)| OpenSession { id: id.clone(), title: id.clone(), nick: None, root: root.clone() }).collect()
+        self.open.iter().map(|(id, root)| OpenSession { id: id.clone(), title: id.clone(), nick: None, root: root.clone(), member: None }).collect()
     }
     fn deliver_to(&self, session: &str, label: &str, text: &str) -> bool {
         self.got.lock().unwrap().push((session.to_string(), label.to_string(), text.to_string(), "wake"));

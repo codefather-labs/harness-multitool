@@ -16,6 +16,9 @@ pub struct Member {
     /// Hex SHA-256 of the token.
     pub token_sha256: String,
     pub added_ms: u64,
+    /// Their Telegram user id: their messages reach only their own sessions (CON-225 T5).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telegram: Option<i64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -60,7 +63,7 @@ impl Members {
             return Err(format!("{name} is a member already: remove them first to give a new token"));
         }
         let token = format!("mt_{}{}", uuid::Uuid::new_v4().simple(), uuid::Uuid::new_v4().simple());
-        self.members.push(Member { name: name.to_string(), admin, token_sha256: hash(&token), added_ms: now_ms });
+        self.members.push(Member { name: name.to_string(), admin, token_sha256: hash(&token), added_ms: now_ms, telegram: None });
         Ok(token)
     }
 
@@ -68,6 +71,23 @@ impl Members {
         let before = self.members.len();
         self.members.retain(|m| m.name != name);
         before != self.members.len()
+    }
+
+    /// Binds a Telegram user id to a member, or unbinds it with None. One id is one member's.
+    pub fn set_telegram(&mut self, name: &str, id: Option<i64>) -> Result<(), String> {
+        if let Some(id) = id
+            && let Some(other) = self.members.iter().find(|m| m.telegram == Some(id) && m.name != name)
+        {
+            return Err(format!("Telegram id {id} is {}'s already", other.name));
+        }
+        let member = self.members.iter_mut().find(|m| m.name == name).ok_or_else(|| format!("{name} is no member"))?;
+        member.telegram = id;
+        Ok(())
+    }
+
+    /// The member a Telegram user is.
+    pub fn by_telegram(&self, id: i64) -> Option<&Member> {
+        self.members.iter().find(|m| m.telegram == Some(id))
     }
 
     /// The member whose token this is, compared by hash.
@@ -107,5 +127,13 @@ mod tests {
         let mut again = again;
         assert!(again.remove("bob") && !again.remove("bob"));
         assert!(again.check(&bob).is_none());
+        // A Telegram id is one member's.
+        again.set_telegram("alice", Some(42)).unwrap();
+        assert_eq!(again.by_telegram(42).map(|m| m.name.as_str()), Some("alice"));
+        assert!(again.set_telegram("nobody", Some(7)).is_err());
+        again.add("carol", false, 4).unwrap();
+        assert!(again.set_telegram("carol", Some(42)).is_err(), "one id, one member");
+        again.set_telegram("alice", None).unwrap();
+        assert!(again.by_telegram(42).is_none());
     }
 }

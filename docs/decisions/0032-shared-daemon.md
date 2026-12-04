@@ -1,6 +1,6 @@
 # ADR 0032: a shared daemon, one context for a project's team
 
-Status: accepted by the owner 2026-12-04 (CON-225, journal#2168). Built: the connection and members (T1, journal#2170). To come: journal#2169, journal#2171 to journal#2175.
+Status: accepted by the owner 2026-12-04 (CON-225, journal#2168). Built: the connection (T1), members (T2), projects by remote with a worktree per member (T3), the team feed (T4), Telegram per member (T5). To come: a server profile and sign-in per member (journal#2187), map nodes' authorship (journal#2184), the site's slide (journal#2169).
 
 ## Context
 

@@ -569,7 +569,7 @@ impl DaemonHost {
                             window.plan_asks.insert(tab, PlanAsk { session: session.clone(), call_id, plan: plan.to_string() });
                         }
                     }
-                    let sent = !slave && !plan.trim().is_empty() && harness_daemon::client::Client::find(&self.data_dir).is_some_and(|client| client.telegram_plan(&session, &title, plan).is_ok());
+                    let sent = !slave && !plan.trim().is_empty() && harness_daemon::client::Client::find(&self.data_dir).is_some_and(|client| client.telegram_plan(&session, &title, plan, window.member.as_deref()).is_ok());
                     return Err(if !slave && !plan.trim().is_empty() {
                         format!("Only the user approves a plan, and here it is by their words or by their answer to the card shown in their window{}. Show them the plan and ask, then end your turn and wait. When they answer there you are told so, and plan mode is off if they approved; if they say to go in words, call this again with their words, exact, in user_said.", if sent { " and on their Telegram" } else { "" })
                     } else {
@@ -962,10 +962,10 @@ impl DaemonHost {
             }
             window.say(json!({"kind": "ask", "tab": tab, "call": call, "capabilities": [harness_api::Capability::Command(what)]}));
             window.protocol_asks.insert(tab, ProtocolAsk { session: session.clone(), call_id, done, change });
-            let (data, session, kind, heading, text) = (this.data_dir.clone(), session.clone(), if done { "protodone" } else { "proto" }, title_of_session.clone(), show);
+            let (data, session, kind, heading, text, member) = (this.data_dir.clone(), session.clone(), if done { "protodone" } else { "proto" }, title_of_session.clone(), show, window.member.clone());
             std::thread::spawn(move || {
                 if let Some(client) = harness_daemon::client::Client::find(&data) {
-                    let _ = client.telegram_ask(kind, &session, &heading, &text);
+                    let _ = client.telegram_ask(kind, &session, &heading, &text, member.as_deref());
                 }
             });
         };
@@ -1355,10 +1355,10 @@ impl DaemonHost {
                             if call.name.ends_with("plan_exit")
                                 && let Some(session) = window.sessions.session_of(*tab).map(str::to_string)
                             {
-                                let (data, title, plan) = (self.data_dir.clone(), self.name_of(window, &session), call.input["plan"].as_str().unwrap_or_default().to_string());
+                                let (data, title, plan, member) = (self.data_dir.clone(), self.name_of(window, &session), call.input["plan"].as_str().unwrap_or_default().to_string(), window.member.clone());
                                 std::thread::spawn(move || {
                                     if let Some(client) = harness_daemon::client::Client::find(&data) {
-                                        let _ = client.telegram_plan(&session, &title, &plan);
+                                        let _ = client.telegram_plan(&session, &title, &plan, member.as_deref());
                                     }
                                 });
                             }
@@ -1644,7 +1644,7 @@ impl ConversationHost for DaemonHost {
                 if !out.iter().any(|s: &harness_daemon::OpenSession| s.id == session) {
                     let nick = self.nicks.lock().expect("nicks").get(&session).cloned();
                     let title = nick.clone().unwrap_or_else(|| crate::title_of(&data, &window.root, &session));
-                    out.push(harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone() });
+                    out.push(harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone(), member: window.member.clone() });
                 }
             }
         }
@@ -1766,7 +1766,7 @@ impl ConversationHost for DaemonHost {
                     .map(|(_, session)| {
                         let nick = self.nicks.lock().expect("nicks").get(&session).cloned();
                         let title = nick.clone().unwrap_or_else(|| crate::title_of(&data, &window.root, &session));
-                        harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone() }
+                        harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone(), member: window.member.clone() }
                     })
                     .collect();
                 harness_daemon::OpenWindow { id: id.clone(), root: window.root.clone(), sessions }

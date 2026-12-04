@@ -191,6 +191,9 @@ enum MembersAction {
     List,
     /// Remove a member: their token is refused at their next connection.
     Remove { name: String },
+    /// Bind a member's Telegram user id (the bot's /id tells it): their messages reach only their
+    /// own sessions, and they answer only their own plans. `none` unbinds it.
+    Telegram { name: String, id: String },
 }
 
 #[derive(Subcommand)]
@@ -652,7 +655,7 @@ fn main() -> Result<()> {
                         println!("no members: this daemon takes no remote windows");
                     }
                     for m in &members.members {
-                        println!("{}{}", m.name, if m.admin { " (admin)" } else { "" });
+                        println!("{}{}{}", m.name, if m.admin { " (admin)" } else { "" }, m.telegram.map(|t| format!(", Telegram {t}")).unwrap_or_default());
                     }
                 }
                 MembersAction::Remove { name } => {
@@ -661,6 +664,18 @@ fn main() -> Result<()> {
                     }
                     members.save(&data).map_err(|e| anyhow!(e))?;
                     println!("{name} is no longer a member: their token is refused from their next connection");
+                }
+                MembersAction::Telegram { name, id } => {
+                    let id = match id.as_str() {
+                        "none" => None,
+                        n => Some(n.parse::<i64>().map_err(|_| anyhow!("{n}: a Telegram user id is a number (the bot's /id says it), or none"))?),
+                    };
+                    members.set_telegram(&name, id).map_err(|e| anyhow!(e))?;
+                    members.save(&data).map_err(|e| anyhow!(e))?;
+                    match id {
+                        Some(id) => println!("{name} is Telegram user {id}: their messages reach only their own sessions"),
+                        None => println!("{name} has no Telegram id now"),
+                    }
                 }
             }
             Ok(())

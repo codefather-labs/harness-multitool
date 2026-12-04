@@ -522,14 +522,15 @@ impl Client {
 
     /// Sends to the operator; `from`, a window and its tab, answers where that session is bound.
     /// A plan for the user to approve on Telegram with buttons (CON-161).
-    pub fn telegram_plan(&self, session: &str, title: &str, plan: &str) -> Result<(), String> {
-        self.request("POST", "/telegram/plan", "", &json!({"session": session, "title": title, "plan": plan}).to_string()).map(|_| ())
+    /// `member`, of a shared daemon, is whose session it is: it goes to their chat only (CON-225).
+    pub fn telegram_plan(&self, session: &str, title: &str, plan: &str, member: Option<&str>) -> Result<(), String> {
+        self.request("POST", "/telegram/plan", "", &json!({"session": session, "title": title, "plan": plan, "member": member}).to_string()).map(|_| ())
     }
 
     /// A protocol to take into work, or its result to accept (CON-223), for the user on Telegram;
     /// `kind` is `proto` or `protodone`.
-    pub fn telegram_ask(&self, kind: &str, session: &str, title: &str, text: &str) -> Result<(), String> {
-        self.request("POST", "/telegram/plan", "", &json!({"kind": kind, "session": session, "title": title, "plan": text}).to_string()).map(|_| ())
+    pub fn telegram_ask(&self, kind: &str, session: &str, title: &str, text: &str, member: Option<&str>) -> Result<(), String> {
+        self.request("POST", "/telegram/plan", "", &json!({"kind": kind, "session": session, "title": title, "plan": text, "member": member}).to_string()).map(|_| ())
     }
 
     /// Such a question answered in the window: its Telegram message follows.
