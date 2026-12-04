@@ -2091,6 +2091,7 @@ impl RemoteSessions {
     pub fn open_in(client: Client, root: &str, settings: &Settings, reload: Arc<AtomicBool>, environment: std::collections::BTreeMap<String, String>) -> Result<RemoteSessions, String> {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let window = format!("conv-{}-{now}", std::process::id());
+        let environment = window_environment(environment);
         let open = json!({"root": root, "settings": settings, "env": environment});
         // Not connected yet (a daemon of another protocol is waited for): the window opens itself
         // there from its hook once the connection is made.
@@ -2167,8 +2168,16 @@ impl RemoteSessions {
     /// The environment this window's sessions start with from the next `configure` on: another
     /// profile's (CON-121). Sessions already started keep the one they began with.
     pub fn set_environment(&mut self, environment: std::collections::BTreeMap<String, String>) {
-        self.link.lock().expect("link").open["env"] = json!(environment);
+        self.link.lock().expect("link").open["env"] = window_environment(environment);
     }
+}
+
+/// What a window sends the daemon as its sessions' environment: all of it to this machine's own
+/// daemon (its profile's keys and folders, CON-122), and nothing to a shared daemon on another
+/// machine (CON-225, journal#2180): a developer's keys and paths never leave their machine, and the
+/// sessions there run in the server's environment.
+pub fn window_environment(environment: std::collections::BTreeMap<String, String>) -> Value {
+    if harness_daemon::client::remote_address().is_some() { Value::Null } else { json!(environment) }
 }
 
 impl Drop for RemoteSessions {
