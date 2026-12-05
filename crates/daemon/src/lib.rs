@@ -311,6 +311,8 @@ pub struct Daemon {
     /// This daemon's links to shared daemons, by address, and the projects (by remote) bound to
     /// each (CON-225 as amended, journal#2254): their memory goes there.
     shared_links: Mutex<HashMap<String, client::Client>>,
+    /// The relay sockets of those links, whose folders go when this daemon stops (journal#2279).
+    relays: Mutex<Vec<PathBuf>>,
     bound: Mutex<HashMap<String, String>>,
     /// This daemon, apart from any other: a client knows by it that the daemon was replaced, even
     /// by one in the same process.
@@ -540,6 +542,7 @@ impl Daemon {
             feeds_heard: Mutex::new(std::collections::HashSet::new()),
             origins: Mutex::new(HashMap::new()),
             shared_links: Mutex::new(HashMap::new()),
+            relays: Mutex::new(Vec::new()),
             bound: Mutex::new(HashMap::new()),
             instance: uuid::Uuid::new_v4().to_string(),
             games: games::Games::new(data_dir),
@@ -1151,6 +1154,9 @@ impl Daemon {
     pub(crate) fn stop_local(&self) {
         if let Some(local) = self.local.lock().expect("socket").take() {
             local.stop();
+        }
+        for relay in self.relays.lock().expect("relays").drain(..) {
+            remote::remove_relay(&relay);
         }
         if let Some(remote) = self.remote.lock().expect("remote").take() {
             remote.stop();
@@ -1771,6 +1777,7 @@ impl Daemon {
             let mut links = self.shared_links.lock().expect("shared links");
             if !links.contains_key(url) {
                 let relay = remote::relay_with(url, token)?;
+                self.relays.lock().expect("relays").push(relay.clone());
                 links.insert(url.to_string(), client::Client::new(&Address { socket: Some(relay), ..Address::default() }));
             }
             links[url].clone()

@@ -262,6 +262,34 @@ pub fn forget(address: &str) -> Result<bool, String> {
     Ok(gone)
 }
 
+/// A relay's folder in the temp dir: `<prefix><pid>-<uuid>`, holding its `d.sock`.
+const RELAY_PREFIX: &str = "multitool-remote-";
+
+/// Removes the relay folders in `temp` of processes that are gone (journal#2279). Only where a
+/// process can be asked whether it lives (unix); a folder of a live process, this one's included,
+/// stays.
+pub(crate) fn sweep_relays(temp: &Path) {
+    #[cfg(unix)]
+    for entry in std::fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = name.strip_prefix(RELAY_PREFIX).and_then(|rest| rest.split('-').next()).and_then(|p| p.parse::<i32>().ok()) else { continue };
+        // SAFETY: signal 0 only asks whether the process exists; nothing is sent.
+        let alive = pid > 0 && (unsafe { libc::kill(pid, 0) } == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM));
+        if !alive {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = temp;
+}
+
+/// A relay's folder, removed when the daemon that made it stops (journal#2279).
+pub fn remove_relay(socket: &Path) {
+    if let Some(dir) = socket.parent().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(RELAY_PREFIX))) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 /// The window's relay: a private local socket for this process, each connection to it carried to
 /// the shared daemon at `address`. Answers the socket's path.
 pub fn relay(address: &str) -> Result<PathBuf, String> {
@@ -274,7 +302,9 @@ pub fn relay(address: &str) -> Result<PathBuf, String> {
 pub fn relay_with(address: &str, token: &str) -> Result<PathBuf, String> {
     let url = ws_url(address)?;
     let token = token.to_string();
-    let dir = std::env::temp_dir().join(format!("multitool-remote-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    // Those a process left when it ended without removing them (journal#2279).
+    sweep_relays(&std::env::temp_dir());
+    let dir = std::env::temp_dir().join(format!("{RELAY_PREFIX}{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -402,6 +432,27 @@ fn carry(local: Socket, url: &str, token: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// journal#2279: a relay folder of a process that is gone is swept; one of a live process stays.
+    #[cfg(unix)]
+    #[test]
+    fn relay_folders_of_ended_processes_are_swept() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let gone = temp.path().join(format!("{RELAY_PREFIX}{dead}-abc"));
+        let mine = temp.path().join(format!("{RELAY_PREFIX}{}-def", std::process::id()));
+        let other = temp.path().join("multitool-something-else");
+        for d in [&gone, &mine, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        sweep_relays(temp.path());
+        assert!(!gone.exists(), "the ended process's folder is swept");
+        assert!(mine.exists() && other.exists(), "a live process's and another's stay");
+        remove_relay(&mine.join("d.sock"));
+        assert!(!mine.exists(), "a daemon removes its own");
+    }
+
     use super::*;
 
     #[test]

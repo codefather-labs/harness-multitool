@@ -107,7 +107,7 @@ fn a_bound_projects_context_is_the_shared_daemons() {
     // A token the shared daemon does not know: bound all the same (nothing is written here), and
     // its refusal is told, at the binding and at a write.
     let m_data = place.path().join("mallory-data");
-    let (_m, m) = local(&m_data);
+    let (m_daemon, m) = local(&m_data);
     let m_root = clone_of(&place.path().join("mallory/app"), Some(REMOTE));
     let wrong = format!("mt_{}", "0".repeat(64));
     let (status, reg) = m.request("POST", "/register", "", &json!({"root": m_root, "shared": {"url": url, "token": wrong}}).to_string()).unwrap();
@@ -116,6 +116,12 @@ fn a_bound_projects_context_is_the_shared_daemons() {
     let (status, why) = memory(&m, &m_root, entry("mallory's"));
     assert!(status != 200 && why.to_string().contains("401"), "{status} {why}");
     assert_eq!(journal_files(&m_data), 0, "a refused member writes nothing here");
+
+    // A local daemon that bound a project removes its relay folder when it stops (journal#2279).
+    let mine = || std::fs::read_dir(std::env::temp_dir()).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().starts_with(&format!("multitool-remote-{}-", std::process::id()))).count();
+    let before = mine();
+    m_daemon.shut_down();
+    assert_eq!(mine(), before - 1, "mallory's daemon's relay folder is gone");
 
     // The shared daemon away: a write fails, saying so, and nothing is written here.
     server.shut_down();
