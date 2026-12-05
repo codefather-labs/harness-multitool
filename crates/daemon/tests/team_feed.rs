@@ -144,8 +144,12 @@ fn a_colleagues_specification_and_closed_todo_reach_the_other_agents_of_the_proj
     host.got.lock().unwrap().clear();
     a.request("POST", "/memory", "", json!({"root": alice_clone, "owner": "t", "window": "w-alice", "tab": 1, "call": {"op": "journal_add", "entry": spec}}));
     assert!(host.got.lock().unwrap().is_empty(), "spec off");
-    // A member cannot speak in the feed; the server's own processes can (a plan approved).
-    assert_eq!(a.request("POST", "/team/feed", "", json!({"kind": "plan_approved", "root": alice_clone, "text": "forged"})).0, 403);
+    // A member's daemon may tell the team of a plan approved, named by the shared daemon as theirs
+    // (journal#2254 p.4); a specification or a close it may not claim: those come from the journal.
+    assert_eq!(a.request("POST", "/team/feed", "", json!({"kind": "spec", "root": alice_clone, "remote": remote_url, "text": "forged"})).0, 403);
+    host.got.lock().unwrap().clear();
+    assert_eq!(a.request("POST", "/team/feed", "", json!({"kind": "plan_approved", "root": alice_clone, "remote": remote_url, "text": "agent: plan approved — a member's"})).0, 200);
+    assert!(host.got.lock().unwrap().iter().any(|g| g.1 == "team:plan_approved" && g.2.contains("alice/agent: plan approved")), "named as alice's: {:?}", host.got.lock().unwrap());
     let local = harness_daemon::client::Client::find(data.path()).unwrap();
     let (status, sent) = local.request("POST", "/team/feed", "", &json!({"kind": "plan_approved", "root": wa.to_string_lossy(), "session": "s1", "text": "alice/agent: plan approved — refactor the router"}).to_string()).unwrap();
     assert_eq!((status, sent["sent"].as_u64()), (200, Some(1)));
