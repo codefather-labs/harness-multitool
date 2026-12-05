@@ -311,6 +311,10 @@ pub struct Daemon {
     /// runs for one, given by the program.
     signins: signin::Signins,
     signin_make: Mutex<Option<signin::MakeCommand>>,
+    /// This daemon's links to shared daemons, by address, and the projects (by remote) bound to
+    /// each (CON-225 as amended, journal#2254): their memory goes there.
+    shared_links: Mutex<HashMap<String, client::Client>>,
+    bound: Mutex<HashMap<String, String>>,
     /// This daemon, apart from any other: a client knows by it that the daemon was replaced, even
     /// by one in the same process.
     instance: String,
@@ -538,6 +542,8 @@ impl Daemon {
             remotes_of: Mutex::new(HashMap::new()),
             signins: signin::Signins::default(),
             signin_make: Mutex::new(None),
+            shared_links: Mutex::new(HashMap::new()),
+            bound: Mutex::new(HashMap::new()),
             instance: uuid::Uuid::new_v4().to_string(),
             games: games::Games::new(data_dir),
         });
@@ -1652,17 +1658,18 @@ impl Daemon {
                 }
             }
         }
-        // The project a member's request names, as it is on this server (CON-225 T3): found by its
-        // remote, and worked in the member's own worktree of the server's checkout.
+        // The project a member's request names, as it is on this server (CON-225 as amended,
+        // journal#2254): found by its remote, its context kept in a folder of its own here; no
+        // code and no session of the member's runs on this server.
         if let Some(client_root) = input["root"].as_str().map(str::to_string) {
             let key = (name.clone(), client_root.clone());
             let server_root = if let Some(remote) = input["remote"].as_str() {
-                let Some(checkout) = team::checkout_for(&self.data_dir, remote) else {
-                    return (404, json!({"error": format!("this shared daemon serves no project of the remote {remote}: an admin maps it to the server's checkout with `multitool team project <remote> <checkout>`")}));
-                };
-                match team::worktree(&checkout, name) {
+                if team::checkout_for(&self.data_dir, remote).is_none() {
+                    return (404, json!({"error": format!("this shared daemon serves no project of the remote {remote}: an admin adds it with `multitool team project <remote>`")}));
+                }
+                match team::context_dir(&self.data_dir, remote) {
                     Ok(dir) => dir.to_string_lossy().into_owned(),
-                    Err(e) => return (500, json!({"error": format!("{name}'s worktree of {}: {e}", checkout.display())})),
+                    Err(e) => return (500, json!({"error": format!("the context of {remote}: {e}")})),
                 }
             } else if let Some(known) = self.member_roots.lock().expect("member roots").get(&key) {
                 known.clone()
@@ -1754,9 +1761,68 @@ impl Daemon {
         }
     }
 
+    /// Binds `root`'s project (by its git remote) to the shared daemon at `url`, a link to it made
+    /// with the member's token if there is none yet (CON-225 as amended, journal#2254 p.2).
+    fn bind_shared(&self, root: &str, url: &str, token: &str) -> Result<String, String> {
+        let origin = git_origin(root).ok_or_else(|| format!("{root} has no git remote: a shared daemon knows a project by it"))?;
+        let key = team::normalize_remote(&origin);
+        {
+            let mut links = self.shared_links.lock().expect("shared links");
+            if !links.contains_key(url) {
+                let relay = remote::relay_with(url, token)?;
+                links.insert(url.to_string(), client::Client::new(&Address { socket: Some(relay), ..Address::default() }));
+            }
+        }
+        self.bound.lock().expect("bound").insert(key.clone(), url.to_string());
+        Ok(key)
+    }
+
+    /// The shared daemon `root`'s project is bound to, with its remote, if it is.
+    fn shared_of(&self, root: &str) -> Option<(String, String)> {
+        let origin = {
+            let mut known = self.remotes_of.lock().expect("remotes");
+            known.entry(root.to_string()).or_insert_with(|| git_origin(root)).clone()?
+        };
+        let url = self.bound.lock().expect("bound").get(&team::normalize_remote(&origin)).cloned()?;
+        Some((url, origin))
+    }
+
+    /// A bound project's memory call, sent on to its shared daemon as this daemon's member; with
+    /// the link down it fails, and nothing is written here (journal#2255).
+    fn forward_memory(&self, url: &str, origin: &str, body: &str) -> (u16, Value) {
+        let client = self.shared_links.lock().expect("shared links").get(url).cloned();
+        let Some(client) = client else { return (503, json!({"error": format!("no link to the shared daemon at {url}")})) };
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while !client.current() && std::time::Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if !client.current() {
+            return (503, json!({"error": format!("the shared daemon at {url} is not reachable: nothing was written")}));
+        }
+        let mut input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        if let Some(o) = input.as_object_mut() {
+            // This machine's window and tab mean nothing there; the project is named by its remote.
+            o.remove("window");
+            o.remove("tab");
+            o.insert("remote".to_string(), json!(origin));
+        }
+        match client.request("POST", "/memory", "", &input.to_string()) {
+            Ok((status, reply)) => (status, reply),
+            Err(e) => (503, json!({"error": format!("the shared daemon at {url}: {e}: nothing was written")})),
+        }
+    }
+
     fn register(&self, body: &str) -> (u16, Value) {
         let Ok(input) = serde_json::from_str::<Value>(body) else { return (400, json!({"error": "not JSON"})) };
         let Some(root) = input["root"].as_str() else { return (400, json!({"error": "root is required"})) };
+        // A window naming a shared daemon binds its project to it (journal#2254 p.2).
+        let shared = match (input["shared"]["url"].as_str(), input["shared"]["token"].as_str()) {
+            (Some(url), Some(token)) => match self.bind_shared(root, url, token) {
+                Ok(remote) => json!({"url": url, "remote": remote}),
+                Err(e) => json!({"url": url, "error": e}),
+            },
+            _ => Value::Null,
+        };
         let id = uuid::Uuid::new_v4().to_string();
         let (mut window, problem) = Window::new(id.clone(), root.to_string(), None);
         window.tab = input["host"].as_str().zip(input["tab"].as_u64()).map(|(h, t)| (h.to_string(), t));
@@ -1765,7 +1831,7 @@ impl Daemon {
             state.windows.insert(id.clone(), window);
             save_windows(&self.data_dir.join("daemon"), &state.windows);
         }
-        (200, json!({"window": id, "url": format!("http://127.0.0.1:{}/callback/{id}", self.port), "problem": problem}))
+        (200, json!({"window": id, "url": format!("http://127.0.0.1:{}/callback/{id}", self.port), "problem": problem, "shared": shared}))
     }
 
     /// `POST /reload`: every window reads its project's callback files again. Signals gathered
@@ -2303,6 +2369,10 @@ impl Daemon {
         let Ok(request) = serde_json::from_str::<memory::Request>(body) else {
             return (400, json!({"error": "not a memory request"}));
         };
+        // A project bound to a shared daemon keeps its context there, not here (journal#2254 p.3).
+        if let Some((url, origin)) = self.shared_of(&request.root) {
+            return self.forward_memory(&url, &origin, body);
+        }
         self.memory_ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let call = request.call.clone();
         let store = match self.memory_of(&request.root, &request.owner) {

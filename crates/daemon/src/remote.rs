@@ -265,8 +265,15 @@ pub fn forget(address: &str) -> Result<bool, String> {
 /// The window's relay: a private local socket for this process, each connection to it carried to
 /// the shared daemon at `address`. Answers the socket's path.
 pub fn relay(address: &str) -> Result<PathBuf, String> {
-    let url = ws_url(address)?;
     let token = token_for(address).ok_or_else(|| format!("no token for {address}: set {TOKEN_ENV}, or run `multitool remote login {address}`"))?;
+    relay_with(address, &token)
+}
+
+/// The same, with the member's token given: a local daemon's link to a shared daemon, the token
+/// passed by the window that bound the project (CON-225 as amended, journal#2254).
+pub fn relay_with(address: &str, token: &str) -> Result<PathBuf, String> {
+    let url = ws_url(address)?;
+    let token = token.to_string();
     let dir = std::env::temp_dir().join(format!("multitool-remote-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
     #[cfg(unix)]

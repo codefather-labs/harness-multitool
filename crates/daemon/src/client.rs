@@ -35,6 +35,9 @@ pub const NOT_CONNECTED: &str = "no connection to the daemon";
 pub struct Registered {
     pub window: String,
     pub url: String,
+    /// The binding to a shared daemon, when the window names one: its url and the project's
+    /// remote, or the error (CON-225 as amended, journal#2254).
+    pub shared: Value,
 }
 
 /// What a client's connection does, for a window to show (CON-131).
@@ -177,22 +180,11 @@ thread_local! {
 /// The one connection of this process to each data directory's daemon.
 static SHARED: Mutex<Option<HashMap<PathBuf, Weak<Inner>>>> = Mutex::new(None);
 
-/// A shared daemon named by MULTITOOL_DAEMON_URL (CON-225): this process's relay to it, made once,
-/// or why it could not be. None when the env is not set: the local daemon, as ever.
-fn remote() -> Option<&'static Result<PathBuf, String>> {
-    static REMOTE: std::sync::OnceLock<Option<Result<PathBuf, String>>> = std::sync::OnceLock::new();
-    REMOTE
-        .get_or_init(|| {
-            let url = std::env::var(crate::remote::URL_ENV).ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty())?;
-            Some(crate::remote::relay(&url))
-        })
-        .as_ref()
-}
-
-/// The shared daemon's address when this process uses one, for a window to show.
+/// The shared daemon MULTITOOL_DAEMON_URL names, which holds this window's project's context
+/// (CON-225 as amended, journal#2254): the window still runs on its own local daemon, which it
+/// tells of the binding when it registers.
 pub fn remote_address() -> Option<String> {
-    remote()?;
-    std::env::var(crate::remote::URL_ENV).ok()
+    std::env::var(crate::remote::URL_ENV).ok().map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
 }
 
 #[derive(Clone)]
@@ -231,16 +223,6 @@ impl Client {
 
     /// The daemon of this data directory, if one answers now; its connection is the process's one.
     pub fn find(data_dir: &Path) -> Option<Client> {
-        // A shared daemon (CON-225): its connection if it is up now, never a wait. A window calls
-        // this on every turn of its loop, and a refused or unreachable daemon must not hold it, as a
-        // local socket that does not answer does not.
-        if remote().is_some() {
-            let client = Client::shared(data_dir, None);
-            if !client.current() {
-                client.inner.try_now();
-            }
-            return client.wait_ready(Duration::from_millis(150)).then_some(client);
-        }
         // Nothing listens: said at once, with no connection kept trying for it.
         let known = SHARED.lock().expect("clients").as_ref().and_then(|m| m.get(data_dir).and_then(Weak::upgrade)).is_some();
         if !known && !socket_answers(data_dir) {
@@ -253,35 +235,7 @@ impl Client {
         client.wait_ready(Duration::from_secs(2)).then_some(client)
     }
 
-    /// The daemon, waited for up to `wait`: for a one-off command such as a sign-in, which may
-    /// wait, unlike a window's loop (`find`). A shared daemon across the internet takes longer
-    /// than `find`'s 150 ms to connect to (journal#2242).
-    pub fn find_waiting(data_dir: &Path, wait: Duration) -> Option<Client> {
-        if remote().is_some() {
-            let client = Client::shared(data_dir, None);
-            if !client.current() {
-                client.inner.try_now();
-            }
-            return client.wait_ready(wait).then_some(client);
-        }
-        Client::find(data_dir)
-    }
-
     fn shared(data_dir: &Path, program: Option<&Path>) -> Client {
-        // A shared daemon (CON-225): one connection to its relay, whatever the data directory, and
-        // never a daemon started here.
-        if let Some(relay) = remote() {
-            let key = PathBuf::from("remote:");
-            let mut shared = SHARED.lock().expect("clients");
-            let map = shared.get_or_insert_with(HashMap::new);
-            if let Some(inner) = map.get(&key).and_then(Weak::upgrade) {
-                return Client { inner };
-            }
-            let fixed = relay.as_ref().ok().cloned().unwrap_or_else(|| PathBuf::from("/nonexistent/multitool-remote"));
-            let client = Client::spawn(None, Some(fixed), None);
-            map.insert(key, Arc::downgrade(&client.inner));
-            return client;
-        }
         let key = data_dir.to_path_buf();
         let mut shared = SHARED.lock().expect("clients");
         let map = shared.get_or_insert_with(HashMap::new);
@@ -302,17 +256,6 @@ impl Client {
     /// Finds the daemon, or starts `program daemon` detached from this terminal and waits for it.
     /// From then on this process's connection starts it again whenever it is gone (CON-131).
     pub fn find_or_start(data_dir: &Path, program: &Path) -> Result<Client, String> {
-        if let Some(relay) = remote() {
-            let client = Client::shared(data_dir, None);
-            client.inner.try_now();
-            // Answered even when not connected yet: a window on a shared daemon never runs its
-            // conversations itself instead; it keeps trying and shows why it cannot connect (CON-225).
-            if let Err(why) = relay {
-                return Err(why.clone());
-            }
-            client.wait_ready(Duration::from_secs(10));
-            return Ok(client);
-        }
         let client = Client::shared(data_dir, Some(program));
         if !client.current() {
             client.inner.try_now();
@@ -472,11 +415,12 @@ impl Client {
 
     /// A tab's window, with its host window and tab: the daemon can then ask which session it holds.
     pub fn register_tab(&self, root: &str, host: Option<&str>, tab: u64) -> Result<Registered, String> {
-        // A shared daemon finds the project by its remote (CON-225 T3).
-        let remote = remote().and_then(|_| crate::git_origin(root));
-        let body = self.ok("POST", "/register", &json!({"root": root, "host": host, "tab": tab, "remote": remote}).to_string()).map_err(|e| format!("registering with the daemon: {e}"))?;
+        // A shared daemon named by the environment holds this project's context: the local daemon
+        // binds the project to it, with this member's token (journal#2254 p.2).
+        let shared = remote_address().map(|url| json!({"url": url, "token": crate::remote::token_for(&url)}));
+        let body = self.ok("POST", "/register", &json!({"root": root, "host": host, "tab": tab, "shared": shared}).to_string()).map_err(|e| format!("registering with the daemon: {e}"))?;
         match (body["window"].as_str(), body["url"].as_str()) {
-            (Some(window), Some(url)) => Ok(Registered { window: window.to_string(), url: url.to_string() }),
+            (Some(window), Some(url)) => Ok(Registered { window: window.to_string(), url: url.to_string(), shared: body["shared"].clone() }),
             _ => Err(format!("the daemon refused: {body}")),
         }
     }
@@ -707,14 +651,6 @@ fn keep_connected(weak: Weak<Inner>) {
         let Ok((writer, lines, welcome)) = attempt else {
             let program = inner.program.lock().expect("program").clone();
             let mut reason = "no daemon answers".to_string();
-            // A shared daemon's relay says why: no token, refused, not reachable (CON-225).
-            if let Some(relay) = remote().filter(|_| inner.dir.is_none()) {
-                reason = match (relay, &attempt) {
-                    (Err(why), _) => why.clone(),
-                    (Ok(_), Err(why)) => why.clone(),
-                    _ => reason,
-                };
-            }
             // A daemon of another protocol holds the directory: asked to stop if idle, every try;
             // while it runs other windows' conversations this window waits for it (CON-130).
             let other = inner.dir.as_deref().and_then(other_protocol);

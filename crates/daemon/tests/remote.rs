@@ -79,21 +79,11 @@ fn a_member_reaches_the_shared_daemon_and_nobody_else_does() {
     let welcome = hello_through(&good);
     assert!(welcome["welcome"]["pid"].as_u64().is_some(), "{welcome}");
 
-    // A whole client over the relay: it registers a window, as a window does.
+    // A whole client over the relay, as a local daemon's link to a shared one is (CON-225 as
+    // amended, journal#2254): its requests are answered.
     let client = Client::new(&Address { socket: Some(good.clone()), ..Address::default() });
     wait("the client's connection", || client.current());
-    // A clone of a project the daemon serves (CON-225 T3): a window with MULTITOOL_DAEMON_URL names
-    // it by its remote.
-    let folder = tempfile::tempdir().unwrap();
-    let git = |dir: &std::path::Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success(), "{args:?}");
-    git(folder.path(), &["init", "-q", "-b", "main"]);
-    git(folder.path(), &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "first"]);
-    git(folder.path(), &["remote", "add", "origin", "git@example.com:acme/app.git"]);
-    harness_daemon::team::add_project(data.path(), "git@example.com:acme/app.git", folder.path()).unwrap();
-    // SAFETY: this test binary has this one test; the client reads it once, here.
-    unsafe { std::env::set_var(remote::URL_ENV, &url) };
-    let registered = client.register(&folder.path().to_string_lossy()).expect("a window registers over the relay");
-    assert!(!registered.window.is_empty());
+    assert_eq!(client.request("GET", "/health", "", "").unwrap().0, 200, "a request over the relay");
 
     // The daemon restarts: the client comes back by itself.
     let first_pid = client.pid().unwrap_or(0);
@@ -103,7 +93,7 @@ fn a_member_reaches_the_shared_daemon_and_nobody_else_does() {
     wait("the reconnect", || client.current());
     assert_eq!(address(data.path()).remote_port, port, "the same port after a restart");
     assert!(client.pid().is_some_and(|p| p == first_pid || p > 0));
-    assert!(client.register(&folder.path().to_string_lossy()).is_ok(), "requests work after the reconnect");
+    assert_eq!(client.request("GET", "/health", "", "").unwrap().0, 200, "requests work after the reconnect");
 
     // A member removed is refused at their next connection.
     let mut members = Members::load(data.path());

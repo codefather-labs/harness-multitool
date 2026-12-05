@@ -2148,13 +2148,11 @@ impl RemoteSessions {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
         let window = format!("conv-{}-{now}", std::process::id());
         let environment = window_environment(environment);
-        // A shared daemon finds the project by its git remote, not by this machine's path (CON-225).
-        let remote = harness_daemon::client::remote_address().and_then(|_| harness_daemon::git_origin(root));
-        let open = json!({"root": root, "settings": settings, "env": environment, "remote": remote});
+        let open = json!({"root": root, "settings": settings, "env": environment});
         // Not connected yet (a daemon of another protocol is waited for): the window opens itself
         // there from its hook once the connection is made.
         if client.current() {
-            client.conversation_op(&json!({"window": window, "op": "open", "root": root, "settings": settings, "env": environment, "remote": remote}))?;
+            client.conversation_op(&json!({"window": window, "op": "open", "root": root, "settings": settings, "env": environment}))?;
         }
         let link = Arc::new(Mutex::new(Link { client: client.clone(), open, sessions: Default::default(), generation: 0 }));
         {
@@ -2230,12 +2228,11 @@ impl RemoteSessions {
     }
 }
 
-/// What a window sends the daemon as its sessions' environment: all of it to this machine's own
-/// daemon (its profile's keys and folders, CON-122), and nothing to a shared daemon on another
-/// machine (CON-225, journal#2180): a developer's keys and paths never leave their machine, and the
-/// sessions there run in the server's environment.
+/// What a window sends its daemon as its sessions' environment: all of it, to this machine's own
+/// daemon (its profile's keys and folders, CON-122). A window is always on its own machine's daemon
+/// (CON-225 as amended, journal#2254), so nothing of it reaches a shared daemon.
 pub fn window_environment(environment: std::collections::BTreeMap<String, String>) -> Value {
-    if harness_daemon::client::remote_address().is_some() { Value::Null } else { json!(environment) }
+    json!(environment)
 }
 
 impl Drop for RemoteSessions {

@@ -61,6 +61,21 @@ pub fn add_project(data_dir: &Path, remote: &str, checkout: &Path) -> Result<(),
     std::fs::write(&file, toml::to_string(&table).map_err(|e| e.to_string())?).map_err(|e| format!("writing {}: {e}", file.display()))
 }
 
+/// Where a served project's context lives on the shared daemon (CON-225 as amended,
+/// journal#2254): a git folder of its own whose origin is the remote, so its journal, maps and
+/// dashboard are the remote's, with no checkout of the code. Made once.
+pub fn context_dir(data_dir: &Path, remote: &str) -> Result<PathBuf, String> {
+    let key = normalize_remote(remote);
+    let safe: String = key.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '.' { c } else { '_' }).collect();
+    let dir = data_dir.join("team").join(safe);
+    if !dir.join(".git").exists() {
+        std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
+        git(&dir, &["init", "-q"])?;
+        git(&dir, &["remote", "add", "origin", remote])?;
+    }
+    Ok(dir)
+}
+
 pub fn checkout_for(data_dir: &Path, remote: &str) -> Option<PathBuf> {
     let key = normalize_remote(remote);
     projects(data_dir).into_iter().find(|(r, _)| *r == key).map(|(_, c)| c)
