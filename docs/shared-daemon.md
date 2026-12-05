@@ -118,5 +118,8 @@ conversations itself instead. Plain `http` is refused except to this machine.
   (`MULTITOOL_REMOTE_PING_SECS`), so a proxy such as Cloudflare, which closes a silent socket after
   100 s, keeps a quiet window connected.
 
-Not yet: a run behind a real proxy, on the site's server behind nginx and Cloudflare (journal#2170);
-until it passes, the site's slide says "Coming soon".
+Proven behind a real proxy on 2026-12-05, on the site's server behind nginx and Cloudflare
+(journal#2245): connection over wss, a member's sign-in reaching their terminal from the server's
+own `claude auth login`, a plan approved in one window reaching a colleague's agent, a quiet window
+kept past Cloudflare's 100 s, and an unknown token refused. `tools/team-server-setup.sh` sets such a
+server up.
