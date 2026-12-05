@@ -896,10 +896,12 @@ impl DaemonHost {
     /// A plan approved, to the team feed of a shared daemon (CON-225 T4): every other agent of the
     /// project hears whose plan it is and what it holds. Nothing on a daemon with no members.
     fn team_plan(&self, window: &Window, session: &str, plan: &str) {
-        if plan.trim().is_empty() || window.member.is_none() {
+        // A plan approved in this window: its daemon tells the team when the project is bound to a
+        // shared daemon, which names the member (journal#2254 p.4); otherwise it reaches nobody.
+        if plan.trim().is_empty() {
             return;
         }
-        let who = format!("{}/{}", window.member.as_deref().unwrap_or_default(), self.name_of(window, session));
+        let who = self.name_of(window, session);
         let text = format!("{who}: plan approved — {}", plan.chars().take(2000).collect::<String>());
         let body = json!({"kind": "plan_approved", "root": window.root, "session": session, "text": text}).to_string();
         let data = self.data_dir.clone();

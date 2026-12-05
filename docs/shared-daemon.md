@@ -1,5 +1,11 @@
 # A shared daemon for a team
 
+> **Being redesigned (CON-225 as amended by journal#2254, planned 2026-12-05).** Nothing signs in on
+> the shared server and no agent runs there: each developer keeps their own local daemon, sessions
+> and Claude Code or Codex sign-in, and `MULTITOOL_DAEMON_URL` binds the project to the shared daemon,
+> which holds the team's journal, maps, flowcharts and feed. The server-side sessions, worktrees,
+> member profiles and the sign-in on the server described below go (journal#2256 to journal#2261).
+
 One multitool daemon on the project's server, and each developer's window connected to it
 (CON-225, [ADR 0032](decisions/0032-shared-daemon.md)). This page covers what is built: the
 connection, its members and their own server profiles, their worktrees, the team feed and
