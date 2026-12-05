@@ -1712,6 +1712,11 @@ impl Daemon {
                 }
             }
             ("GET", "/team") if admin => self.team_view(),
+            // Whether a folder's project is bound to a shared daemon here, and to which (CON-225).
+            ("GET", "/shared") if admin => {
+                let root = query.split('&').find_map(|kv| kv.strip_prefix("root=")).map(webapp::url_decode).unwrap_or_default();
+                (200, json!({"url": self.shared_of(&root).map(|(url, _)| url)}))
+            }
             ("POST", "/team/journal_items") if admin => self.journal_items(&body),
             ("POST", "/team/member" | "/team/member/remove" | "/team/project" | "/team/feed_policy") if admin => {
                 let root = serde_json::from_str::<Value>(&body).ok().and_then(|b| b["root"].as_str().map(str::to_string)).unwrap_or_default();
@@ -1790,18 +1795,9 @@ impl Daemon {
             let (status, r) = client.request("POST", "/register", "", &json!({"root": root, "remote": origin}).to_string()).ok()?;
             (status == 200).then(|| r["window"].as_str().map(str::to_string)).flatten()
         };
-        // Registered before the binding is answered, when the shared daemon is there: news sent
-        // right after is not missed (journal#2273). Else on the thread, as soon as it is.
-        let end = std::time::Instant::now() + Duration::from_secs(5);
-        let mut first = None;
-        while first.is_none() && std::time::Instant::now() < end {
-            first = register(&client);
-            if first.is_none() {
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
+        // On a thread of its own: a window's registration never waits for it (CON-132).
         std::thread::spawn(move || {
-            let mut window = first;
+            let mut window = None;
             while window.is_none() {
                 if me.upgrade().is_none_or(|d| d.stopping()) {
                     return;
@@ -1873,10 +1869,18 @@ impl Daemon {
         let shared = match (input["shared"]["url"].as_str(), input["shared"]["token"].as_str()) {
             (Some(url), Some(token)) => match self.bind_shared(root, url, token) {
                 // Bound even when the link is not up, so nothing is written here; the reason told.
-                Ok(remote) => match self.shared_links.lock().expect("shared links").get(url).and_then(client::Client::last_error) {
-                    Some(why) => json!({"url": url, "remote": remote, "error": format!("not connected: {why}")}),
-                    None => json!({"url": url, "remote": remote}),
-                },
+                // The link's first try is waited for, but less than a window waits (CON-132).
+                Ok(remote) => {
+                    let link = self.shared_links.lock().expect("shared links").get(url).cloned();
+                    let end = std::time::Instant::now() + Duration::from_millis(1500);
+                    while link.as_ref().is_some_and(|l| !l.current() && l.last_error().is_none()) && std::time::Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    match link.as_ref().and_then(client::Client::last_error) {
+                        Some(why) => json!({"url": url, "remote": remote, "error": format!("not connected: {why}")}),
+                        None => json!({"url": url, "remote": remote}),
+                    }
+                }
                 Err(e) => json!({"url": url, "error": e}),
             },
             _ => Value::Null,

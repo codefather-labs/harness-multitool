@@ -752,11 +752,15 @@ fn main() -> Result<()> {
             let address: harness_daemon::Address = serde_json::from_str(&text)?;
             let root = std::env::current_dir()?.to_string_lossy().into_owned();
             let project = dashboard_url(&root).map_err(|e| anyhow!(e))?;
-            let has_journal = harness_daemon::project_dash::has_journal(&data, &root);
+            // A project bound to a shared daemon has its journal there, and its dashboard here
+            // (CON-225 as amended, journal#2254 p.6).
+            let client = harness_daemon::client::Client::find(&data);
+            let bound = client.as_ref().and_then(|c| c.request("GET", "/shared", &format!("root={}", url_encode(&root)), "").ok()).is_some_and(|(code, r)| code == 200 && r["url"].is_string());
+            let has_journal = bound || harness_daemon::project_dash::has_journal(&data, &root);
             if has_journal {
                 // The daemon learns of this folder's project, so its page answers even before a
                 // window of it is open (a read of the maps, nothing written).
-                if let Some(client) = harness_daemon::client::Client::find(&data) {
+                if let Some(client) = &client {
                     let _ = client.request("POST", "/memory", "", &serde_json::json!({"root": root, "owner": "dashboard", "call": {"op": "map_list"}}).to_string());
                 }
                 println!("{project}");
@@ -1267,6 +1271,9 @@ struct Live {
     linking: Option<std::sync::mpsc::Receiver<Linking>>,
     /// The reload in hand was the user's own.
     reload_by_user: bool,
+    /// The binding to a shared daemon as the first registration told it (CON-225 as amended):
+    /// said again with the first connection's toast, which would cover it.
+    shared_note: Option<String>,
     /// The tab to tell how the reload in hand went.
     reload_for: Option<u64>,
     /// A rebuild in progress.
@@ -1307,10 +1314,14 @@ impl Live {
             // The project bound to a shared daemon (CON-225 as amended, journal#2254): said once.
             let toast = |text: String| frontend_tui::model::Toast { kind: frontend_tui::model::InboundKind::System, from: "daemon".into(), text };
             if self.windows.is_empty() {
-                if let Some(error) = window.shared["error"].as_str() {
-                    w.toast = Some(toast(format!("The shared daemon at {}: {error}", window.shared["url"].as_str().unwrap_or_default())));
-                } else if let Some(url) = window.shared["url"].as_str() {
-                    w.toast = Some(toast(format!("This project's journal, maps and team feed are on the shared daemon at {url}; your sessions and sign-ins stay here.")));
+                let note = if let Some(error) = window.shared["error"].as_str() {
+                    Some(format!("The shared daemon at {}: {error}", window.shared["url"].as_str().unwrap_or_default()))
+                } else {
+                    window.shared["url"].as_str().map(|url| format!("This project's journal, maps and team feed are on the shared daemon at {url}; your sessions and sign-ins stay here."))
+                };
+                if let Some(note) = note {
+                    w.toast = Some(toast(note.clone()));
+                    self.shared_note = Some(note);
                 }
             }
             self.windows.insert(tab);
@@ -1629,6 +1640,11 @@ impl Live {
                     if !again && let Some(n) = self.callbacks_to_approve().filter(|n| *n > 0) {
                         said.push_str(&format!(" This project has {n} callback handler{} to approve: Settings > Callbacks.", if n == 1 { "" } else { "s" }));
                     }
+                    // The shared daemon's binding, told once, is not covered by this toast.
+                    if !again && let Some(note) = self.shared_note.take() {
+                        said.push(' ');
+                        said.push_str(&note);
+                    }
                     w.toast = Some(toast(said));
                 }
                 Connection::Lost => {
@@ -1723,7 +1739,7 @@ impl Live {
                 }
             }
         };
-        let live = Live { sessions: remote.map_or(harness_session::remote::SessionLink::Local(local), harness_session::remote::SessionLink::Remote), syncing: Default::default(), previous_adapter: None, linking: None, reload_by_user: false, reload_for: None, shown_up_to: Default::default(), held_inbound: Vec::new(), context_chosen, checks_shown: None, plan_cost: Default::default(), rebind_after: Default::default(), toast_shown: None, login_cancel: None, login_events: std::sync::mpsc::channel(), journal_checks: std::sync::mpsc::channel(), chat_jobs: std::sync::mpsc::channel(), chat_job_next: 1, plan_models: std::sync::mpsc::channel(), step_debug_tabs: Default::default(), window_ids: Default::default(), prompt_opened: None, first_start_done: false, feeds: Default::default(), room_tabs: Default::default(), asks: Default::default(), context_window, root, real: script.is_none(), recent: Vec::new(), provider, model, budget, urls, windows: Default::default(), window_events: std::sync::mpsc::channel(), registered: Default::default(), reload_asked, reloading: None, ready_to_swap: false, swap_tried: None, voice_download: None, voice_test: None, voice_devices: None, terminal_wanted: None, local_env: None, installed_swap: false, connection: None };
+        let live = Live { sessions: remote.map_or(harness_session::remote::SessionLink::Local(local), harness_session::remote::SessionLink::Remote), syncing: Default::default(), previous_adapter: None, linking: None, reload_by_user: false, shared_note: None, reload_for: None, shown_up_to: Default::default(), held_inbound: Vec::new(), context_chosen, checks_shown: None, plan_cost: Default::default(), rebind_after: Default::default(), toast_shown: None, login_cancel: None, login_events: std::sync::mpsc::channel(), journal_checks: std::sync::mpsc::channel(), chat_jobs: std::sync::mpsc::channel(), chat_job_next: 1, plan_models: std::sync::mpsc::channel(), step_debug_tabs: Default::default(), window_ids: Default::default(), prompt_opened: None, first_start_done: false, feeds: Default::default(), room_tabs: Default::default(), asks: Default::default(), context_window, root, real: script.is_none(), recent: Vec::new(), provider, model, budget, urls, windows: Default::default(), window_events: std::sync::mpsc::channel(), registered: Default::default(), reload_asked, reloading: None, ready_to_swap: false, swap_tried: None, voice_download: None, voice_test: None, voice_devices: None, terminal_wanted: None, local_env: None, installed_swap: false, connection: None };
         // What its conversations do if this window is lost (CON-181): the daemon holds it.
         live.sessions.set_on_loss(behaviour_now().loss().0);
         Ok(live)
@@ -4047,11 +4063,15 @@ fn games_page(status: String) -> frontend_tui::model::GamesPage {
 
 /// Settings > Team (CON-225 as amended, journal#2216 p.4), from the daemon: none where it has no
 /// members or this window may not change them (a member who is no admin is refused).
+/// A value for a query string: unreserved characters and '/' as they are, the rest %XX.
+fn url_encode(text: &str) -> String {
+    text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
 fn team_page(root: &str, status: String) -> Option<frontend_tui::model::TeamPage> {
     let client = harness_daemon::client::Client::find(&config::data_dir().ok()?)?;
     // For a project bound to a shared daemon, its team is that daemon's (journal#2254 p.5).
-    let encoded: String = root.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
-    let (code, r) = client.request("GET", "/team", &format!("root={encoded}"), "").ok()?;
+    let (code, r) = client.request("GET", "/team", &format!("root={}", url_encode(root)), "").ok()?;
     if code != 200 {
         return None;
     }
