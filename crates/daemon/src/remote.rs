@@ -32,6 +32,14 @@ pub const TOKEN_ENV: &str = "MULTITOOL_DAEMON_TOKEN";
 /// The largest message a remote window may send: a message with its pasted files.
 const MAX_MESSAGE: u64 = 64 << 20;
 
+/// How often the daemon pings each window's WebSocket (CON-225 as amended, journal#2216 p.5): a
+/// proxy such as Cloudflare closes a socket silent for 100 s, and a quiet window must not flap.
+/// `MULTITOOL_REMOTE_PING_SECS` changes it, for tests.
+fn ping_every() -> Duration {
+    let secs = std::env::var("MULTITOOL_REMOTE_PING_SECS").ok().and_then(|s| s.trim().parse::<u64>().ok()).filter(|s| *s > 0).unwrap_or(30);
+    Duration::from_secs(secs)
+}
+
 // ---- the daemon's side ------------------------------------------------------------------------
 
 /// The remote windows' listener, held by the daemon and stopped with it.
@@ -128,6 +136,26 @@ fn one_window(stream: TcpStream, data_dir: &Path, local: &Path) -> std::io::Resu
             let _ = window.shutdown(std::net::Shutdown::Both);
         });
     }
+    // A ping every so often, so no proxy between finds the socket silent.
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    {
+        let (to_window, done) = (to_window.clone(), done.clone());
+        std::thread::spawn(move || {
+            let every = ping_every();
+            loop {
+                let until = std::time::Instant::now() + every;
+                while std::time::Instant::now() < until {
+                    if done.load(std::sync::atomic::Ordering::Relaxed) {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_millis(200).min(every));
+                }
+                if to_window.lock().expect("window").write_all(&ws::frame(0x9, b"mt")).is_err() {
+                    return;
+                }
+            }
+        });
+    }
     // The window's frames, each a line to the daemon; its hello stamped with the member.
     let mut first = true;
     let mut window = stream.try_clone()?;
@@ -148,6 +176,7 @@ fn one_window(stream: TcpStream, data_dir: &Path, local: &Path) -> std::io::Resu
             Ok(ws::Message::Close) | Err(_) => break,
         }
     }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
     let _ = daemon.shutdown(std::net::Shutdown::Both);
     let _ = stream.shutdown(std::net::Shutdown::Both);
     Ok(())
@@ -330,6 +359,13 @@ fn carry(local: Socket, url: &str, token: &str) {
             }
             Ok(tungstenite::Message::Close(_)) => break,
             Ok(_) => {}
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+        // A pong to the daemon's ping (CON-225, journal#2216 p.5) goes out now, not with the
+        // window's next line.
+        match socket.flush() {
+            Ok(()) => {}
             Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
             Err(_) => break,
         }
