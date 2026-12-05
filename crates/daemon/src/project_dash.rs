@@ -206,12 +206,42 @@ pub struct Feed {
     stats: HashMap<String, (u64, std::time::SystemTime)>,
     online: Vec<(String, Option<String>)>,
     svgs: HashMap<i64, (u64, String)>,
+    /// A project bound to a shared daemon (CON-225 as amended, journal#2254 p.6): its journal's
+    /// items asked from there, with the version last seen, in place of a local file.
+    shared: Option<(SharedItems, String)>,
+}
+
+/// Asks a shared daemon for a project's journal items: given the version last seen, `None` when
+/// nothing changed, else the new version and the items.
+pub type SharedItems = Box<dyn FnMut(&str) -> Option<(String, Vec<(String, Value)>)> + Send>;
+
+/// The version of a journal's files: it moves with any write to them.
+pub fn journal_version(file: &Path) -> String {
+    let stamp = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.len(), m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos())));
+    let wal = PathBuf::from(format!("{}-wal", file.display()));
+    format!("{:?}{:?}", stamp(file), stamp(&wal))
 }
 
 impl Feed {
     pub fn new(project: Project) -> Feed {
         let conn = journal::open_at(&project.file, &project.key, false).ok().flatten();
-        Feed { project, hashes: Vec::new(), refs: None, relink: false, conn, version: None, sent: BTreeMap::new(), scans: HashMap::new(), stats: HashMap::new(), online: Vec::new(), svgs: HashMap::new() }
+        Feed { project, hashes: Vec::new(), refs: None, relink: false, conn, version: None, sent: BTreeMap::new(), scans: HashMap::new(), stats: HashMap::new(), online: Vec::new(), svgs: HashMap::new(), shared: None }
+    }
+
+    /// The feed of a bound project: its journal is the shared daemon's.
+    pub fn shared(project: Project, ask: SharedItems) -> Feed {
+        let mut feed = Feed::new(project);
+        feed.conn = None;
+        feed.shared = Some((ask, String::new()));
+        feed
+    }
+
+    /// Every entry, mind map and flowchart of this feed's journal, keyed by kind and id ("e:", "m:",
+    /// "f:"): what a shared daemon answers its members' daemons with.
+    pub fn journal_items(&mut self) -> Vec<(String, Value)> {
+        let Some(conn) = journal::open_at(&self.project.file, &self.project.key, false).ok().flatten() else { return Vec::new() };
+        let (entries, minds, flows) = self.items_of(&conn);
+        entries.into_iter().map(|(k, v)| (format!("e:{k}"), v)).chain(minds.into_iter().map(|(k, v)| (format!("m:{k}"), v))).chain(flows.into_iter().map(|(k, v)| (format!("f:{k}"), v))).collect()
     }
 
     /// Whether anyone committed to the journal since the last look.
@@ -250,10 +280,47 @@ impl Feed {
     pub fn journal_changes(&mut self) -> Vec<Value> {
         let mut out = Vec::new();
         let relink = std::mem::take(&mut self.relink);
+        // A bound project's items come from its shared daemon, when they changed there.
+        if let Some((ask, version)) = &mut self.shared {
+            let asked = if relink { String::new() } else { version.clone() };
+            let Some((now, items)) = ask(&asked) else { return out };
+            *version = now;
+            let hashes = self.hashes.clone();
+            let (mut entries, mut minds, mut flows) = (Vec::new(), Vec::new(), Vec::new());
+            for (key, mut item) in items {
+                if let Some(id) = key.strip_prefix("e:") {
+                    let named = named_commits(item["entry"]["body"].as_str().unwrap_or_default(), &hashes);
+                    if !named.is_empty() {
+                        item["entry"]["commits"] = json!(named);
+                    }
+                    entries.push((id.to_string(), item));
+                } else if let Some(id) = key.strip_prefix("m:") {
+                    minds.push((id.to_string(), item));
+                } else if let Some(id) = key.strip_prefix("f:") {
+                    flows.push((id.to_string(), item));
+                }
+            }
+            self.diff("e:", entries, "entry_gone", &mut out);
+            self.diff("m:", minds, "map_gone", &mut out);
+            self.diff("f:", flows, "flowchart_gone", &mut out);
+            return out;
+        }
         if !self.journal_moved() && !self.sent.is_empty() && !relink {
             return out;
         }
-        let Some(conn) = &self.conn else { return out };
+        let Some(conn) = self.conn.take() else { return out };
+        let (entries, minds, flows) = self.items_of(&conn);
+        self.conn = Some(conn);
+        self.diff("e:", entries, "entry_gone", &mut out);
+        self.diff("m:", minds, "map_gone", &mut out);
+        self.diff("f:", flows, "flowchart_gone", &mut out);
+        out
+    }
+
+    /// A journal's entries (with the commits they name), mind maps and flowcharts (drawn), each
+    /// keyed by its id.
+    #[allow(clippy::type_complexity)]
+    fn items_of(&mut self, conn: &rusqlite::Connection) -> (Vec<(String, Value)>, Vec<(String, Value)>, Vec<(String, Value)>) {
         let hashes = &self.hashes;
         let entries: Vec<(String, Value)> = all_entries(conn)
             .into_iter()
@@ -292,10 +359,7 @@ impl Feed {
                 minds.push((id.to_string(), json!({"t": "map", "map": value})));
             }
         }
-        self.diff("e:", entries, "entry_gone", &mut out);
-        self.diff("m:", minds, "map_gone", &mut out);
-        self.diff("f:", flows, "flowchart_gone", &mut out);
-        out
+        (entries, minds, flows)
     }
 
     /// The project's commits that changed (CON-209): read again only when its refs moved. A history

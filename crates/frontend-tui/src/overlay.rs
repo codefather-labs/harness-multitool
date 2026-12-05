@@ -928,7 +928,7 @@ fn team_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     let prompt = match &p.mode {
         TeamMode::Browse => String::new(),
         TeamMode::AddMember { admin } => format!(" New {}member's name: {}█", if *admin { "admin " } else { "" }, p.typed),
-        TeamMode::Project => format!(" Remote and the server's checkout, a space between: {}█", p.typed),
+        TeamMode::Project => format!(" The project's git remote: {}█", p.typed),
         TeamMode::ConfirmRemove => format!(" Remove {}? y removes, n keeps.", p.members.get(p.cursor).map_or("", |m| m.name.as_str())),
     };
     if !prompt.is_empty() {
@@ -2315,13 +2315,14 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     w.outbox.push(Outgoing::TeamAddMember { name: p.typed.trim().to_string(), admin: *admin });
                     p.mode = TeamMode::Browse;
                 }
-                (TeamMode::Project, Key::Enter) => match p.typed.trim().split_once(' ') {
-                    Some((remote, checkout)) => {
-                        w.outbox.push(Outgoing::TeamProject { remote: remote.trim().to_string(), checkout: checkout.trim().to_string() });
+                (TeamMode::Project, Key::Enter) => {
+                    if p.typed.trim().is_empty() {
+                        p.status = "The project's git remote, such as git@github.com:acme/app.git.".to_string();
+                    } else {
+                        w.outbox.push(Outgoing::TeamProject { remote: p.typed.trim().to_string() });
                         p.mode = TeamMode::Browse;
                     }
-                    None => p.status = "The remote, a space, then the server's checkout.".to_string(),
-                },
+                }
                 _ => {}
             }
             }

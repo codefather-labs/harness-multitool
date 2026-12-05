@@ -166,7 +166,7 @@ pub enum Outgoing {
     /// Settings > Team's edits (CON-225 as amended, journal#2216 p.4).
     TeamAddMember { name: String, admin: bool },
     TeamRemoveMember { name: String },
-    TeamProject { remote: String, checkout: String },
+    TeamProject { remote: String },
     TeamFeed { kind: String, how: String },
     /// Settings > Team asks again.
     TeamRefresh,

@@ -815,6 +815,31 @@ impl Daemon {
         }
     }
 
+    /// A request sent on to a shared daemon over this daemon's link, as its member.
+    fn forward_to(&self, url: &str, method: &str, path: &str, query: &str, body: &str) -> (u16, Value) {
+        let client = self.shared_links.lock().expect("shared links").get(url).cloned();
+        match client.map(|c| c.request(method, path, query, body)) {
+            Some(Ok((status, reply))) => (status, reply),
+            Some(Err(e)) => (503, json!({"error": format!("the shared daemon at {url}: {e}")})),
+            None => (503, json!({"error": format!("no link to the shared daemon at {url}")})),
+        }
+    }
+
+    /// A served project's journal items for a member's dashboard, unless the version it last saw is
+    /// still the journal's (journal#2254 p.6).
+    fn journal_items(&self, body: &str) -> (u16, Value) {
+        let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let Some(root) = input["root"].as_str() else { return (400, json!({"error": "root is required"})) };
+        let place = harness_memory_journal::project::place(&self.data_dir, Path::new(root), git_origin(root).as_deref());
+        let version = project_dash::journal_version(&place.file);
+        if input["version"].as_str() == Some(version.as_str()) {
+            return (200, json!({"same": true}));
+        }
+        let project = project_dash::Project { root: root.to_string(), file: place.file, key: place.key, data_dir: self.data_dir.clone() };
+        let items: Vec<Value> = project_dash::Feed::new(project).journal_items().into_iter().map(|(k, v)| json!([k, v])).collect();
+        (200, json!({"version": version, "items": items}))
+    }
+
     /// The team as Settings > Team shows it: members with no hash of a token, the projects, the
     /// feed's policy.
     fn team_view(&self) -> (u16, Value) {
@@ -1393,7 +1418,24 @@ impl Daemon {
         let web = git_origin(&project.root).and_then(|o| project_dash::github_page(&o));
         let hello = json!({"t": "hello", "project": {"name": project.name(), "root": project.root, "web": web}});
         let root = project.root.clone();
-        let mut feed = project_dash::Feed::new(project);
+        // A bound project's journal is its shared daemon's (journal#2254 p.6).
+        let mut feed = match self.shared_of(&root) {
+            Some((url, origin)) => {
+                let client = self.shared_links.lock().expect("shared links").get(&url).cloned();
+                let (r, o) = (root.clone(), origin);
+                let ask: project_dash::SharedItems = Box::new(move |version: &str| {
+                    let client = client.as_ref()?;
+                    let (status, reply) = client.request("POST", "/team/journal_items", "", &json!({"root": r, "remote": o, "version": version}).to_string()).ok()?;
+                    if status != 200 || reply["same"] == true {
+                        return None;
+                    }
+                    let items = reply["items"].as_array()?.iter().filter_map(|pair| Some((pair[0].as_str()?.to_string(), pair[1].clone()))).collect();
+                    Some((reply["version"].as_str().unwrap_or_default().to_string(), items))
+                });
+                project_dash::Feed::shared(project, ask)
+            }
+            None => project_dash::Feed::new(project),
+        };
         // Commits first: the entries name them (CON-209).
         let mut items = feed.commit_changes();
         items.extend(feed.journal_changes());
@@ -1551,7 +1593,8 @@ impl Daemon {
         if path == "/team/feed" && !feed_from_member {
             return (403, json!({"error": "a member may send only a plan approved to the team feed (CON-225)"}));
         }
-        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || (path.starts_with("/team/") && !feed_from_member);
+        // A member's own daemon reads the project's journal for its dashboard (journal#2254 p.6).
+        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
         if admin_only && !admin {
             return (403, json!({"error": format!("{path} is an admin's on a shared daemon, and {name} is not one (CON-225)")}));
         }
@@ -1660,8 +1703,35 @@ impl Daemon {
                 Err(_) => (400, json!({"error": "not JSON"})),
             },
             // Settings > Team (CON-225 as amended, journal#2216 p.4): an admin's, or this machine's own.
+            // A bound project's team is its shared daemon's: asked there (journal#2254 p.5).
+            ("GET", "/team") if admin && query.split('&').any(|kv| kv.starts_with("root=")) => {
+                let root = query.split('&').find_map(|kv| kv.strip_prefix("root=")).map(webapp::url_decode).unwrap_or_default();
+                match self.shared_of(&root) {
+                    Some((url, _)) => self.forward_to(&url, "GET", "/team", "", ""),
+                    None => self.team_view(),
+                }
+            }
             ("GET", "/team") if admin => self.team_view(),
-            ("POST", "/team/member" | "/team/member/remove" | "/team/project" | "/team/feed_policy") if admin => self.team_edit(path, &body),
+            ("POST", "/team/journal_items") if admin => self.journal_items(&body),
+            ("POST", "/team/member" | "/team/member/remove" | "/team/project" | "/team/feed_policy") if admin => {
+                let root = serde_json::from_str::<Value>(&body).ok().and_then(|b| b["root"].as_str().map(str::to_string)).unwrap_or_default();
+                match self.shared_of(&root) {
+                    Some((url, origin)) => {
+                        // Named by its remote there, as every bound call is; but a project added
+                        // is named by its own remote, and no root of this one goes with it.
+                        let mut sent: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        if path == "/team/project" {
+                            if let Some(o) = sent.as_object_mut() {
+                                o.remove("root");
+                            }
+                        } else {
+                            sent["remote"] = json!(origin);
+                        }
+                        self.forward_to(&url, "POST", path, "", &sent.to_string())
+                    }
+                    None => self.team_edit(path, &body),
+                }
+            }
             ("POST", "/window/step-debug") if admin => self.set_step_debug(&body),
             ("POST", "/window/step-debug") => (401, json!({"error": "bad token"})),
             ("POST", "/memory") | ("GET", "/stats") | ("POST", "/telegram/send") | ("POST", "/telegram/plan") | ("POST", "/telegram/plan_done") | ("POST", "/telegram/reload") => (401, json!({"error": "bad token"})),
@@ -1713,17 +1783,30 @@ impl Daemon {
     /// came from (CON-225 as amended, journal#2254 p.4).
     fn hear_feed(self: &Arc<Self>, client: client::Client, root: String, origin: String, key: String) {
         let me = Arc::downgrade(self);
+        let register = move |client: &client::Client| -> Option<String> {
+            if !client.current() {
+                return None;
+            }
+            let (status, r) = client.request("POST", "/register", "", &json!({"root": root, "remote": origin}).to_string()).ok()?;
+            (status == 200).then(|| r["window"].as_str().map(str::to_string)).flatten()
+        };
+        // Registered before the binding is answered, when the shared daemon is there: news sent
+        // right after is not missed (journal#2273). Else on the thread, as soon as it is.
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        let mut first = None;
+        while first.is_none() && std::time::Instant::now() < end {
+            first = register(&client);
+            if first.is_none() {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        }
         std::thread::spawn(move || {
-            let mut window = None;
+            let mut window = first;
             while window.is_none() {
                 if me.upgrade().is_none_or(|d| d.stopping()) {
                     return;
                 }
-                if client.current()
-                    && let Ok((200, r)) = client.request("POST", "/register", "", &json!({"root": root, "remote": origin}).to_string())
-                {
-                    window = r["window"].as_str().map(str::to_string);
-                }
+                window = register(&client);
                 if window.is_none() {
                     std::thread::sleep(Duration::from_millis(500));
                 }
@@ -2364,7 +2447,11 @@ impl Daemon {
         // A project bound to a shared daemon keeps its context there, not here (journal#2254 p.3).
         if let Some((url, origin)) = self.shared_of(&request.root) {
             let session = request.window.as_deref().zip(request.tab).and_then(|(window, tab)| self.conversations()?.session_of(window, tab));
-            return self.forward_memory(&url, &origin, body, session);
+            let answer = self.forward_memory(&url, &origin, body, session);
+            // Its dashboard here knows the project, and looks again at once (journal#2254 p.6).
+            self.roots.lock().expect("roots").insert(request.root.clone());
+            self.wake_dashboards();
+            return answer;
         }
         self.memory_ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let call = request.call.clone();

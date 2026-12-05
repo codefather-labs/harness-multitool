@@ -1326,7 +1326,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -1430,7 +1430,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -1740,7 +1740,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -2018,7 +2018,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -2876,7 +2876,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -2999,10 +2999,10 @@ impl Live {
                 Outgoing::TeamAddMember { .. } | Outgoing::TeamRemoveMember { .. } | Outgoing::TeamProject { .. } | Outgoing::TeamFeed { .. } | Outgoing::TeamRefresh => {
                     use serde_json::{Value, json};
                     let (path, body, what, adding) = match &out {
-                        Outgoing::TeamAddMember { name, admin } => ("/team/member", json!({"name": name, "admin": admin}), format!("{name} is a member"), Some(name.clone())),
-                        Outgoing::TeamRemoveMember { name } => ("/team/member/remove", json!({"name": name}), format!("{name} is no longer a member; their server profile is kept"), None),
-                        Outgoing::TeamProject { remote, checkout } => ("/team/project", json!({"remote": remote, "checkout": checkout}), format!("{remote} is served"), None),
-                        Outgoing::TeamFeed { kind, how } => ("/team/feed_policy", json!({"kind": kind, "how": how}), format!("{kind}: {how}"), None),
+                        Outgoing::TeamAddMember { name, admin } => ("/team/member", json!({"name": name, "admin": admin, "root": self.root}), format!("{name} is a member"), Some(name.clone())),
+                        Outgoing::TeamRemoveMember { name } => ("/team/member/remove", json!({"name": name, "root": self.root}), format!("{name} is no longer a member"), None),
+                        Outgoing::TeamProject { remote } => ("/team/project", json!({"remote": remote, "root": self.root}), format!("{remote} is served"), None),
+                        Outgoing::TeamFeed { kind, how } => ("/team/feed_policy", json!({"kind": kind, "how": how, "root": self.root}), format!("{kind}: {how}"), None),
                         _ => ("", Value::Null, String::new(), None),
                     };
                     let (mut said, mut token) = (String::new(), None);
@@ -3019,7 +3019,7 @@ impl Live {
                             Err(e) => format!("Not done: {e}"),
                         };
                     }
-                    if let Some(mut page) = team_page(said) {
+                    if let Some(mut page) = team_page(&self.root, said) {
                         page.token = token;
                         if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
                             let cursor = s.team.cursor.min((page.members.len() + page.feed.len()).saturating_sub(1));
@@ -3199,7 +3199,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3218,7 +3218,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3249,7 +3249,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3300,7 +3300,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3333,7 +3333,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(String::new());
+            w.team = team_page(&self.root, String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -4047,9 +4047,11 @@ fn games_page(status: String) -> frontend_tui::model::GamesPage {
 
 /// Settings > Team (CON-225 as amended, journal#2216 p.4), from the daemon: none where it has no
 /// members or this window may not change them (a member who is no admin is refused).
-fn team_page(status: String) -> Option<frontend_tui::model::TeamPage> {
+fn team_page(root: &str, status: String) -> Option<frontend_tui::model::TeamPage> {
     let client = harness_daemon::client::Client::find(&config::data_dir().ok()?)?;
-    let (code, r) = client.request("GET", "/team", "", "").ok()?;
+    // For a project bound to a shared daemon, its team is that daemon's (journal#2254 p.5).
+    let encoded: String = root.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect();
+    let (code, r) = client.request("GET", "/team", &format!("root={encoded}"), "").ok()?;
     if code != 200 {
         return None;
     }
