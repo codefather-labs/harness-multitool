@@ -219,7 +219,9 @@ fn signals_gather_silently_until_the_condition_is_true() {
 /// INV-14: a burst of different events is one message; nothing is lost from the log.
 #[test]
 fn a_burst_is_one_message_and_every_signal_is_logged() {
-    let f = with_conditions(THREE);
+    // A cooldown longer than the burst takes: 100 posts can take over a second in a debug build
+    // under a parallel test run, and a burst is one message only within one cooldown (journal#2229).
+    let f = with_conditions(&THREE.replace("cooldown_s = 1", "cooldown_s = 5"));
     for i in 0..100 {
         assert_eq!(signal(&f, &format!("b{i}"), json!({})).0, 200);
     }
@@ -227,7 +229,7 @@ fn a_burst_is_one_message_and_every_signal_is_logged() {
     assert_eq!(log(&f).iter().filter(|l| l["type"] == "iteration_failed").count(), 100);
 
     // After the quiet time a new batch can fire, and mentions what was held.
-    std::thread::sleep(std::time::Duration::from_millis(1100));
+    std::thread::sleep(std::time::Duration::from_millis(5100));
     for i in 0..3 {
         signal(&f, &format!("c{i}"), json!({}));
     }
