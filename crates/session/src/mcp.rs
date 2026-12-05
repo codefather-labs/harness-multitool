@@ -150,6 +150,9 @@ fn tools(serving: &Serving) -> Result<Vec<Rc<dyn Tool>>, String> {
         for name in crate::host_tools::PASM_TOOLS {
             out.push(Rc::new(crate::host_tools::PasmTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
         }
+        for name in crate::host_tools::PLAN_PIPELINE_TOOLS {
+            out.push(Rc::new(crate::host_tools::PlanPipelineTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
+        }
         for name in crate::host_tools::ROOM_TOOLS {
             out.push(Rc::new(crate::host_tools::RoomTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
         }

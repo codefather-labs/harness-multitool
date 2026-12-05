@@ -391,6 +391,68 @@ impl Tool for TunnelTool {
     }
 }
 
+/// The plan pipeline's tools (CON-226): each a word to the daemon, which keeps the pipeline.
+pub const PLAN_PIPELINE_TOOLS: [&str; 4] = ["plan_pipeline_start", "plan_pipeline_edit", "plan_pipeline_stop", "plan_pipeline_status"];
+
+/// How a plan pipeline works, said in each of its tools' descriptions (docs/pipelines.md).
+const PLAN_PIPELINE_HOW: &str = "A plan pipeline (CON-226) runs an approved plan task by task with no person in the loop, when the user asked for it: its flowchart is a chain from a start node through one node per todo of the plan, in order, each with refs = [that todo], to an end node. Work only the task you are given; close it with journal_close once its verified entry with proof is in (W-40 to W-43): the close sends you the next task as [callback:pipeline:plan], and the plan's chart is drawn in the window with it lit. A task that cannot be done: journal why and plan_pipeline_stop; the user is told. With exit_at_end, after the last close you are asked for a short report and the window closes once that turn ends.";
+
+pub struct PlanPipelineTool {
+    pub name: &'static str,
+    pub client: harness_daemon::client::Client,
+    pub window: String,
+    pub tab: u64,
+}
+
+impl Tool for PlanPipelineTool {
+    fn spec(&self) -> ToolSpec {
+        let (what, schema) = match self.name {
+            "plan_pipeline_start" => (
+                "Start the plan's pipeline after the user approved the plan and asked for it (refused in plan mode), or resume a paused one of the same chart. Answers the tasks and the instruction for the first.",
+                json!({"type": "object", "properties": {"flowchart": {"type": "integer", "description": "The plan's flowchart id."}, "exit_at_end": {"type": "boolean", "description": "Close this window once the last task is closed and the report is written. Only when the user asked for it."}}, "required": ["flowchart"]}),
+            ),
+            "plan_pipeline_edit" => ("Change this session's plan pipeline: whether the window closes at its end.", json!({"type": "object", "properties": {"exit_at_end": {"type": "boolean"}}, "required": ["exit_at_end"]})),
+            "plan_pipeline_stop" => ("Pause this session's plan pipeline, saying why: the user is told in the window and on Telegram. plan_pipeline_start resumes it.", json!({"type": "object", "properties": {"why": {"type": "string"}}, "required": ["why"]})),
+            _ => ("This session's plan pipelines: their tasks, the current one, and the state.", json!({"type": "object", "properties": {}})),
+        };
+        ToolSpec { name: self.name.into(), description: format!("{what} {PLAN_PIPELINE_HOW}"), schema }
+    }
+
+    fn capabilities(&self, _input: &Value) -> Result<Vec<Capability>, String> {
+        Ok(vec![])
+    }
+
+    fn execute<'a>(&'a self, input: &'a Value, cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let mut op = if input.is_object() { input.clone() } else { json!({}) };
+        op["window"] = json!(self.window);
+        op["op"] = json!(self.name);
+        op["tab"] = json!(self.tab);
+        op["root"] = json!(cx.root);
+        let answer = match self.client.conversation_op(&op) {
+            Ok(reply) => ToolOutput::ok(reply.to_string()),
+            Err(error) => ToolOutput::error(error),
+        };
+        Box::pin(std::future::ready(answer))
+    }
+}
+
+#[cfg(test)]
+mod plan_pipeline_tool_tests {
+    use super::*;
+
+    #[test]
+    fn every_plan_pipeline_tool_says_how_it_runs() {
+        let client = harness_daemon::client::Client::new(&harness_daemon::Address::default());
+        for name in PLAN_PIPELINE_TOOLS {
+            let spec = PlanPipelineTool { name, client: client.clone(), window: "w".into(), tab: 1 }.spec();
+            assert_eq!(spec.name, name);
+            for word in ["chain", "refs = [that todo]", "journal_close", "[callback:pipeline:plan]", "plan_pipeline_stop", "exit_at_end"] {
+                assert!(spec.description.contains(word), "{name}: {word}");
+            }
+        }
+    }
+}
+
 /// The PASM pipeline tools (CON-216, IF-27): each a word to the daemon, which routes the runs.
 pub const PASM_TOOLS: [&str; 5] = ["pasm_create", "pasm_join", "pasm_leave", "pasm_reply", "pasm_status"];
 

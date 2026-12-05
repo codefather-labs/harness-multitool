@@ -684,6 +684,12 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                 let (client, window) = (client.clone(), window.clone());
                 registry.tool(name, move |_| Ok(Rc::new(host_tools::PasmTool { name, client: client.clone(), window: window.clone(), tab })));
             }
+            // A plan pipeline (CON-226).
+            selection.tools.extend(host_tools::PLAN_PIPELINE_TOOLS.iter().map(|name| name.to_string()));
+            for name in host_tools::PLAN_PIPELINE_TOOLS {
+                let (client, window) = (client.clone(), window.clone());
+                registry.tool(name, move |_| Ok(Rc::new(host_tools::PlanPipelineTool { name, client: client.clone(), window: window.clone(), tab })));
+            }
             for name in host_tools::MODE_TOOLS {
                 let (client, window) = (client.clone(), window.clone());
                 registry.tool(name, move |_| Ok(Rc::new(host_tools::ModeTool { name, client: client.clone(), window: window.clone(), tab })));
