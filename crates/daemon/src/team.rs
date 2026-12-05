@@ -48,17 +48,21 @@ pub fn projects(data_dir: &Path) -> Vec<(String, PathBuf)> {
     projects.iter().filter_map(|(remote, checkout)| Some((normalize_remote(remote), PathBuf::from(checkout.as_str()?)))).collect()
 }
 
-/// Maps a remote to a checkout, keeping the rest of the file.
-pub fn add_project(data_dir: &Path, remote: &str, checkout: &Path) -> Result<(), String> {
+/// Serves a project to the members by its remote (CON-225 as amended, journal#2254 p.5): its
+/// context folder is made and recorded, keeping the rest of the file. No checkout of its code is
+/// needed: no session runs here.
+pub fn add_project(data_dir: &Path, remote: &str) -> Result<PathBuf, String> {
+    let context = context_dir(data_dir, remote)?;
     let file = path(data_dir);
     let mut table: toml::Table = std::fs::read_to_string(&file).ok().and_then(|t| t.parse().ok()).unwrap_or_default();
     let projects = table.entry("projects").or_insert_with(|| toml::Value::Table(toml::Table::new()));
     let Some(projects) = projects.as_table_mut() else { return Err(format!("{}: [projects] is not a table", file.display())) };
-    projects.insert(normalize_remote(remote), toml::Value::String(checkout.to_string_lossy().into_owned()));
+    projects.insert(normalize_remote(remote), toml::Value::String(context.to_string_lossy().into_owned()));
     if let Some(dir) = file.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    std::fs::write(&file, toml::to_string(&table).map_err(|e| e.to_string())?).map_err(|e| format!("writing {}: {e}", file.display()))
+    std::fs::write(&file, toml::to_string(&table).map_err(|e| e.to_string())?).map_err(|e| format!("writing {}: {e}", file.display()))?;
+    Ok(context)
 }
 
 /// Where a served project's context lives on the shared daemon (CON-225 as amended,
@@ -126,34 +130,6 @@ fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
     }
 }
 
-/// The member's worktree of `checkout`, made on first use on the branch `team/<member>`, which is
-/// made from the checkout's HEAD when it does not exist yet. The worktrees' folder is kept out of the
-/// checkout's own status (.git/info/exclude).
-pub fn worktree(checkout: &Path, member: &str) -> Result<PathBuf, String> {
-    if !crate::members::valid_name(member) {
-        return Err(format!("{member} is not a member's name"));
-    }
-    let dir = checkout.join(".harness").join("worktrees").join(member);
-    if dir.join(".git").exists() {
-        return Ok(dir);
-    }
-    let git_dir = PathBuf::from(git(checkout, &["rev-parse", "--absolute-git-dir"])?);
-    let exclude = git_dir.join("info").join("exclude");
-    let kept = std::fs::read_to_string(&exclude).unwrap_or_default();
-    if !kept.lines().any(|l| l.trim() == "/.harness/worktrees/") {
-        let _ = std::fs::create_dir_all(git_dir.join("info"));
-        let _ = std::fs::write(&exclude, format!("{kept}{}/.harness/worktrees/\n", if kept.is_empty() || kept.ends_with('\n') { "" } else { "\n" }));
-    }
-    let branch = format!("team/{member}");
-    let path = dir.to_string_lossy().into_owned();
-    if git(checkout, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).is_ok() {
-        git(checkout, &["worktree", "add", &path, &branch])?;
-    } else {
-        git(checkout, &["worktree", "add", "-b", &branch, &path])?;
-    }
-    Ok(dir)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,27 +143,15 @@ mod tests {
     }
 
     #[test]
-    fn a_member_gets_a_worktree_of_their_own_on_their_own_branch() {
+    fn a_served_project_has_one_context_folder_by_its_remote() {
         let dir = tempfile::tempdir().unwrap();
-        let checkout = dir.path().join("app");
-        std::fs::create_dir_all(&checkout).unwrap();
-        let run = |args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(&checkout).args(args).status().unwrap().success(), "{args:?}");
-        run(&["init", "-q", "-b", "main"]);
-        run(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "first"]);
-        let alice = worktree(&checkout, "alice").unwrap();
-        let bob = worktree(&checkout, "bob").unwrap();
-        assert_ne!(alice, bob);
-        assert_eq!(git(&alice, &["branch", "--show-current"]).unwrap(), "team/alice");
-        assert_eq!(git(&bob, &["branch", "--show-current"]).unwrap(), "team/bob");
-        std::fs::write(alice.join("a.txt"), "alice's").unwrap();
-        assert!(!bob.join("a.txt").exists(), "a file of alice's worktree is not in bob's");
-        assert_eq!(worktree(&checkout, "alice").unwrap(), alice, "made once");
-        assert!(git(&checkout, &["status", "--porcelain"]).unwrap().is_empty(), "the worktrees stay out of the checkout's status");
-        assert!(worktree(&checkout, "../evil").is_err());
-        // The map of projects.
         let data = dir.path().join("data");
-        add_project(&data, "git@github.com:acme/app.git", &checkout).unwrap();
-        assert_eq!(checkout_for(&data, "https://github.com/acme/app"), Some(checkout.clone()));
+        let context = add_project(&data, "git@github.com:acme/app.git").unwrap();
+        assert!(context.join(".git").exists(), "a git folder of its own");
+        assert_eq!(git(&context, &["remote", "get-url", "origin"]).unwrap(), "git@github.com:acme/app.git");
+        // Any form of the remote is the same project, and the same folder.
+        assert_eq!(checkout_for(&data, "https://github.com/acme/app"), Some(context.clone()));
+        assert_eq!(context_dir(&data, "ssh://git@github.com/acme/app.git").unwrap(), context);
         assert_eq!(checkout_for(&data, "https://github.com/acme/other"), None);
     }
 }

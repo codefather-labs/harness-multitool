@@ -657,7 +657,7 @@ fn a_picture_the_user_sends_reaches_the_agent_as_a_file() {
 fn a_plan_is_approved_with_a_press() {
     let w = bound_world(vec![session("s1", "alpha")], vec![message(1, -100, Some(7), "hi")]);
     until("bound", || !w.host.got.lock().unwrap().is_empty());
-    w.client.telegram_plan("s1", "alpha", "1) build it 2) prove it", None).unwrap();
+    w.client.telegram_plan("s1", "alpha", "1) build it 2) prove it").unwrap();
     let plan = w.fake.lock().unwrap().sent.iter().find(|b| b["text"].as_str().unwrap_or_default().contains("build it")).cloned().expect("the plan was sent");
     assert_eq!((plan["chat_id"].as_i64(), plan["message_thread_id"].as_i64()), (Some(-100), Some(7)), "into the session's topic");
     assert!(plan["text"].as_str().unwrap().contains("alpha"));
@@ -681,7 +681,7 @@ fn a_plan_is_approved_with_a_press() {
 fn a_plan_answered_in_the_window_is_said_on_telegram() {
     let w = bound_world(vec![session("s1", "alpha")], vec![message(1, -100, Some(7), "hi")]);
     until("bound", || !w.host.got.lock().unwrap().is_empty());
-    w.client.telegram_plan("s1", "alpha", "the plan", None).unwrap();
+    w.client.telegram_plan("s1", "alpha", "the plan").unwrap();
     w.client.telegram_plan_done("s1", true).unwrap();
     let edit = w.fake.lock().unwrap().edits.last().cloned().expect("the message was edited");
     assert_eq!((edit["chat_id"].as_i64(), edit["message_id"].as_i64()), (Some(-100), Some(1)), "the plan's own message");
@@ -1007,54 +1007,4 @@ fn the_dashboard_button_opens_the_project_through_its_tunnel() {
     w.fake.lock().unwrap().updates.push(message(40, 42, None, "harness_multitool"));
     until("named by the next word", || said(&w.fake).iter().any(|t| t.contains("Mini App is harness_multitool")));
     assert_eq!(w.host.got.lock().unwrap().len(), got, "the name did not go to the agent");
-}
-
-/// CON-225 T5 (journal#2175): on a shared daemon each member's Telegram reaches only their own
-/// sessions, a plan goes to its member's chat and only they answer it, and the Service menu is the
-/// admin's; this machine's own user (on the allowed list, no member) reaches the sessions of no
-/// member, as before.
-#[test]
-fn each_member_reaches_only_their_own_sessions_and_plans() {
-    let from = |id: i64, user: i64, text: &str| json!({"update_id": id, "message": {"message_id": id, "from": {"id": user}, "chat": {"id": user}, "text": text}});
-    let mine = |id: &str, member: Option<&str>| OpenSession { id: id.into(), title: format!("{id}-title"), member: member.map(str::to_string), ..Default::default() };
-    let w = bound_world(vec![mine("a1", Some("alice")), mine("b1", Some("bob")), mine("o1", None)], Vec::new());
-    let mut members = harness_daemon::members::Members::load(w.data.path());
-    members.add("alice", false, 1).unwrap();
-    members.add("bob", false, 2).unwrap();
-    members.set_telegram("alice", Some(501)).unwrap();
-    members.set_telegram("bob", Some(502)).unwrap();
-    members.save(w.data.path()).unwrap();
-
-    // Alice's word goes to her one session, never to Bob's or the machine's own.
-    w.fake.lock().unwrap().updates.push(from(1, 501, "hello from alice"));
-    until("alice's message", || !w.host.got.lock().unwrap().is_empty());
-    assert_eq!(*w.host.got.lock().unwrap(), [("a1".to_string(), "hello from alice".to_string())]);
-
-    // Bob sees only his, and the daemon's own controls are not his.
-    w.fake.lock().unwrap().updates.extend([from(2, 502, "/agents"), from(3, 502, "/restart")]);
-    until("bob's answers", || said(&w.fake).iter().filter(|t| t.contains("Only the shared daemon's admin")).count() == 1);
-    let list = said(&w.fake).into_iter().find(|t| t.starts_with("Open sessions:")).expect("bob's list");
-    assert!(list.contains("b1-title") && !list.contains("a1-title") && !list.contains("o1-title"), "{list}");
-
-    // Alice's plan goes to Alice's chat; Bob's press changes nothing, hers decides it.
-    w.client.telegram_plan("a1", "a1-title", "alice's plan", Some("alice")).unwrap();
-    let plan = w.fake.lock().unwrap().sent.iter().find(|b| b["text"].as_str().unwrap_or_default().contains("alice's plan")).cloned().expect("the plan was sent");
-    assert_eq!(plan["chat_id"].as_i64(), Some(501), "into alice's chat");
-    w.fake.lock().unwrap().updates.push(tap(4, 502, 502, "plan:y:a1"));
-    until("bob is told", || said(&w.fake).iter().any(|t| t.contains("не твоей сессии")));
-    assert!(w.host.plans.lock().unwrap().is_empty(), "bob's press did nothing");
-    w.fake.lock().unwrap().updates.push(tap(5, 501, 501, "plan:y:a1"));
-    until("alice's press", || !w.host.plans.lock().unwrap().is_empty());
-    assert_eq!(*w.host.plans.lock().unwrap(), [("a1".to_string(), true)]);
-    // Nothing of alice's reached bob's chat.
-    assert!(w.fake.lock().unwrap().sent.iter().all(|b| b["chat_id"].as_i64() != Some(502) || !b["text"].as_str().unwrap_or_default().contains("alice")));
-
-    // The machine's own user reaches the session of no member, with the Service menu, as before.
-    w.fake.lock().unwrap().updates.push(from(6, 42, "hi from the owner"));
-    until("the owner's message", || w.host.got.lock().unwrap().len() == 2);
-    assert_eq!(w.host.got.lock().unwrap()[1], ("o1".to_string(), "hi from the owner".to_string()));
-    // A stranger, as ever, reaches nothing.
-    w.fake.lock().unwrap().updates.push(from(7, 666, "let me in"));
-    until("the stranger is counted", || w.client.stats().unwrap()["telegram"]["ignored"] == 1);
-    assert_eq!(w.host.got.lock().unwrap().len(), 2);
 }

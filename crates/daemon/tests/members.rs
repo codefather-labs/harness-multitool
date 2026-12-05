@@ -76,7 +76,7 @@ fn members_reach_their_own_and_write_as_themselves() {
     git(&["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "first"]);
     // The journal is keyed by the remote (CON-197), so every member's worktree shares it.
     git(&["remote", "add", "origin", "git@example.com:acme/app.git"]);
-    harness_daemon::team::add_project(data.path(), "git@example.com:acme/app.git", &checkout).unwrap();
+    harness_daemon::team::add_project(data.path(), "git@example.com:acme/app.git").unwrap();
     let root = "/home/alice/code/app".to_string();
     let (status, registered) = a.request("POST", "/register", "", json!({"root": root, "remote": "git@example.com:acme/app.git"}));
     assert_eq!(status, 200, "{registered}");

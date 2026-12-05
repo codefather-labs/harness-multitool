@@ -79,9 +79,7 @@ fn an_admin_runs_the_team_and_a_member_cannot() {
     // A name that is no profile's is refused.
     assert_eq!(ann.request("POST", "/team/member", "", json!({"name": "Carol_2"})).0, 400);
 
-    // Her Telegram id, then removed: refused at her next connection.
-    assert_eq!(ann.request("POST", "/team/member/telegram", "", json!({"name": "carol", "telegram": 777})).0, 200);
-    assert_eq!(Members::load(data.path()).by_telegram(777).map(|m| m.name.clone()).as_deref(), Some("carol"));
+    // Removed: refused at her next connection.
     assert_eq!(ann.request("POST", "/team/member/remove", "", json!({"name": "carol"})).0, 200);
     let (_, refused) = Conn::open(&relay_for(&url, &carol));
     assert!(refused["refused"]["error"].as_str().unwrap_or_default().contains("401"), "{refused}");
@@ -90,7 +88,7 @@ fn an_admin_runs_the_team_and_a_member_cannot() {
     let checkout = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(checkout.path().join(".git")).unwrap();
     assert_eq!(ann.request("POST", "/team/project", "", json!({"remote": "git@example.com:acme/app.git", "checkout": checkout.path()})).0, 200);
-    assert_eq!(harness_daemon::team::checkout_for(data.path(), "https://example.com/acme/app"), Some(checkout.path().to_path_buf()));
+    assert!(harness_daemon::team::checkout_for(data.path(), "https://example.com/acme/app").is_some_and(|c| c.join(".git").exists()), "served, its context made");
     assert_eq!(ann.request("POST", "/team/feed_policy", "", json!({"kind": "done", "how": "off"})).0, 200);
     assert_eq!(harness_daemon::team::feed_policy(data.path(), "done"), "off");
     assert_eq!(ann.request("POST", "/team/feed_policy", "", json!({"kind": "done", "how": "loud"})).0, 400);

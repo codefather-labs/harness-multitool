@@ -1,8 +1,8 @@
 #!/bin/bash
-# A shared multitool daemon on a server, for its live run (CON-225 of harness-multitool, journal#2222):
-# run as root on the server, repeatable. It touches only its own: the user harnessmt-team (no sudo,
-# no password), /opt/harness-multitool-team, the unit harness-multitool-team.service, and a test
-# project under that user's home. nginx is not touched here.
+# A shared multitool daemon on a server (CON-225 as amended, journal#2254): run as root, repeatable.
+# It touches only its own: the user harnessmt-team (no sudo, no password), /opt/harness-multitool-team,
+# the unit harness-multitool-team.service, and the served project's context. Nothing signs in here.
+# nginx is not touched here.
 #   bash team-server-setup.sh <multitool binary> [remote port, 7070]
 set -euo pipefail
 binary="${1:?usage: team-server-setup.sh <multitool binary> [port]}"
@@ -20,16 +20,9 @@ install -o root -g root -m 0755 "$binary" "$opt/bin/multitool"
 
 as_user() { sudo -u "$user" -H env HOME="$home" PATH="$home/.local/bin:$opt/bin:/usr/local/bin:/usr/bin:/bin" "$@"; }
 
-# The test project: the server's checkout, named by a remote no one fetches from.
-if [ ! -d "$home/srv/demo/.git" ]; then
-  as_user mkdir -p "$home/srv/demo"
-  as_user git -C "$home/srv/demo" init -q -b main
-  as_user sh -c "printf '# demo\nA project for the shared daemon live run.\n' > $home/srv/demo/README.md"
-  as_user git -C "$home/srv/demo" add README.md
-  as_user git -C "$home/srv/demo" -c user.email=team@localhost -c user.name=team commit -q -m "first"
-  as_user git -C "$home/srv/demo" remote add origin "$remote"
-fi
-as_user multitool team project "$remote" "$home/srv/demo"
+# The project served by its remote alone (CON-225 as amended, journal#2254): no checkout, no
+# session and no vendor sign-in run here; members' own daemons bind their clones to it.
+as_user multitool team project "$remote"
 
 cat >/etc/systemd/system/harness-multitool-team.service <<UNIT
 # A shared multitool daemon (CON-225 of harness-multitool): windows connect through nginx's
@@ -44,7 +37,6 @@ Group=$user
 Environment=HOME=$home
 Environment=PATH=$home/.local/bin:$opt/bin:/usr/local/bin:/usr/bin:/bin
 Environment=MULTITOOL_REMOTE_PORT=$port
-Environment=MULTITOOL_AGENT_SCOPES=0
 WorkingDirectory=$home
 ExecStart=$opt/bin/multitool daemon
 Restart=on-failure

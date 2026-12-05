@@ -878,7 +878,7 @@ fn games_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
 /// The settings section of a shared daemon's team (CON-225 as amended, journal#2216 p.4).
 pub const TEAM_SECTION: &str = "Team";
 
-/// Settings > Team: members (admin, Telegram id, sign-ins once asked), the served projects and the
+/// Settings > Team: members (admin or not), the served projects and the
 /// team feed per kind, with the CLI's edits. A new member's token shows once, in a box.
 fn team_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     use crate::model::TeamMode;
@@ -909,13 +909,7 @@ fn team_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     }
     line(vec![Span::styled(" Members ", accent), Span::styled(format!("· {}", p.members.len()), muted)], false);
     for (i, m) in p.members.iter().enumerate() {
-        let signed = match &m.signed {
-            Some(v) if v.is_empty() => "  signed in to nothing yet".to_string(),
-            Some(v) => format!("  signed in: {}", v.join(", ")),
-            None => String::new(),
-        };
-        let tg = m.telegram.map(|t| format!("  Telegram {t}")).unwrap_or_default();
-        line(vec![Span::styled(format!("   {}", m.name), strong), Span::styled(format!("{}{tg}{signed}", if m.admin { "  admin" } else { "" }), muted)], focus && p.cursor == i);
+        line(vec![Span::styled(format!("   {}", m.name), strong), Span::styled(if m.admin { "  admin" } else { "" }.to_string(), muted)], focus && p.cursor == i);
     }
     line(vec![], false);
     line(vec![Span::styled(" Projects ", accent)], false);
@@ -934,14 +928,13 @@ fn team_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     let prompt = match &p.mode {
         TeamMode::Browse => String::new(),
         TeamMode::AddMember { admin } => format!(" New {}member's name: {}█", if *admin { "admin " } else { "" }, p.typed),
-        TeamMode::Telegram => format!(" Telegram user id (empty unbinds): {}█", p.typed),
         TeamMode::Project => format!(" Remote and the server's checkout, a space between: {}█", p.typed),
         TeamMode::ConfirmRemove => format!(" Remove {}? y removes, n keeps.", p.members.get(p.cursor).map_or("", |m| m.name.as_str())),
     };
     if !prompt.is_empty() {
         line(vec![Span::styled(prompt, strong)], true);
     }
-    for note in [p.status.as_str(), "a adds a member, A an admin; x removes; t binds a Telegram id; p adds a project; Space on a feed kind turns it wake → wait → off; r asks each member's sign-ins."] {
+    for note in [p.status.as_str(), "a adds a member, A an admin; x removes; p adds a project; Space on a feed kind turns it wake → wait → off; r asks again."] {
         for row in wrap_words(note, width.saturating_sub(1).max(10)) {
             if !row.is_empty() {
                 line(vec![Span::styled(format!(" {row}"), muted)], false);
@@ -2287,16 +2280,12 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     p.typed.clear();
                 }
                 (TeamMode::Browse, Key::Char('x')) if p.cursor < p.members.len() => p.mode = TeamMode::ConfirmRemove,
-                (TeamMode::Browse, Key::Char('t')) if p.cursor < p.members.len() => {
-                    p.mode = TeamMode::Telegram;
-                    p.typed = p.members[p.cursor].telegram.map(|t| t.to_string()).unwrap_or_default();
-                }
                 (TeamMode::Browse, Key::Char('p')) => {
                     p.mode = TeamMode::Project;
                     p.typed.clear();
                 }
                 (TeamMode::Browse, Key::Char('r')) => {
-                    p.status = "Asking each member's sign-ins…".to_string();
+                    p.status = "Asking again…".to_string();
                     w.outbox.push(Outgoing::TeamRefresh);
                 }
                 (TeamMode::Browse, Key::Char(' ')) if p.cursor >= p.members.len() => {
@@ -2317,28 +2306,14 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     p.mode = TeamMode::Browse;
                 }
                 (TeamMode::ConfirmRemove, _) => p.mode = TeamMode::Browse,
-                (TeamMode::AddMember { .. } | TeamMode::Telegram | TeamMode::Project, Key::Esc) => p.mode = TeamMode::Browse,
-                (TeamMode::AddMember { .. } | TeamMode::Telegram | TeamMode::Project, Key::Backspace) => {
+                (TeamMode::AddMember { .. } | TeamMode::Project, Key::Esc) => p.mode = TeamMode::Browse,
+                (TeamMode::AddMember { .. } | TeamMode::Project, Key::Backspace) => {
                     p.typed.pop();
                 }
-                (TeamMode::AddMember { .. } | TeamMode::Telegram | TeamMode::Project, Key::Char(c)) if p.typed.len() < 400 => p.typed.push(c),
+                (TeamMode::AddMember { .. } | TeamMode::Project, Key::Char(c)) if p.typed.len() < 400 => p.typed.push(c),
                 (TeamMode::AddMember { admin }, Key::Enter) => {
                     w.outbox.push(Outgoing::TeamAddMember { name: p.typed.trim().to_string(), admin: *admin });
                     p.mode = TeamMode::Browse;
-                }
-                (TeamMode::Telegram, Key::Enter) => {
-                    let typed = p.typed.trim();
-                    match (typed.is_empty(), typed.parse::<i64>()) {
-                        (true, _) => {
-                            w.outbox.push(Outgoing::TeamTelegram { name: p.members[p.cursor].name.clone(), telegram: None });
-                            p.mode = TeamMode::Browse;
-                        }
-                        (false, Ok(id)) => {
-                            w.outbox.push(Outgoing::TeamTelegram { name: p.members[p.cursor].name.clone(), telegram: Some(id) });
-                            p.mode = TeamMode::Browse;
-                        }
-                        (false, Err(_)) => p.status = "A Telegram user id is a number: the bot's /id says it.".to_string(),
-                    }
                 }
                 (TeamMode::Project, Key::Enter) => match p.typed.trim().split_once(' ') {
                     Some((remote, checkout)) => {
@@ -3944,7 +3919,7 @@ mod tests {
         let mut w = Workspace::one(Default::default(), "t");
         assert!(!settings_for(&w).sections.iter().any(|n| n == TEAM_SECTION), "no Team where the daemon has no members");
         w.team = Some(TeamPage {
-            members: vec![TeamMember { name: "ann".into(), admin: true, ..Default::default() }, TeamMember { name: "bob".into(), ..Default::default() }],
+            members: vec![TeamMember { name: "ann".into(), admin: true }, TeamMember { name: "bob".into(), ..Default::default() }],
             feed: vec![("plan_approved".into(), "wake".into()), ("spec".into(), "wake".into()), ("done".into(), "wait".into())],
             ..Default::default()
         });
@@ -3965,24 +3940,7 @@ mod tests {
         }
         key(&mut w, Key::Enter);
         assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::TeamAddMember { name, admin: false } if name == "carol")), "{:?}", w.outbox);
-        // bob's Telegram id, then a wrong one refused in words.
         key(&mut w, Key::Down);
-        key(&mut w, Key::Char('t'));
-        for c in "4242".chars() {
-            key(&mut w, Key::Char(c));
-        }
-        key(&mut w, Key::Enter);
-        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::TeamTelegram { name, telegram: Some(4242) } if name == "bob")));
-        key(&mut w, Key::Char('t'));
-        key(&mut w, Key::Backspace);
-        key(&mut w, Key::Backspace);
-        key(&mut w, Key::Backspace);
-        key(&mut w, Key::Backspace);
-        key(&mut w, Key::Char('x'));
-        key(&mut w, Key::Enter);
-        assert!(page(&w).status.contains("number"), "{}", page(&w).status);
-        key(&mut w, Key::Esc);
-        assert_eq!(page(&w).mode, TeamMode::Browse);
         // bob removed, after a yes.
         key(&mut w, Key::Char('x'));
         assert_eq!(page(&w).mode, TeamMode::ConfirmRemove);

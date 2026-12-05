@@ -166,10 +166,9 @@ pub enum Outgoing {
     /// Settings > Team's edits (CON-225 as amended, journal#2216 p.4).
     TeamAddMember { name: String, admin: bool },
     TeamRemoveMember { name: String },
-    TeamTelegram { name: String, telegram: Option<i64> },
     TeamProject { remote: String, checkout: String },
     TeamFeed { kind: String, how: String },
-    /// Settings > Team asks again, with each member's sign-ins.
+    /// Settings > Team asks again.
     TeamRefresh,
     /// Settings > Pipelines (CON-216): how many days closed PASM runs are kept.
     SavePipelineRetention { days: u64 },
@@ -1286,9 +1285,6 @@ pub struct TeamPage {
 pub struct TeamMember {
     pub name: String,
     pub admin: bool,
-    pub telegram: Option<i64>,
-    /// The vendors their server profile is signed in to, once asked (r).
-    pub signed: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1296,7 +1292,6 @@ pub enum TeamMode {
     #[default]
     Browse,
     AddMember { admin: bool },
-    Telegram,
     Project,
     ConfirmRemove,
 }

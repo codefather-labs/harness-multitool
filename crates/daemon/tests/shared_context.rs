@@ -54,7 +54,7 @@ fn a_bound_projects_context_is_the_shared_daemons() {
     let alice = members.add("alice", false, 1).unwrap();
     let bob = members.add("bob", false, 2).unwrap();
     members.save(&shared).unwrap();
-    harness_daemon::team::add_project(&shared, REMOTE, &place.path().join("unused")).unwrap();
+    harness_daemon::team::add_project(&shared, REMOTE).unwrap();
     let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
     // SAFETY: before any daemon starts; this test binary has this one test.
     unsafe { std::env::set_var("MULTITOOL_REMOTE_PORT", port.to_string()) };

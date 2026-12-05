@@ -68,7 +68,7 @@ impl ConversationHost for Host {
         true
     }
     fn open_sessions(&self) -> Vec<OpenSession> {
-        self.open.iter().map(|(id, root)| OpenSession { id: id.clone(), title: id.clone(), nick: None, root: root.clone(), member: None }).collect()
+        self.open.iter().map(|(id, root)| OpenSession { id: id.clone(), title: id.clone(), nick: None, root: root.clone() }).collect()
     }
     fn deliver_to(&self, session: &str, label: &str, text: &str) -> bool {
         self.got.lock().unwrap().push((session.to_string(), label.to_string(), text.to_string(), "wake"));
@@ -102,7 +102,7 @@ fn a_colleagues_specification_and_closed_todo_reach_the_other_agents_of_the_proj
     let remote_url = format!("file://{}", origin.display());
     git(&checkout, &["remote", "add", "origin", &remote_url]);
     git(&other, &["remote", "add", "origin", "file:///elsewhere/other.git"]);
-    harness_daemon::team::add_project(data.path(), &remote_url, &checkout).unwrap();
+    harness_daemon::team::add_project(data.path(), &remote_url).unwrap();
     let mut members = Members::load(data.path());
     let alice = members.add("alice", false, 1).unwrap();
     members.add("bob", false, 2).unwrap();
@@ -111,9 +111,15 @@ fn a_colleagues_specification_and_closed_todo_reach_the_other_agents_of_the_proj
     // SAFETY: before the daemon starts; this test binary's tests do not read it otherwise.
     unsafe { std::env::set_var("MULTITOOL_REMOTE_PORT", port.to_string()) };
     let daemon = Daemon::start(data.path(), 0).unwrap();
-    // alice's session s1 and bob's s2 in their worktrees of the project; s3 in another project.
-    let wa = harness_daemon::team::worktree(&checkout, "alice").unwrap();
-    let wb = harness_daemon::team::worktree(&checkout, "bob").unwrap();
+    // Two sessions s1 and s2 in clones of the project on this daemon; s3 in another project.
+    let clone_of = |name: &str| {
+        let d = place.path().join(name);
+        std::fs::create_dir_all(&d).unwrap();
+        git(&d, &["init", "-q", "-b", "main"]);
+        git(&d, &["remote", "add", "origin", &remote_url]);
+        d
+    };
+    let (wa, wb) = (clone_of("clone-a"), clone_of("clone-b"));
     let host = Arc::new(Host { open: vec![("s1".into(), wa.to_string_lossy().into()), ("s2".into(), wb.to_string_lossy().into()), ("s3".into(), other.to_string_lossy().into())], ..Host::default() });
     daemon.host_conversations(host.clone());
     let url = format!("http://127.0.0.1:{port}");

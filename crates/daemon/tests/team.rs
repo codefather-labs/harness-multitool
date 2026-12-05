@@ -46,21 +46,11 @@ fn relay_for(url: &str, token: &str) -> std::path::PathBuf {
 }
 
 #[test]
-fn members_share_a_project_by_its_remote_each_in_their_own_worktree() {
+fn members_share_a_project_by_its_remote_in_one_context() {
     let data = tempfile::tempdir().unwrap();
-    let place = tempfile::tempdir().unwrap();
-    // The project: a bare origin and the server's checkout of it.
-    let origin = place.path().join("origin.git");
-    let checkout = place.path().join("srv-app");
-    let git = |dir: &std::path::Path, args: &[&str]| assert!(std::process::Command::new("git").arg("-C").arg(dir).args(args).status().unwrap().success(), "{args:?}");
-    std::fs::create_dir_all(&origin).unwrap();
-    git(&origin, &["init", "-q", "--bare", "-b", "main"]);
-    std::fs::create_dir_all(&checkout).unwrap();
-    git(&checkout, &["init", "-q", "-b", "main"]);
-    git(&checkout, &["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "first"]);
-    let remote_url = format!("file://{}", origin.display());
-    git(&checkout, &["remote", "add", "origin", &remote_url]);
-    harness_daemon::team::add_project(data.path(), &remote_url, &checkout).unwrap();
+    // The project, served by its remote alone: no checkout of its code on the server.
+    let remote_url = "git@example.com:acme/app.git";
+    let context = harness_daemon::team::add_project(data.path(), remote_url).unwrap();
     let mut members = Members::load(data.path());
     let alice = members.add("alice", false, 1).unwrap();
     let bob = members.add("bob", false, 2).unwrap();
@@ -72,18 +62,16 @@ fn members_share_a_project_by_its_remote_each_in_their_own_worktree() {
     let url = format!("http://127.0.0.1:{port}");
     let (mut a, _) = Conn::open(&relay_for(&url, &alice));
     let (mut b, _) = Conn::open(&relay_for(&url, &bob));
-    // Each developer's own clone, at a path of their own machine, with the same remote.
+    // Each developer's own clone, at a path of their own machine, the remote in any form.
     let (alice_clone, bob_clone) = ("/home/alice/code/app", "/Users/bob/src/app");
     let (status, ra) = a.request("POST", "/register", "", json!({"root": alice_clone, "remote": remote_url}));
     assert_eq!(status, 200, "{ra}");
-    let (status, rb) = b.request("POST", "/register", "", json!({"root": bob_clone, "remote": remote_url}));
+    let (status, rb) = b.request("POST", "/register", "", json!({"root": bob_clone, "remote": "https://example.com/acme/app"}));
     assert_eq!(status, 200, "{rb}");
-    let wa = checkout.join(".harness/worktrees/alice");
-    let wb = checkout.join(".harness/worktrees/bob");
-    assert!(wa.join(".git").exists() && wb.join(".git").exists(), "a worktree each");
+    assert!(context.join(".git").exists() && !context.join(".harness/worktrees").exists(), "one context, no worktrees");
     // One journal: alice writes under her machine's path, bob reads it under his.
     let entry = json!({"body": "alice found it", "category": "finding", "tags": ["t"], "flags": [], "salience": null, "feature": null});
-    let (status, added) = a.request("POST", "/memory", "", json!({"root": alice_clone, "owner": "t", "call": {"op": "journal_add", "entry": entry}}));
+    let (status, added) = a.request("POST", "/memory", "", json!({"root": alice_clone, "remote": remote_url, "owner": "t", "call": {"op": "journal_add", "entry": entry}}));
     assert_eq!(status, 200, "{added}");
     let id = added["result"]["id"].as_u64().unwrap();
     let (status, got) = b.request("POST", "/memory", "", json!({"root": bob_clone, "owner": "t", "call": {"op": "journal_get", "id": id}}));

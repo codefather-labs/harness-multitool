@@ -191,17 +191,14 @@ enum MembersAction {
     List,
     /// Remove a member: their token is refused at their next connection.
     Remove { name: String },
-    /// Bind a member's Telegram user id (the bot's /id tells it): their messages reach only their
-    /// own sessions, and they answer only their own plans. `none` unbinds it.
-    Telegram { name: String, id: String },
 }
 
 #[derive(Subcommand)]
 enum TeamAction {
     /// Serve a project to the members: its remote (any form: git@host:org/repo.git, https://...)
     /// and the server's checkout of it. Each member gets a worktree of it on first use.
-    Project { remote: String, checkout: PathBuf },
-    /// The projects served, and each member's worktree made so far.
+    Project { remote: String },
+    /// The projects served.
     List,
     /// How a kind of the team feed reaches colleagues' agents: plan_approved, spec or done; wake
     /// (starts a turn), wait (told with their next message) or off.
@@ -655,7 +652,7 @@ fn main() -> Result<()> {
                         println!("no members: this daemon takes no remote windows");
                     }
                     for m in &members.members {
-                        println!("{}{}{}", m.name, if m.admin { " (admin)" } else { "" }, m.telegram.map(|t| format!(", Telegram {t}")).unwrap_or_default());
+                        println!("{}{}", m.name, if m.admin { " (admin)" } else { "" });
                     }
                 }
                 MembersAction::Remove { name } => {
@@ -665,28 +662,12 @@ fn main() -> Result<()> {
                     members.save(&data).map_err(|e| anyhow!(e))?;
                     println!("{name} is no longer a member: their token is refused from their next connection");
                 }
-                MembersAction::Telegram { name, id } => {
-                    let id = match id.as_str() {
-                        "none" => None,
-                        n => Some(n.parse::<i64>().map_err(|_| anyhow!("{n}: a Telegram user id is a number (the bot's /id says it), or none"))?),
-                    };
-                    members.set_telegram(&name, id).map_err(|e| anyhow!(e))?;
-                    members.save(&data).map_err(|e| anyhow!(e))?;
-                    match id {
-                        Some(id) => println!("{name} is Telegram user {id}: their messages reach only their own sessions"),
-                        None => println!("{name} has no Telegram id now"),
-                    }
-                }
             }
             Ok(())
         }
-        Command::Team { action: TeamAction::Project { remote, checkout } } => {
-            let checkout = checkout.canonicalize().map_err(|e| anyhow!("{}: {e}", checkout.display()))?;
-            if git_toplevel(&checkout).as_deref() != Some(checkout.as_path()) {
-                return Err(anyhow!("{} is not the top of a git checkout", checkout.display()));
-            }
-            harness_daemon::team::add_project(&config::data_dir()?, &remote, &checkout).map_err(|e| anyhow!(e))?;
-            println!("{} is served as {}: members' windows in a clone of it work in worktrees under {}/.harness/worktrees/", harness_daemon::team::normalize_remote(&remote), checkout.display(), checkout.display());
+        Command::Team { action: TeamAction::Project { remote } } => {
+            let context = harness_daemon::team::add_project(&config::data_dir()?, &remote).map_err(|e| anyhow!(e))?;
+            println!("{} is served: its journal, maps and team feed are kept in {}. Members bind their clones of it with MULTITOOL_DAEMON_URL; their sessions and sign-ins stay on their own machines.", harness_daemon::team::normalize_remote(&remote), context.display());
             Ok(())
         }
         Command::Team { action: TeamAction::Feed { kind, how } } => {
@@ -1345,7 +1326,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -1449,7 +1430,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -1759,7 +1740,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -2037,7 +2018,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -2895,7 +2876,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3015,13 +2996,11 @@ impl Live {
                 }
                 // Settings > Team (CON-225 as amended, journal#2216 p.4): the daemon's own routes,
                 // which write what the CLI's commands do.
-                Outgoing::TeamAddMember { .. } | Outgoing::TeamRemoveMember { .. } | Outgoing::TeamTelegram { .. } | Outgoing::TeamProject { .. } | Outgoing::TeamFeed { .. } | Outgoing::TeamRefresh => {
+                Outgoing::TeamAddMember { .. } | Outgoing::TeamRemoveMember { .. } | Outgoing::TeamProject { .. } | Outgoing::TeamFeed { .. } | Outgoing::TeamRefresh => {
                     use serde_json::{Value, json};
-                    let refresh = matches!(out, Outgoing::TeamRefresh);
                     let (path, body, what, adding) = match &out {
                         Outgoing::TeamAddMember { name, admin } => ("/team/member", json!({"name": name, "admin": admin}), format!("{name} is a member"), Some(name.clone())),
                         Outgoing::TeamRemoveMember { name } => ("/team/member/remove", json!({"name": name}), format!("{name} is no longer a member; their server profile is kept"), None),
-                        Outgoing::TeamTelegram { name, telegram } => ("/team/member/telegram", json!({"name": name, "telegram": telegram}), format!("{name}'s Telegram id is set"), None),
                         Outgoing::TeamProject { remote, checkout } => ("/team/project", json!({"remote": remote, "checkout": checkout}), format!("{remote} is served"), None),
                         Outgoing::TeamFeed { kind, how } => ("/team/feed_policy", json!({"kind": kind, "how": how}), format!("{kind}: {how}"), None),
                         _ => ("", Value::Null, String::new(), None),
@@ -3040,7 +3019,7 @@ impl Live {
                             Err(e) => format!("Not done: {e}"),
                         };
                     }
-                    if let Some(mut page) = team_page(refresh, said) {
+                    if let Some(mut page) = team_page(said) {
                         page.token = token;
                         if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
                             let cursor = s.team.cursor.min((page.members.len() + page.feed.len()).saturating_sub(1));
@@ -3220,7 +3199,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3239,7 +3218,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3270,7 +3249,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3321,7 +3300,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -3354,7 +3333,7 @@ impl Live {
             w.journal_issues = Some(self.journal_issues_page(String::new()));
             w.games = Some(games_page(String::new()));
             w.pipelines = Some(pipelines_page(&self.root, String::new()));
-            w.team = team_page(false, String::new());
+            w.team = team_page(String::new());
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
@@ -4068,9 +4047,9 @@ fn games_page(status: String) -> frontend_tui::model::GamesPage {
 
 /// Settings > Team (CON-225 as amended, journal#2216 p.4), from the daemon: none where it has no
 /// members or this window may not change them (a member who is no admin is refused).
-fn team_page(signed: bool, status: String) -> Option<frontend_tui::model::TeamPage> {
+fn team_page(status: String) -> Option<frontend_tui::model::TeamPage> {
     let client = harness_daemon::client::Client::find(&config::data_dir().ok()?)?;
-    let (code, r) = client.request("GET", "/team", if signed { "signed=1" } else { "" }, "").ok()?;
+    let (code, r) = client.request("GET", "/team", "", "").ok()?;
     if code != 200 {
         return None;
     }
@@ -4080,8 +4059,6 @@ fn team_page(signed: bool, status: String) -> Option<frontend_tui::model::TeamPa
         .map(|m| frontend_tui::model::TeamMember {
             name: m["name"].as_str().unwrap_or_default().to_string(),
             admin: m["admin"] == true,
-            telegram: m["telegram"].as_i64(),
-            signed: m["signed"].as_array().map(|v| v.iter().filter_map(|x| x.as_str().map(str::to_string)).collect()),
         })
         .collect();
     if members.is_empty() {

@@ -38,7 +38,6 @@ pub mod tunnels;
 pub mod pasm;
 pub mod members;
 pub mod remote;
-pub mod signin;
 pub mod team;
 mod pasm_route;
 pub use pasm_route::signature as pasm_signature;
@@ -215,8 +214,6 @@ pub struct OpenSession {
     pub nick: Option<String>,
     /// The project folder of the window it is open in (CON-167).
     pub root: String,
-    /// The member of a shared daemon whose window it is in; None for this machine's own (CON-225).
-    pub member: Option<String>,
 }
 
 /// The path to run this program by. A rebuild puts a new file at that path, after which the OS
@@ -307,10 +304,6 @@ pub struct Daemon {
     member_roots: Mutex<HashMap<(String, String), String>>,
     /// Each project folder's remote, as one key, for the team feed (CON-225 T4).
     remotes_of: Mutex<HashMap<String, Option<String>>>,
-    /// Members' sign-ins under a pseudo-terminal (CON-225 as amended, journal#2216 p.2), and what
-    /// runs for one, given by the program.
-    signins: signin::Signins,
-    signin_make: Mutex<Option<signin::MakeCommand>>,
     /// The (shared daemon, project) feeds this daemon hears, each once.
     feeds_heard: Mutex<std::collections::HashSet<(String, String)>>,
     /// Each root's git origin as it is written, for a bound project's calls sent on.
@@ -544,8 +537,6 @@ impl Daemon {
             window_members: Mutex::new(HashMap::new()),
             member_roots: Mutex::new(HashMap::new()),
             remotes_of: Mutex::new(HashMap::new()),
-            signins: signin::Signins::default(),
-            signin_make: Mutex::new(None),
             feeds_heard: Mutex::new(std::collections::HashSet::new()),
             origins: Mutex::new(HashMap::new()),
             shared_links: Mutex::new(HashMap::new()),
@@ -824,94 +815,11 @@ impl Daemon {
         }
     }
 
-    /// What runs for a member's sign-in, status or sign-out (CON-225, journal#2216 p.2).
-    pub fn signin_from(&self, make: signin::MakeCommand) {
-        *self.signin_make.lock().expect("signin make") = Some(make);
-    }
-
-    /// A member's sign-in on this server: their own only, the member stamped by route_as.
-    fn signin_route(&self, path: &str, body: &str) -> (u16, Value) {
-        let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
-        let Some(member) = input["member"].as_str() else {
-            return (400, json!({"error": "a sign-in on the server is a shared daemon's member's, from their window (CON-225)"}));
-        };
-        let adapter = input["adapter"].as_str().unwrap_or("claude-code");
-        if !matches!(adapter, "claude-code" | "codex") {
-            return (400, json!({"error": format!("{adapter}: a sign-in on the server is Claude Code's or Codex's")}));
-        }
-        let command = |action: &str| -> Result<signin::Command, (u16, Value)> {
-            let make = self.signin_make.lock().expect("signin make").clone().ok_or((501, json!({"error": "this daemon runs no sign-ins: it knows no profiles"})))?;
-            make(member, adapter, action).map_err(|e| (500, json!({"error": e})))
-        };
-        let dims = |k: &str, d: u16| input[k].as_u64().map_or(d, |v| v.clamp(10, 500) as u16);
-        match path {
-            "/signin/open" => match command("login") {
-                Ok(cmd) => match self.signins.open(member, adapter, &cmd, dims("cols", 80), dims("rows", 24)) {
-                    Ok(_) => (200, json!({"ok": true})),
-                    Err(e) => (409, json!({"error": e})),
-                },
-                Err(e) => e,
-            },
-            "/signin/input" => {
-                let Some(s) = self.signins.of(member) else { return (404, json!({"error": "no sign-in of yours runs"})) };
-                use base64::Engine as _;
-                match input["data"].as_str().map(|d| base64::engine::general_purpose::STANDARD.decode(d)) {
-                    Some(Ok(bytes)) => match s.input(&bytes) {
-                        Ok(()) => (200, json!({"ok": true})),
-                        Err(e) => (410, json!({"error": e})),
-                    },
-                    _ => (400, json!({"error": "data, in base64, is required"})),
-                }
-            }
-            "/signin/resize" => match self.signins.of(member) {
-                Some(s) => {
-                    s.resize(dims("cols", 80), dims("rows", 24));
-                    (200, json!({"ok": true}))
-                }
-                None => (404, json!({"error": "no sign-in of yours runs"})),
-            },
-            "/signin/read" => match self.signins.of(member) {
-                Some(s) => {
-                    use base64::Engine as _;
-                    let wait = Duration::from_millis(input["wait_ms"].as_u64().unwrap_or(2000).min(10_000));
-                    let (bytes, next, exit) = s.read(input["after"].as_u64().unwrap_or(0), wait);
-                    (200, json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes), "next": next, "exit": exit}))
-                }
-                None => (404, json!({"error": "no sign-in of yours runs"})),
-            },
-            "/signin/close" => (200, json!({"closed": self.signins.close(member)})),
-            "/signin/status" | "/signin/logout" => {
-                let action = if path == "/signin/status" { "status" } else { "logout" };
-                match command(action).and_then(|cmd| signin::run(&cmd).map_err(|e| (500, json!({"error": e})))) {
-                    Ok(code) if action == "status" => (200, json!({"signed_in": code == 0})),
-                    Ok(code) => (200, json!({"ok": code == 0, "exit": code})),
-                    Err(e) => e,
-                }
-            }
-            _ => (404, json!({"error": "no such sign-in route"})),
-        }
-    }
-
     /// The team as Settings > Team shows it: members with no hash of a token, the projects, the
-    /// feed's policy; with `signed`, which vendors each member's profile is signed in to.
-    fn team_view(&self, signed: bool) -> (u16, Value) {
+    /// feed's policy.
+    fn team_view(&self) -> (u16, Value) {
         let members = members::Members::load(&self.data_dir);
-        let make = self.signin_make.lock().expect("signin make").clone();
-        let list: Vec<Value> = members
-            .members
-            .iter()
-            .map(|m| {
-                let vendors: Vec<&str> = if signed {
-                    ["claude-code", "codex"]
-                        .into_iter()
-                        .filter(|a| make.as_ref().and_then(|make| make(&m.name, a, "status").ok()).and_then(|c| signin::run(&c).ok()) == Some(0))
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-                json!({"name": m.name, "admin": m.admin, "telegram": m.telegram, "signed": if signed { json!(vendors) } else { Value::Null }})
-            })
-            .collect();
+        let list: Vec<Value> = members.members.iter().map(|m| json!({"name": m.name, "admin": m.admin})).collect();
         let projects: Vec<Value> = team::projects(&self.data_dir).into_iter().map(|(r, c)| json!({"remote": r, "checkout": c})).collect();
         let feed: serde_json::Map<String, Value> = team::FEED_KINDS.iter().map(|k| (k.to_string(), json!(team::feed_policy(&self.data_dir, k)))).collect();
         (200, json!({"members": list, "projects": projects, "feed": feed}))
@@ -939,16 +847,12 @@ impl Daemon {
                     Err((404, json!({"error": format!("{name} is no member")})))
                 }
             }
-            "/team/member/telegram" => {
-                let id = input["telegram"].as_i64();
-                members.set_telegram(name, id).map_err(|e| (400, json!({"error": e}))).and_then(|()| saved(&members).map(|()| json!({"telegram": id})))
-            }
             "/team/project" => {
-                let (remote, checkout) = (input["remote"].as_str().unwrap_or_default(), PathBuf::from(input["checkout"].as_str().unwrap_or_default()));
-                if remote.is_empty() || !checkout.join(".git").exists() {
-                    Err((400, json!({"error": "a remote, and the server's checkout of it (a folder with .git)"})))
+                let remote = input["remote"].as_str().unwrap_or_default();
+                if remote.is_empty() {
+                    Err((400, json!({"error": "the project's git remote"})))
                 } else {
-                    team::add_project(&self.data_dir, remote, &checkout).map(|()| json!({"remote": team::normalize_remote(remote)})).map_err(|e| (500, json!({"error": e})))
+                    team::add_project(&self.data_dir, remote).map(|_| json!({"remote": team::normalize_remote(remote)})).map_err(|e| (500, json!({"error": e})))
                 }
             }
             "/team/feed_policy" => team::set_feed_policy(&self.data_dir, input["kind"].as_str().unwrap_or_default(), input["how"].as_str().unwrap_or_default()).map(|()| json!({"ok": true})).map_err(|e| (400, json!({"error": e}))),
@@ -1003,7 +907,7 @@ impl Daemon {
 
     fn stats(&self) -> Value {
         let telegram = self.telegram.lock().expect("telegram").as_ref().map_or(json!({"on": false}), telegram::Channel::status);
-        json!({"conversations": self.conversations.lock().expect("conversations").as_ref().map_or(Value::Null, |h| h.stats()), "memory_ops": self.memory_ops.load(std::sync::atomic::Ordering::Relaxed), "pid": std::process::id(), "port": self.port, "telegram": telegram, "step_debug_windows": self.state.lock().expect("daemon state").windows.values().filter(|w| w.step_debug).count(), "socket_clients": self.socket_clients(), "signins": self.signins.count(), "protocol": socket::PROTOCOL, "build": build_id(), "rss_mb": own_memory_mb("VmRSS"), "peak_mb": own_memory_mb("VmHWM")})
+        json!({"conversations": self.conversations.lock().expect("conversations").as_ref().map_or(Value::Null, |h| h.stats()), "memory_ops": self.memory_ops.load(std::sync::atomic::Ordering::Relaxed), "pid": std::process::id(), "port": self.port, "telegram": telegram, "step_debug_windows": self.state.lock().expect("daemon state").windows.values().filter(|w| w.step_debug).count(), "socket_clients": self.socket_clients(), "protocol": socket::PROTOCOL, "build": build_id(), "rss_mb": own_memory_mb("VmRSS"), "peak_mb": own_memory_mb("VmHWM")})
     }
 
     /// The session's mode, from its log. Kept in the windows file, so a restart holds it.
@@ -1029,9 +933,7 @@ impl Daemon {
         }
         // The session asking, if it says: it answers where it is bound.
         let session = input["window"].as_str().zip(input["tab"].as_u64()).and_then(|(window, tab)| self.conversations.lock().expect("conversations").as_ref()?.session_of(window, tab));
-        // A member's session answers in their chat only (CON-225 T5).
-        let member = input["window"].as_str().and_then(|w| self.window_members.lock().expect("window members").get(w).cloned());
-        match telegram::send(self, &text, &files, session.as_deref(), member.as_deref()) {
+        match telegram::send(self, &text, &files, session.as_deref()) {
             Ok(parts) => (200, json!({"parts": parts})),
             Err(error) => (500, json!({"error": error})),
         }
@@ -1044,7 +946,7 @@ impl Daemon {
             return (400, json!({"error": "session and plan are required"}));
         };
         let title = input["title"].as_str().unwrap_or(session);
-        match telegram::ask(self, input["kind"].as_str().unwrap_or("plan"), session, title, plan, input["member"].as_str()) {
+        match telegram::ask(self, input["kind"].as_str().unwrap_or("plan"), session, title, plan) {
             Ok(()) => (200, json!({"ok": true})),
             Err(error) => (500, json!({"error": error})),
         }
@@ -1757,10 +1659,9 @@ impl Daemon {
                 }
                 Err(_) => (400, json!({"error": "not JSON"})),
             },
-            ("POST", p) if admin && p.starts_with("/signin/") => self.signin_route(p, &body),
             // Settings > Team (CON-225 as amended, journal#2216 p.4): an admin's, or this machine's own.
-            ("GET", "/team") if admin => self.team_view(query.split('&').any(|kv| kv == "signed=1")),
-            ("POST", "/team/member" | "/team/member/remove" | "/team/member/telegram" | "/team/project" | "/team/feed_policy") if admin => self.team_edit(path, &body),
+            ("GET", "/team") if admin => self.team_view(),
+            ("POST", "/team/member" | "/team/member/remove" | "/team/project" | "/team/feed_policy") if admin => self.team_edit(path, &body),
             ("POST", "/window/step-debug") if admin => self.set_step_debug(&body),
             ("POST", "/window/step-debug") => (401, json!({"error": "bad token"})),
             ("POST", "/memory") | ("GET", "/stats") | ("POST", "/telegram/send") | ("POST", "/telegram/plan") | ("POST", "/telegram/plan_done") | ("POST", "/telegram/reload") => (401, json!({"error": "bad token"})),

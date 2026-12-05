@@ -150,16 +150,9 @@ impl Leave {
 /// Builds what a session gets from this binary, in the daemon as in a frontend.
 pub type MakeHost = Arc<dyn Fn(&Settings, Arc<dyn Fn(u64) -> Option<String> + Send + Sync>, Arc<AtomicBool>) -> Host + Send + Sync>;
 
-/// A member's environment on a shared daemon (CON-225 as amended, journal#2216 p.1): the daemon's
-/// own with that member's server profile's sign-in folders over it. Given by the program that
-/// makes the host, which knows the profiles.
-pub type MemberEnv = Arc<dyn Fn(&str) -> Result<std::collections::BTreeMap<String, String>, String> + Send + Sync>;
-
 struct Window {
     sessions: Sessions,
     root: String,
-    /// The shared daemon's member who opened it (CON-225), as the daemon stamped its open.
-    member: Option<String>,
     events: VecDeque<(u64, Value)>,
     next: u64,
     reload: Arc<AtomicBool>,
@@ -395,8 +388,6 @@ pub struct DaemonHost {
     wake: Condvar,
     data_dir: PathBuf,
     make_host: MakeHost,
-    /// How a member's sessions get their own sign-ins; none on a daemon that knows no profiles.
-    member_env: Mutex<Option<MemberEnv>>,
 }
 
 fn nicks_path(data_dir: &Path) -> PathBuf {
@@ -576,7 +567,7 @@ impl DaemonHost {
                             window.plan_asks.insert(tab, PlanAsk { session: session.clone(), call_id, plan: plan.to_string() });
                         }
                     }
-                    let sent = !slave && !plan.trim().is_empty() && harness_daemon::client::Client::find(&self.data_dir).is_some_and(|client| client.telegram_plan(&session, &title, plan, window.member.as_deref()).is_ok());
+                    let sent = !slave && !plan.trim().is_empty() && harness_daemon::client::Client::find(&self.data_dir).is_some_and(|client| client.telegram_plan(&session, &title, plan).is_ok());
                     return Err(if !slave && !plan.trim().is_empty() {
                         format!("Only the user approves a plan, and here it is by their words or by their answer to the card shown in their window{}. Show them the plan and ask, then end your turn and wait. When they answer there you are told so, and plan mode is off if they approved; if they say to go in words, call this again with their words, exact, in user_said.", if sent { " and on their Telegram" } else { "" })
                     } else {
@@ -971,10 +962,10 @@ impl DaemonHost {
             }
             window.say(json!({"kind": "ask", "tab": tab, "call": call, "capabilities": [harness_api::Capability::Command(what)]}));
             window.protocol_asks.insert(tab, ProtocolAsk { session: session.clone(), call_id, done, change });
-            let (data, session, kind, heading, text, member) = (this.data_dir.clone(), session.clone(), if done { "protodone" } else { "proto" }, title_of_session.clone(), show, window.member.clone());
+            let (data, session, kind, heading, text) = (this.data_dir.clone(), session.clone(), if done { "protodone" } else { "proto" }, title_of_session.clone(), show);
             std::thread::spawn(move || {
                 if let Some(client) = harness_daemon::client::Client::find(&data) {
-                    let _ = client.telegram_ask(kind, &session, &heading, &text, member.as_deref());
+                    let _ = client.telegram_ask(kind, &session, &heading, &text);
                 }
             });
         };
@@ -1088,8 +1079,6 @@ impl DaemonHost {
                 }
                 let choice = stored.get(&session);
                 agents.push(json!({
-                    // On a shared daemon, whose agent it is (CON-225).
-                    "member": window.member,
                     "nick": nicks.get(&session),
                     "id": session,
                     "adapter": choice.map(|c| c.provider.as_str()),
@@ -1265,7 +1254,7 @@ impl DaemonHost {
     }
 
     pub fn new(data_dir: &Path, make_host: MakeHost) -> Arc<DaemonHost> {
-        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host, member_env: Mutex::new(None) });
+        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host });
         let pump = host.clone();
         std::thread::spawn(move || {
             loop {
@@ -1274,11 +1263,6 @@ impl DaemonHost {
             }
         });
         host
-    }
-
-    /// How a member's sessions get their server profile's sign-ins (CON-225, journal#2216 p.1).
-    pub fn with_member_env(&self, member_env: MemberEnv) {
-        *self.member_env.lock().expect("member env") = Some(member_env);
     }
 
     /// Takes what the sessions said and queues it for their windows.
@@ -1369,10 +1353,10 @@ impl DaemonHost {
                             if call.name.ends_with("plan_exit")
                                 && let Some(session) = window.sessions.session_of(*tab).map(str::to_string)
                             {
-                                let (data, title, plan, member) = (self.data_dir.clone(), self.name_of(window, &session), call.input["plan"].as_str().unwrap_or_default().to_string(), window.member.clone());
+                                let (data, title, plan) = (self.data_dir.clone(), self.name_of(window, &session), call.input["plan"].as_str().unwrap_or_default().to_string());
                                 std::thread::spawn(move || {
                                     if let Some(client) = harness_daemon::client::Client::find(&data) {
-                                        let _ = client.telegram_plan(&session, &title, &plan, member.as_deref());
+                                        let _ = client.telegram_plan(&session, &title, &plan);
                                     }
                                 });
                             }
@@ -1618,14 +1602,7 @@ impl DaemonHost {
         };
         let lookup = notes.clone();
         let note: Arc<dyn Fn(u64) -> Option<String> + Send + Sync> = Arc::new(move |tab| lookup.lock().ok()?.get(&tab).cloned());
-        let mut environment: Option<crate::WindowEnv> = serde_json::from_value(op["env"].clone()).ok().map(Arc::new);
-        // A member's window sends no environment (journal#2181): its sessions run on that member's
-        // own server profile, never on another's or the server's own sign-in (journal#2216 p.1).
-        if let Some(member) = op["member"].as_str().filter(|_| environment.is_none()) {
-            let make = self.member_env.lock().expect("member env").clone();
-            let make = make.ok_or_else(|| format!("this daemon has no profiles to run {member}'s sessions on"))?;
-            environment = Some(Arc::new(make(member).map_err(|e| format!("{member}'s server profile: {e}"))?));
-        }
+        let environment: Option<crate::WindowEnv> = serde_json::from_value(op["env"].clone()).ok().map(Arc::new);
         let mut host = (self.make_host)(&settings, note, reload.clone());
         host.environment = environment.clone();
         host.window = Some(id.to_string());
@@ -1636,7 +1613,7 @@ impl DaemonHost {
             None => {
                 let sessions = Sessions::new(factory, root.clone()).with_data_dir(&self.data_dir.to_string_lossy());
                 let next = self.ended_seq.lock().expect("ended seq").remove(id).unwrap_or(0);
-                windows.insert(id.to_string(), Window { sessions, root, member: op["member"].as_str().map(str::to_string), events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
+                windows.insert(id.to_string(), Window { sessions, root, events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
             }
         }
         if let Some(window) = windows.get_mut(id) {
@@ -1665,7 +1642,7 @@ impl ConversationHost for DaemonHost {
                 if !out.iter().any(|s: &harness_daemon::OpenSession| s.id == session) {
                     let nick = self.nicks.lock().expect("nicks").get(&session).cloned();
                     let title = nick.clone().unwrap_or_else(|| crate::title_of(&data, &window.root, &session));
-                    out.push(harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone(), member: window.member.clone() });
+                    out.push(harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone() });
                 }
             }
         }
@@ -1787,7 +1764,7 @@ impl ConversationHost for DaemonHost {
                     .map(|(_, session)| {
                         let nick = self.nicks.lock().expect("nicks").get(&session).cloned();
                         let title = nick.clone().unwrap_or_else(|| crate::title_of(&data, &window.root, &session));
-                        harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone(), member: window.member.clone() }
+                        harness_daemon::OpenSession { title, nick, id: session, root: window.root.clone() }
                     })
                     .collect();
                 harness_daemon::OpenWindow { id: id.clone(), root: window.root.clone(), sessions }
