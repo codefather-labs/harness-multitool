@@ -3,8 +3,7 @@
 One multitool daemon on the project's server, and each developer's window connected to it
 (CON-225, [ADR 0032](decisions/0032-shared-daemon.md)). This page covers what is built: the
 connection, its members and their own server profiles, their worktrees, the team feed and
-Telegram per member. Signing in to a member's profile from their own window is still to come: until
-then an admin signs it in on the server (`multitool login claude-code --profile <member>`).
+Telegram per member, and each member signing in to their own profile from their own window.
 
 ## On the server
 
@@ -85,6 +84,19 @@ cd ~/code/app                                       # a clone of the project: it
 MULTITOOL_DAEMON_URL=https://dev.example.com multitool
 ```
 
+Then sign in to your own profile on the server, once per vendor:
+
+```sh
+MULTITOOL_DAEMON_URL=https://dev.example.com multitool login claude-code   # or: login codex
+```
+
+(or Sign in in the window's Settings > Profiles). The vendor's own CLI runs on the server, in your
+profile there (`claude auth login`, or `codex login --device-auth`), under a pseudo-terminal: its
+screen is in your terminal and what you type goes to it, as over ssh, for that one command. You
+open its address in your browser and, for Claude Code, paste the code back. multitool keeps and logs
+none of it (CON-56). `multitool logout claude-code` signs your profile out there. Your agents run on
+that sign-in only.
+
 Or give the token in `MULTITOOL_DAEMON_TOKEN`. The window says "Connected to the shared daemon at
 …". With a wrong token it keeps trying and says why in its reconnecting toast; it never runs its
 conversations itself instead. Plain `http` is refused except to this machine.
@@ -93,11 +105,6 @@ conversations itself instead. Plain `http` is refused except to this machine.
 
 Not built yet; the plan of 2026-12-05, its work items journal#2217 to journal#2223:
 
-- **Signing in from the window.** On a shared daemon, Sign in (or `multitool login claude-code`,
-  `multitool login codex`) runs the vendor's own CLI on the server, in the member's profile, under
-  a pseudo-terminal: `claude auth login`, or `codex login --device-auth`. Your terminal is handed to
-  it as over ssh, for that one command: you see its URL and type its code, and multitool keeps and
-  logs none of it (CON-56).
 - **Map nodes record their member**, as journal entries do; the dashboard shows `@member` on them.
 - **Settings > Team** in an admin's window: members (add, with the token shown once; remove;
   Telegram id), served projects, and the team feed per kind, the same edits the CLI makes.

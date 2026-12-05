@@ -38,6 +38,7 @@ pub mod tunnels;
 pub mod pasm;
 pub mod members;
 pub mod remote;
+pub mod signin;
 pub mod team;
 mod pasm_route;
 pub use pasm_route::signature as pasm_signature;
@@ -306,6 +307,10 @@ pub struct Daemon {
     member_roots: Mutex<HashMap<(String, String), String>>,
     /// Each project folder's remote, as one key, for the team feed (CON-225 T4).
     remotes_of: Mutex<HashMap<String, Option<String>>>,
+    /// Members' sign-ins under a pseudo-terminal (CON-225 as amended, journal#2216 p.2), and what
+    /// runs for one, given by the program.
+    signins: signin::Signins,
+    signin_make: Mutex<Option<signin::MakeCommand>>,
     /// This daemon, apart from any other: a client knows by it that the daemon was replaced, even
     /// by one in the same process.
     instance: String,
@@ -531,6 +536,8 @@ impl Daemon {
             window_members: Mutex::new(HashMap::new()),
             member_roots: Mutex::new(HashMap::new()),
             remotes_of: Mutex::new(HashMap::new()),
+            signins: signin::Signins::default(),
+            signin_make: Mutex::new(None),
             instance: uuid::Uuid::new_v4().to_string(),
             games: games::Games::new(data_dir),
         });
@@ -805,6 +812,74 @@ impl Daemon {
         }
     }
 
+    /// What runs for a member's sign-in, status or sign-out (CON-225, journal#2216 p.2).
+    pub fn signin_from(&self, make: signin::MakeCommand) {
+        *self.signin_make.lock().expect("signin make") = Some(make);
+    }
+
+    /// A member's sign-in on this server: their own only, the member stamped by route_as.
+    fn signin_route(&self, path: &str, body: &str) -> (u16, Value) {
+        let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let Some(member) = input["member"].as_str() else {
+            return (400, json!({"error": "a sign-in on the server is a shared daemon's member's, from their window (CON-225)"}));
+        };
+        let adapter = input["adapter"].as_str().unwrap_or("claude-code");
+        if !matches!(adapter, "claude-code" | "codex") {
+            return (400, json!({"error": format!("{adapter}: a sign-in on the server is Claude Code's or Codex's")}));
+        }
+        let command = |action: &str| -> Result<signin::Command, (u16, Value)> {
+            let make = self.signin_make.lock().expect("signin make").clone().ok_or((501, json!({"error": "this daemon runs no sign-ins: it knows no profiles"})))?;
+            make(member, adapter, action).map_err(|e| (500, json!({"error": e})))
+        };
+        let dims = |k: &str, d: u16| input[k].as_u64().map_or(d, |v| v.clamp(10, 500) as u16);
+        match path {
+            "/signin/open" => match command("login") {
+                Ok(cmd) => match self.signins.open(member, adapter, &cmd, dims("cols", 80), dims("rows", 24)) {
+                    Ok(_) => (200, json!({"ok": true})),
+                    Err(e) => (409, json!({"error": e})),
+                },
+                Err(e) => e,
+            },
+            "/signin/input" => {
+                let Some(s) = self.signins.of(member) else { return (404, json!({"error": "no sign-in of yours runs"})) };
+                use base64::Engine as _;
+                match input["data"].as_str().map(|d| base64::engine::general_purpose::STANDARD.decode(d)) {
+                    Some(Ok(bytes)) => match s.input(&bytes) {
+                        Ok(()) => (200, json!({"ok": true})),
+                        Err(e) => (410, json!({"error": e})),
+                    },
+                    _ => (400, json!({"error": "data, in base64, is required"})),
+                }
+            }
+            "/signin/resize" => match self.signins.of(member) {
+                Some(s) => {
+                    s.resize(dims("cols", 80), dims("rows", 24));
+                    (200, json!({"ok": true}))
+                }
+                None => (404, json!({"error": "no sign-in of yours runs"})),
+            },
+            "/signin/read" => match self.signins.of(member) {
+                Some(s) => {
+                    use base64::Engine as _;
+                    let wait = Duration::from_millis(input["wait_ms"].as_u64().unwrap_or(2000).min(10_000));
+                    let (bytes, next, exit) = s.read(input["after"].as_u64().unwrap_or(0), wait);
+                    (200, json!({"data": base64::engine::general_purpose::STANDARD.encode(bytes), "next": next, "exit": exit}))
+                }
+                None => (404, json!({"error": "no sign-in of yours runs"})),
+            },
+            "/signin/close" => (200, json!({"closed": self.signins.close(member)})),
+            "/signin/status" | "/signin/logout" => {
+                let action = if path == "/signin/status" { "status" } else { "logout" };
+                match command(action).and_then(|cmd| signin::run(&cmd).map_err(|e| (500, json!({"error": e})))) {
+                    Ok(code) if action == "status" => (200, json!({"signed_in": code == 0})),
+                    Ok(code) => (200, json!({"ok": code == 0, "exit": code})),
+                    Err(e) => e,
+                }
+            }
+            _ => (404, json!({"error": "no such sign-in route"})),
+        }
+    }
+
     pub fn telegram_from(self: &Arc<Self>, source: TelegramSource) {
         *self.telegram_source.lock().expect("telegram source") = Some(source);
         self.reload_telegram();
@@ -848,7 +923,7 @@ impl Daemon {
 
     fn stats(&self) -> Value {
         let telegram = self.telegram.lock().expect("telegram").as_ref().map_or(json!({"on": false}), telegram::Channel::status);
-        json!({"conversations": self.conversations.lock().expect("conversations").as_ref().map_or(Value::Null, |h| h.stats()), "memory_ops": self.memory_ops.load(std::sync::atomic::Ordering::Relaxed), "pid": std::process::id(), "port": self.port, "telegram": telegram, "step_debug_windows": self.state.lock().expect("daemon state").windows.values().filter(|w| w.step_debug).count(), "socket_clients": self.socket_clients(), "protocol": socket::PROTOCOL, "build": build_id(), "rss_mb": own_memory_mb("VmRSS"), "peak_mb": own_memory_mb("VmHWM")})
+        json!({"conversations": self.conversations.lock().expect("conversations").as_ref().map_or(Value::Null, |h| h.stats()), "memory_ops": self.memory_ops.load(std::sync::atomic::Ordering::Relaxed), "pid": std::process::id(), "port": self.port, "telegram": telegram, "step_debug_windows": self.state.lock().expect("daemon state").windows.values().filter(|w| w.step_debug).count(), "socket_clients": self.socket_clients(), "signins": self.signins.count(), "protocol": socket::PROTOCOL, "build": build_id(), "rss_mb": own_memory_mb("VmRSS"), "peak_mb": own_memory_mb("VmHWM")})
     }
 
     /// The session's mode, from its log. Kept in the windows file, so a restart holds it.
@@ -1582,6 +1657,7 @@ impl Daemon {
                 }
                 Err(_) => (400, json!({"error": "not JSON"})),
             },
+            ("POST", p) if admin && p.starts_with("/signin/") => self.signin_route(p, &body),
             ("POST", "/window/step-debug") if admin => self.set_step_debug(&body),
             ("POST", "/window/step-debug") => (401, json!({"error": "bad token"})),
             ("POST", "/memory") | ("GET", "/stats") | ("POST", "/telegram/send") | ("POST", "/telegram/plan") | ("POST", "/telegram/plan_done") | ("POST", "/telegram/reload") => (401, json!({"error": "bad token"})),

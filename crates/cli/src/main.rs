@@ -617,6 +617,9 @@ fn main() -> Result<()> {
             shown
         }
         Command::Trace { name, json } => trace(name.as_deref(), json),
+        // On a shared daemon, the sign-in is the member's own profile's, on the server (journal#2216 p.2).
+        Command::Login { provider } if harness_daemon::client::remote_address().is_some() && matches!(provider.as_str(), "claude-code" | "codex") => remote_signin(&provider, "login"),
+        Command::Logout { provider } if harness_daemon::client::remote_address().is_some() && matches!(provider.as_str(), "claude-code" | "codex") => remote_signin(&provider, "logout"),
         Command::Login { provider } if provider == "claude-code" => claude_code_auth("login"),
         Command::Login { provider } if provider == "codex" => codex_auth(&config::current(), true),
         Command::Logout { provider } if provider == "codex" => codex_auth(&config::current(), false),
@@ -960,6 +963,7 @@ fn main() -> Result<()> {
             // A member's sessions run on their own server profile, made here if it is missing
             // (CON-225 as amended, journal#2216 p.1).
             host.with_member_env(std::sync::Arc::new(member_environment));
+            daemon.signin_from(std::sync::Arc::new(signin_command));
             daemon.host_conversations(host);
             println!("daemon on 127.0.0.1:{}", daemon.port());
             // systemd's stop and Ctrl+C end it cleanly, its delegates with it (CON-182).
@@ -3852,6 +3856,141 @@ mod member_env_tests {
     }
 }
 
+/// What runs on the server for a member's sign-in, status or sign-out (journal#2216 p.2): the
+/// vendor's own CLI, as the member's profile names it, in that profile's folders.
+fn signin_command(member: &str, adapter: &str, action: &str) -> std::result::Result<harness_daemon::signin::Command, String> {
+    let mut env = member_environment(member)?;
+    let c = config::load_profile(member).map_err(|e| format!("{e:#}"))?;
+    let (program, args): (String, Vec<&str>) = match (adapter, action) {
+        ("claude-code", action) => {
+            config::prepare_claude(&config::claude_dir(member).map_err(|e| format!("{e:#}"))?, &config::users_claude_dir().map_err(|e| format!("{e:#}"))?).map_err(|e| format!("{e:#}"))?;
+            // As claude_code_auth_for: none of the server's own CLAUDE* settings but the folder.
+            env.retain(|k, _| !k.starts_with("CLAUDE") || k == "CLAUDE_CONFIG_DIR");
+            (config::claude_binary(&c), vec!["auth", action])
+        }
+        ("codex", action) => {
+            if let Ok(users) = config::users_codex_dir() {
+                let _ = config::prepare_codex(&config::codex_dir(member).map_err(|e| format!("{e:#}"))?, &users);
+            }
+            let args = match action {
+                "login" => vec!["login", "--device-auth"],
+                "status" => vec!["login", "status"],
+                _ => vec!["logout"],
+            };
+            (config::codex_binary(&c), args)
+        }
+        (other, _) => return Err(format!("{other}: no sign-in on the server")),
+    };
+    let program = which_program(&program, env.get("PATH").map(String::as_str));
+    Ok(harness_daemon::signin::Command { program, args: args.into_iter().map(str::to_string).collect(), env })
+}
+
+/// A bare program name found on PATH, as the shell would; a path as it is.
+fn which_program(program: &str, path: Option<&str>) -> std::path::PathBuf {
+    if program.contains('/') {
+        return program.into();
+    }
+    path.unwrap_or_default().split(':').map(|d| std::path::Path::new(d).join(program)).find(|p| p.is_file()).unwrap_or_else(|| program.into())
+}
+
+/// A member's sign-in on the shared daemon's server, in this terminal (journal#2216 p.2): the
+/// vendor's CLI runs there, in their profile; its screen comes here and these keys go to it, until
+/// it ends. Nothing typed is kept, here or there.
+fn remote_signin(adapter: &str, action: &str) -> Result<()> {
+    use base64::Engine as _;
+    use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
+    use serde_json::{Value, json};
+    use std::io::Write as _;
+    let client = harness_daemon::client::Client::find(&config::data_dir()?).ok_or_else(|| anyhow!("the shared daemon is not reachable"))?;
+    let server = harness_daemon::client::remote_address().unwrap_or_default();
+    let name = if adapter == "codex" { "Codex" } else { "Claude Code" };
+    let post = |path: &str, body: Value| -> Result<Value> {
+        let (status, reply) = client.request("POST", path, "", &body.to_string()).map_err(|e| anyhow!(e))?;
+        if status != 200 {
+            bail!("{}", reply["error"].as_str().unwrap_or("refused"));
+        }
+        Ok(reply)
+    };
+    if action == "logout" {
+        let r = post("/signin/logout", json!({"adapter": adapter}))?;
+        println!("{name} on {server}: {}", if r["ok"] == true { "signed out of your profile" } else { "the sign-out did not finish" });
+        return Ok(());
+    }
+    let (cols, rows) = ratatui::crossterm::terminal::size().unwrap_or((100, 30));
+    println!("{name}'s own sign-in runs on {server}, in your profile there. Its screen is here; what you type goes to it.");
+    post("/signin/open", json!({"adapter": adapter, "cols": cols, "rows": rows}))?;
+    ratatui::crossterm::terminal::enable_raw_mode()?;
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::EnableBracketedPaste);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exit = std::sync::Arc::new(std::sync::Mutex::new(None::<i64>));
+    // Its screen, as it comes.
+    let reader = {
+        let (client, done, exit, adapter) = (client.clone(), done.clone(), exit.clone(), adapter.to_string());
+        std::thread::spawn(move || {
+            let mut after = 0u64;
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                let Ok((200, r)) = client.request("POST", "/signin/read", "", &json!({"adapter": adapter, "after": after, "wait_ms": 1000}).to_string()) else { break };
+                if let Some(bytes) = r["data"].as_str().and_then(|d| base64::engine::general_purpose::STANDARD.decode(d).ok()) {
+                    let mut out = std::io::stdout();
+                    let _ = out.write_all(&bytes);
+                    let _ = out.flush();
+                }
+                after = r["next"].as_u64().unwrap_or(after);
+                if let Some(code) = r["exit"].as_i64() {
+                    *exit.lock().expect("exit") = Some(code);
+                    break;
+                }
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+        })
+    };
+    // These keys, to it.
+    let send = |bytes: Vec<u8>| {
+        let _ = client.request("POST", "/signin/input", "", &json!({"adapter": adapter, "data": base64::engine::general_purpose::STANDARD.encode(bytes)}).to_string());
+    };
+    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+        if !ratatui::crossterm::event::poll(std::time::Duration::from_millis(100)).unwrap_or(false) {
+            continue;
+        }
+        match ratatui::crossterm::event::read() {
+            Ok(Event::Paste(text)) => send(text.into_bytes()),
+            Ok(Event::Resize(c, r)) => {
+                let _ = client.request("POST", "/signin/resize", "", &json!({"adapter": adapter, "cols": c, "rows": r}).to_string());
+            }
+            Ok(Event::Key(k)) if k.kind != KeyEventKind::Release => {
+                let bytes: Vec<u8> = match k.code {
+                    KeyCode::Char(c) if k.modifiers.contains(KeyModifiers::CONTROL) => vec![(c.to_ascii_lowercase() as u8) & 0x1f],
+                    KeyCode::Char(c) => c.to_string().into_bytes(),
+                    KeyCode::Enter => vec![b'\r'],
+                    KeyCode::Backspace => vec![0x7f],
+                    KeyCode::Tab => vec![b'\t'],
+                    KeyCode::Esc => vec![0x1b],
+                    KeyCode::Up => b"\x1b[A".to_vec(),
+                    KeyCode::Down => b"\x1b[B".to_vec(),
+                    KeyCode::Right => b"\x1b[C".to_vec(),
+                    KeyCode::Left => b"\x1b[D".to_vec(),
+                    _ => Vec::new(),
+                };
+                if !bytes.is_empty() {
+                    send(bytes);
+                }
+            }
+            _ => {}
+        }
+    }
+    let _ = reader.join();
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), ratatui::crossterm::event::DisableBracketedPaste);
+    ratatui::crossterm::terminal::disable_raw_mode()?;
+    let _ = post("/signin/close", json!({"adapter": adapter}));
+    let signed = post("/signin/status", json!({"adapter": adapter})).is_ok_and(|r| r["signed_in"] == true);
+    let code = *exit.lock().expect("exit");
+    println!("\r\n{name} on {server}: {}", if signed { "signed in, in your profile" } else { "not signed in" });
+    if !signed {
+        bail!("{name}'s sign-in on {server} ended{}", code.map(|c| format!(" with {c}")).unwrap_or_default());
+    }
+    Ok(())
+}
+
 fn codex_auth(profile: &str, login: bool) -> Result<()> {
     let c = config::load_profile(profile)?;
     let binary = config::codex_binary(&c);
@@ -4531,7 +4670,17 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                     ClaudeStep::CodexLogout => ("Codex", "logout"),
                     ClaudeStep::GhLogin => ("gh", "auth login"),
                 };
+                let on_server = harness_daemon::client::remote_address().is_some();
                 let done = match step {
+                    // On a shared daemon: the member's profile on the server (journal#2216 p.2).
+                    ClaudeStep::Login | ClaudeStep::Logout | ClaudeStep::Switch | ClaudeStep::CodexLogin | ClaudeStep::CodexLogout if on_server => {
+                        let adapter = if matches!(step, ClaudeStep::CodexLogin | ClaudeStep::CodexLogout) { "codex" } else { "claude-code" };
+                        match step {
+                            ClaudeStep::Logout | ClaudeStep::CodexLogout => remote_signin(adapter, "logout"),
+                            ClaudeStep::Switch => remote_signin(adapter, "logout").and_then(|()| remote_signin(adapter, "login")),
+                            _ => remote_signin(adapter, "login"),
+                        }
+                    }
                     ClaudeStep::Logout => claude_code_auth_for(&profile, "logout"),
                     ClaudeStep::Login => claude_code_auth_for(&profile, "login"),
                     // Its own login out, then in again: the other logins on this machine stay (journal#802).
