@@ -1308,7 +1308,7 @@ impl Live {
             let toast = |text: String| frontend_tui::model::Toast { kind: frontend_tui::model::InboundKind::System, from: "daemon".into(), text };
             if self.windows.is_empty() {
                 if let Some(error) = window.shared["error"].as_str() {
-                    w.toast = Some(toast(format!("The shared daemon at {} holds no context of this project: {error}", window.shared["url"].as_str().unwrap_or_default())));
+                    w.toast = Some(toast(format!("The shared daemon at {}: {error}", window.shared["url"].as_str().unwrap_or_default())));
                 } else if let Some(url) = window.shared["url"].as_str() {
                     w.toast = Some(toast(format!("This project's journal, maps and team feed are on the shared daemon at {url}; your sessions and sign-ins stay here.")));
                 }

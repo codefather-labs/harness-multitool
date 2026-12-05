@@ -1,7 +1,7 @@
 //! CON-225 as amended (journal#2254 p.2-3, todo journal#2256): each developer's own local daemon
 //! binds the project to the shared daemon, and the project's journal and maps live there: what
 //! alice's local daemon writes, bob's reads, signed alice; nothing is written to either local
-//! journal; an unbound project keeps its own; with the shared daemon away a write fails, saying so,
+//! journal; an unbound project keeps its own; a refused token is told as such; with the shared daemon away a write fails, saying so,
 //! and nothing is written locally.
 
 use std::time::{Duration, Instant};
@@ -103,6 +103,19 @@ fn a_bound_projects_context_is_the_shared_daemons() {
     assert_eq!(a.request("POST", "/register", "", &json!({"root": solo}).to_string()).unwrap().0, 200);
     assert_eq!(memory(&a, &solo, entry("alice alone")).0, 200);
     assert_eq!(journal_files(&a_data), 1, "the unbound project's journal is local");
+
+    // A token the shared daemon does not know: bound all the same (nothing is written here), and
+    // its refusal is told, at the binding and at a write.
+    let m_data = place.path().join("mallory-data");
+    let (_m, m) = local(&m_data);
+    let m_root = clone_of(&place.path().join("mallory/app"), Some(REMOTE));
+    let wrong = format!("mt_{}", "0".repeat(64));
+    let (status, reg) = m.request("POST", "/register", "", &json!({"root": m_root, "shared": {"url": url, "token": wrong}}).to_string()).unwrap();
+    assert_eq!(status, 200, "{reg}");
+    assert!(reg["shared"]["error"].as_str().is_some_and(|e| e.contains("401")), "the refusal at the binding: {reg}");
+    let (status, why) = memory(&m, &m_root, entry("mallory's"));
+    assert!(status != 200 && why.to_string().contains("401"), "{status} {why}");
+    assert_eq!(journal_files(&m_data), 0, "a refused member writes nothing here");
 
     // The shared daemon away: a write fails, saying so, and nothing is written here.
     server.shut_down();

@@ -1848,7 +1848,8 @@ impl Daemon {
             std::thread::sleep(Duration::from_millis(50));
         }
         if !client.current() {
-            return (503, json!({"error": format!("the shared daemon at {url} is not reachable: nothing was written")}));
+            let why = client.last_error().map(|e| format!(" ({e})")).unwrap_or_default();
+            return (503, json!({"error": format!("the shared daemon at {url} is not reachable{why}: nothing was written")}));
         }
         let mut input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         if let Some(o) = input.as_object_mut() {
@@ -1871,7 +1872,11 @@ impl Daemon {
         // A window naming a shared daemon binds its project to it (journal#2254 p.2).
         let shared = match (input["shared"]["url"].as_str(), input["shared"]["token"].as_str()) {
             (Some(url), Some(token)) => match self.bind_shared(root, url, token) {
-                Ok(remote) => json!({"url": url, "remote": remote}),
+                // Bound even when the link is not up, so nothing is written here; the reason told.
+                Ok(remote) => match self.shared_links.lock().expect("shared links").get(url).and_then(client::Client::last_error) {
+                    Some(why) => json!({"url": url, "remote": remote, "error": format!("not connected: {why}")}),
+                    None => json!({"url": url, "remote": remote}),
+                },
                 Err(e) => json!({"url": url, "error": e}),
             },
             _ => Value::Null,

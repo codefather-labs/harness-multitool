@@ -102,6 +102,8 @@ struct Link {
     /// Connections made so far.
     made: u64,
     down_since: Option<Instant>,
+    /// Why the last try to connect failed, as the other end said it (a refused token's 401, say).
+    last_error: Option<String>,
 }
 
 /// Where the reply to a request goes: its status and body, or why none will come.
@@ -303,6 +305,11 @@ impl Client {
     }
 
     /// Whether it is connected now.
+    /// Why the last try to connect failed, while it is not connected.
+    pub fn last_error(&self) -> Option<String> {
+        self.inner.link.lock().ok().and_then(|l| if l.ready { None } else { l.last_error.clone() })
+    }
+
     pub fn current(&self) -> bool {
         self.inner.link.lock().is_ok_and(|l| l.ready)
     }
@@ -647,53 +654,57 @@ fn keep_connected(weak: Weak<Inner>) {
     loop {
         let Some(inner) = weak.upgrade() else { return };
         let attempt = dial(&inner);
-        let Ok((writer, lines, welcome)) = attempt else {
-            let program = inner.program.lock().expect("program").clone();
-            let mut reason = "no daemon answers".to_string();
-            // A daemon of another protocol holds the directory: asked to stop if idle, every try;
-            // while it runs other windows' conversations this window waits for it (CON-130).
-            let other = inner.dir.as_deref().and_then(other_protocol);
-            let mut freed = false;
-            if let Some(old) = other {
-                if program.is_some() && stop_if_idle(&old) {
-                    let end = Instant::now() + Duration::from_secs(5);
-                    while other_answers(&old) && Instant::now() < end {
-                        std::thread::sleep(Duration::from_millis(100));
+        let (writer, lines, welcome) = match attempt {
+            Ok(made) => made,
+            Err(why) => {
+                inner.link.lock().expect("link").last_error = Some(why);
+                let program = inner.program.lock().expect("program").clone();
+                let mut reason = "no daemon answers".to_string();
+                // A daemon of another protocol holds the directory: asked to stop if idle, every try;
+                // while it runs other windows' conversations this window waits for it (CON-130).
+                let other = inner.dir.as_deref().and_then(other_protocol);
+                let mut freed = false;
+                if let Some(old) = other {
+                    if program.is_some() && stop_if_idle(&old) {
+                        let end = Instant::now() + Duration::from_secs(5);
+                        while other_answers(&old) && Instant::now() < end {
+                            std::thread::sleep(Duration::from_millis(100));
+                        }
+                        freed = true;
+                        reason = format!("a daemon of protocol {} was idle and is being replaced", old.protocol);
+                    } else {
+                        reason = format!("a daemon of protocol {} (another build) runs other windows' conversations: waiting for it to be idle", old.protocol);
                     }
-                    freed = true;
-                    reason = format!("a daemon of protocol {} was idle and is being replaced", old.protocol);
-                } else {
-                    reason = format!("a daemon of protocol {} (another build) runs other windows' conversations: waiting for it to be idle", old.protocol);
                 }
-            }
-            // Nobody has come back: one who can start the daemon does, once it has waited, or at
-            // once in place of one it just stopped.
-            let since = inner.link.lock().expect("link").down_since;
-            if let (Some(program), Some(dir)) = (program, &inner.dir)
-                && (freed || since.is_some_and(|s| s.elapsed() >= REFIND_WAIT))
-                && !socket_answers(dir)
-                && (freed || other_protocol(dir).is_none())
-            {
-                let _ = start_daemon(&program, dir);
-                inner.link.lock().expect("link").down_since = Some(Instant::now());
-                // The one just started is connected to as soon as it listens, not a try later.
-                let end = Instant::now() + Duration::from_secs(3);
-                while !socket_answers(dir) && Instant::now() < end {
-                    std::thread::sleep(Duration::from_millis(50));
+                // Nobody has come back: one who can start the daemon does, once it has waited, or at
+                // once in place of one it just stopped.
+                let since = inner.link.lock().expect("link").down_since;
+                if let (Some(program), Some(dir)) = (program, &inner.dir)
+                    && (freed || since.is_some_and(|s| s.elapsed() >= REFIND_WAIT))
+                    && !socket_answers(dir)
+                    && (freed || other_protocol(dir).is_none())
+                {
+                    let _ = start_daemon(&program, dir);
+                    inner.link.lock().expect("link").down_since = Some(Instant::now());
+                    // The one just started is connected to as soon as it listens, not a try later.
+                    let end = Instant::now() + Duration::from_secs(3);
+                    while !socket_answers(dir) && Instant::now() < end {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    inner.try_now();
                 }
-                inner.try_now();
+                if inner.link.lock().expect("link").down_since.is_none() {
+                    inner.link.lock().expect("link").down_since = Some(Instant::now());
+                }
+                let attempt = inner.attempts.fetch_add(1, Ordering::SeqCst) + 1;
+                tell(&inner, Connection::Trying { attempt, reason });
+                if freed {
+                    inner.try_now();
+                }
+                inner.pause();
+                drop(inner);
+                continue;
             }
-            if inner.link.lock().expect("link").down_since.is_none() {
-                inner.link.lock().expect("link").down_since = Some(Instant::now());
-            }
-            let attempt = inner.attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            tell(&inner, Connection::Trying { attempt, reason });
-            if freed {
-                inner.try_now();
-            }
-            inner.pause();
-            drop(inner);
-            continue;
         };
         inner.attempts.store(0, Ordering::SeqCst);
         let pid = welcome["pid"].as_u64().unwrap_or(0);
@@ -710,6 +721,7 @@ fn keep_connected(weak: Weak<Inner>) {
             link.build = welcome["build"].as_str().unwrap_or_default().to_string();
             link.made += 1;
             link.down_since = None;
+            link.last_error = None;
             (again, new_daemon)
         };
         // Replies and pushes come in on their own thread from now on.
