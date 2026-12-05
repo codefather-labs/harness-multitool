@@ -708,6 +708,7 @@ fn main() -> Result<()> {
             let here = std::env::current_dir()?;
             let root = git_toplevel(&here).unwrap_or(here);
             let root_s = root.to_string_lossy().into_owned();
+            refuse_if_shared(&data, &root_s)?;
             if !harness_daemon::project_dash::has_journal(&data, &root_s) {
                 return Err(anyhow!("this folder's project has no journal yet"));
             }
@@ -736,6 +737,7 @@ fn main() -> Result<()> {
         Command::Dashboard { action: Some(DashboardAction::Snapshot { public }), .. } => {
             let data = config::data_dir()?;
             let root = std::env::current_dir()?.to_string_lossy().into_owned();
+            refuse_if_shared(&data, &root)?;
             if !harness_daemon::project_dash::has_journal(&data, &root) {
                 return Err(anyhow!("this folder's project has no journal yet"));
             }
@@ -755,7 +757,7 @@ fn main() -> Result<()> {
             // A project bound to a shared daemon has its journal there, and its dashboard here
             // (CON-225 as amended, journal#2254 p.6).
             let client = harness_daemon::client::Client::find(&data);
-            let bound = client.as_ref().and_then(|c| c.request("GET", "/shared", &format!("root={}", url_encode(&root)), "").ok()).is_some_and(|(code, r)| code == 200 && r["url"].is_string());
+            let bound = shared_url(&data, &root).is_some();
             let has_journal = bound || harness_daemon::project_dash::has_journal(&data, &root);
             if has_journal {
                 // The daemon learns of this folder's project, so its page answers even before a
@@ -4063,6 +4065,23 @@ fn games_page(status: String) -> frontend_tui::model::GamesPage {
 
 /// Settings > Team (CON-225 as amended, journal#2216 p.4), from the daemon: none where it has no
 /// members or this window may not change them (a member who is no admin is refused).
+/// The shared daemon this machine's daemon has bound `root`'s project to, if any (CON-225 as
+/// amended): its journal is there, not here.
+fn shared_url(data: &std::path::Path, root: &str) -> Option<String> {
+    let client = harness_daemon::client::Client::find(data)?;
+    let (code, r) = client.request("GET", "/shared", &format!("root={}", url_encode(root)), "").ok()?;
+    (code == 200).then(|| r["url"].as_str().map(str::to_string)).flatten()
+}
+
+/// What reads a project's local journal refuses a project bound to a shared daemon, saying where
+/// its journal is (journal#2290).
+fn refuse_if_shared(data: &std::path::Path, root: &str) -> Result<()> {
+    match shared_url(data, root) {
+        Some(url) => Err(anyhow!("this project's journal is on the shared daemon at {url} (CON-225): this reads a local journal; ask an admin there")),
+        None => Ok(()),
+    }
+}
+
 /// A value for a query string: unreserved characters and '/' as they are, the rest %XX.
 fn url_encode(text: &str) -> String {
     text.bytes().map(|b| if b.is_ascii_alphanumeric() || b"/-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()

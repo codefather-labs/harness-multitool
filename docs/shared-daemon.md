@@ -108,6 +108,9 @@ From then on, for this project:
 - **Settings > Team.** For an admin, it is the shared daemon's team. A member who is no admin is
   refused it.
 
+`multitool graph export` and `multitool dashboard snapshot` read a local journal. In a bound
+project they refuse and name the shared daemon that holds it (journal#2290).
+
 A project you open without `MULTITOOL_DAEMON_URL` keeps its own local journal, as on a machine with
 no team. Telegram, the clipboard, the file picker and chat dumps are your machine's, as ever.
 
