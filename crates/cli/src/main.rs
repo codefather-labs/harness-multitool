@@ -3949,8 +3949,8 @@ fn remote_signin(adapter: &str, action: &str) -> Result<()> {
     use ratatui::crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers};
     use serde_json::{Value, json};
     use std::io::Write as _;
-    let client = harness_daemon::client::Client::find(&config::data_dir()?).ok_or_else(|| anyhow!("the shared daemon is not reachable"))?;
     let server = harness_daemon::client::remote_address().unwrap_or_default();
+    let client = harness_daemon::client::Client::find_waiting(&config::data_dir()?, std::time::Duration::from_secs(20)).ok_or_else(|| anyhow!("the shared daemon at {server} is not reachable"))?;
     let name = if adapter == "codex" { "Codex" } else { "Claude Code" };
     let post = |path: &str, body: Value| -> Result<Value> {
         let (status, reply) = client.request("POST", path, "", &body.to_string()).map_err(|e| anyhow!(e))?;

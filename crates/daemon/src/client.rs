@@ -253,6 +253,20 @@ impl Client {
         client.wait_ready(Duration::from_secs(2)).then_some(client)
     }
 
+    /// The daemon, waited for up to `wait`: for a one-off command such as a sign-in, which may
+    /// wait, unlike a window's loop (`find`). A shared daemon across the internet takes longer
+    /// than `find`'s 150 ms to connect to (journal#2242).
+    pub fn find_waiting(data_dir: &Path, wait: Duration) -> Option<Client> {
+        if remote().is_some() {
+            let client = Client::shared(data_dir, None);
+            if !client.current() {
+                client.inner.try_now();
+            }
+            return client.wait_ready(wait).then_some(client);
+        }
+        Client::find(data_dir)
+    }
+
     fn shared(data_dir: &Path, program: Option<&Path>) -> Client {
         // A shared daemon (CON-225): one connection to its relay, whatever the data directory, and
         // never a daemon started here.
