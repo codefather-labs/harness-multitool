@@ -47,7 +47,11 @@ fn a_plan_approved_by_one_member_wakes_a_colleagues_agent() {
 
     let daemon = harness_daemon::Daemon::start(std::path::Path::new(&data), 0).unwrap();
     let make_host: MakeHost = Arc::new(|_, note, reload| Host { note, plugins: Arc::new(|| json!({})), reload, environment: None, window: None, choices: Default::default() });
-    daemon.host_conversations(DaemonHost::new(std::path::Path::new(&data), make_host));
+    let host = DaemonHost::new(std::path::Path::new(&data), make_host);
+    // Each member's sessions on a profile of their own (journal#2216 p.1); the fake endpoint needs
+    // no sign-in, so the daemon's environment serves here.
+    host.with_member_env(Arc::new(|_| Ok(harness_session::this_environment())));
+    daemon.host_conversations(host);
     let client = harness_daemon::client::Client::find(std::path::Path::new(&data)).unwrap();
     let op = |window: &str, op: serde_json::Value| {
         let mut op = op;
@@ -60,7 +64,7 @@ fn a_plan_approved_by_one_member_wakes_a_colleagues_agent() {
     // Bob's session is open: his first turn has run.
     op("conv-2-bob", json!({"op": "prompt", "tab": 1, "text": "hi"}));
     let end = Instant::now() + Duration::from_secs(15);
-    while bob_seen.lock().unwrap().len() < 1 && Instant::now() < end {
+    while bob_seen.lock().unwrap().is_empty() && Instant::now() < end {
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(bob_seen.lock().unwrap().len(), 1, "bob's first turn");

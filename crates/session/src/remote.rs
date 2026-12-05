@@ -150,6 +150,11 @@ impl Leave {
 /// Builds what a session gets from this binary, in the daemon as in a frontend.
 pub type MakeHost = Arc<dyn Fn(&Settings, Arc<dyn Fn(u64) -> Option<String> + Send + Sync>, Arc<AtomicBool>) -> Host + Send + Sync>;
 
+/// A member's environment on a shared daemon (CON-225 as amended, journal#2216 p.1): the daemon's
+/// own with that member's server profile's sign-in folders over it. Given by the program that
+/// makes the host, which knows the profiles.
+pub type MemberEnv = Arc<dyn Fn(&str) -> Result<std::collections::BTreeMap<String, String>, String> + Send + Sync>;
+
 struct Window {
     sessions: Sessions,
     root: String,
@@ -390,6 +395,8 @@ pub struct DaemonHost {
     wake: Condvar,
     data_dir: PathBuf,
     make_host: MakeHost,
+    /// How a member's sessions get their own sign-ins; none on a daemon that knows no profiles.
+    member_env: Mutex<Option<MemberEnv>>,
 }
 
 fn nicks_path(data_dir: &Path) -> PathBuf {
@@ -1256,7 +1263,7 @@ impl DaemonHost {
     }
 
     pub fn new(data_dir: &Path, make_host: MakeHost) -> Arc<DaemonHost> {
-        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host });
+        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host, member_env: Mutex::new(None) });
         let pump = host.clone();
         std::thread::spawn(move || {
             loop {
@@ -1265,6 +1272,11 @@ impl DaemonHost {
             }
         });
         host
+    }
+
+    /// How a member's sessions get their server profile's sign-ins (CON-225, journal#2216 p.1).
+    pub fn with_member_env(&self, member_env: MemberEnv) {
+        *self.member_env.lock().expect("member env") = Some(member_env);
     }
 
     /// Takes what the sessions said and queues it for their windows.
@@ -1604,7 +1616,14 @@ impl DaemonHost {
         };
         let lookup = notes.clone();
         let note: Arc<dyn Fn(u64) -> Option<String> + Send + Sync> = Arc::new(move |tab| lookup.lock().ok()?.get(&tab).cloned());
-        let environment: Option<crate::WindowEnv> = serde_json::from_value(op["env"].clone()).ok().map(Arc::new);
+        let mut environment: Option<crate::WindowEnv> = serde_json::from_value(op["env"].clone()).ok().map(Arc::new);
+        // A member's window sends no environment (journal#2181): its sessions run on that member's
+        // own server profile, never on another's or the server's own sign-in (journal#2216 p.1).
+        if let Some(member) = op["member"].as_str().filter(|_| environment.is_none()) {
+            let make = self.member_env.lock().expect("member env").clone();
+            let make = make.ok_or_else(|| format!("this daemon has no profiles to run {member}'s sessions on"))?;
+            environment = Some(Arc::new(make(member).map_err(|e| format!("{member}'s server profile: {e}"))?));
+        }
         let mut host = (self.make_host)(&settings, note, reload.clone());
         host.environment = environment.clone();
         host.window = Some(id.to_string());

@@ -35,9 +35,10 @@ fn hash(token: &str) -> String {
     Sha256::digest(token.trim().as_bytes()).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// A name a member may have: 1-40 of a-z, 0-9, '-', '_', '.'.
+/// A name a member may have: a profile's (CON-225 as amended, journal#2216 p.1), since each member
+/// has a server profile of that name: 1-32 of a-z, 0-9 and '-', and never `default`.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && name.len() <= 40 && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+    !name.is_empty() && name.len() <= 32 && name != "default" && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
 impl Members {
@@ -57,7 +58,7 @@ impl Members {
     /// Adds a member and answers their token, which is not kept: shown once, then only its hash.
     pub fn add(&mut self, name: &str, admin: bool, now_ms: u64) -> Result<String, String> {
         if !valid_name(name) {
-            return Err(format!("'{name}' is not a member's name: 1-40 of a-z, 0-9, -, _, ."));
+            return Err(format!("'{name}' is not a member's name: 1-32 of a-z, 0-9 and -, and not default (it is also their server profile's name)"));
         }
         if self.members.iter().any(|m| m.name == name) {
             return Err(format!("{name} is a member already: remove them first to give a new token"));
@@ -112,6 +113,10 @@ mod tests {
         let bob = m.add("bob", false, 2).unwrap();
         assert!(m.add("alice", false, 3).is_err(), "a name once");
         assert!(m.add("Bad Name", false, 3).is_err());
+        for bad in ["Alice", "a_b", "a.b", "default", &"a".repeat(33)] {
+            assert!(m.add(bad, false, 3).is_err(), "{bad} is no profile's name");
+        }
+        assert!(m.add("alice-2", false, 3).is_ok());
         m.save(dir.path()).unwrap();
         let text = std::fs::read_to_string(path(dir.path())).unwrap();
         assert!(!text.contains(&token) && !text.contains(&bob), "no token on disk");

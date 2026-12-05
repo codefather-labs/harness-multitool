@@ -645,7 +645,12 @@ fn main() -> Result<()> {
                 MembersAction::Add { name, admin } => {
                     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                     let token = members.add(&name, admin, now).map_err(|e| anyhow!(e))?;
+                    // Their server profile: their own sign-ins on this machine (journal#2216 p.1).
+                    let made = member_profile(&name)?;
                     members.save(&data).map_err(|e| anyhow!(e))?;
+                    if made {
+                        println!("Made the server profile {name}: {name}'s sessions run on its sign-ins, which {name} makes from their own window (Sign in, or `multitool login claude-code`).");
+                    }
                     println!("{name} is a member{}. Their token, shown this once:\n\n  {token}\n", if admin { " (admin)" } else { "" });
                     println!("On their machine: MULTITOOL_DAEMON_URL=https://<this server> multitool, with the token in MULTITOOL_DAEMON_TOKEN or kept by `multitool remote login https://<this server>`.");
                     println!("The daemon opens its port for remote windows at its next start if it had no member before: multitool daemon restart (CON-225).");
@@ -664,6 +669,9 @@ fn main() -> Result<()> {
                     }
                     members.save(&data).map_err(|e| anyhow!(e))?;
                     println!("{name} is no longer a member: their token is refused from their next connection");
+                    if config::list().is_ok_and(|l| l.iter().any(|p| p == &name)) {
+                        println!("Their server profile {name} is kept, with its sign-ins: `multitool profile delete {name}` removes it.");
+                    }
                 }
                 MembersAction::Telegram { name, id } => {
                     let id = match id.as_str() {
@@ -948,7 +956,11 @@ fn main() -> Result<()> {
             }
             // The conversations run here, whichever window asks (ADR 0024).
             let make_host: harness_session::remote::MakeHost = std::sync::Arc::new(|settings, note, reload| host_for(note, reload, selection_summary(settings)));
-            daemon.host_conversations(harness_session::remote::DaemonHost::new(&dir, make_host));
+            let host = harness_session::remote::DaemonHost::new(&dir, make_host);
+            // A member's sessions run on their own server profile, made here if it is missing
+            // (CON-225 as amended, journal#2216 p.1).
+            host.with_member_env(std::sync::Arc::new(member_environment));
+            daemon.host_conversations(host);
             println!("daemon on 127.0.0.1:{}", daemon.port());
             // systemd's stop and Ctrl+C end it cleanly, its delegates with it (CON-182).
             let on_signal = daemon.clone();
@@ -3768,6 +3780,78 @@ fn profile_label() -> String {
 /// `multitool login|logout codex`: the unmodified `codex login` (or `codex logout`) in this profile's
 /// own Codex folder (journal#913), as Claude Code's sign-in is (CON-123). The harness reads,
 /// stores and passes on none of what Codex saves there.
+/// A member's server profile, made if it is not there yet: answers whether it was made now.
+fn member_profile(name: &str) -> Result<bool> {
+    if config::list()?.iter().any(|p| p == name) {
+        return Ok(false);
+    }
+    config::create(name)?;
+    Ok(true)
+}
+
+/// A member's sessions' environment on a shared daemon (CON-225 as amended, journal#2216 p.1): the
+/// daemon's own, with the member's server profile's sign-in folders over it; never another
+/// member's, never the daemon's own sign-in.
+fn member_environment(member: &str) -> std::result::Result<std::collections::BTreeMap<String, String>, String> {
+    member_profile(member).map_err(|e| format!("{e:#}"))?;
+    let mut env = config::environment_for(harness_session::this_environment(), member).map_err(|e| format!("{e:#}"))?;
+    member_only(&mut env, member).map_err(|e| format!("{e:#}"))?;
+    Ok(env)
+}
+
+/// What makes a member's environment theirs alone: their profile's own folders for every vendor,
+/// even where `environment_for` would leave the server user's (a profile with no Codex folder yet,
+/// a Claude folder it could not prepare), and none of the server user's keys or tokens.
+fn member_only(env: &mut std::collections::BTreeMap<String, String>, member: &str) -> Result<()> {
+    let claude = config::claude_dir(member)?;
+    let codex = config::codex_dir(member)?;
+    let chatgpt = config::profile_dir(member)?.join("chatgpt");
+    for dir in [&claude, &codex, &chatgpt] {
+        std::fs::create_dir_all(dir).with_context(|| format!("making {}", dir.display()))?;
+    }
+    member_dirs(env, &claude, &codex, &chatgpt);
+    Ok(())
+}
+
+/// The member's own folders over an environment, and the server user's keys and tokens out of it.
+fn member_dirs(env: &mut std::collections::BTreeMap<String, String>, claude: &std::path::Path, codex: &std::path::Path, chatgpt: &std::path::Path) {
+    env.insert("CLAUDE_CONFIG_DIR".to_string(), claude.to_string_lossy().into_owned());
+    env.insert("CODEX_HOME".to_string(), codex.to_string_lossy().into_owned());
+    env.insert(harness_session::CHATGPT_DIR_VAR.to_string(), chatgpt.to_string_lossy().into_owned());
+    env.retain(|k, _| !(k.ends_with("_API_KEY") || k.ends_with("_AUTH_TOKEN") || k == "CLAUDE_CODE_OAUTH_TOKEN" || k == "ANTHROPIC_PROFILE"));
+}
+
+#[cfg(test)]
+mod member_env_tests {
+    /// CON-225 as amended (journal#2216 p.1): a member's sessions get their own folders and none of
+    /// the server user's sign-ins or keys.
+    #[test]
+    fn a_members_environment_is_theirs_alone() {
+        let mut env: std::collections::BTreeMap<String, String> = [
+            ("CLAUDE_CONFIG_DIR", "/home/server/.claude"),
+            ("CODEX_HOME", "/home/server/.codex"),
+            ("ANTHROPIC_API_KEY", "sk-ant-server"),
+            ("OPENAI_API_KEY", "sk-server"),
+            ("ANTHROPIC_AUTH_TOKEN", "t"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "t"),
+            ("ANTHROPIC_PROFILE", "p"),
+            ("PATH", "/usr/bin"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let p = std::path::Path::new("/srv/h/profiles/alice");
+        super::member_dirs(&mut env, &p.join("claude"), &p.join("codex"), &p.join("chatgpt"));
+        assert_eq!(env["CLAUDE_CONFIG_DIR"], "/srv/h/profiles/alice/claude");
+        assert_eq!(env["CODEX_HOME"], "/srv/h/profiles/alice/codex");
+        assert_eq!(env[harness_session::CHATGPT_DIR_VAR], "/srv/h/profiles/alice/chatgpt");
+        for gone in ["ANTHROPIC_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_PROFILE"] {
+            assert!(!env.contains_key(gone), "{gone} is the server user's");
+        }
+        assert_eq!(env["PATH"], "/usr/bin", "the rest is the daemon's");
+    }
+}
+
 fn codex_auth(profile: &str, login: bool) -> Result<()> {
     let c = config::load_profile(profile)?;
     let binary = config::codex_binary(&c);
