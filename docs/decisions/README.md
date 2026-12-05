@@ -35,4 +35,4 @@ One file per decision: what was decided, by whom, why, and what was rejected. A 
 | [0029](0029-agent-games.md) | Games between agents on the daemon, Texas hold'em first, with a dashboard | accepted (journal#971); built: journal#995, journal#998 |
 | [0030](0030-harness-skills.md) | Skills of the harness's own (.harness/skills), the same on every adapter | accepted (the owner's standing approval, journal#971) |
 | [0031](0031-custom-callbacks-are-project-handlers.md) | Custom callbacks are project handlers: Rust programs in .harness/callbacks, per conversation | accepted (the owner, 2026-11-19) |
-| [0032](0032-shared-daemon.md) | A shared daemon, one context for a project's team: windows connect with MULTITOOL_DAEMON_URL | accepted (the owner, 2026-12-04); built (T1 to T5), not yet proven on a real server |
+| [0032](0032-shared-daemon.md) | A shared daemon, one context for a project's team: a local daemon binds the project with MULTITOOL_DAEMON_URL; agents and sign-ins stay local | accepted (the owner, 2026-12-04), amended 2026-12-05 (journal#2252); built and proven live (journal#2278) |

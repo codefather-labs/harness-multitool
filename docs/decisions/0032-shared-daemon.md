@@ -1,6 +1,8 @@
 # ADR 0032: a shared daemon, one context for a project's team
 
-Status: accepted by the owner 2026-12-04 (CON-225, journal#2168). Built: the connection (T1), members (T2), projects by remote with a worktree per member (T3), the team feed (T4), Telegram per member (T5). To come: a server profile and sign-in per member (journal#2187), map nodes' authorship (journal#2184), the site's slide (journal#2169).
+Status: accepted by the owner 2026-12-04 (CON-225, journal#2168). **Amended 2026-12-05 by the
+owner's decision journal#2252 (CON-225 as amended, journal#2254): see "Amendment" below.** It
+replaces points 1, 4 and 6 and the thin clients of the context. Built and proven live (journal#2278).
 
 ## Context
 
@@ -57,3 +59,43 @@ reaches it. Remote daemons are on the roadmap (M3, IF-12, P-9) and not built.
 - What the window does locally stays local: the clipboard, the file picker, the terminal. A chat
   dump is written on the server, in the member's worktree.
 - The site's slide for it says "coming" until this is built and proven (journal#2169).
+
+## Amendment, 2026-12-05 (journal#2252, journal#2254)
+
+The owner stopped the sign-in on the server: a vendor account signed in on a shared VPS risks a ban,
+and nothing of the kind must run there. The context stays one for the team; the agents move back to
+each developer's machine. This is option A of journal#2166, which the original decision rejected
+(the research is journal#2253).
+
+1. **A window and its own local daemon, as always** (replaces point 1). Each developer's window
+   runs on their own local daemon, with their own sessions, agents and sign-ins. With
+   `MULTITOOL_DAEMON_URL=https://host multitool` and a member token, the window passes the address
+   to its local daemon. The local daemon binds the project, by its git remote, to the shared
+   daemon. There is no window that runs no daemon of its own.
+2. **Point 2 stands, between daemons.** The same protocol in a WebSocket now links a local daemon
+   to the shared one.
+3. **Point 3 stands.** Entries and map nodes record their member, who is the local daemon's
+   member.
+4. **Context together, code and sign-ins at home** (replaces point 4).
+   - The shared daemon serves a project by its remote alone (`multitool team project <remote>`).
+     It needs no checkout, no worktree, no vendor CLI and no sign-in.
+   - Every journal, map and flowchart call of a bound project goes to the shared daemon through
+     the local daemon's `/memory`, for native sessions and delegates' MCP tools alike.
+   - With the shared daemon away the call fails, saying why. Nothing is written locally, so the
+     context never forks (journal#2255).
+5. **The team feed over the links** (point 5, by another route). The local daemon sends a plan
+   approved in its window to the shared daemon. Specifications and closed todos are seen there as
+   they are written. The shared daemon sends each event to every local daemon bound to the
+   project, over a window of their own on it. Each local daemon tells its own sessions, but not
+   the one the event came from.
+6. **Telegram is each developer's own again** (replaces point 6), on their own machine.
+7. **Settings > Team and the dashboard.** A bound project's Settings > Team is the shared daemon's
+   team, for an admin. Its dashboard shows the shared journal and maps, with each item's member.
+
+Removed: the thin window, the server's member worktrees, profiles and environments, the sign-in
+on the server, and Telegram by member.
+
+Consequences, instead of the first two above:
+- The server needs no vendor CLI and holds no account.
+- Code, the clipboard, the file picker, chat dumps and the terminal are each developer's own.
+- A project's context needs the shared daemon reachable to be written.

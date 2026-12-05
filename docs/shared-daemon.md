@@ -1,21 +1,25 @@
 # A shared daemon for a team
 
-> **Being redesigned (CON-225 as amended by journal#2254, planned 2026-12-05).** Nothing signs in on
-> the shared server and no agent runs there: each developer keeps their own local daemon, sessions
-> and Claude Code or Codex sign-in, and `MULTITOOL_DAEMON_URL` binds the project to the shared daemon,
-> which holds the team's journal, maps, flowcharts and feed. The server-side sessions, worktrees,
-> member profiles and the sign-in on the server described below go (journal#2256 to journal#2261).
+One multitool daemon on a server holds a project's context for its whole team: the journal, the
+mind maps, the flowcharts and the team feed (CON-225, [ADR 0032](decisions/0032-shared-daemon.md)).
+Everything else stays on each developer's own machine:
+- their window and their local daemon;
+- their sessions and agents;
+- their Claude Code, Codex or API-key sign-in.
 
-One multitool daemon on the project's server, and each developer's window connected to it
-(CON-225, [ADR 0032](decisions/0032-shared-daemon.md)). This page covers what is built: the
-connection, its members and their own server profiles, their worktrees, the team feed and
-Telegram per member, and each member signing in to their own profile from their own window.
+Nothing signs in on the server and no agent runs there (journal#2254).
+
+```
+ alice's machine                      server                        bob's machine
+ window → local daemon ──wss──▶  shared daemon  ◀──wss── local daemon ← window
+   sessions, agents, sign-in      journal, maps, feed        sessions, agents, sign-in
+```
 
 ## On the server
 
-1. Install multitool as on any machine (`./install.sh --local`), for the user who holds the
-   project's checkout. On Linux the daemon runs as that user's systemd unit
-   `multitool-daemon.service`, with linger on, so it runs with nobody logged in.
+1. Install multitool for the user who runs the shared daemon (`./install.sh --local`). It needs no
+   checkout of the project and no vendor CLI. On Linux the daemon runs as that user's systemd
+   unit `multitool-daemon.service`, with linger on, so it runs with nobody logged in.
 2. Add a member for each developer, and give each their token once:
 
    ```sh
@@ -24,22 +28,18 @@ Telegram per member, and each member signing in to their own profile from their 
    multitool members list
    ```
 
-   Only each token's SHA-256 is kept. A member's name is also the name of their server profile
-   (lowercase letters, digits and `-`), made by `members add`: their sessions run on that
-   profile's Claude Code, Codex and ChatGPT folders only, never on another member's or the server
-   user's own, and none of the server user's API keys reach them. `multitool members remove bob`
-   refuses bob's token from his next connection and keeps his profile (`multitool profile delete
-   bob` removes it).
-3. Serve the project: tell the daemon which checkout on the server each remote is.
+   Only each token's SHA-256 is kept. `multitool members remove bob` refuses bob's token from his
+   next connection.
+3. Serve the project by its git remote:
 
    ```sh
-   multitool team project git@github.com:acme/app.git /srv/app
+   multitool team project git@github.com:acme/app.git
    multitool team list
    ```
 
-   A member's window, opened in their own clone of it, works on the server in
-   `/srv/app/.harness/worktrees/<member>`, on the branch `team/<member>`; the journal is one for all.
-4. Fix the port remote windows reach, in the daemon's environment. The daemon listens there on
+   The daemon keeps that project's journal, maps and flowcharts in a folder of its own. Members'
+   clones of the remote, in any form (`git@…`, `https://…`), are the same project.
+4. Fix the port remote links reach, in the daemon's environment. The daemon listens there on
    127.0.0.1 only, and only while it has members; restart it after adding the first one.
 
    ```sh
@@ -69,27 +69,8 @@ Telegram per member, and each member signing in to their own profile from their 
    ```sh
    multitool team feed done wake       # plan_approved | spec | done, and wake | wait | off
    ```
-7. Telegram, optional: one bot for the daemon (Settings > Telegram, as on any machine, see
-   [Telegram](telegram.md)). Each member sends `/id` to the bot, and an admin binds it:
 
-   ```sh
-   multitool members telegram alice 123456789
-   multitool members telegram bob 987654321    # `none` unbinds
-   ```
-
-   A member's messages and voice notes reach only their own sessions, and their sessions' plans
-   and words go only to their chat; a plan's buttons answer only for its member. Only an admin
-   gets the Service menu (/restart, /reload, /open, /new, /exit, /dashboard). A user on
-   `allowed_users` who is no member is the server's own: they reach the sessions of no member.
-
-## Settings > Team
-
-The same edits from a window, for an admin's window or the server's own (a member who is no admin
-has no Team tab): the members (`a` adds one, `A` an admin, its token shown once in a box and gone
-when it closes; `x` removes; `t` binds a Telegram id; `r` asks which vendors each member's profile
-is signed in to), the served projects (`p` adds one: the remote, a space, the server's checkout)
-and the team feed (Space turns a kind wake → wait → off). They write the same files as the commands
-above. A member added here has a server profile made at their first session or sign-in.
+`tools/team-server-setup.sh` does steps 1, 3 and 4 for a system user of its own.
 
 ## On each developer's machine
 
@@ -99,33 +80,63 @@ cd ~/code/app                                       # a clone of the project: it
 MULTITOOL_DAEMON_URL=https://dev.example.com multitool
 ```
 
-Then sign in to your own profile on the server, once per vendor:
+Or give the token in `MULTITOOL_DAEMON_TOKEN`. Plain `http` is refused except to this machine.
 
-```sh
-MULTITOOL_DAEMON_URL=https://dev.example.com multitool login claude-code   # or: login codex
-```
+The window runs on your own local daemon, as always, with your own sessions, agents and sign-ins.
+It passes the address and the token to that daemon, which binds the project, by its remote, to the
+shared daemon. The window says so once: "This project's journal, maps and team feed are on the
+shared daemon at …; your sessions and sign-ins stay here."
 
-(or Sign in in the window's Settings > Profiles). The vendor's own CLI runs on the server, in your
-profile there (`claude auth login`, or `codex login --device-auth`), under a pseudo-terminal: its
-screen is in your terminal and what you type goes to it, as over ssh, for that one command. You
-open its address in your browser and, for Claude Code, paste the code back. multitool keeps and logs
-none of it (CON-56). `multitool logout claude-code` signs your profile out there. Your agents run on
-that sign-in only.
+From then on, for this project:
 
-Or give the token in `MULTITOOL_DAEMON_TOKEN`. The window says "Connected to the shared daemon at
-…". With a wrong token it keeps trying and says why in its reconnecting toast; it never runs its
-conversations itself instead. Plain `http` is refused except to this machine.
+- **One context.** Every journal, map and flowchart call of your sessions and of your delegates'
+  MCP tools goes to the shared daemon, as your member. Entries and map nodes record their member,
+  and the dashboard shows `@alice` beside them. Nothing of the project is written to a journal on
+  your machine.
+- **The shared daemon away.** A call fails, saying why: "the shared daemon at … is not reachable
+  (…): nothing was written". It is never written locally instead, so the context never forks. It
+  works again as soon as the shared daemon is back.
+- **A wrong token.** The window says "The shared daemon at …: not connected: the shared daemon
+  answered 401 …", and nothing is written.
+- **The team feed.** A plan you approve in your window goes to the shared daemon. A specification
+  you write and a todo you close are seen there as they are written. The shared daemon sends each
+  one to every colleague's local daemon bound to the project. Each tells its own open sessions of
+  the project, but not the one it came from, as `[callback:team:<kind>]`, named by member
+  ("alice/…"), waking or waiting as the team's policy says.
+- **The dashboard.** `multitool dashboard` in the clone, or the window's Dashboard, shows the
+  shared journal and maps, a colleague's new entry coming without a reload.
+- **Settings > Team.** For an admin, it is the shared daemon's team. A member who is no admin is
+  refused it.
+
+A project you open without `MULTITOOL_DAEMON_URL` keeps its own local journal, as on a machine with
+no team. Telegram, the clipboard, the file picker and chat dumps are your machine's, as ever.
+
+## Settings > Team
+
+An admin's window edits the team, for a bound project on the shared daemon itself:
+- `a` adds a member and `A` adds an admin. The token is shown once in a box, and is gone when the
+  box closes.
+- `x` removes a member.
+- `p` adds a served project by its remote.
+- Space on a feed kind turns it wake → wait → off.
+- `r` asks again.
+
+These keys write the same files as the commands above.
 
 ## Also built
 
-- **Map nodes record their member**, as journal entries do; the dashboard shows `@member` on a
-  node's sheet.
-- **Keep-alive.** The daemon pings each window's WebSocket every 30 s
-  (`MULTITOOL_REMOTE_PING_SECS`), so a proxy such as Cloudflare, which closes a silent socket after
-  100 s, keeps a quiet window connected.
+- **Keep-alive.** The shared daemon pings each link's WebSocket every 30 s
+  (`MULTITOOL_REMOTE_PING_SECS`). A proxy such as Cloudflare closes a silent socket after 100 s;
+  the pings keep a quiet link open.
 
-Proven behind a real proxy on 2026-12-05, on the site's server behind nginx and Cloudflare
-(journal#2245): connection over wss, a member's sign-in reaching their terminal from the server's
-own `claude auth login`, a plan approved in one window reaching a colleague's agent, a quiet window
-kept past Cloudflare's 100 s, and an unknown token refused. `tools/team-server-setup.sh` sets such a
-server up.
+Proven on 2026-12-05 behind a real proxy, on the site's server behind nginx and Cloudflare, with
+nothing signed in there (journal#2278). alice's and bob's windows, each on their own local daemon,
+were bound over wss. Then:
+- alice's entry was kept on the server, signed alice, and bob's session read it;
+- no local journal was written;
+- a plan alice approved woke bob's agent;
+- bob's dashboard showed alice's entry;
+- a link stayed open past 160 s of quiet;
+- with the shared daemon stopped, a write failed in 5 s with the reason, and worked again once it
+  was back;
+- an unknown token was told as a 401.
