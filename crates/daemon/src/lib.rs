@@ -39,7 +39,9 @@ pub mod pasm;
 pub mod members;
 pub mod remote;
 pub mod team;
+pub mod plan_pipeline;
 mod pasm_route;
+mod plan_pipeline_route;
 pub use pasm_route::signature as pasm_signature;
 
 /// A window that polled within this long is still there.
@@ -184,6 +186,10 @@ pub trait ConversationHost: Send + Sync {
     fn rename(&self, _session: &str, _nick: &str) -> bool {
         false
     }
+    /// Whether this session is in plan mode now (CON-226: a plan pipeline starts only after it).
+    fn planning(&self, _session: &str) -> bool {
+        false
+    }
 }
 
 /// The Telegram channel's settings, as they stand when asked.
@@ -313,6 +319,8 @@ pub struct Daemon {
     shared_links: Mutex<HashMap<String, client::Client>>,
     /// The relay sockets of those links, whose folders go when this daemon stops (journal#2279).
     relays: Mutex<Vec<PathBuf>>,
+    /// The plan pipelines (CON-226), as kept in `<data>/pipelines/plan.json`.
+    plan_pipelines: Mutex<Vec<plan_pipeline::Pipeline>>,
     bound: Mutex<HashMap<String, String>>,
     /// This daemon, apart from any other: a client knows by it that the daemon was replaced, even
     /// by one in the same process.
@@ -543,6 +551,7 @@ impl Daemon {
             origins: Mutex::new(HashMap::new()),
             shared_links: Mutex::new(HashMap::new()),
             relays: Mutex::new(Vec::new()),
+            plan_pipelines: Mutex::new(plan_pipeline::load(data_dir)),
             bound: Mutex::new(HashMap::new()),
             instance: uuid::Uuid::new_v4().to_string(),
             games: games::Games::new(data_dir),
@@ -689,6 +698,13 @@ impl Daemon {
         if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("dashboard_tunnel_")) {
             let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
             return self.tunnel_op(op, root, &input);
+        }
+        // A plan pipeline (CON-226): the agent's tools.
+        if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("plan_pipeline_")) {
+            let Some(session) = input["tab"].as_u64().and_then(|tab| host.session_of(window, tab)) else { return (400, json!({"error": "this tab has no conversation yet"})) };
+            let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
+            let planning = host.planning(&session);
+            return self.plan_pipeline_op(op, &session, root, planning, &input);
         }
         // PASM pipelines (CON-216): the agent's tools.
         if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("pasm_")) {
@@ -2467,6 +2483,10 @@ impl Daemon {
             // Its dashboard here knows the project, and looks again at once (journal#2254 p.6).
             self.roots.lock().expect("roots").insert(request.root.clone());
             self.wake_dashboards();
+            // A plan pipeline here moves on a close made there (CON-226).
+            if answer.0 == 200 {
+                self.plan_pipeline_seen(&request.root, &request.call);
+            }
             return answer;
         }
         self.memory_ops.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2517,6 +2537,8 @@ impl Daemon {
                     }
                     _ => {}
                 }
+                // A plan pipeline moves on (CON-226).
+                self.plan_pipeline_seen(&request.root, &call);
                 let closed = match &call {
                     memory::Call::JournalClose { id, .. } => Some(*id),
                     memory::Call::More { more: harness_api::MemoryOp::JournalAbandon { id, .. } } => Some(*id),

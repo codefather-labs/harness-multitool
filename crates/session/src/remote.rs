@@ -1783,6 +1783,10 @@ impl ConversationHost for DaemonHost {
         true
     }
 
+    fn planning(&self, session: &str) -> bool {
+        self.orchestra.lock().expect("orchestra").planning.contains(session)
+    }
+
     fn rename(&self, session: &str, nick: &str) -> bool {
         let mut windows = self.windows.lock().expect("windows");
         for window in windows.values_mut().filter(|w| w.reachable()) {

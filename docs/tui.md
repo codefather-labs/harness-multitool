@@ -344,7 +344,7 @@ Settings > Behaviour holds 'On exit' and 'On an accidental loss'. See Leaving a 
 
 ### Pipelines
 
-Settings > Pipelines (CON-216): PASM, with how many days closed runs are kept (type a number, Ctrl+S; 30 by default) and the project's pipelines with their pool, open runs and queue; Reliability monitoring, planned and not built yet. A pool agent's tab shows the run's flowchart with its node lit at every move ([pipelines.md](pipelines.md)).
+Settings > Pipelines (CON-216): PASM, with how many days closed runs are kept (type a number, Ctrl+S; 30 by default) and the project's pipelines with their pool, open runs and queue; Reliability monitoring, planned and not built yet. A pool agent's tab shows the run's flowchart with its node lit at every move ([pipelines.md](pipelines.md)). A session running a plan pipeline (CON-226) gets the plan's chart as a card in its conversation at the start and after every task closed, the current open task lit and the done ones marked; with `exit_at_end` its window leaves on its own after the agent's final report ([pipelines.md](pipelines.md#plan-pipeline)).
 
 ### Games
 

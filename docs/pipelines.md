@@ -6,6 +6,7 @@ the daemon routes them to agents and their answers back. The harness will have s
 | Kind | What it is | State |
 |---|---|---|
 | **PASM** | Prompt-Augmented State Machine: a flowchart is the template of a run; the client's callbacks move a run from node to node; a pool of agents answers each node, each with the project's own instruction for that node. | built (CON-216; run end to end, journal#1918) |
+| **Plan pipeline** | An approved plan run task by task: each todo closed with its verification wakes the agent with the next, the plan's chart drawn in its window with the current task lit; the window can leave at the end. | built (CON-226) |
 | **Reliability monitoring** | Planned, designed earlier as a mode ([ADR 0014](decisions/0014-reliability-monitoring-mode.md): conditions IF-15, policies CON-26); to become a pipeline kind. Only named in Settings > Pipelines. | not built |
 
 Sources: the request journal#1793, the owner's answers journal#1897, journal#1898, journal#1900, the
@@ -138,3 +139,60 @@ tab, so the daemon asks the host which session it holds now and lights the node 
 - the dashboard's view of runs;
 - Reliability monitoring;
 - a run moved from one agent to another.
+
+## Plan pipeline
+
+An approved plan run task by task, with no person in the loop, so a large plan can run overnight
+(CON-226, the owner's ideas journal#2266 and journal#2269, the design journal#2300 and
+journal#2305).
+
+### The plan's chart
+
+In plan mode, when the user wants the plan run this way, the agent draws one more flowchart beside
+its maps: the plan itself.
+- One `start` node.
+- One node per todo of the plan, in the order of execution, each with `refs` = [that todo's id].
+- One `end` node.
+
+It is a chain: each node has one arrow out, and every node of the chart is on it. A branch, a loop,
+a node without its todo, or a node off the chain is refused, saying which.
+
+### The tools
+
+| Tool | Does |
+|---|---|
+| `plan_pipeline_start {flowchart, exit_at_end?}` | Starts the plan's pipeline, after the plan is approved: refused in plan mode, and for a chart whose todos are not all open. Answers the tasks and the instruction for the first. Called again on a paused pipeline of the same chart, it resumes it. |
+| `plan_pipeline_edit {exit_at_end}` | Changes whether the window leaves at the end. |
+| `plan_pipeline_stop {why}` | Pauses it, when a task cannot be done: the user is told in the window and on Telegram. |
+| `plan_pipeline_status` | This session's pipelines: their tasks, the current one, and the state. |
+
+### What a close does
+
+A todo of the pipeline is closed with `journal_close`, which needs its verified entry with its
+proof (W-43). Then the daemon:
+1. sets the task's node done on the chart;
+2. draws the plan's chart in the session's window as a card in the conversation, with the next
+   open task lit and the done ones marked;
+3. wakes the session with `[callback:pipeline:plan]`, naming the next task.
+
+The same happens in a project bound to a shared daemon: the close goes there, the pipeline moves on
+here.
+
+A task abandoned with `journal_abandon` pauses the pipeline, and so does `plan_pipeline_stop`.
+Nothing goes on until `plan_pipeline_start` resumes it.
+
+When the last task closes:
+- the user is told on Telegram that the plan is done;
+- with `exit_at_end`, the agent is asked for a short final report, and its window leaves once that
+  turn ends, as Exit's 'finish the work' does (CON-181, CON-192).
+
+### Kept
+
+`<data>/pipelines/plan.json` keeps every pipeline: its session, project, chart, tasks with their
+state, and `exit_at_end`. A daemon restart reads it back, and the next close moves it on.
+
+### Not in this version
+
+- branches in the plan's chart;
+- one plan over several sessions;
+- the dashboard's view of it, beyond the chart's node states.
