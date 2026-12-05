@@ -579,11 +579,11 @@ mod tests {
     use super::*;
 
     fn node(id: i64, kind: &str, text: &str) -> mindmap::Node {
-        mindmap::Node { id, parent: Some(1), kind: kind.into(), text: text.into(), state: "open".into(), refs: vec![], author: None }
+        mindmap::Node { id, parent: Some(1), kind: kind.into(), text: text.into(), state: "open".into(), refs: vec![], author: None, member: None }
     }
 
     fn chart(nodes: Vec<mindmap::Node>, edges: &[(i64, i64)]) -> mindmap::Map {
-        let mut all = vec![mindmap::Node { id: 1, parent: None, kind: "topic".into(), text: "T".into(), state: "open".into(), refs: vec![], author: None }];
+        let mut all = vec![mindmap::Node { id: 1, parent: None, kind: "topic".into(), text: "T".into(), state: "open".into(), refs: vec![], author: None, member: None }];
         all.extend(nodes);
         mindmap::Map {
             summary: mindmap::MapSummary {

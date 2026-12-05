@@ -1028,7 +1028,7 @@ mod tests {
     #[test]
     fn a_chart_with_its_own_start_does_not_draw_its_root() {
         use harness_api::{MapData, MapEdge, MapNode};
-        let node = |id, parent, kind: &str, text: &str| MapNode { id, parent, kind: kind.into(), text: text.into(), state: "open".into(), refs: vec![] };
+        let node = |id, parent, kind: &str, text: &str| MapNode { id, parent, kind: kind.into(), text: text.into(), state: "open".into(), refs: vec![], member: None };
         let mut map = MapData {
             id: 1,
             title: "orders".into(),

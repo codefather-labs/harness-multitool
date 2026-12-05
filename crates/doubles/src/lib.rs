@@ -221,7 +221,7 @@ impl Memory for InMemoryJournal {
 
     fn map_new(&self, kind: MapKind, title: &str, direction: Option<&str>) -> BoxFuture<'_, PluginResult<MapData>> {
         let id = self.maps.borrow().len() as u64 + 1;
-        let root = MapNode { id: 1, parent: None, kind: "topic".into(), text: title.into(), state: "open".into(), refs: vec![] };
+        let root = MapNode { id: 1, parent: None, kind: "topic".into(), text: title.into(), state: "open".into(), refs: vec![], member: None };
         let map = MapData { id, title: title.into(), kind, direction: direction.unwrap_or("right").into(), root: 1, nodes: vec![root], edges: vec![], links: vec![] };
         self.maps.borrow_mut().push(map.clone());
         ready(Ok(map))
@@ -231,7 +231,7 @@ impl Memory for InMemoryJournal {
         let mut maps = self.maps.borrow_mut();
         let result = maps.iter_mut().find(|m| m.id == map).map(|m| {
             let id = m.nodes.len() as u64 + 1;
-            m.nodes.push(MapNode { id, parent: node.parent.or(Some(m.root)), kind: node.kind.clone(), text: node.text.clone(), state: "open".into(), refs: node.refs.clone() });
+            m.nodes.push(MapNode { id, parent: node.parent.or(Some(m.root)), kind: node.kind.clone(), text: node.text.clone(), state: "open".into(), refs: node.refs.clone(), member: None });
             if let Some(from) = node.after {
                 m.edges.push(MapEdge { from, to: id, label: node.label.clone(), refs: vec![] });
             }

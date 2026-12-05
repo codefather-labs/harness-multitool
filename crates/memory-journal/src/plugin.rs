@@ -66,7 +66,7 @@ fn map_data(map: mindmap::Map) -> MapData {
         nodes: map
             .nodes
             .iter()
-            .map(|n| MapNode { id: n.id as u64, parent: n.parent.map(|p| p as u64), kind: n.kind.clone(), text: n.text.clone(), state: n.state.clone(), refs: n.refs.iter().map(|r| *r as u64).collect() })
+            .map(|n| MapNode { id: n.id as u64, parent: n.parent.map(|p| p as u64), kind: n.kind.clone(), text: n.text.clone(), state: n.state.clone(), refs: n.refs.iter().map(|r| *r as u64).collect(), member: n.member.clone() })
             .collect(),
         edges: map.edges.iter().map(|e| MapEdge { from: e.from as u64, to: e.to as u64, label: e.label.clone(), refs: e.refs.iter().map(|r| *r as u64).collect() }).collect(),
         links: map.links.iter().map(|l| harness_api::MapCrossLink { from_map: l.from_map as u64, from_node: l.from_node as u64, to_map: l.to_map as u64, to_node: l.to_node as u64, label: l.label.clone() }).collect(),
@@ -93,6 +93,15 @@ impl JournalMemory {
         self.conn
             .borrow()
             .execute("UPDATE entries SET member = ?1 WHERE id = ?2 AND member IS NULL", rusqlite::params![member, id as i64])
+            .map(|_| ())
+            .map_err(|e| e.to_string())
+    }
+
+    /// The member of a shared daemon who added map node `id` (CON-225, journal#2216 p.3): set once.
+    pub fn set_node_member(&self, id: u64, member: &str) -> Result<(), String> {
+        self.conn
+            .borrow()
+            .execute("UPDATE mindmap_nodes SET member = ?1 WHERE id = ?2 AND member IS NULL", rusqlite::params![member, id as i64])
             .map(|_| ())
             .map_err(|e| e.to_string())
     }

@@ -345,6 +345,9 @@ pub struct MapNode {
     pub text: String,
     pub state: String,
     pub refs: Vec<u64>,
+    /// The member of a shared daemon whose session added it (CON-225, journal#2216 p.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]

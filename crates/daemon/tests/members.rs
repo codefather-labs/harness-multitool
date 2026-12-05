@@ -98,6 +98,18 @@ fn members_reach_their_own_and_write_as_themselves() {
     let text = got.to_string();
     assert!(text.contains("\"member\":\"alice\"") && !text.contains("mallory"), "{text}");
 
+    // A map node a member's request adds is theirs too (journal#2216 p.3); a local one has no member.
+    let (status, map) = a.request("POST", "/memory", "", json!({"root": root, "owner": "t", "member": "mallory", "call": {"op": "map_new", "kind": "mindmap", "title": "alice's map", "direction": null}}));
+    assert_eq!(status, 200, "{map}");
+    let map_id = map["result"]["id"].as_u64().unwrap();
+    let node = |text: &str| json!({"text": text, "kind": "fact", "parent": null, "after": null, "label": "", "refs": []});
+    let (status, added) = a.request("POST", "/memory", "", json!({"root": root, "owner": "t", "member": "mallory", "call": {"op": "map_add", "map": map_id, "node": node("alice's fact")}}));
+    assert_eq!(status, 200, "{added}");
+    let (_, read) = b.request("POST", "/memory", "", json!({"root": "/Users/bob/app", "owner": "t", "call": {"op": "map_read", "map": map_id}}));
+    let nodes = read["result"]["nodes"].as_array().cloned().unwrap_or_default();
+    let fact = nodes.iter().find(|n| n["text"] == "alice's fact").expect("the node");
+    assert_eq!(fact["member"], "alice", "the member who added it, whatever the body claims: {read}");
+
     // This machine's own client is not a member, and may do anything, as before.
     let local = harness_daemon::client::Client::find(data.path()).expect("the local socket");
     let end = Instant::now() + Duration::from_secs(5);
@@ -105,5 +117,11 @@ fn members_reach_their_own_and_write_as_themselves() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(local.stats().is_ok(), "a local client reads the daemon's state");
+    let checkout_root = checkout.to_string_lossy().into_owned();
+    let (status, local_added) = local.request("POST", "/memory", "", &json!({"root": checkout_root, "owner": "t", "call": {"op": "map_add", "map": map_id, "node": node("a local fact")}}).to_string()).unwrap();
+    assert_eq!(status, 200, "{local_added}");
+    let mine = local_added["result"]["nodes"].as_array().cloned().unwrap_or_default();
+    let local_node = mine.iter().find(|n| n["text"] == "a local fact").expect("the local node");
+    assert!(local_node.get("member").is_none_or(|m| m.is_null()), "a local client's node has no member: {local_node}");
     daemon.shut_down();
 }

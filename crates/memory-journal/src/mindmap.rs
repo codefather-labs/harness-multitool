@@ -94,13 +94,15 @@ CREATE TABLE IF NOT EXISTS mindmap_xlinks (
 /// Columns added after v0.23.1, whose journals already hold the tables:
 /// `CREATE TABLE IF NOT EXISTS` leaves an existing table as it is, so each is
 /// added here when missing (journal#108).
-const COLUMNS: [(&str, &str, &str); 5] = [
+const COLUMNS: [(&str, &str, &str); 6] = [
     ("mindmaps", "shared", "INTEGER NOT NULL DEFAULT 0"),
     ("mindmaps", "layout", "TEXT NOT NULL DEFAULT 'mindmap'"),
     ("mindmaps", "direction", "TEXT NOT NULL DEFAULT 'down'"),
     ("mindmap_nodes", "author", "TEXT"),
     // A shared daemon's member who wrote an entry (CON-225 T2).
     ("entries", "member", "TEXT"),
+    // ...and who added a map node (CON-225 as amended, journal#2216 p.3).
+    ("mindmap_nodes", "member", "TEXT"),
 ];
 
 /// Bring the mind-map tables of an opened journal up to date.
@@ -175,6 +177,9 @@ pub struct Node {
     pub refs: Vec<i64>,
     /// The session that added it — on a shared map, not always the owner.
     pub author: Option<String>,
+    /// The member of a shared daemon whose session added it (CON-225, journal#2216 p.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -455,7 +460,7 @@ pub fn load(conn: &Connection, map: i64) -> Result<Option<Map>> {
     let Some(summary) = summary(conn, map)? else { return Ok(None) };
     let mut raw: Vec<(Node, i64)> = {
         let mut stmt =
-            conn.prepare("SELECT id, parent_id, kind, text, state, ord, author FROM mindmap_nodes WHERE map_id = ?1 ORDER BY ord, id")?;
+            conn.prepare("SELECT id, parent_id, kind, text, state, ord, author, member FROM mindmap_nodes WHERE map_id = ?1 ORDER BY ord, id")?;
         let rows = stmt.query_map(params![map], |r| {
             Ok((
                 Node {
@@ -466,6 +471,7 @@ pub fn load(conn: &Connection, map: i64) -> Result<Option<Map>> {
                     state: r.get(4)?,
                     refs: vec![],
                     author: r.get(6)?,
+                    member: r.get(7)?,
                 },
                 r.get::<_, i64>(5)?,
             ))
@@ -985,8 +991,8 @@ pub fn import(conn: &mut Connection, map: &Map, owner_host: Option<&str>, now: i
         let kind = if n.parent.is_none() { "topic".to_string() } else { normalize_kind(&n.kind, &layout)? };
         let st = if NODE_STATES.contains(&n.state.as_str()) { n.state.as_str() } else { "open" };
         t.execute(
-            "INSERT INTO mindmap_nodes(map_id, parent_id, kind, text, state, ord, created_at, author) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![id, parent, kind, n.text, st, ord as i64, s.created_at, n.author],
+            "INSERT INTO mindmap_nodes(map_id, parent_id, kind, text, state, ord, created_at, author, member) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![id, parent, kind, n.text, st, ord as i64, s.created_at, n.author, n.member],
         )?;
         let new = t.last_insert_rowid();
         nodes.insert(n.id, new);
@@ -1040,8 +1046,8 @@ pub fn import_exact(conn: &mut Connection, map: &Map, now: i64) -> Result<()> {
     let exists = |e: &i64| -> bool { t.query_row("SELECT 1 FROM entries WHERE id = ?1", params![e], |_| Ok(())).optional().ok().flatten().is_some() };
     for (ord, n) in map.nodes.iter().enumerate() {
         t.execute(
-            "INSERT INTO mindmap_nodes(id, map_id, parent_id, kind, text, state, ord, created_at, author) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![n.id, s.id, n.parent, n.kind, n.text, n.state, ord as i64, s.created_at, n.author],
+            "INSERT INTO mindmap_nodes(id, map_id, parent_id, kind, text, state, ord, created_at, author, member) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![n.id, s.id, n.parent, n.kind, n.text, n.state, ord as i64, s.created_at, n.author, n.member],
         )?;
         for e in n.refs.iter().filter(|e| exists(e)) {
             t.execute("INSERT OR IGNORE INTO mindmap_node_refs(node_id, entry_id) VALUES (?1, ?2)", params![n.id, e])?;

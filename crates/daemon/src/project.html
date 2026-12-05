@@ -804,6 +804,10 @@ function markSelected() {
     for (const g of v.querySelectorAll("g[data-id]")) g.classList.toggle("sel", flowSel?.map === +v.dataset.map && +g.dataset.id === flowSel.node);
   }
 }
+// Who added a node, on a shared daemon (CON-225, journal#2216 p.3).
+function memberChip(n) {
+  return n.member ? ` <span class="chip member" title="the member of a shared daemon who added it (CON-225)">@${esc(n.member)}</span>` : "";
+}
 function flowSheet(id, nid) {
   const map = store.flows.get(id)?.map;
   const n = map?.nodes.find((x) => x.id === nid);
@@ -811,7 +815,7 @@ function flowSheet(id, nid) {
   flowSel = { map: id, node: nid };
   const name = (x) => esc(map.nodes.find((m) => m.id === x)?.text || `#${x}`);
   const arrow = (e, dir) => `<div class="sub">${dir === "in" ? "←" : "→"} <a class="ref" data-node="${dir === "in" ? e.from : e.to}">${name(dir === "in" ? e.from : e.to)}</a>${e.label ? ` · <em>${esc(e.label)}</em>` : ""}</div>`;
-  let html = `<button class="close" id="fc-close">Close</button><h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)} · #${map.id} ${esc(map.title)}</div>`;
+  let html = `<button class="close" id="fc-close">Close</button><h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)} · #${map.id} ${esc(map.title)}${memberChip(n)}</div>`;
   const ins = map.edges.filter((e) => e.to === nid), outs = map.edges.filter((e) => e.from === nid);
   html += ins.map((e) => arrow(e, "in")).join("") + outs.map((e) => arrow(e, "out")).join("");
   for (const l of map.links || []) {
@@ -1645,7 +1649,7 @@ function openMap(id, node) {
 function mapNodeSheet(map, id) {
   const n = map.nodes.find((x) => x.id === id);
   if (!n) return;
-  let html = `<button class="close" id="mv-close">Close</button><h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)}</div>`;
+  let html = `<button class="close" id="mv-close">Close</button><h3>${esc(n.text)}</h3><div class="sub">${esc(n.kind)} · ${esc(n.state)}${memberChip(n)}</div>`;
   for (const l of map.links || []) {
     const mine = l.from_map === map.id && l.from_node === id, theirs = l.to_map === map.id && l.to_node === id;
     if (!mine && !theirs) continue;

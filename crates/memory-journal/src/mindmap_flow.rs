@@ -837,11 +837,11 @@ mod tests {
     use crate::mindmap_svg::parse;
 
     fn node(id: i64, kind: &str, text: &str) -> Node {
-        Node { id, parent: Some(1), kind: kind.into(), text: text.into(), state: "open".into(), refs: vec![], author: None }
+        Node { id, parent: Some(1), kind: kind.into(), text: text.into(), state: "open".into(), refs: vec![], author: None, member: None }
     }
 
     fn flow(direction: &str, nodes: Vec<Node>, edges: Vec<(i64, i64, &str)>) -> Map {
-        let mut all = vec![Node { id: 1, parent: None, kind: "topic".into(), text: "Оформление заказа".into(), state: "open".into(), refs: vec![], author: None }];
+        let mut all = vec![Node { id: 1, parent: None, kind: "topic".into(), text: "Оформление заказа".into(), state: "open".into(), refs: vec![], author: None, member: None }];
         all.extend(nodes);
         let summary = MapSummary {
             id: 9,
@@ -1082,6 +1082,7 @@ mod tests {
                         state: n["state"].as_str().unwrap().into(),
                         refs: n["refs"].as_array().unwrap().iter().filter_map(|r| r.as_i64()).collect(),
                         author: None,
+                member: None,
                     })
                     .collect();
                 let edges = v["edges"]

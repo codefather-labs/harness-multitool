@@ -2183,6 +2183,12 @@ impl Daemon {
                 if let (memory::Call::JournalAdd { .. }, Some(member), Some(id)) = (&call, &member, result["id"].as_u64()) {
                     let _ = store.set_member(id, member);
                 }
+                // ...and of a map node it adds: the newest node of the map answered (journal#2216 p.3).
+                if let (memory::Call::MapAdd { .. }, Some(member)) = (&call, &member)
+                    && let Some(node) = result["nodes"].as_array().and_then(|nodes| nodes.iter().filter_map(|n| n["id"].as_u64()).max())
+                {
+                    let _ = store.set_node_member(node, member);
+                }
                 // The team feed (CON-225 T4): a specification written, a todo closed.
                 let who = member.clone().unwrap_or_else(|| "a colleague".to_string());
                 match &call {

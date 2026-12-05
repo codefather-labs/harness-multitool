@@ -663,7 +663,7 @@ mod tests {
     use crate::mindmap::{Chain, Edge, MapSummary};
 
     fn map_of(n_nodes: usize) -> Map {
-        let mut nodes = vec![Node { id: 1, parent: None, kind: "topic".into(), text: "Почему пул тормозит под нагрузкой".into(), state: "open".into(), refs: vec![], author: None }];
+        let mut nodes = vec![Node { id: 1, parent: None, kind: "topic".into(), text: "Почему пул тормозит под нагрузкой".into(), state: "open".into(), refs: vec![], author: None, member: None }];
         let kinds = ["fact", "hypothesis", "question", "decision", "idea", "task", "dead-end", "goal", "note"];
         for i in 2..=n_nodes as i64 {
             // A bushy tree: parent among the earlier nodes, deeper as it grows.
@@ -676,6 +676,7 @@ mod tests {
                 state: ["open", "done", "dropped"][(i as usize) % 3].into(),
                 refs: if i % 4 == 0 { vec![i, i + 100] } else { vec![] },
                 author: None,
+                member: None,
             });
         }
         // Tree order the renderer expects: parents first.

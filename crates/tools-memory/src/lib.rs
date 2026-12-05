@@ -720,7 +720,7 @@ mod tests {
             unused()
         }
         fn map_new(&self, kind: MapKind, title: &str, direction: Option<&str>) -> BoxFuture<'_, PluginResult<MapData>> {
-            let root = MapNode { id: 1, parent: None, kind: "topic".into(), text: title.into(), state: "open".into(), refs: vec![] };
+            let root = MapNode { id: 1, parent: None, kind: "topic".into(), text: title.into(), state: "open".into(), refs: vec![], member: None };
             let map = MapData { id: self.maps.borrow().len() as u64 + 1, title: title.into(), kind, direction: direction.unwrap_or("right").into(), root: 1, nodes: vec![root], edges: vec![], links: vec![] };
             self.maps.borrow_mut().push(map.clone());
             Box::pin(std::future::ready(Ok(map)))
@@ -729,7 +729,7 @@ mod tests {
             let mut maps = self.maps.borrow_mut();
             let found = maps.iter_mut().find(|m| m.id == map).map(|m| {
                 let id = m.nodes.len() as u64 + 1;
-                m.nodes.push(MapNode { id, parent: node.parent.or(Some(m.root)), kind: node.kind.clone(), text: node.text.clone(), state: "open".into(), refs: node.refs.clone() });
+                m.nodes.push(MapNode { id, parent: node.parent.or(Some(m.root)), kind: node.kind.clone(), text: node.text.clone(), state: "open".into(), refs: node.refs.clone(), member: None });
                 m.clone()
             });
             Box::pin(std::future::ready(found.ok_or_else(|| PluginError::new(format!("no map #{map}")))))
