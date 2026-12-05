@@ -75,6 +75,12 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     if let Some(page) = &w.behaviour {
         s.behaviour = page.clone();
     }
+    // Settings > Team only where the daemon has members and this window may change them (CON-225).
+    if let Some(page) = &w.team {
+        s.team = page.clone();
+        let at = s.sections.iter().position(|n| n == PROFILES_SECTION).map_or(s.sections.len(), |i| i + 1);
+        s.sections.insert(at, TEAM_SECTION.to_string());
+    }
     if let Some(page) = &w.chats {
         s.chats = page.clone();
     }
@@ -177,6 +183,7 @@ pub fn sample_settings() -> SettingsView {
         journal: Default::default(),
         games: crate::model::GamesPage { texas_holdem: true, ..Default::default() },
         pipelines: crate::model::PipelinesPage { keep_days: 30, ..Default::default() },
+        team: Default::default(),
         behaviour: Default::default(),
         chats: Default::default(),
         profiles: ProfilesPage::default(),
@@ -865,6 +872,81 @@ fn games_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     ];
     for (i, note) in notes.iter().enumerate() {
         text(f, r.x, r.y + 4 + i as u16, r.width, vec![Span::styled(format!(" {note}"), muted)], bg);
+    }
+}
+
+/// The settings section of a shared daemon's team (CON-225 as amended, journal#2216 p.4).
+pub const TEAM_SECTION: &str = "Team";
+
+/// Settings > Team: members (admin, Telegram id, sign-ins once asked), the served projects and the
+/// team feed per kind, with the CLI's edits. A new member's token shows once, in a box.
+fn team_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
+    use crate::model::TeamMode;
+    let p = &s.team;
+    let focus = s.focus == SettingsPane::Page;
+    let muted = Style::default().fg(t.text_muted);
+    let strong = Style::default().fg(t.text);
+    let accent = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
+    let mut y = r.y + 1;
+    let mut line = |spans: Vec<Span<'static>>, under: bool| {
+        if y < r.y + r.height {
+            text(f, r.x, y, r.width, spans, if under { t.surface_raised } else { bg });
+        }
+        y += 1;
+    };
+    let width = r.width.saturating_sub(1) as usize;
+    if let Some((name, token)) = &p.token {
+        line(vec![Span::styled(format!(" {name}'s token, shown this once: "), accent)], false);
+        // Whole, however narrow the page: a token cut short connects nobody.
+        let chars: Vec<char> = token.chars().collect();
+        for part in chars.chunks(width.saturating_sub(4).max(8)) {
+            line(vec![Span::styled(format!("   {}", part.iter().collect::<String>()), strong)], true);
+        }
+        for row in wrap_words("Give it to them for `multitool remote login`. Enter closes this box; it is not shown again.", width.saturating_sub(1).max(10)) {
+            line(vec![Span::styled(format!(" {row}"), muted)], false);
+        }
+        return;
+    }
+    line(vec![Span::styled(" Members ", accent), Span::styled(format!("· {}", p.members.len()), muted)], false);
+    for (i, m) in p.members.iter().enumerate() {
+        let signed = match &m.signed {
+            Some(v) if v.is_empty() => "  signed in to nothing yet".to_string(),
+            Some(v) => format!("  signed in: {}", v.join(", ")),
+            None => String::new(),
+        };
+        let tg = m.telegram.map(|t| format!("  Telegram {t}")).unwrap_or_default();
+        line(vec![Span::styled(format!("   {}", m.name), strong), Span::styled(format!("{}{tg}{signed}", if m.admin { "  admin" } else { "" }), muted)], focus && p.cursor == i);
+    }
+    line(vec![], false);
+    line(vec![Span::styled(" Projects ", accent)], false);
+    if p.projects.is_empty() {
+        line(vec![Span::styled("   none served yet: p adds one", muted)], false);
+    }
+    for (remote, checkout) in &p.projects {
+        line(vec![Span::styled(format!("   {remote}"), strong), Span::styled(format!("  → {checkout}"), muted)], false);
+    }
+    line(vec![], false);
+    line(vec![Span::styled(" Team feed ", accent), Span::styled("· what a colleague's session does, to the others' agents", muted)], false);
+    for (j, (kind, how)) in p.feed.iter().enumerate() {
+        line(vec![Span::styled(format!("   {kind:<14}"), strong), Span::styled(format!("[ {how} ]"), strong)], focus && p.cursor == p.members.len() + j);
+    }
+    line(vec![], false);
+    let prompt = match &p.mode {
+        TeamMode::Browse => String::new(),
+        TeamMode::AddMember { admin } => format!(" New {}member's name: {}█", if *admin { "admin " } else { "" }, p.typed),
+        TeamMode::Telegram => format!(" Telegram user id (empty unbinds): {}█", p.typed),
+        TeamMode::Project => format!(" Remote and the server's checkout, a space between: {}█", p.typed),
+        TeamMode::ConfirmRemove => format!(" Remove {}? y removes, n keeps.", p.members.get(p.cursor).map_or("", |m| m.name.as_str())),
+    };
+    if !prompt.is_empty() {
+        line(vec![Span::styled(prompt, strong)], true);
+    }
+    for note in [p.status.as_str(), "a adds a member, A an admin; x removes; t binds a Telegram id; p adds a project; Space on a feed kind turns it wake → wait → off; r asks each member's sign-ins."] {
+        for row in wrap_words(note, width.saturating_sub(1).max(10)) {
+            if !row.is_empty() {
+                line(vec![Span::styled(format!(" {row}"), muted)], false);
+            }
+        }
     }
 }
 
@@ -1577,6 +1659,8 @@ fn settings(f: &mut Frame, area: Rect, s: &SettingsView, t: &Theme, out: &mut Dr
         memory_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == CHATS_SECTION {
         chats_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg, out);
+    } else if name == TEAM_SECTION {
+        team_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == PIPELINES_SECTION {
         pipelines_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == GAMES_SECTION {
@@ -2178,6 +2262,93 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     w.outbox.push(Outgoing::SaveGames { enabled: p.enabled, texas_holdem: p.texas_holdem });
                 }
                 _ => {}
+            }
+        }
+        Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == TEAM_SECTION) && s.focus == SettingsPane::Page && !(matches!(k, Key::Esc) && s.team.mode == crate::model::TeamMode::Browse && s.team.token.is_none()) => {
+            use crate::model::TeamMode;
+            let p = &mut s.team;
+            let rows = p.members.len() + p.feed.len();
+            // A new token's box: Enter or Esc closes it, and it is gone.
+            if p.token.is_some() {
+                if matches!(k, Key::Enter | Key::Esc) {
+                    p.token = None;
+                }
+            } else {
+            match (&p.mode, k) {
+                (TeamMode::Browse, Key::Tab | Key::Left | Key::Right) => s.focus = SettingsPane::Sections,
+                (TeamMode::Browse, Key::Up) => p.cursor = p.cursor.saturating_sub(1),
+                (TeamMode::Browse, Key::Down) if p.cursor + 1 < rows => p.cursor += 1,
+                (TeamMode::Browse, Key::Char('a')) => {
+                    p.mode = TeamMode::AddMember { admin: false };
+                    p.typed.clear();
+                }
+                (TeamMode::Browse, Key::Char('A')) => {
+                    p.mode = TeamMode::AddMember { admin: true };
+                    p.typed.clear();
+                }
+                (TeamMode::Browse, Key::Char('x')) if p.cursor < p.members.len() => p.mode = TeamMode::ConfirmRemove,
+                (TeamMode::Browse, Key::Char('t')) if p.cursor < p.members.len() => {
+                    p.mode = TeamMode::Telegram;
+                    p.typed = p.members[p.cursor].telegram.map(|t| t.to_string()).unwrap_or_default();
+                }
+                (TeamMode::Browse, Key::Char('p')) => {
+                    p.mode = TeamMode::Project;
+                    p.typed.clear();
+                }
+                (TeamMode::Browse, Key::Char('r')) => {
+                    p.status = "Asking each member's sign-ins…".to_string();
+                    w.outbox.push(Outgoing::TeamRefresh);
+                }
+                (TeamMode::Browse, Key::Char(' ')) if p.cursor >= p.members.len() => {
+                    if let Some((kind, how)) = p.feed.get_mut(p.cursor - p.members.len()) {
+                        *how = match how.as_str() {
+                            "wake" => "wait",
+                            "wait" => "off",
+                            _ => "wake",
+                        }
+                        .to_string();
+                        w.outbox.push(Outgoing::TeamFeed { kind: kind.clone(), how: how.clone() });
+                    }
+                }
+                (TeamMode::ConfirmRemove, Key::Char('y')) => {
+                    if let Some(m) = p.members.get(p.cursor) {
+                        w.outbox.push(Outgoing::TeamRemoveMember { name: m.name.clone() });
+                    }
+                    p.mode = TeamMode::Browse;
+                }
+                (TeamMode::ConfirmRemove, _) => p.mode = TeamMode::Browse,
+                (TeamMode::AddMember { .. } | TeamMode::Telegram | TeamMode::Project, Key::Esc) => p.mode = TeamMode::Browse,
+                (TeamMode::AddMember { .. } | TeamMode::Telegram | TeamMode::Project, Key::Backspace) => {
+                    p.typed.pop();
+                }
+                (TeamMode::AddMember { .. } | TeamMode::Telegram | TeamMode::Project, Key::Char(c)) if p.typed.len() < 400 => p.typed.push(c),
+                (TeamMode::AddMember { admin }, Key::Enter) => {
+                    w.outbox.push(Outgoing::TeamAddMember { name: p.typed.trim().to_string(), admin: *admin });
+                    p.mode = TeamMode::Browse;
+                }
+                (TeamMode::Telegram, Key::Enter) => {
+                    let typed = p.typed.trim();
+                    match (typed.is_empty(), typed.parse::<i64>()) {
+                        (true, _) => {
+                            w.outbox.push(Outgoing::TeamTelegram { name: p.members[p.cursor].name.clone(), telegram: None });
+                            p.mode = TeamMode::Browse;
+                        }
+                        (false, Ok(id)) => {
+                            w.outbox.push(Outgoing::TeamTelegram { name: p.members[p.cursor].name.clone(), telegram: Some(id) });
+                            p.mode = TeamMode::Browse;
+                        }
+                        (false, Err(_)) => p.status = "A Telegram user id is a number: the bot's /id says it.".to_string(),
+                    }
+                }
+                (TeamMode::Project, Key::Enter) => match p.typed.trim().split_once(' ') {
+                    Some((remote, checkout)) => {
+                        w.outbox.push(Outgoing::TeamProject { remote: remote.trim().to_string(), checkout: checkout.trim().to_string() });
+                        p.mode = TeamMode::Browse;
+                    }
+                    None => p.status = "The remote, a space, then the server's checkout.".to_string(),
+                },
+                _ => {}
+            }
             }
         }
         Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == PIPELINES_SECTION) && !matches!(k, Key::Esc) && (s.focus == SettingsPane::Page || matches!(k, Key::Ctrl('s'))) => {
@@ -3763,6 +3934,72 @@ mod tests {
             key(&mut w, k);
         }
         assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::SavePipelineRetention { days: 45 })), "{:?}", w.outbox);
+    }
+
+    /// CON-225 as amended (journal#2216 p.4): Settings > Team shows only where the app gives it a
+    /// page; it adds, binds, removes and sets the feed; a new token shows once.
+    #[test]
+    fn the_team_page_runs_the_team() {
+        use crate::model::{TeamMember, TeamMode, TeamPage};
+        let mut w = Workspace::one(Default::default(), "t");
+        assert!(!settings_for(&w).sections.iter().any(|n| n == TEAM_SECTION), "no Team where the daemon has no members");
+        w.team = Some(TeamPage {
+            members: vec![TeamMember { name: "ann".into(), admin: true, ..Default::default() }, TeamMember { name: "bob".into(), ..Default::default() }],
+            feed: vec![("plan_approved".into(), "wake".into()), ("spec".into(), "wake".into()), ("done".into(), "wait".into())],
+            ..Default::default()
+        });
+        let mut s = settings_for(&w);
+        let at = s.sections.iter().position(|n| n == TEAM_SECTION).expect("Team is listed");
+        assert_eq!(s.sections[at - 1], PROFILES_SECTION, "right after Profiles");
+        s.section = at;
+        s.focus = SettingsPane::Page;
+        w.overlay = Some(Overlay::Settings(s));
+        let page = |w: &Workspace| match &w.overlay {
+            Some(Overlay::Settings(s)) => s.team.clone(),
+            _ => panic!("no settings"),
+        };
+        // A member added by name.
+        key(&mut w, Key::Char('a'));
+        for c in "carol".chars() {
+            key(&mut w, Key::Char(c));
+        }
+        key(&mut w, Key::Enter);
+        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::TeamAddMember { name, admin: false } if name == "carol")), "{:?}", w.outbox);
+        // bob's Telegram id, then a wrong one refused in words.
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Char('t'));
+        for c in "4242".chars() {
+            key(&mut w, Key::Char(c));
+        }
+        key(&mut w, Key::Enter);
+        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::TeamTelegram { name, telegram: Some(4242) } if name == "bob")));
+        key(&mut w, Key::Char('t'));
+        key(&mut w, Key::Backspace);
+        key(&mut w, Key::Backspace);
+        key(&mut w, Key::Backspace);
+        key(&mut w, Key::Backspace);
+        key(&mut w, Key::Char('x'));
+        key(&mut w, Key::Enter);
+        assert!(page(&w).status.contains("number"), "{}", page(&w).status);
+        key(&mut w, Key::Esc);
+        assert_eq!(page(&w).mode, TeamMode::Browse);
+        // bob removed, after a yes.
+        key(&mut w, Key::Char('x'));
+        assert_eq!(page(&w).mode, TeamMode::ConfirmRemove);
+        key(&mut w, Key::Char('y'));
+        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::TeamRemoveMember { name } if name == "bob")));
+        // The feed: Space on 'done' turns wait to off.
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Char(' '));
+        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::TeamFeed { kind, how } if kind == "done" && how == "off")), "{:?}", w.outbox);
+        // A token's box: shown, then gone with Enter.
+        if let Some(Overlay::Settings(s)) = &mut w.overlay {
+            s.team.token = Some(("carol".into(), "mt_secret".into()));
+        }
+        key(&mut w, Key::Enter);
+        assert!(page(&w).token.is_none(), "the token's box closes, and the token with it");
     }
 
     /// ADR 0029: the Games page turns games and hold'em on or off and sends them on Ctrl+S.

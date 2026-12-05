@@ -114,6 +114,9 @@ pub struct Workspace {
     /// The Games page (ADR 0029).
     pub games: Option<GamesPage>,
     pub pipelines: Option<PipelinesPage>,
+    /// Settings > Team, on a daemon with members for an admin's or a local window (CON-225); none
+    /// hides the section.
+    pub team: Option<TeamPage>,
     /// Settings > Behaviour (CON-181), as the running harness reads it.
     pub behaviour: Option<BehaviourPage>,
     /// What an exit does without asking, when 'On exit' is set (CON-181).
@@ -160,6 +163,14 @@ pub enum Outgoing {
     JournalCheck,
     /// Games between agents on or off, and which games (ADR 0029).
     SaveGames { enabled: bool, texas_holdem: bool },
+    /// Settings > Team's edits (CON-225 as amended, journal#2216 p.4).
+    TeamAddMember { name: String, admin: bool },
+    TeamRemoveMember { name: String },
+    TeamTelegram { name: String, telegram: Option<i64> },
+    TeamProject { remote: String, checkout: String },
+    TeamFeed { kind: String, how: String },
+    /// Settings > Team asks again, with each member's sign-ins.
+    TeamRefresh,
     /// Settings > Pipelines (CON-216): how many days closed PASM runs are kept.
     SavePipelineRetention { days: u64 },
     /// A conversation of this project packed into a .zip in its folder (CON-171).
@@ -346,6 +357,7 @@ pub struct SettingsView {
     pub journal: JournalPage,
     pub games: GamesPage,
     pub pipelines: PipelinesPage,
+    pub team: TeamPage,
     pub behaviour: BehaviourPage,
     pub chats: ChatsPage,
     pub profiles: ProfilesPage,
@@ -523,7 +535,7 @@ pub struct ProviderOption {
 
 impl Workspace {
     pub fn one(view: SessionView, title: &str) -> Workspace {
-        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, protocols: None, profiles: None }
+        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, team: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, protocols: None, profiles: None }
     }
 
     pub fn view(&self) -> &SessionView {
@@ -1250,6 +1262,43 @@ pub struct GamesPage {
     /// 0 games on or off, 1 Texas hold'em.
     pub cursor: usize,
     pub status: String,
+}
+
+/// Settings > Team (CON-225 as amended, journal#2216 p.4): a shared daemon's members, projects and
+/// team feed, for an admin or this machine's own window.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamPage {
+    pub members: Vec<TeamMember>,
+    /// remote → the server's checkout.
+    pub projects: Vec<(String, String)>,
+    /// kind → wake, wait or off.
+    pub feed: Vec<(String, String)>,
+    /// The row: members first, then the feed's kinds.
+    pub cursor: usize,
+    pub mode: TeamMode,
+    pub typed: String,
+    /// A token just made, shown once with its member, gone when the box closes.
+    pub token: Option<(String, String)>,
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TeamMember {
+    pub name: String,
+    pub admin: bool,
+    pub telegram: Option<i64>,
+    /// The vendors their server profile is signed in to, once asked (r).
+    pub signed: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum TeamMode {
+    #[default]
+    Browse,
+    AddMember { admin: bool },
+    Telegram,
+    Project,
+    ConfirmRemove,
 }
 
 /// The settings' Pipelines page (CON-216): PASM's run history, the project's pipelines, and the

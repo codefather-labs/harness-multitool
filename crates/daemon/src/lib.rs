@@ -880,6 +880,74 @@ impl Daemon {
         }
     }
 
+    /// The team as Settings > Team shows it: members with no hash of a token, the projects, the
+    /// feed's policy; with `signed`, which vendors each member's profile is signed in to.
+    fn team_view(&self, signed: bool) -> (u16, Value) {
+        let members = members::Members::load(&self.data_dir);
+        let make = self.signin_make.lock().expect("signin make").clone();
+        let list: Vec<Value> = members
+            .members
+            .iter()
+            .map(|m| {
+                let vendors: Vec<&str> = if signed {
+                    ["claude-code", "codex"]
+                        .into_iter()
+                        .filter(|a| make.as_ref().and_then(|make| make(&m.name, a, "status").ok()).and_then(|c| signin::run(&c).ok()) == Some(0))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                json!({"name": m.name, "admin": m.admin, "telegram": m.telegram, "signed": if signed { json!(vendors) } else { Value::Null }})
+            })
+            .collect();
+        let projects: Vec<Value> = team::projects(&self.data_dir).into_iter().map(|(r, c)| json!({"remote": r, "checkout": c})).collect();
+        let feed: serde_json::Map<String, Value> = team::FEED_KINDS.iter().map(|k| (k.to_string(), json!(team::feed_policy(&self.data_dir, k)))).collect();
+        (200, json!({"members": list, "projects": projects, "feed": feed}))
+    }
+
+    /// An admin's edit of the team, the same files the CLI writes.
+    fn team_edit(&self, path: &str, body: &str) -> (u16, Value) {
+        let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let name = input["name"].as_str().unwrap_or_default();
+        let mut members = members::Members::load(&self.data_dir);
+        let saved = |members: &members::Members| members.save(&self.data_dir).map_err(|e| (500, json!({"error": e})));
+        let done: Result<Value, (u16, Value)> = match path {
+            "/team/member" => {
+                let now = now_ms();
+                members.add(name, input["admin"] == true, now).map_err(|e| (400, json!({"error": e}))).and_then(|token| {
+                    saved(&members)?;
+                    // The remote port opens at the daemon's next start if it had none.
+                    Ok(json!({"token": token, "restart_needed": self.remote.lock().expect("remote").is_none()}))
+                })
+            }
+            "/team/member/remove" => {
+                if members.remove(name) {
+                    saved(&members).map(|()| json!({"removed": name}))
+                } else {
+                    Err((404, json!({"error": format!("{name} is no member")})))
+                }
+            }
+            "/team/member/telegram" => {
+                let id = input["telegram"].as_i64();
+                members.set_telegram(name, id).map_err(|e| (400, json!({"error": e}))).and_then(|()| saved(&members).map(|()| json!({"telegram": id})))
+            }
+            "/team/project" => {
+                let (remote, checkout) = (input["remote"].as_str().unwrap_or_default(), PathBuf::from(input["checkout"].as_str().unwrap_or_default()));
+                if remote.is_empty() || !checkout.join(".git").exists() {
+                    Err((400, json!({"error": "a remote, and the server's checkout of it (a folder with .git)"})))
+                } else {
+                    team::add_project(&self.data_dir, remote, &checkout).map(|()| json!({"remote": team::normalize_remote(remote)})).map_err(|e| (500, json!({"error": e})))
+                }
+            }
+            "/team/feed_policy" => team::set_feed_policy(&self.data_dir, input["kind"].as_str().unwrap_or_default(), input["how"].as_str().unwrap_or_default()).map(|()| json!({"ok": true})).map_err(|e| (400, json!({"error": e}))),
+            _ => Err((404, json!({"error": "no such team route"}))),
+        };
+        match done {
+            Ok(v) => (200, v),
+            Err(e) => e,
+        }
+    }
+
     pub fn telegram_from(self: &Arc<Self>, source: TelegramSource) {
         *self.telegram_source.lock().expect("telegram source") = Some(source);
         self.reload_telegram();
@@ -1566,7 +1634,7 @@ impl Daemon {
         if path == "/team/feed" {
             return (403, json!({"error": "the team feed is the daemon's own (CON-225)"}));
         }
-        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers") || path.starts_with("/telegram/");
+        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/team/");
         if admin_only && !admin {
             return (403, json!({"error": format!("{path} is an admin's on a shared daemon, and {name} is not one (CON-225)")}));
         }
@@ -1658,6 +1726,9 @@ impl Daemon {
                 Err(_) => (400, json!({"error": "not JSON"})),
             },
             ("POST", p) if admin && p.starts_with("/signin/") => self.signin_route(p, &body),
+            // Settings > Team (CON-225 as amended, journal#2216 p.4): an admin's, or this machine's own.
+            ("GET", "/team") if admin => self.team_view(query.split('&').any(|kv| kv == "signed=1")),
+            ("POST", "/team/member" | "/team/member/remove" | "/team/member/telegram" | "/team/project" | "/team/feed_policy") if admin => self.team_edit(path, &body),
             ("POST", "/window/step-debug") if admin => self.set_step_debug(&body),
             ("POST", "/window/step-debug") => (401, json!({"error": "bad token"})),
             ("POST", "/memory") | ("GET", "/stats") | ("POST", "/telegram/send") | ("POST", "/telegram/plan") | ("POST", "/telegram/plan_done") | ("POST", "/telegram/reload") => (401, json!({"error": "bad token"})),

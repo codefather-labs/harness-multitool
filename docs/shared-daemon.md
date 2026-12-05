@@ -76,6 +76,15 @@ Telegram per member, and each member signing in to their own profile from their 
    gets the Service menu (/restart, /reload, /open, /new, /exit, /dashboard). A user on
    `allowed_users` who is no member is the server's own: they reach the sessions of no member.
 
+## Settings > Team
+
+The same edits from a window, for an admin's window or the server's own (a member who is no admin
+has no Team tab): the members (`a` adds one, `A` an admin, its token shown once in a box and gone
+when it closes; `x` removes; `t` binds a Telegram id; `r` asks which vendors each member's profile
+is signed in to), the served projects (`p` adds one: the remote, a space, the server's checkout)
+and the team feed (Space turns a kind wake → wait → off). They write the same files as the commands
+above. A member added here has a server profile made at their first session or sign-in.
+
 ## On each developer's machine
 
 ```sh
@@ -101,14 +110,13 @@ Or give the token in `MULTITOOL_DAEMON_TOKEN`. The window says "Connected to the
 …". With a wrong token it keeps trying and says why in its reconnecting toast; it never runs its
 conversations itself instead. Plain `http` is refused except to this machine.
 
-## Planned: finishing it (CON-225 as amended, journal#2216)
+## Also built
 
-Not built yet; the plan of 2026-12-05, its work items journal#2217 to journal#2223:
+- **Map nodes record their member**, as journal entries do; the dashboard shows `@member` on a
+  node's sheet.
+- **Keep-alive.** The daemon pings each window's WebSocket every 30 s
+  (`MULTITOOL_REMOTE_PING_SECS`), so a proxy such as Cloudflare, which closes a silent socket after
+  100 s, keeps a quiet window connected.
 
-- **Map nodes record their member**, as journal entries do; the dashboard shows `@member` on them.
-- **Settings > Team** in an admin's window: members (add, with the token shown once; remove;
-  Telegram id), served projects, and the team feed per kind, the same edits the CLI makes.
-- **Keep-alive.** The daemon pings each window's WebSocket every 30 s, so a proxy such as
-  Cloudflare, which closes a silent socket after 100 s, keeps a quiet window connected.
-- **Proven behind a real proxy**, on the site's server behind nginx and Cloudflare, before the
-  site's slide drops "Coming soon".
+Not yet: a run behind a real proxy, on the site's server behind nginx and Cloudflare (journal#2170);
+until it passes, the site's slide says "Coming soon".
