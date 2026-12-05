@@ -15,6 +15,9 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
+// The CLI is pointed at this test's data dir with XDG_DATA_HOME, which Windows ignores: its data
+// dir is the Roaming AppData known folder, which no environment variable moves (journal#2316).
+#[cfg(unix)]
 #[test]
 fn a_bound_projects_export_names_the_shared_daemon() {
     let tmp = tempfile::tempdir().unwrap();

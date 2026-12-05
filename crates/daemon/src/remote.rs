@@ -283,6 +283,20 @@ pub(crate) fn sweep_relays(temp: &Path) {
     let _ = temp;
 }
 
+/// Where a new relay's folder goes: the temp dir, or /tmp where the temp dir is too long for a
+/// socket's path. sun_path holds 104 bytes on macOS and the BSDs, 108 on Linux, and macOS's
+/// TMPDIR (/var/folders/…/T/) is long (journal#2316).
+fn relay_dir() -> PathBuf {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    let name = format!("{RELAY_PREFIX}{}-{}", std::process::id(), &id[..12]);
+    let temp = std::env::temp_dir();
+    #[cfg(unix)]
+    if temp.join(&name).join("d.sock").as_os_str().len() >= 100 {
+        return PathBuf::from("/tmp").join(name);
+    }
+    temp.join(name)
+}
+
 /// A relay's folder, removed when the daemon that made it stops (journal#2279).
 pub fn remove_relay(socket: &Path) {
     if let Some(dir) = socket.parent().filter(|d| d.file_name().is_some_and(|n| n.to_string_lossy().starts_with(RELAY_PREFIX))) {
@@ -302,9 +316,11 @@ pub fn relay(address: &str) -> Result<PathBuf, String> {
 pub fn relay_with(address: &str, token: &str) -> Result<PathBuf, String> {
     let url = ws_url(address)?;
     let token = token.to_string();
+    let dir = relay_dir();
     // Those a process left when it ended without removing them (journal#2279).
-    sweep_relays(&std::env::temp_dir());
-    let dir = std::env::temp_dir().join(format!("{RELAY_PREFIX}{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
+    if let Some(base) = dir.parent() {
+        sweep_relays(base);
+    }
     std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
     #[cfg(unix)]
     {
@@ -432,6 +448,21 @@ fn carry(local: Socket, url: &str, token: &str) {
 
 #[cfg(test)]
 mod tests {
+    /// journal#2316: a relay's socket path fits sun_path even where the temp dir is long.
+    #[cfg(unix)]
+    #[test]
+    fn a_relays_socket_fits_however_long_the_temp_dir() {
+        let long = std::env::temp_dir().join("x".repeat(80));
+        std::fs::create_dir_all(&long).unwrap();
+        // SAFETY: this unit test only reads TMPDIR through relay_dir, at once.
+        unsafe { std::env::set_var("TMPDIR", &long) };
+        let dir = relay_dir();
+        unsafe { std::env::remove_var("TMPDIR") };
+        let _ = std::fs::remove_dir_all(&long);
+        assert!(dir.join("d.sock").as_os_str().len() < 100, "{}", dir.display());
+        assert!(dir.file_name().unwrap().to_string_lossy().starts_with(RELAY_PREFIX));
+    }
+
     /// journal#2279: a relay folder of a process that is gone is swept; one of a live process stays.
     #[cfg(unix)]
     #[test]
