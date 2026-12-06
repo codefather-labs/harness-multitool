@@ -178,6 +178,33 @@ jobs:
           # every OS; each version keeps its own tag and title (journal#1600).
           gh release create "$tag" bundles/* -R "$GITHUB_REPOSITORY" --target "$SHA" --title "multitool $VERSION" --notes-file notes.md --latest
           gh release view "$tag" -R "$GITHUB_REPOSITORY" --json tagName,isPrerelease,assets --jq '{tagName, isPrerelease, assets: [.assets[].name]}'
+      # The site keeps the newest Linux and macOS tarballs at /downloads too, latest naming this
+      # version (the owner's word 2026-12-06, journal#2321); installers read the Release (CON-195).
+      # Secrets: DEPLOY_SSH_KEY (a key of the site's harnessmt-deploy, restricted to its deploy
+      # command) and DEPLOY_KNOWN_HOSTS (the server's host key line).
+      - name: Publish to harness-multitool.dev
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+        run: |
+          linux="multitool-$VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          # A rerun after the site took this version: the same files are sent again, other ones never.
+          if on_site="$(curl -fsS "https://harness-multitool.dev/downloads/$VERSION/$linux.sha256")"; then
+            if [ "$on_site" = "$(cat "bundles/$linux.sha256")" ]; then
+              echo "the site has $VERSION already, with these files"
+            else
+              echo "the site has another $linux for $VERSION: not published again" >&2
+              exit 1
+            fi
+          fi
+          mkdir site
+          cp bundles/*.tar.gz bundles/*.tar.gz.sha256 site/
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          tar -czf - -C site . | ssh -i ~/.ssh/deploy -o IdentitiesOnly=yes -o BatchMode=yes harnessmt-deploy@95.179.242.74 bundle "$VERSION"
+          rm -f ~/.ssh/deploy
+          test "$(curl -fsS https://harness-multitool.dev/downloads/latest)" = "$VERSION"
   # Each install line and script installs this release's exact binary (CON-195).
   install-check:
     needs: [version, publish]
