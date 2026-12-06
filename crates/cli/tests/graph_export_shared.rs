@@ -15,8 +15,8 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
-// The CLI is pointed at this test's data dir with XDG_DATA_HOME, which Windows ignores: its data
-// dir is the Roaming AppData known folder, which no environment variable moves (journal#2316).
+// The CLI is pointed at this test's data dir through XDG_DATA_HOME (Linux) or HOME (macOS). Windows'
+// data dir is the Roaming AppData known folder, which no environment variable moves (journal#2316).
 #[cfg(unix)]
 #[test]
 fn a_bound_projects_export_names_the_shared_daemon() {
@@ -34,7 +34,8 @@ fn a_bound_projects_export_names_the_shared_daemon() {
     let url = format!("http://127.0.0.1:{port}");
 
     // alice's machine: her own local daemon in the data dir the CLI will use, her clone bound.
-    let data_home = tmp.path().join("data");
+    // Where the CLI's dirs::data_dir() is: XDG_DATA_HOME on Linux, HOME's Application Support on macOS.
+    let data_home = if cfg!(target_os = "macos") { tmp.path().join("alice").join("Library").join("Application Support") } else { tmp.path().join("data") };
     let data = data_home.join("harness-multitool");
     let _local = harness_daemon::Daemon::start(&data, 0).unwrap();
     let client = harness_daemon::client::Client::find(&data).unwrap();

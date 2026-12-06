@@ -8,8 +8,8 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(ok, "git {args:?}");
 }
 
-// The CLI is pointed at this test's data dir with XDG_DATA_HOME, which Windows ignores: its data
-// dir is the Roaming AppData known folder, which no environment variable moves (journal#2316).
+// The CLI is pointed at this test's data dir through XDG_DATA_HOME (Linux) or HOME (macOS). Windows'
+// data dir is the Roaming AppData known folder, which no environment variable moves (journal#2316).
 #[cfg(unix)]
 #[test]
 fn the_graph_is_exported_only_when_on_one_item_a_line_and_with_nothing_private() {
@@ -21,7 +21,8 @@ fn the_graph_is_exported_only_when_on_one_item_a_line_and_with_nothing_private()
     std::fs::create_dir_all(projects.join("secretapp")).unwrap();
     git(&project, &["init", "-q"]);
     git(&project, &["remote", "add", "origin", "git@github.com:owner/proj.git"]);
-    let data_home = tmp.path().join("data");
+    // Where the CLI's dirs::data_dir() is: XDG_DATA_HOME on Linux, HOME's Application Support on macOS.
+    let data_home = if cfg!(target_os = "macos") { home.join("Library").join("Application Support") } else { tmp.path().join("data") };
     let data = data_home.join("harness-multitool");
     let root = project.to_string_lossy().into_owned();
     let place = harness_memory_journal::project::place(&data, &project, Some("git@github.com:owner/proj.git"));
