@@ -506,7 +506,9 @@ fn load_with(data_dir: &str, root: &str, archive_path: &Path, options: &LoadOpti
 /// `proof_renames` is named by the path it was put at here.
 pub fn merge_journal(data_dir: &str, root: &str, stream: &str, proof_renames: &[(String, String)]) -> Result<(usize, usize), String> {
     use harness_memory_journal::journal;
-    let scratch = std::env::temp_dir().join(format!("mt-chat-load-{}-{}", std::process::id(), now_ms()));
+    // Its own folder: two loads in one process within one tick of the clock (about 15 ms on Windows)
+    // would share a name made of the pid and the time, and import into each other (journal#2322).
+    let scratch = std::env::temp_dir().join(format!("mt-chat-load-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple()));
     let key = Path::new("chat-archive");
     let result = (|| -> Result<(usize, usize), String> {
         harness_memory_journal::transfer::import(&scratch, key, stream, false).map_err(|e| format!("the archive's journal: {e:#}"))?;
