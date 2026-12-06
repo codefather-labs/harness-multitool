@@ -20,7 +20,9 @@ fn git(dir: &Path, args: &[&str]) {
 #[cfg(unix)]
 #[test]
 fn a_bound_projects_export_names_the_shared_daemon() {
-    let tmp = tempfile::tempdir().unwrap();
+    // In /tmp: under macOS's long TMPDIR the daemon's socket path in Application Support passes
+    // sun_path's 104 bytes.
+    let tmp = tempfile::tempdir_in("/tmp").unwrap();
     // The shared daemon: a member, the project served by its remote.
     let shared = tmp.path().join("shared");
     let mut members = harness_daemon::members::Members::load(&shared);
