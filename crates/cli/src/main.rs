@@ -2416,7 +2416,8 @@ impl Live {
                 let _ = sender.send(("Anthropic API".to_string(), answer.map(|m| choices("Anthropic API", m))));
             }
             // Ollama's own list, with each model's capabilities and window (CON-190).
-            let answer = harness_auth_chatgpt::list_ollama_models(&provider_base_url(&session, "ollama"), harness_provider_ollama::DEFAULT_CONTEXT);
+            let ollama_key = pollster::block_on(harness_api::Auth::credentials(&keys, "ollama")).map(|k| k.expose().to_string()).unwrap_or_default();
+            let answer = harness_auth_chatgpt::list_ollama_models(&provider_base_url(&session, "ollama"), harness_provider_ollama::DEFAULT_CONTEXT, &ollama_key);
             let _ = sender.send(("Ollama".to_string(), answer.map(|m| choices("Ollama", m))));
             for row in ["OpenAI-compatible", "Local"] {
                 let id = provider_id(row);

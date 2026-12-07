@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 harness-api = { version = "0.1.0-dev", path = "../api" }
+harness-provider-ollama = { version = "0.1.0-dev", path = "../provider-ollama" }
 base64 = "0.22"
 jsonwebtoken = "9"
 serde = { version = "1", features = ["derive"] }

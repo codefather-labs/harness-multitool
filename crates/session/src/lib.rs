@@ -340,7 +340,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
             let provider: Rc<dyn Provider> = if kind == "openai-responses" {
                 Rc::new(harness_provider_openai::responses::Responses::new(&provider_name, auth, cx.platform.net.clone(), cx.settings).on_plan(on_plan))
             } else if kind == "ollama" {
-                Rc::new(harness_provider_ollama::Ollama::new(&provider_name, cx.platform.net.clone(), cx.settings))
+                Rc::new(harness_provider_ollama::Ollama::new(&provider_name, cx.platform.net.clone(), cx.settings).with_auth(auth))
             } else if kind == "anthropic" {
                 Rc::new(harness_provider_anthropic::Anthropic::new(auth, cx.platform.net.clone(), cx.platform.clock.clone(), cx.settings))
             } else {

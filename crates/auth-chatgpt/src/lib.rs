@@ -517,20 +517,31 @@ pub fn list_models(base_url: &str, token: &str) -> Result<Vec<ListedModel>, Stri
 
 /// The models pulled into an Ollama server (CON-190), from its own API: /api/tags for the list,
 /// /api/show for each one's capabilities and context length. `context` is the window a row runs it
-/// with: its own length, never more than `cap`.
-pub fn list_ollama_models(base_url: &str, cap: u64) -> Result<Vec<ListedModel>, String> {
+/// with: its own length, never more than `cap`. `key`, when not empty, goes as `Authorization:
+/// Bearer` (Ollama Cloud, or a server behind a proxy: CON-190 point 12).
+pub fn list_ollama_models(base_url: &str, cap: u64, key: &str) -> Result<Vec<ListedModel>, String> {
     let base = base_url.trim_end_matches('/');
-    let base = base.strip_suffix("/v1").unwrap_or(base);
-    let mut response = agent(15).get(&format!("{base}/api/tags")).call().map_err(|e| format!("Ollama is not running at {base}: {e}"))?;
-    if response.status() != 200 {
-        return Err(format!("listing the models of {base}: {}", response.status()));
+    let base = base.strip_suffix("/v1").or_else(|| base.strip_suffix("/api")).unwrap_or(base);
+    let bearer = (!key.is_empty()).then(|| format!("Bearer {key}"));
+    let mut tags = agent(15).get(&format!("{base}/api/tags"));
+    if let Some(b) = &bearer {
+        tags = tags.header("authorization", b);
+    }
+    let mut response = tags.call().map_err(|e| if harness_provider_ollama::is_local(base) { format!("Ollama is not running at {base}: {e}") } else { format!("Ollama at {base} is not reachable: {e}") })?;
+    match response.status().as_u16() {
+        200 => {}
+        401 | 403 => return Err(format!("Ollama at {base} wants a key, or this one is wrong ({}): Settings > Provider, k on the Server line, or OLLAMA_API_KEY", response.status())),
+        other => return Err(format!("listing the models of {base}: {other}")),
     }
     let tags: Value = response.body_mut().read_json().map_err(|e| format!("the model list: {e}"))?;
     let mut out = Vec::new();
     for m in tags["models"].as_array().into_iter().flatten() {
         let Some(id) = m["name"].as_str() else { continue };
-        let show = agent(15)
-            .post(&format!("{base}/api/show"))
+        let mut show = agent(15).post(&format!("{base}/api/show"));
+        if let Some(b) = &bearer {
+            show = show.header("authorization", b);
+        }
+        let show = show
             .send_json(serde_json::json!({"model": id}))
             .ok()
             .and_then(|mut r| r.body_mut().read_json::<Value>().ok())

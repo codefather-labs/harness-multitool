@@ -53,6 +53,11 @@ pub struct Ollama {
     holding: bool,
     /// The models this provider, one session's, holds.
     holds: RefCell<BTreeSet<String>>,
+    /// Where its key comes from, if any: Ollama Cloud or a server behind a proxy wants one as
+    /// `Authorization: Bearer` (CON-190 point 12). A local server needs none.
+    auth: Option<Rc<dyn harness_api::Auth>>,
+    /// The server is not on this machine (CON-190 point 12).
+    remote: bool,
     facts: RefCell<HashMap<String, Facts>>,
 }
 
@@ -60,26 +65,44 @@ impl Ollama {
     /// Settings: `base_url` (Ollama's usual one), `context_window` (65536), `keep_alive` (-1).
     pub fn new(name: &str, net: Rc<dyn Net>, settings: &Value) -> Self {
         let base = settings["base_url"].as_str().unwrap_or(DEFAULT_BASE_URL).trim_end_matches('/');
-        // A row written for /v1 still reaches the same server.
-        let base = base.strip_suffix("/v1").unwrap_or(base).to_string();
+        // A row written for /v1, or for the /api of Ollama's docs, still reaches the same server.
+        let base = base.strip_suffix("/v1").or_else(|| base.strip_suffix("/api")).unwrap_or(base).to_string();
+        let remote = !is_local(&base);
+        let own_keep_alive = settings.get("keep_alive").filter(|v| !v.is_null()).cloned();
         Ollama {
             name: name.to_string(),
             net,
             base_url: base,
             context_window: settings["context_window"].as_u64().unwrap_or(DEFAULT_CONTEXT),
-            keep_alive: settings.get("keep_alive").filter(|v| !v.is_null()).cloned().unwrap_or(json!(-1)),
-            holding: settings.get("keep_alive").is_none_or(Value::is_null),
+            // A server not on this machine may be shared: the harness neither holds nor unloads
+            // there, and sends no keep_alive of its own (the owner's choice, journal#2326).
+            keep_alive: own_keep_alive.clone().unwrap_or(if remote { Value::Null } else { json!(-1) }),
+            holding: own_keep_alive.is_none() && !remote,
             holds: RefCell::new(BTreeSet::new()),
+            auth: None,
+            remote,
             facts: RefCell::new(HashMap::new()),
         }
     }
 
+    /// Its key from `auth` (OLLAMA_API_KEY, or the configuration's), sent with every request.
+    pub fn with_auth(mut self, auth: Rc<dyn harness_api::Auth>) -> Self {
+        self.auth = Some(auth);
+        self
+    }
+
     fn not_running(&self, why: &str) -> PluginError {
+        if self.remote {
+            return PluginError::new(format!("Ollama at {} is not reachable: {why}", self.base_url));
+        }
         PluginError::new(format!("Ollama is not running at {}: start it with `ollama serve`, or `systemctl start ollama` ({why})", self.base_url))
     }
 
     fn refused(&self, model: &str, status: u16, body: &str) -> PluginError {
         let said = serde_json::from_str::<Value>(body).ok().and_then(|v| v["error"].as_str().map(str::to_string)).unwrap_or_else(|| body.trim().to_string());
+        if status == 401 || status == 403 {
+            return PluginError::new(format!("Ollama at {} wants a key, or this one is wrong ({status}): Settings > Provider, k on the Server line, or OLLAMA_API_KEY", self.base_url));
+        }
         if said.contains("not found") {
             return PluginError::new(format!("the model {model} is not pulled here: `ollama pull {model}`"));
         }
@@ -88,7 +111,14 @@ impl Ollama {
 
     async fn post(&self, path: &str, body: &Value) -> PluginResult<harness_api::platform::NetResponse> {
         let url = format!("{}{path}", self.base_url);
-        let request = NetRequest { method: "POST".into(), url, headers: vec![("content-type".to_string(), "application/json".to_string())], body: Some(body.to_string().into_bytes()) };
+        let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
+        if let Some(auth) = &self.auth
+            && let Ok(key) = auth.credentials(&self.name).await
+            && !key.expose().is_empty()
+        {
+            headers.push(("authorization".to_string(), format!("Bearer {}", key.expose())));
+        }
+        let request = NetRequest { method: "POST".into(), url, headers, body: Some(body.to_string().into_bytes()) };
         self.net.send(request).await.map_err(|e| if e.0 == TOOL_STOPPED { e } else { self.not_running(&e.0) })
     }
 
@@ -138,9 +168,22 @@ impl Ollama {
         if facts.thinking {
             body["think"] = json!(true);
         }
-        body["keep_alive"] = self.keep_alive.clone();
+        if !self.keep_alive.is_null() {
+            body["keep_alive"] = self.keep_alive.clone();
+        }
         body
     }
+}
+
+/// Whether a server's address is this machine: a loopback host, or localhost.
+pub fn is_local(base_url: &str) -> bool {
+    let rest = base_url.split_once("://").map_or(base_url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
 /// Our history as Ollama's chat messages: a user message of tool results becomes one `tool`
@@ -354,10 +397,12 @@ mod tests {
         refuse: bool,
         sent: RefCell<Vec<(String, Value)>>,
         shows: Cell<u32>,
+        /// Each request's Authorization header, or None.
+        bearers: RefCell<Vec<Option<String>>>,
     }
     impl Fake {
         fn new(show: Value, chat: Vec<Vec<u8>>) -> Rc<Fake> {
-            Rc::new(Fake { show: (200, show.to_string()), chat: (200, chat), refuse: false, sent: RefCell::new(Vec::new()), shows: Cell::new(0) })
+            Rc::new(Fake { show: (200, show.to_string()), chat: (200, chat), refuse: false, sent: RefCell::new(Vec::new()), shows: Cell::new(0), bearers: RefCell::new(Vec::new()) })
         }
     }
     impl Net for Fake {
@@ -366,6 +411,7 @@ mod tests {
                 return Box::pin(std::future::ready(Err(PluginError::new("request to 127.0.0.1:11434: io: Connection refused"))));
             }
             let body: Value = serde_json::from_slice(request.body.as_deref().unwrap_or_default()).unwrap_or(Value::Null);
+            self.bearers.borrow_mut().push(request.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.clone()));
             self.sent.borrow_mut().push((request.url.clone(), body));
             let (status, chunks) = if request.url.ends_with("/api/show") {
                 self.shows.set(self.shows.get() + 1);
@@ -582,12 +628,12 @@ mod tests {
     #[test]
     fn failures_say_what_to_do() {
         // Nothing listening.
-        let net = Rc::new(Fake { show: (200, String::new()), chat: (200, vec![]), refuse: true, sent: RefCell::new(Vec::new()), shows: Cell::new(0) });
+        let net = Rc::new(Fake { show: (200, String::new()), chat: (200, vec![]), refuse: true, sent: RefCell::new(Vec::new()), shows: Cell::new(0), bearers: RefCell::new(Vec::new()) });
         let p = Ollama::new("ollama", net, &json!({}));
         let e = run(&p, &request(), None).1.unwrap_err().0;
         assert!(e.starts_with("Ollama is not running at http://127.0.0.1:11434: start it with `ollama serve`"), "{e}");
         // A model not pulled: /api/show says 404 not found.
-        let net = Rc::new(Fake { show: (404, r#"{"error":"model 'gemma9:1b' not found"}"#.into()), chat: (200, vec![]), refuse: false, sent: RefCell::new(Vec::new()), shows: Cell::new(0) });
+        let net = Rc::new(Fake { show: (404, r#"{"error":"model 'gemma9:1b' not found"}"#.into()), chat: (200, vec![]), refuse: false, sent: RefCell::new(Vec::new()), shows: Cell::new(0), bearers: RefCell::new(Vec::new()) });
         let p = Ollama::new("ollama", net, &json!({}));
         let mut r = request();
         r.model = "gemma9:1b".into();
@@ -602,5 +648,74 @@ mod tests {
         let net = Fake::new(show(&[], 4096), lines(&[r#"{"message":{"content":"par"},"done":false}"#]));
         let p = Ollama::new("ollama", net, &json!({}));
         assert!(run(&p, &request(), None).1.unwrap_err().0.contains("ended before the turn did"));
+    }
+
+    /// A key from Auth, as OLLAMA_API_KEY or the configuration gives it.
+    struct Key(&'static str);
+    impl harness_api::Auth for Key {
+        fn credentials(&self, _provider: &str) -> BoxFuture<'_, PluginResult<Secret>> {
+            Box::pin(std::future::ready(Ok(Secret::new(self.0.to_string()))))
+        }
+    }
+
+    /// CON-190 point 12: with a key every request carries Bearer; without one, none.
+    #[test]
+    fn a_key_goes_as_bearer_on_every_request() {
+        let _g = holds_turn();
+        let chat = lines(&[r#"{"message":{"role":"assistant","content":"hi"},"done":false}"#, r#"{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":5,"eval_count":1}"#]);
+        let net = Fake::new(show(&[], 4096), chat.clone());
+        let p = Ollama::new("ollama", net.clone(), &json!({"base_url": "https://ollama.com/api"})).with_auth(Rc::new(Key("sk-test")));
+        let (_, end) = run(&p, &request(), None);
+        assert!(end.is_ok(), "{end:?}");
+        let sent = net.sent.borrow();
+        assert_eq!(sent.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(), ["https://ollama.com/api/show", "https://ollama.com/api/chat"], "the /api of the docs is the same server");
+        assert_eq!(*net.bearers.borrow(), vec![Some("Bearer sk-test".to_string()); 2]);
+        drop(sent);
+        let plain = Fake::new(show(&[], 4096), chat);
+        let none = Ollama::new("ollama", plain.clone(), &json!({"base_url": "http://127.0.0.1:19010"})).with_auth(Rc::new(Key("")));
+        let _ = run(&none, &request(), None);
+        assert!(plain.bearers.borrow().iter().all(Option::is_none), "an empty key sends no header");
+    }
+
+    /// CON-190 point 12 and the owner's choice journal#2326: a server not on this machine is
+    /// neither held nor unloaded, and gets no keep_alive of the harness's; a local one is as before.
+    #[test]
+    fn a_remote_server_is_not_held_and_gets_no_keep_alive() {
+        let _g = holds_turn();
+        let chat = lines(&[r#"{"message":{"role":"assistant","content":""},"done":true,"prompt_eval_count":5,"eval_count":1}"#]);
+        let net = Fake::new(show(&[], 4096), chat);
+        let remote = Ollama::new("ollama", net.clone(), &json!({"base_url": "http://10.1.2.3:11434"}));
+        let _ = run(&remote, &request(), None);
+        let chat_body = net.sent.borrow().iter().find(|(u, _)| u.ends_with("/api/chat")).unwrap().1.clone();
+        assert!(chat_body.get("keep_alive").is_none(), "{chat_body}");
+        assert_eq!(held::count("http://10.1.2.3:11434", "gemma4:e2b"), 0);
+        drop(remote);
+        assert!(unloads(&net).is_empty(), "nothing unloaded on a remote server");
+        // Its own keep_alive is still sent.
+        let own = Fake::new(show(&[], 4096), lines(&[r#"{"message":{"role":"assistant","content":""},"done":true}"#]));
+        let timed = Ollama::new("ollama", own.clone(), &json!({"base_url": "http://10.1.2.3:11434", "keep_alive": "30m"}));
+        let _ = run(&timed, &request(), None);
+        assert_eq!(own.sent.borrow().iter().find(|(u, _)| u.ends_with("/api/chat")).unwrap().1["keep_alive"], json!("30m"));
+        // Which hosts are this machine.
+        for local in ["http://127.0.0.1:11434", "http://localhost:11434", "http://[::1]:11434", "http://127.0.1.1"] {
+            assert!(is_local(local), "{local}");
+        }
+        for far in ["http://10.1.2.3:11434", "https://ollama.com", "http://ollama.lan:11434", "http://[2001:db8::1]:11434"] {
+            assert!(!is_local(far), "{far}");
+        }
+    }
+
+    /// CON-190 point 12: errors name the address; a remote one is not told to run ollama serve,
+    /// and a 401 says the key is missing or wrong.
+    #[test]
+    fn a_remote_servers_errors_name_it() {
+        let net = Rc::new(Fake { show: (200, String::new()), chat: (200, vec![]), refuse: true, sent: RefCell::new(Vec::new()), shows: Cell::new(0), bearers: RefCell::new(Vec::new()) });
+        let p = Ollama::new("ollama", net, &json!({"base_url": "http://10.1.2.3:11434"}));
+        let e = run(&p, &request(), None).1.unwrap_err().0;
+        assert!(e.starts_with("Ollama at http://10.1.2.3:11434 is not reachable:") && !e.contains("ollama serve"), "{e}");
+        let denied = Rc::new(Fake { show: (401, r#"{"error":"unauthorized"}"#.into()), chat: (200, vec![]), refuse: false, sent: RefCell::new(Vec::new()), shows: Cell::new(0), bearers: RefCell::new(Vec::new()) });
+        let p = Ollama::new("ollama", denied, &json!({"base_url": "https://ollama.com"}));
+        let e = run(&p, &request(), None).1.unwrap_err().0;
+        assert!(e.contains("wants a key, or this one is wrong (401)") && e.contains("OLLAMA_API_KEY"), "{e}");
     }
 }
