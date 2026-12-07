@@ -1704,6 +1704,64 @@ fn on_delegate(s: &SettingsView) -> bool {
     s.providers.get(s.provider).is_some_and(|p| p.name == DELEGATE_PROVIDER)
 }
 
+fn on_ollama(s: &SettingsView) -> bool {
+    s.providers.get(s.provider).is_some_and(|p| p.name == "Ollama")
+}
+
+/// Whether a server address is this machine: a loopback host, or localhost (as the Ollama
+/// provider's own check).
+fn is_local_address(url: &str) -> bool {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or_default();
+    let host = match authority.strip_prefix('[') {
+        Some(v6) => v6.split(']').next().unwrap_or_default(),
+        None => authority.rsplit_once(':').map_or(authority, |(h, _)| h),
+    };
+    host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+/// A server address as typed: http(s)://host[:port][/path], with no space; its trailing / dropped.
+pub fn server_address(typed: &str) -> Result<String, String> {
+    let url = typed.trim().trim_end_matches('/');
+    let Some((scheme, rest)) = url.split_once("://") else { return Err("An address starts with http:// or https://".to_string()) };
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("{scheme}:// is not an address of a server: http:// or https://"));
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.is_empty() || url.chars().any(char::is_whitespace) {
+        return Err("The address needs a host, and no spaces: http://host:11434".to_string());
+    }
+    if let Some((_, port)) = authority.rsplit_once(':').filter(|_| !authority.ends_with(']'))
+        && port.parse::<u16>().is_err()
+    {
+        return Err(format!("{port} is not a port"));
+    }
+    Ok(url.to_string())
+}
+
+/// An Ollama server address being typed (CON-190 point 12).
+fn address_entry(w: &mut Workspace, k: Key) -> bool {
+    let Some(Overlay::Settings(s)) = &mut w.overlay else { return false };
+    let Some(typed) = &mut s.auth.address else { return false };
+    match k {
+        Key::Char(c) => typed.push(c),
+        Key::Backspace => {
+            typed.pop();
+        }
+        Key::Esc => s.auth.address = None,
+        Key::Enter => match server_address(typed) {
+            Ok(url) => {
+                s.auth.address = None;
+                s.auth.message = vec![format!("Ollama's server: {url}. Its models are read again.")];
+                w.outbox.push(Outgoing::ProviderAddress { provider: "Ollama".to_string(), url });
+            }
+            Err(why) => s.auth.message = vec![why],
+        },
+        _ => {}
+    }
+    true
+}
+
 fn on_codex(s: &SettingsView) -> bool {
     s.providers.get(s.provider).is_some_and(|p| p.name == CODEX_PROVIDER)
 }
@@ -1745,6 +1803,15 @@ fn sign_in_rows(f: &mut Frame, r: Rect, mut y: u16, s: &SettingsView, t: &Theme,
     if let Some(entry) = &a.entry {
         let dots = "•".repeat(entry.chars().count());
         text(f, r.x, y, r.width, vec![label("Key"), Span::styled(format!("[ {dots}▏ ]"), Style::default().fg(t.text)), Span::styled("  Enter saves, Esc cancels", Style::default().fg(t.text_muted))], bg);
+    } else if let Some(typed) = &a.address {
+        text(f, r.x, y, r.width, vec![label("Server"), Span::styled(format!("[ {typed}▏ ]"), Style::default().fg(t.text)), Span::styled("  Enter saves, Esc cancels", Style::default().fg(t.text_muted))], bg);
+    } else if on_ollama(s) {
+        // Its server, this machine's or another's (CON-190 point 12): Enter changes it, k its key.
+        let under = page_focus && s.cursor == s.providers.len();
+        let button = Style::default().fg(if under { t.surface } else { t.text }).bg(if under { t.accent } else { t.surface_raised }).add_modifier(Modifier::BOLD);
+        let open = if a.ollama_url.starts_with("http://") && !is_local_address(&a.ollama_url) { "  (unencrypted)" } else { "" };
+        text(f, r.x, y, r.width, vec![label("Server"), Span::styled(format!("  {}  ", a.ollama_url), button), Span::styled(format!("{open}  Enter changes it, k its key"), Style::default().fg(t.text_muted))], bg);
+        out.hits.push(Hit { rect: Rect::new(r.x, y, r.width, 1), target: Target::AuthButton });
     } else {
         let under = page_focus && s.cursor == s.providers.len();
         let button = Style::default().fg(if under { t.surface } else { t.text }).bg(if under { t.accent } else { t.surface_raised }).add_modifier(Modifier::BOLD);
@@ -1798,7 +1865,9 @@ fn press_sign_in(w: &mut Workspace) {
         (true, true, _) => w.outbox.push(Outgoing::LoginCancel),
         (true, false, true) => w.outbox.push(Outgoing::Logout),
         (true, false, false) => w.outbox.push(Outgoing::Login),
-        (false, ..) if s.providers[s.provider].name == "Local" || s.providers[s.provider].name == "Ollama" => s.auth.message = vec!["A local model needs no key.".to_string()],
+        // Ollama's server, this machine's or another's (CON-190 point 12).
+        (false, ..) if s.providers[s.provider].name == "Ollama" => s.auth.address = Some(s.auth.ollama_url.clone()),
+        (false, ..) if s.providers[s.provider].name == "Local" => s.auth.message = vec!["A local model needs no key.".to_string()],
         // Claude Code's own sign-in, in this profile's directory: the terminal is handed to it (CON-123).
         (false, ..) if on_delegate(s) => match s.auth.claude_signed {
             // Signed in: another account, its own login out then in again (journal#802).
@@ -2127,7 +2196,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             }
             return Some(Outcome::Stay);
         }
-        if key_entry(w, k) {
+        if key_entry(w, k) || address_entry(w, k) {
             return Some(Outcome::Stay);
         }
     }
@@ -2557,6 +2626,8 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             Key::Char('o') if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() && on_codex(s) && s.auth.codex_signed == Some(true) => {
                 w.outbox.push(Outgoing::ProfileCodex { name: s.auth.profile.clone(), login: false });
             }
+            // k on Ollama's Server line types its optional key (CON-190 point 12).
+            Key::Char('k') if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() && on_ollama(s) => s.auth.entry = Some(String::new()),
             Key::Char(' ') | Key::Enter if s.focus == SettingsPane::Page => activate(w),
             Key::Enter => s.focus = SettingsPane::Page,
             _ => {}
@@ -3130,6 +3201,57 @@ mod tests {
         assert!(matches!(w.outbox.last(), Some(Outgoing::Logout)));
         click(&mut w, Target::AuthButton);
         assert_eq!(w.outbox.iter().filter(|o| matches!(o, Outgoing::Logout)).count(), 2, "the mouse too");
+    }
+
+    /// CON-190 point 12: on the Ollama row the line under the providers is its server. Enter types a
+    /// new address, checked before it goes; k types its optional key; Esc leaves either.
+    #[test]
+    fn ollamas_server_is_typed_and_its_key_too() {
+        let mut w = on_provider_page();
+        if let Some(Overlay::Settings(s)) = &mut w.overlay {
+            s.auth.ollama_url = "http://127.0.0.1:11434".into();
+        }
+        let (ollama, button) = (row(&w, "Ollama"), page(&w).providers.len());
+        to(&mut w, ollama);
+        press(&mut w, &[Key::Enter]);
+        to(&mut w, button);
+        // Enter: the address being typed starts from the current one.
+        press(&mut w, &[Key::Enter]);
+        assert_eq!(page(&w).auth.address.as_deref(), Some("http://127.0.0.1:11434"));
+        // Esc leaves it, nothing sent.
+        press(&mut w, &[Key::Esc]);
+        assert!(page(&w).auth.address.is_none() && !w.outbox.iter().any(|o| matches!(o, Outgoing::ProviderAddress { .. })));
+        // A bad address is said, and not sent.
+        press(&mut w, &[Key::Enter]);
+        if let Some(Overlay::Settings(s)) = &mut w.overlay {
+            s.auth.address = Some("gpu-box:11434".into());
+        }
+        press(&mut w, &[Key::Enter]);
+        assert!(page(&w).auth.message.join(" ").contains("http://"), "{:?}", page(&w).auth.message);
+        assert!(!w.outbox.iter().any(|o| matches!(o, Outgoing::ProviderAddress { .. })));
+        // A good one goes, its trailing / dropped.
+        if let Some(Overlay::Settings(s)) = &mut w.overlay {
+            s.auth.address = Some(String::new());
+        }
+        press(&mut w, &"http://192.168.1.20:11434/".chars().map(Key::Char).collect::<Vec<_>>());
+        press(&mut w, &[Key::Enter]);
+        assert!(matches!(w.outbox.last(), Some(Outgoing::ProviderAddress { provider, url }) if provider == "Ollama" && url == "http://192.168.1.20:11434"), "{:?}", w.outbox);
+        // k types its key, masked, through the same entry as other keys.
+        press(&mut w, &[Key::Char('k'), Key::Char('s'), Key::Char('9')]);
+        assert_eq!(page(&w).auth.entry.as_deref(), Some("s9"));
+        press(&mut w, &[Key::Enter]);
+        assert!(matches!(w.outbox.last(), Some(Outgoing::SaveKey { provider, .. }) if provider == "Ollama"));
+    }
+
+    #[test]
+    fn a_server_address_is_checked() {
+        assert_eq!(server_address(" https://ollama.com/ ").as_deref(), Ok("https://ollama.com"));
+        assert_eq!(server_address("http://[::1]:11434").as_deref(), Ok("http://[::1]:11434"));
+        assert!(server_address("ftp://host").is_err());
+        assert!(server_address("http://").is_err());
+        assert!(server_address("http://host:port").is_err());
+        assert!(server_address("http://a b").is_err());
+        assert!(is_local_address("http://localhost:11434") && !is_local_address("http://192.168.1.20:11434"));
     }
 
     #[test]

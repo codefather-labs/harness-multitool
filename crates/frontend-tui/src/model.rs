@@ -213,6 +213,8 @@ pub enum Outgoing {
     Logout,
     /// A key typed in the Auth tab, for this provider row.
     SaveKey { provider: String, key: harness_api::Secret },
+    /// A provider row's server address, typed in the settings (CON-190 point 12: Ollama's).
+    ProviderAddress { provider: String, url: String },
     /// `/init`: create the docs tree and `.harness/`.
     Init { tab: u64 },
     /// `/stepdebug`: step-debug mode on or off.
@@ -434,6 +436,10 @@ pub struct AuthPage {
     pub claude_account: Option<String>,
     /// Its Codex folder signed in; none when Codex is not on this machine (journal#913).
     pub codex_signed: Option<bool>,
+    /// The Ollama row's server, as its configuration has it (CON-190 point 12).
+    pub ollama_url: String,
+    /// An Ollama server address being typed.
+    pub address: Option<String>,
 }
 
 /// Prints no key.

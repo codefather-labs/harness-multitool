@@ -158,6 +158,23 @@ base_url = "http://127.0.0.1:8000/v1"
 
 Settings > Provider has an Ollama row. Its models are the ones pulled into Ollama, each with its size and what it can do: `tools, thinking, vision`, or `no tools: talks only`. Choosing one sets its context window to the smaller of 64k and the model's own.
 
+The Ollama row's server can be on another machine (CON-190 point 12). With the Ollama row chosen, the line under the providers is `Server <address>`:
+
+- **Enter** types a new address, `http://host:port` or `https://host`. It is checked before it is saved as `base_url` in this profile, and the models are read again from it. A trailing `/v1` or `/api` is the same server.
+- **k** types its key, for Ollama Cloud (`https://ollama.com`) or a server behind a proxy that asks for one. It is kept as `[session.auth.ollama] key`, or given as `OLLAMA_API_KEY`, and sent as `Authorization: Bearer` on every request. It is never shown again.
+- `(unencrypted)` beside it says the address is plain http to a host that is not this machine.
+
+On a server that is not this machine the harness neither holds nor unloads models, since others may use them: the server's own timing applies (journal#2330). A row's own `keep_alive` is still sent.
+
+```toml
+[session.providers.ollama]      # another machine's Ollama
+kind = "ollama"
+base_url = "http://gpu-box.lan:11434"   # that server runs with OLLAMA_HOST=0.0.0.0:11434
+
+[session.auth.ollama]
+key = "..."                     # only for a server that asks for one, such as https://ollama.com
+```
+
 Keys come from the environment: `ANTHROPIC_API_KEY`, or `<PROVIDER>_API_KEY` for a provider of that name. `[session.auth.<name>]` can name another variable with `env`, or hold the key as `key`.
 
 Ctrl+S in the settings window saves the provider and the model for new sessions. A running session keeps its model.

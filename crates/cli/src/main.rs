@@ -2303,6 +2303,7 @@ impl Live {
         // A row not there yet starts in the user's own environment, asking permissions.
         page.delegate_row = session.providers.get("claude-code").map_or((true, false), |row| (row["environment"] == "user", row["permissions"] == "skip"));
         page.contexts = session.providers.iter().filter(|(_, row)| row["context_chosen"] == true).filter_map(|(id, row)| Some((id.clone(), row["context_window"].as_u64()?))).collect();
+        page.ollama_url = provider_base_url(&session, "ollama");
         if let Ok(dir) = config::data_dir() {
             (page.signed_in, page.plan_status) = harness_auth_chatgpt::status(&harness_session_store(&dir));
         }
@@ -2499,6 +2500,22 @@ impl Live {
         config::save(&c)?;
         self.rebuild_factory(c.session)?;
         Ok(id)
+    }
+
+    /// A provider row's server address in this profile's configuration, the row's other settings
+    /// kept (CON-190 point 12).
+    fn save_address(&mut self, row: &str, url: &str) -> Result<String> {
+        let id = provider_id(row);
+        let mut c = config::load()?;
+        let kind = if id == "ollama" { "ollama" } else { "openai" };
+        let entry = c.session.providers.entry(id.clone()).or_insert_with(|| serde_json::json!({"kind": kind}));
+        entry["base_url"] = serde_json::json!(url);
+        if id == "ollama" {
+            c.session.auth.entry(id.clone()).or_insert_with(|| serde_json::json!({"none": true}));
+        }
+        config::save(&c)?;
+        self.rebuild_factory(c.session)?;
+        Ok(config::current())
     }
 
     fn rebuild_factory(&mut self, session: harness_session::Settings) -> Result<()> {
@@ -3110,6 +3127,27 @@ impl Live {
                     };
                     w.toast = Some(frontend_tui::overlay::system_toast(if line.starts_with("Saved") { "The key is saved." } else { "The key was not saved." }));
                     self.update_auth(w, |a| a.message = vec![line]);
+                }
+                // Ollama's server, typed in Settings (CON-190 point 12).
+                Outgoing::ProviderAddress { provider, url } => {
+                    let saved = self.save_address(&provider, &url);
+                    if saved.is_ok() {
+                        self.fetch_models();
+                        for t in &w.tabs {
+                            if t.view.generating || !self.sessions.rebind(t.id) {
+                                self.rebind_after.insert(t.id);
+                            }
+                        }
+                    }
+                    let line = match saved {
+                        Ok(id) => format!("{provider}'s server is {url} for {id}: new sessions use it, and its models are read from it."),
+                        Err(e) => format!("Could not save the address: {e}"),
+                    };
+                    w.toast = Some(frontend_tui::overlay::system_toast(if line.starts_with("Could") { "The address was not saved." } else { "The address is saved." }));
+                    self.update_auth(w, |a| {
+                        a.message = vec![line];
+                        a.ollama_url = url.clone();
+                    });
                 }
                 Outgoing::Plan { tab, on } => self.sessions.plan(tab, on),
                 Outgoing::Protocol { tab, name } => {

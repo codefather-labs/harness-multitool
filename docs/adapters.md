@@ -19,7 +19,7 @@ Every adapter writes the same events to the same log, so the transcript, a resum
 |---|---|---|
 | `anthropic` (the default, model `claude-opus-5-5`) | the Anthropic API | `ANTHROPIC_API_KEY`, or a key saved on the Provider page |
 | kind `openai` | OpenAI, Azure, Groq, OpenRouter and other OpenAI-compatible APIs | `<PROVIDER>_API_KEY`, or `[session.auth.<name>]` |
-| `ollama` (CON-190) | a local Ollama on its own API, `http://127.0.0.1:11434` | none needed |
+| `ollama` (CON-190) | Ollama on its own API: this machine's at `http://127.0.0.1:11434`, another machine's, or Ollama Cloud (point 12) | none for its own; `OLLAMA_API_KEY` or a saved key for a server that asks for one |
 | `local` | vLLM, LM Studio and other local OpenAI-compatible servers, at `http://127.0.0.1:11434/v1` by default; a `local` row pointing at Ollama works as before | none needed |
 | `gpt-subscription` | your ChatGPT plan | OpenAI's own sign-in page |
 
@@ -45,8 +45,15 @@ The `ollama` row reaches Ollama on its native `/api/chat`, not on its OpenAI-com
   A row's own `keep_alive` (`"30m"`, a number of seconds, or `0`) leaves the timing to Ollama, and the harness then unloads nothing for that row. The `Local` `/v1` row cannot send it: its model follows Ollama's own `OLLAMA_KEEP_ALIVE` (CON-190 point 11, journal#1686).
 - **Compaction** counts the whole prompt, the system prompt and the tool schemas as well as the messages (journal#1536): on a local model's window the tools alone are about 4.5k tokens.
 - **Usage.** From the last line of the stream: the prompt's count less its cached part, the cached part, and the answer's count. A local model costs nothing.
+- **Another machine's server, or Ollama Cloud** (point 12, journal#2325).
+  - The row's `base_url` may name any host. Settings > Provider sets it on the Server line, Enter.
+  - A key, for Ollama Cloud (`https://ollama.com`, whose docs give it as `Authorization: Bearer $OLLAMA_API_KEY`) or a proxy that asks for one, comes from `OLLAMA_API_KEY` or `[session.auth.ollama] key` (the Server line, `k`). It is sent on every request of the row: chat, show and the model list.
+  - A self-hosted `ollama serve` has no key of its own. It is reached once it listens beyond loopback (`OLLAMA_HOST=0.0.0.0:11434`) or through a proxy.
+  - On a server that is not this machine, the harness neither holds nor unloads a model, and sends no keep_alive of its own: others may be using it (the owner's choice, journal#2330).
 - **When it fails:**
-  - nothing is listening: "Ollama is not running at <url>: start it with ollama serve, or systemctl start ollama";
+  - nothing is listening on this machine: "Ollama is not running at <url>: start it with ollama serve, or systemctl start ollama";
+  - another machine's server does not answer: "Ollama at <url> is not reachable: …";
+  - a 401 or 403: "Ollama at <url> wants a key, or this one is wrong";
   - a model is not pulled: "the model <m> is not pulled here: ollama pull <m>".
 - **Models.** Settings > Provider lists the pulled ones from `/api/tags`, with size, context and capabilities. Choosing one sets its window.
 - **Moving a conversation** to and from it works as for every provider of this loop: the history is built from the log for each request (CON-134).
