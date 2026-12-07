@@ -1156,7 +1156,8 @@ fn live_session(provider: &str, model: &str, budget: &str) -> frontend_tui::AppS
         w.on_exit = behaviour.exit().0.map(|leave| leave.as_str().to_string());
         w.behaviour = Some(behaviour_page(&behaviour, String::new()));
         let profile = profile_label();
-        w.view_mut().status.fields = [("MODE", "normal"), ("PROFILE", profile.as_str()), ("ADAPTER", provider), ("MODEL", model), ("TOKENS", "0"), ("COST", "$0.00"), ("BUDGET", budget)]
+        let adapter = frontend_tui::live::adapter_shown(provider);
+        w.view_mut().status.fields = [("MODE", "normal"), ("PROFILE", profile.as_str()), ("ADAPTER", adapter.as_str()), ("MODEL", model), ("TOKENS", "0"), ("COST", "$0.00"), ("BUDGET", budget)]
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .to_vec();
     }
@@ -1701,6 +1702,7 @@ impl Live {
     fn new(script: Option<&str>) -> Result<Live> {
         let root = std::env::current_dir()?.to_string_lossy().into_owned();
         let settings = config::load()?.session;
+        label_ollama(&settings);
         let context_chosen = settings.providers.get(&settings.provider).is_some_and(|row| row["context_chosen"] == true);
         let budget = settings.max_cost_usd.map_or("none".to_string(), |d| format!("${d:.2}"));
         let urls: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<u64, String>>> = Default::default();
@@ -2519,6 +2521,7 @@ impl Live {
     }
 
     fn rebuild_factory(&mut self, session: harness_session::Settings) -> Result<()> {
+        label_ollama(&session);
         if self.real {
             let note = {
                 let urls = self.urls.clone();
@@ -4119,6 +4122,17 @@ fn refuse_if_shared(data: &std::path::Path, root: &str) -> Result<()> {
         Some(url) => Err(anyhow!("this project's journal is on the shared daemon at {url} (CON-225): this reads a local journal; ask an admin there")),
         None => Ok(()),
     }
+}
+
+/// The status line names an Ollama row's server when it is not this machine: `ollama@<host>`
+/// (CON-190 point 12, journal#2333). Set at start and whenever the settings change.
+fn label_ollama(session: &harness_session::Settings) {
+    let base = provider_base_url(session, "ollama");
+    let label = (!harness_provider_ollama::is_local(&base)).then(|| {
+        let rest = base.split_once("://").map_or(base.as_str(), |(_, r)| r);
+        format!("ollama@{}", rest.split('/').next().unwrap_or(rest))
+    });
+    frontend_tui::live::set_adapter_label("ollama", label);
 }
 
 /// A value for a query string: unreserved characters and '/' as they are, the rest %XX.

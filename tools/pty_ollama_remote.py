@@ -223,6 +223,8 @@ before_chat = open(os.path.join(OUT, "ollama-11500.log")).read().count("/api/cha
 r["remote_turn_answered"] = turn("Answer with one word: hello", "ASSISTANT", 300)
 pump(3)
 shot("2-remote-turn.txt")
+# The status line names the remote server (journal#2333).
+r["status_names_host"] = any("ADAPTER  ollama@{HOST}:{PORT}".format(HOST=HOST, PORT=PORT) in l for l in text().splitlines())
 log = open(os.path.join(OUT, "ollama-11500.log")).read()
 r["second_server_got_the_chat"] = log.count("/api/chat") > before
 ps = subprocess.run(["curl", "-s", f"http://{HOST}:{PORT}/api/ps"], capture_output=True, text=True).stdout

@@ -842,7 +842,33 @@ pub fn show_mode(v: &mut SessionView) {
     v.status.fields.insert(0, ("MODE".to_string(), mode));
 }
 
+/// What the status line's ADAPTER shows for a provider, when it is more than its name: an Ollama
+/// row on another machine is `ollama@<host>` (CON-190 point 12, journal#2333). One table for every
+/// place ADAPTER is set, kept by the window as its settings change.
+static ADAPTER_LABELS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Sets, or with None clears, the label `provider` is shown with.
+pub fn set_adapter_label(provider: &str, label: Option<String>) {
+    let mut labels = ADAPTER_LABELS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    labels.retain(|(p, _)| p != provider);
+    if let Some(label) = label {
+        labels.push((provider.to_string(), label));
+    }
+}
+
+/// The ADAPTER a provider is shown as: its label if it has one, else its name.
+pub fn adapter_shown(provider: &str) -> String {
+    let labels = ADAPTER_LABELS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    labels.iter().find(|(p, _)| p == provider).map_or_else(|| provider.to_string(), |(_, l)| l.clone())
+}
+
+/// A status line's ADAPTER value back to its provider: `ollama@gpu-box` is `ollama`.
+pub fn adapter_of(shown: &str) -> &str {
+    shown.split('@').next().unwrap_or(shown)
+}
+
 pub fn set_status(v: &mut SessionView, key: &str, value: &str) {
+    let value = if key == "ADAPTER" { &adapter_shown(adapter_of(value)) } else { value };
     match v.status.fields.iter_mut().find(|(k, _)| k == key) {
         Some((_, old)) => *old = value.to_string(),
         None => v.status.fields.push((key.to_string(), value.to_string())),
@@ -1023,6 +1049,25 @@ mod activity_tests {
 
 #[cfg(test)]
 mod tests {
+    /// journal#2333: ADAPTER shows a provider's label wherever it is set, and drops it when cleared.
+    #[test]
+    fn adapter_shows_its_label_from_one_table() {
+        let mut v = SessionView::default();
+        set_adapter_label("prov-label-test", Some("prov-label-test@gpu-box:11434".into()));
+        set_status(&mut v, "ADAPTER", "prov-label-test");
+        assert_eq!(v.status.fields, vec![("ADAPTER".to_string(), "prov-label-test@gpu-box:11434".to_string())]);
+        // Set again from the shown value itself: not doubled.
+        set_status(&mut v, "ADAPTER", "prov-label-test@gpu-box:11434");
+        assert_eq!(v.status.fields[0].1, "prov-label-test@gpu-box:11434");
+        assert_eq!(adapter_of(&v.status.fields[0].1), "prov-label-test");
+        set_adapter_label("prov-label-test", None);
+        set_status(&mut v, "ADAPTER", "prov-label-test");
+        assert_eq!(v.status.fields[0].1, "prov-label-test");
+        // Other fields are untouched by it.
+        set_status(&mut v, "MODEL", "a@b");
+        assert_eq!(v.status.fields[1].1, "a@b");
+    }
+
     /// CON-216: a chart with its own start node does not draw its root (the title) as a node; one
     /// with none keeps the root as its start.
     #[test]

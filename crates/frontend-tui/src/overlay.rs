@@ -108,7 +108,7 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
         match key.as_str() {
             "MODEL" => s.model = value.clone(),
             "ADAPTER" => {
-                let name = match value.as_str() {
+                let name = match crate::live::adapter_of(value) {
                     "anthropic" | "anthropic-api" => "Anthropic API",
                     "openai" | "openai-compatible" => "OpenAI-compatible",
                     "local" => "Local",
@@ -2592,7 +2592,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                 w.overlay = None;
                 for (k, v) in &mut w.view_mut().status.fields {
                     match k.as_str() {
-                        "ADAPTER" => *v = adapter.clone(),
+                        "ADAPTER" => *v = crate::live::adapter_shown(&adapter),
                         "MODEL" => *v = model.clone(),
                         _ => {}
                     }
@@ -3241,6 +3241,16 @@ mod tests {
         assert_eq!(page(&w).auth.entry.as_deref(), Some("s9"));
         press(&mut w, &[Key::Enter]);
         assert!(matches!(w.outbox.last(), Some(Outgoing::SaveKey { provider, .. }) if provider == "Ollama"));
+    }
+
+    /// journal#2333: the settings open on the Ollama row when the status line says ollama@<host>.
+    #[test]
+    fn settings_open_on_ollama_when_adapter_names_its_host() {
+        let mut w = on_provider_page();
+        w.overlay = None;
+        w.view_mut().status.fields = vec![("ADAPTER".into(), "ollama@gpu-box:11434".into()), ("MODEL".into(), "gemma4:e2b".into())];
+        let s = settings_for(&w);
+        assert_eq!(s.providers[s.provider].name, "Ollama");
     }
 
     #[test]
