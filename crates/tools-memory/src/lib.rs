@@ -321,7 +321,12 @@ fn finish_map<'a>(memory: &'a dyn Memory, start: PluginResult<BoxFuture<'a, Plug
 /// What a write's answer says of the entries it may be related to and is not linked to (CON-227
 /// S5), so the agent links those that are: `possibly_related`, left out when there are none or the
 /// store cannot tell.
-pub const POSSIBLY_RELATED_HOW: &str = "Entries this may be related to and is not linked to. Link those that are: journal_link, a map node's refs, or map_link to their maps.";
+macro_rules! possibly_related_how {
+    () => {
+        "The answer's possibly_related names entries this may touch and is not linked to yet: link those that are, with journal_link, a map node's refs, a journal#N, or map_link to their maps (CON-227)."
+    };
+}
+pub const POSSIBLY_RELATED_HOW: &str = possibly_related_how!();
 
 async fn with_related(memory: &dyn Memory, answer: &mut Value, text: &str, exclude: &[u64]) {
     if let Ok(found) = memory.journal_related(text, exclude).await
@@ -371,7 +376,7 @@ pub fn tool(memory: Rc<dyn Memory>, name: &str, map_max_nodes: u64, search_max_l
     match name {
         "journal_add" => tool(
             "journal_add",
-            "Record a decision, finding or update in the project's journal, one per entry, with the why. The category says what kind of entry it is. Flags are optional, any of: todo, question, wait-for-decision (a choice only the user makes; close it with the decision), problem, unverified, verified, specification, constraint, invariant, principle, important, idea, concept, comment, research (the result of a research or an analysis: what was asked, how, its sources named exactly, the result, how sure it is; look for earlier research before starting one), finding (the entry, whatever its category, records something learned and not obvious; a category of finding sets it), deprecated. An invariant or principle entry is mirrored to docs/spec/invariants.md or docs/spec/principles.md and needs its doc id (INV- or P-).",
+            concat!("Record a decision, finding or update in the project's journal, one per entry, with the why. The category says what kind of entry it is. Flags are optional, any of: todo, question, wait-for-decision (a choice only the user makes; close it with the decision), problem, unverified, verified, specification, constraint, invariant, principle, important, idea, concept, comment, research (the result of a research or an analysis: what was asked, how, its sources named exactly, the result, how sure it is; look for earlier research before starting one), finding (the entry, whatever its category, records something learned and not obvious; a category of finding sets it), deprecated. An invariant or principle entry is mirrored to docs/spec/invariants.md or docs/spec/principles.md and needs its doc id (INV- or P-).", " ", possibly_related_how!()),
             || {
                 object(
                     json!({
@@ -454,13 +459,13 @@ pub fn tool(memory: Rc<dyn Memory>, name: &str, map_max_nodes: u64, search_max_l
         ),
         "mindmap_new" => tool(
             "mindmap_new",
-            "Start a mind map: the map of what is known about a topic. It keeps decisions, questions and constraints, and answers why the system is the way it is. Use it for a long task or a hunt for a cause. Answers with the map and its root node's id.",
+            concat!("Start a mind map: the map of what is known about a topic. It keeps decisions, questions and constraints, and answers why the system is the way it is. Use it for a long task or a hunt for a cause. Answers with the map and its root node's id.", " ", possibly_related_how!()),
             || object(json!({"title": {"type": "string"}}), &["title"]),
             |memory, input| map_new(memory, input, MapKind::MindMap),
         ),
         "mindmap_add" => tool(
             "mindmap_add",
-            "Add a node to a mind map, under `parent` (the root by default). Kinds: fact, hypothesis, question, decision, task, idea, goal, dead-end, note. `refs` are journal entries.",
+            concat!("Add a node to a mind map, under `parent` (the root by default). Kinds: fact, hypothesis, question, decision, task, idea, goal, dead-end, note. `refs` are journal entries.", " ", possibly_related_how!()),
             || {
                 object(
                     json!({"map": {"type": "integer"}, "text": {"type": "string"}, "kind": {"type": "string"}, "parent": {"type": "integer"}, "refs": {"type": "array", "items": {"type": "integer"}}}),
@@ -472,13 +477,13 @@ pub fn tool(memory: Rc<dyn Memory>, name: &str, map_max_nodes: u64, search_max_l
         "mindmap_show" => tool("mindmap_show", "Read a mind map back as an outline, and draw it for the user. Use it after a resume or a compaction, before going on with a task or changing the map. Answers with its nodes and their states.", || object(json!({"map": {"type": "integer"}}), &["map"]), map_show),
         "flowchart_new" => tool(
             "flowchart_new",
-            "Start a flowchart: how something flows from a start to an end, for a process, a request path or a pipeline. `direction` is down or right. Answers with the chart and its id; flowchart_add draws in it.",
+            concat!("Start a flowchart: how something flows from a start to an end, for a process, a request path or a pipeline. `direction` is down or right. Answers with the chart and its id; flowchart_add draws in it.", " ", possibly_related_how!()),
             || object(json!({"title": {"type": "string"}, "direction": {"type": "string", "enum": ["down", "right"]}}), &["title"]),
             |memory, input| map_new(memory, input, MapKind::Flowchart),
         ),
         "flowchart_add" => tool(
             "flowchart_add",
-            "Add a symbol to a flowchart, with an arrow from `after`. Kinds: start, end, process, decision, io, subprocess, document, data, manual, prep, connector, delay, note, and, or, not, nand, nor, xor, xnor. `label` is the arrow's condition.",
+            concat!("Add a symbol to a flowchart, with an arrow from `after`. Kinds: start, end, process, decision, io, subprocess, document, data, manual, prep, connector, delay, note, and, or, not, nand, nor, xor, xnor. `label` is the arrow's condition.", " ", possibly_related_how!()),
             || {
                 object(
                     json!({"map": {"type": "integer"}, "text": {"type": "string"}, "kind": {"type": "string"}, "after": {"type": "integer"}, "label": {"type": "string"}, "refs": {"type": "array", "items": {"type": "integer"}}}),
