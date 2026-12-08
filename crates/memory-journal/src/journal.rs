@@ -116,6 +116,13 @@ CREATE TABLE IF NOT EXISTS entry_reminders (
     nick       TEXT NOT NULL,
     host       TEXT
 );
+CREATE TABLE IF NOT EXISTS entry_subjects (
+    entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
+    subject  TEXT NOT NULL,
+    kind     TEXT NOT NULL,
+    UNIQUE(entry_id, subject)
+);
+CREATE INDEX IF NOT EXISTS entry_subjects_subject ON entry_subjects(subject);
 CREATE TABLE IF NOT EXISTS entry_proofs (
     entry_id INTEGER NOT NULL REFERENCES entries(id) ON DELETE CASCADE,
     proof    TEXT NOT NULL,
@@ -216,6 +223,91 @@ fn insert_links(conn: &Connection, id: i64, body: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// The subjects an entry names (CON-227 S2): file paths under the project's usual folders, spec ids
+/// and commit hashes. Each as (subject, kind). Prose is never a subject.
+pub fn subjects(body: &str) -> Vec<(String, &'static str)> {
+    const FOLDERS: [&str; 9] = ["crates/", "docs/", "tools/", "scripts/", "deploy/", "static/", "templates/", ".harness/", ".github/"];
+    let mut out: Vec<(String, &'static str)> = Vec::new();
+    for raw in body.split(|c: char| c.is_whitespace() || "()[]{}<>,;'\"`|".contains(c)) {
+        // A trailing ':12' or ':12:3' is a line, not the file; trailing punctuation is the sentence's.
+        let token = raw.trim_end_matches(['.', ':', '!', '?']);
+        let token = token.split(':').next().unwrap_or(token).trim_end_matches(['.', '/']);
+        let kind = if FOLDERS.iter().any(|f| token.starts_with(f)) && token.len() > 8 {
+            "path"
+        } else if token.split_once('-').is_some_and(|(p, n)| ["CON", "INV", "IF", "P", "W"].contains(&p) && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())) {
+            "spec"
+        } else if (7..=40).contains(&token.len()) && token.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()) && token.bytes().any(|b| b.is_ascii_digit()) && token.bytes().any(|b| b.is_ascii_alphabetic()) {
+            "commit"
+        } else {
+            continue;
+        };
+        if !out.iter().any(|(s, _)| s == token) {
+            out.push((token.to_string(), kind));
+        }
+    }
+    out
+}
+
+fn insert_subjects(tx: &rusqlite::Transaction, id: i64, body: &str) -> Result<()> {
+    let mut stmt = tx.prepare_cached("INSERT OR IGNORE INTO entry_subjects(entry_id, subject, kind) VALUES (?1, ?2, ?3)")?;
+    for (subject, kind) in subjects(body) {
+        stmt.execute(params![id, subject, kind])?;
+    }
+    Ok(())
+}
+
+/// Journals written before subjects were indexed get theirs once (CON-227 S2).
+fn backfill_subjects(conn: &mut Connection) -> Result<()> {
+    let done: Option<String> = conn.query_row("SELECT value FROM journal_meta WHERE key = 'subjects_indexed'", [], |r| r.get(0)).optional()?;
+    if done.is_some() {
+        return Ok(());
+    }
+    let tx = write_tx(conn)?;
+    let rows: Vec<(i64, String)> = {
+        let mut stmt = tx.prepare("SELECT id, body FROM entries")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    for (id, body) in rows {
+        insert_subjects(&tx, id, &body)?;
+    }
+    tx.execute("INSERT OR REPLACE INTO journal_meta(key, value) VALUES ('subjects_indexed', '1')", [])?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// At most this many entries are added per hit as derived mentions (CON-227 S2).
+pub const MENTIONS_PER_HIT: usize = 3;
+
+/// Other entries sharing a rare subject with `id`, the rarest first: each (other, subject). A
+/// subject is rare when at most 1% of the entries (and at least 2) name it, so a file every other
+/// entry names links nothing.
+fn mentions_of(conn: &Connection, id: i64, skip: &HashSet<i64>) -> Result<Vec<(i64, String)>> {
+    let total: f64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))?.max(1) as f64;
+    let cap = ((total * 0.01).ceil() as i64).max(2);
+    let mut stmt = conn.prepare_cached(
+        "SELECT s.subject, COUNT(*) AS df FROM entry_subjects s JOIN entry_subjects mine ON mine.subject = s.subject \
+         WHERE mine.entry_id = ?1 GROUP BY s.subject HAVING df BETWEEN 2 AND ?2",
+    )?;
+    let rare: Vec<(String, i64)> = stmt.query_map(params![id, cap], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+    let mut score: HashMap<i64, (f64, String)> = HashMap::new();
+    let mut others = conn.prepare_cached("SELECT entry_id FROM entry_subjects WHERE subject = ?1 AND entry_id != ?2")?;
+    for (subject, df) in rare {
+        let idf = (total / df as f64).ln();
+        for other in others.query_map(params![subject, id], |r| r.get::<_, i64>(0))? {
+            let other = other?;
+            if skip.contains(&other) {
+                continue;
+            }
+            let e = score.entry(other).or_insert((0.0, subject.clone()));
+            e.0 += idf;
+        }
+    }
+    let mut ranked: Vec<(i64, (f64, String))> = score.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.0.partial_cmp(&a.1.0).unwrap_or(std::cmp::Ordering::Equal).then(b.0.cmp(&a.0)));
+    Ok(ranked.into_iter().take(MENTIONS_PER_HIT).map(|(id, (_, subject))| (id, subject)).collect())
 }
 
 /// Journals written before links existed get theirs once, from the text.
@@ -451,6 +543,7 @@ fn open_file(path: &Path) -> Result<Connection> {
     crate::mindmap::migrate(&conn).context("migrate the mind-map tables")?;
     let mut conn = conn;
     backfill_links(&mut conn).context("journal links backfill")?;
+    backfill_subjects(&mut conn).context("journal subjects backfill")?;
     Ok(conn)
 }
 
@@ -625,6 +718,7 @@ pub fn add(conn: &mut Connection, entry: &NewEntry, now: i64) -> Result<(AddStat
     insert_reminder(&tx, id, entry, now)?;
     if !entry.foreign {
         insert_links(&tx, id, body)?;
+        insert_subjects(&tx, id, body)?;
     }
     for blocker in &entry.blocked_by {
         insert_block(&tx, id, *blocker)?;
@@ -1622,6 +1716,9 @@ pub struct Neighbour {
     pub title: String,
     /// The link that reached it, read in its own direction: `#12 replaces #40`.
     pub via: String,
+    /// Not a written link: found by a subject both entries name (CON-227 S2).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub derived: bool,
 }
 
 /// A page of what is linked to some entries.
@@ -1638,6 +1735,11 @@ pub struct GraphPage {
 /// What is linked to `seeds`, out to `depth` hops, nearest first and then by id, each entry once (CON-118).
 /// A seed shows too when another seed links to it, once, so a hit replaced by a hit is not missed. `limit` 0 is no paging.
 pub fn graph(conn: &Connection, seeds: &[i64], depth: u64, offset: usize, limit: usize) -> Result<GraphPage> {
+    graph_with(conn, seeds, depth, offset, limit, true)
+}
+
+/// `graph`, with or without the derived mentions of each seed after the written links (CON-227 S2).
+pub fn graph_with(conn: &Connection, seeds: &[i64], depth: u64, offset: usize, limit: usize, mentions: bool) -> Result<GraphPage> {
     let place = |id: i64| seeds.iter().position(|s| *s == id);
     let mut told: HashSet<i64> = HashSet::new();
     let mut found: Vec<(i64, String)> = Vec::new();
@@ -1662,13 +1764,25 @@ pub fn graph(conn: &Connection, seeds: &[i64], depth: u64, offset: usize, limit:
         found.extend(layer);
         hop += 1;
     }
+    // Derived: entries sharing a rare subject with a seed, after every written link, each marked.
+    let mut derived: HashSet<i64> = HashSet::new();
+    if mentions {
+        let mut skip: HashSet<i64> = told.iter().copied().chain(seeds.iter().copied()).collect();
+        for &seed in seeds {
+            for (other, subject) in mentions_of(conn, seed, &skip)? {
+                skip.insert(other);
+                derived.insert(other);
+                found.push((other, format!("#{seed} mentions {subject} as #{other} does (derived)")));
+            }
+        }
+    }
     let total = found.len();
     let start = offset.min(total);
     let end = if limit == 0 { total } else { start.saturating_add(limit).min(total) };
     let mut linked = Vec::with_capacity(end - start);
     for (id, via) in &found[start..end] {
         let body: String = conn.query_row("SELECT body FROM entries WHERE id = ?1", params![id], |r| r.get(0))?;
-        linked.push(Neighbour { id: *id, title: title(&body), via: via.clone() });
+        linked.push(Neighbour { id: *id, title: title(&body), via: via.clone(), derived: derived.contains(id) });
     }
     Ok(GraphPage { linked, linked_total: total, linked_left: total - end, next_offset: (end < total).then_some(end) })
 }
@@ -2436,6 +2550,53 @@ mod tests {
         assert!(search_expanded(&c, "voice", &many, &f, 10).is_ok());
     }
 
+    /// CON-227 S2: paths, spec ids and commit hashes are subjects; prose, line numbers and the
+    /// sentence's punctuation are not.
+    #[test]
+    fn subjects_are_paths_spec_ids_and_commits() {
+        let got = subjects("Fixed in crates/daemon/src/lib.rs:412, see CON-227 and docs/spec/constraints.md. Commit c1b5cd5 (also 2026e1a); not deadbeef, not 1234567, not CON-x, not crates/.");
+        assert_eq!(
+            got,
+            vec![
+                ("crates/daemon/src/lib.rs".to_string(), "path"),
+                ("CON-227".to_string(), "spec"),
+                ("docs/spec/constraints.md".to_string(), "path"),
+                ("c1b5cd5".to_string(), "commit"),
+                ("2026e1a".to_string(), "commit"),
+            ]
+        );
+    }
+
+    /// CON-227 S2: two entries naming a rare file are each other's derived mention; a file named by
+    /// many links nothing; written links come first and are not repeated; a deleted entry's
+    /// subjects go with it.
+    #[test]
+    fn a_rare_subject_links_entries_as_derived() {
+        let (_d, mut c) = journal();
+        let (_, a) = add(&mut c, &entry("The relay dir moved, crates/daemon/src/relay.rs.", "decision", &["relay"]), 1).unwrap();
+        let (_, b) = add(&mut c, &entry("A socket path too long in crates/daemon/src/relay.rs on macOS.", "bug", &["relay"]), 2).unwrap();
+        let mut common = Vec::new();
+        for n in 0..250 {
+            let (_, id) = add(&mut c, &entry(&format!("Note {n} about crates/common/src/lib.rs and its word w{n}."), "note", &["misc"]), 10 + n).unwrap();
+            common.push(id);
+        }
+        let (_, w) = add(&mut c, &entry(&format!("Replaces journal#{a}: the relay dir is named by an id."), "decision", &["relay"]), 400).unwrap();
+        let g = graph(&c, &[a], 1, 0, 0).unwrap();
+        let derived: Vec<i64> = g.linked.iter().filter(|n| n.derived).map(|n| n.id).collect();
+        assert_eq!(derived, vec![b], "{:?}", g.linked);
+        let written = g.linked.iter().find(|n| n.id == w).expect("the written link");
+        assert!(!written.derived && g.linked[0].id == w, "written links first: {:?}", g.linked);
+        assert!(g.linked.iter().find(|n| n.id == b).unwrap().via.contains("crates/daemon/src/relay.rs"));
+        // A subject of 250 entries is no link.
+        assert!(graph(&c, &[common[0]], 1, 0, 0).unwrap().linked.iter().all(|n| !n.derived));
+        // Off: only the written links.
+        assert!(graph_with(&c, &[a], 1, 0, 0, false).unwrap().linked.iter().all(|n| !n.derived));
+        // Deleted: its subjects go too.
+        c.execute("DELETE FROM entries WHERE id = ?1", params![b]).unwrap();
+        let left: i64 = c.query_row("SELECT COUNT(*) FROM entry_subjects WHERE entry_id = ?1", params![b], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+    }
+
     #[test]
     fn file_names_are_readable_unique_and_safe() {
         let a = journal_file_name(Path::new("/home/me/my project"));
@@ -2620,7 +2781,7 @@ mod tests {
         let [a, b, d, e] = chain(&mut c);
         assert!(graph(&c, &[a], 0, 0, 0).unwrap().linked.is_empty(), "depth 0 follows nothing");
         let one = graph(&c, &[a], 1, 0, 0).unwrap();
-        assert_eq!(one.linked, vec![Neighbour { id: b, title: format!("Replaces journal#{a}: the second"), via: format!("#{b} replaces #{a}") }]);
+        assert_eq!(one.linked, vec![Neighbour { id: b, title: format!("Replaces journal#{a}: the second"), via: format!("#{b} replaces #{a}"), derived: false }]);
         let all = graph(&c, &[b], 9, 0, 0).unwrap();
         assert_eq!(all.linked.iter().map(|n| n.id).collect::<Vec<_>>(), vec![a, d, e], "nearest first, then by id; the walk ends though depth goes on");
         assert_eq!((all.linked_total, all.linked_left, all.next_offset), (3, 0, None));

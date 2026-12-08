@@ -109,12 +109,13 @@ pub fn hits(conn: &Connection, q: &Query, mode: Mode) -> Result<Vec<i64>> {
 }
 
 /// Runs every query; answers each outcome and the scores per kind and in all.
-pub fn run(conn: &Connection, queries: &[Query], mode: Mode) -> Result<(Vec<Outcome>, BTreeMap<String, Scores>)> {
+/// `mentions`: the hits' derived mentions count toward reach (S2), as journal_search shows them.
+pub fn run(conn: &Connection, queries: &[Query], mode: Mode, mentions: bool) -> Result<(Vec<Outcome>, BTreeMap<String, Scores>)> {
     let mut outcomes = Vec::new();
     for q in queries {
         let found = hits(conn, q, mode)?;
         let rank = found.iter().position(|id| q.expected.contains(id)).map(|p| p + 1);
-        let near = journal::graph(conn, &found, 1, 0, 0)?.linked.into_iter().map(|n| n.id).collect::<Vec<_>>();
+        let near = journal::graph_with(conn, &found, 1, 0, 0, mentions)?.linked.into_iter().map(|n| n.id).collect::<Vec<_>>();
         let reached = rank.is_some() || near.iter().any(|id| q.expected.contains(id));
         outcomes.push(Outcome { q: q.q.clone(), kind: q.kind.clone(), rank, reached });
     }

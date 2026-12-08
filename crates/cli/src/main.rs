@@ -236,6 +236,9 @@ enum SearchAction {
         /// In expansion: how much the query counts against each `also` wording.
         #[arg(long, default_value_t = harness_memory_journal::journal::QUERY_WEIGHT)]
         query_weight: f64,
+        /// Reach counts the hits' derived mentions too (CON-227 S2), as journal_search shows them.
+        #[arg(long)]
+        mentions: bool,
     },
 }
 
@@ -733,7 +736,7 @@ fn main() -> Result<()> {
             println!("{}", if gone { "forgotten" } else { "no token was kept for that address" });
             Ok(())
         }
-        Command::Search { action: SearchAction::Bench { queries, also, graph, mode, out, query_weight } } => search_bench(&queries, also.as_deref(), &graph, &mode, out.as_deref(), query_weight),
+        Command::Search { action: SearchAction::Bench { queries, also, graph, mode, out, query_weight, mentions } } => search_bench(&queries, also.as_deref(), &graph, &mode, out.as_deref(), query_weight, mentions),
         Command::Graph { action: GraphAction::Export { enable } } => {
             let data = config::data_dir()?;
             let here = std::env::current_dir()?;
@@ -4168,7 +4171,7 @@ fn label_ollama(session: &harness_session::Settings) {
 
 /// `multitool search bench` (CON-227 S0, journal#2343): the graph export loaded into a journal of
 /// its own in a temporary folder, the queries run, the scores printed and kept.
-fn search_bench(queries: &std::path::Path, also: Option<&std::path::Path>, graph: &std::path::Path, mode: &str, out: Option<&std::path::Path>, query_weight: f64) -> Result<()> {
+fn search_bench(queries: &std::path::Path, also: Option<&std::path::Path>, graph: &std::path::Path, mode: &str, out: Option<&std::path::Path>, query_weight: f64, mentions: bool) -> Result<()> {
     use harness_memory_journal::bench;
     let mode = match mode {
         "lexical" => bench::Mode::Lexical,
@@ -4186,14 +4189,15 @@ fn search_bench(queries: &std::path::Path, also: Option<&std::path::Path>, graph
     let dir = tempfile::tempdir()?;
     let mut conn = harness_memory_journal::journal::open_at(&dir.path().join("bench.db"), std::path::Path::new("bench"), true)?.ok_or_else(|| anyhow!("the bench journal did not open"))?;
     let loaded = bench::load_graph(&mut conn, &export)?;
-    let (outcomes, by_kind) = bench::run(&conn, &set, mode)?;
-    println!("{loaded} entries, {} queries, mode {}", set.len(), match mode { bench::Mode::Lexical => "lexical".to_string(), bench::Mode::Expansion(w) => format!("expansion, query weight {w}") });
+    let (outcomes, by_kind) = bench::run(&conn, &set, mode, mentions)?;
+    let named = format!("{}{}", match mode { bench::Mode::Lexical => "lexical".to_string(), bench::Mode::Expansion(w) => format!("expansion, query weight {w}") }, if mentions { ", mentions" } else { "" });
+    println!("{loaded} entries, {} queries, mode {named}", set.len());
     println!("{:<12} {:>7} {:>10} {:>8} {:>7}", "kind", "queries", "recall@10", "MRR@10", "reach");
     for (kind, s) in &by_kind {
         println!("{kind:<12} {:>7} {:>10.3} {:>8.3} {:>7.3}", s.queries, s.recall_at_10, s.mrr_at_10, s.reach);
     }
     if let Some(out) = out {
-        let result = serde_json::json!({"mode": match mode { bench::Mode::Lexical => "lexical".to_string(), bench::Mode::Expansion(w) => format!("expansion, query weight {w}") }, "entries": loaded, "scores": by_kind, "outcomes": outcomes});
+        let result = serde_json::json!({"mode": named, "entries": loaded, "scores": by_kind, "outcomes": outcomes});
         std::fs::write(out, serde_json::to_string_pretty(&result)? + "\n").with_context(|| format!("writing {}", out.display()))?;
     }
     Ok(())
