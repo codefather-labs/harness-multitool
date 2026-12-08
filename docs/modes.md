@@ -53,7 +53,7 @@ The plan is the journal and the maps, so the next session and other agents find 
 - each work item is a `todo` with its test protocol;
 - a mind map holds the strategy, and a flowchart the logic of the planned behaviour ([Maps](maps.md#in-plan-mode)).
 
-`mode__plan_exit` refuses a plan with no journal entry, mind map or flowchart, and a plan whose map or chart is empty (CON-117). It also refuses an island (CON-227): a plan whose calls point at nothing older than the plan, that is no map node's `refs`, `map_ref`, `journal_link` or `journal#N` in an entry to an entry it did not make, and no `map_link` with `to_map` to another map. Its `unrelated` says why nothing is related, and lets it pass; so does a journal that was empty before the plan.
+`mode__plan_exit` refuses a plan with no journal entry, mind map or flowchart, and a plan whose map or chart is empty (CON-117). It also refuses an island (CON-227): a plan whose calls point at nothing older than the plan, that is no map node's `refs`, `map_ref`, `journal_link` or `journal#N` in an entry to an entry it did not make, and no `map_link` with `to_map` to another map. `unrelated: true`, the agent's word that it found nothing related, lets it pass with no reason asked; so does a journal that was empty before the plan.
 
 ### Approving a plan
 
@@ -122,7 +122,7 @@ Several at once are joined with ` + `, as in `orchestrate + plan`. A new tab res
 | Tool | For |
 |---|---|
 | `mode__plan_enter` | enter plan mode; answers with its rules |
-| `mode__plan_exit` | show the plan and ask to leave: `plan`, `user_said` when the user has just said to go, and `unrelated` only when nothing the project knows is related |
+| `mode__plan_exit` | show the plan and ask to leave: `plan`, `user_said` when the user has just said to go, and `unrelated: true` only when the agent found nothing the project knows to be related |
 | `mode__debug` | debug mode on or off (`on`) |
 | `debug_contract` | the step-debug router's contract, as an OpenAPI document (a utility) |
 | `debug_runs` | saved step-debug runs, to compare (a utility) |

@@ -196,9 +196,10 @@ pub fn plan_lacks<'a>(calls: impl Iterator<Item = (&'a str, &'a serde_json::Valu
 ///   plan did not make (the ids its journal_add calls answered);
 /// - or the journal was empty before the plan: the first entry it made is #1.
 ///
-/// Otherwise the plan is refused, unless plan_exit's `unrelated` says why nothing is related.
+/// Otherwise the plan is refused, unless plan_exit's `unrelated` is true: the agent found nothing
+/// related, and needs no reason (the owner's word, journal#2364).
 pub fn plan_unlinked<'a>(calls: impl Iterator<Item = (&'a str, &'a serde_json::Value, Option<&'a str>)>, exit: &serde_json::Value) -> Option<String> {
-    if exit["unrelated"].as_str().is_some_and(|why| why.trim().chars().count() >= 10) {
+    if exit["unrelated"] == true {
         return None;
     }
     let mut made: Vec<u64> = Vec::new();
@@ -225,7 +226,7 @@ pub fn plan_unlinked<'a>(calls: impl Iterator<Item = (&'a str, &'a serde_json::V
         return None;
     }
     Some(
-        "This plan is an island: nothing of it points at what the project already knows. Find what it touches with journal_search (with also), and tie the plan to it: a map_link from its maps to the maps it crosses, a ref or a journal#N to the entries it builds on, or journal_link. Then call this again. If nothing at all is related, say why in plan_exit's unrelated."
+        "This plan is an island: nothing of it points at what the project already knows. Find what it touches with journal_search (with also), and tie the plan to it: a map_link from its maps to the maps it crosses, a ref or a journal#N to the entries it builds on, or journal_link. Then call this again. If nothing at all is related, call plan_exit with unrelated true."
             .to_string(),
     )
 }
@@ -497,8 +498,9 @@ mod tests {
         assert!(island(&[("mcp__harness__journal_add", cites_old, made(40))], &none).is_none(), "a journal#N of an older entry");
         assert!(island(&[("journal_add", add, made(40)), ("mcp__harness__map_link", cross, None)], &none).is_none(), "a link to another map");
         assert!(island(&[("journal_add", add, made(1)), ("mindmap_add", leak(json!({"map": 1, "refs": [1]})), None)], &none).is_none(), "the journal was empty");
-        assert!(island(&[("journal_add", add, made(40))], &json!({"unrelated": "a new project, nothing came before it"})).is_none());
-        assert!(island(&[("journal_add", add, made(40))], &json!({"unrelated": "none"})).is_some(), "a reason, not a word");
+        assert!(island(&[("journal_add", add, made(40))], &json!({"unrelated": true})).is_none(), "the agent found nothing related");
+        assert!(island(&[("journal_add", add, made(40))], &json!({"unrelated": false})).is_some());
+        assert!(island(&[("journal_add", add, made(40))], &json!({"unrelated": "yes"})).is_some(), "only true, not a string");
     }
 
     #[test]
