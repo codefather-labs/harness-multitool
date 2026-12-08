@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""A plan pipeline end to end in a real window (CON-226, journal#2300 and journal#2305, todo
-journal#2303). Run as `uv run --with pyte python tools/pty_plan_pipeline.py <multitool> <proof dir>`.
+"""Pipeline modes end to end in a real window (CON-226 as amended, journal#2371, todo
+journal#2375; first built for journal#2303). Run as
+`uv run --with pyte python tools/pty_plan_pipeline.py <multitool> <proof dir>`.
 
 A real multitool window, in a home of its own with its own daemon, runs on a fake Anthropic model on
 127.0.0.1 that plays the agent. The steps:
-1. In plan mode it writes two todos, a mind map, and the plan's chart: a chain start → A → B → end.
-2. It asks to leave plan mode; the user approves in the window (key 1).
-3. It starts the plan pipeline with exit_at_end.
-4. For each task it writes Implements and Verifies with a proof, then closes it.
-5. The daemon wakes it with the next task. After the last close it writes the report, and the
-   window leaves on its own.
+1. Asked to plan as a pipeline, it enters Plan + Pipeline (mode__plan_enter with pipeline): the
+   status line shows 'plan + pipeline'. It writes two todos, a mind map, and the plan's chart: a
+   chain start → A → B → end, and asks to leave naming the chart.
+2. The user approves in the window (key 1): the status line shows 'debug + pipeline', the harness
+   starts the pipeline and gives the agent task A, the chart drawn with A lit.
+3. For each task it writes Implements and Verifies with a proof, and never closes the todo: the
+   verification does, and the next task comes with B lit.
+4. After B's verification the session is back in normal mode, and the window stays.
 
 Checked from the window's screen and from what the model was sent. Screens are kept in <proof dir>."""
 import fcntl, http.server, json, os, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, threading, time
@@ -69,7 +72,7 @@ class Agent:
     def plan(self):
         """The planning steps: each a function from the ids known to a tool call, or a key to keep."""
         return [
-            ("enter", lambda i: ("mode__plan_enter", {})),
+            ("enter", lambda i: ("mode__plan_enter", {"pipeline": True})),
             ("a", lambda i: ("journal_add", {"body": "Todo A: write the parser's tokenizer, with a test.", "category": "todo", "tags": ["parser"], "flags": ["todo"]})),
             ("b", lambda i: ("journal_add", {"body": "Todo B: write the parser's grammar, with a test.", "category": "todo", "tags": ["parser"], "flags": ["todo"]})),
             ("mm", lambda i: ("mindmap_new", {"title": "The parser plan"})),
@@ -79,15 +82,13 @@ class Agent:
             ("n1", lambda i: ("flowchart_add", {"map": i["fc"], "text": "A: tokenizer", "kind": "process", "after": i["s"], "refs": [i["a"]]})),
             ("n2", lambda i: ("flowchart_add", {"map": i["fc"], "text": "B: grammar", "kind": "process", "after": i["n1"], "refs": [i["b"]]})),
             ("end", lambda i: ("flowchart_add", {"map": i["fc"], "text": "done", "kind": "end", "after": i["n2"]})),
-            ("exit", lambda i: ("mode__plan_exit", {"plan": f"Two tasks, journal#{i['a']} then journal#{i['b']}, run as a plan pipeline over flowchart #{i['fc']}."})),
-            ("start", lambda i: ("plan_pipeline_start", {"flowchart": i["fc"], "exit_at_end": True})),
+            ("exit", lambda i: ("mode__plan_exit", {"plan": f"Two tasks, journal#{i['a']} then journal#{i['b']}, run as a plan pipeline over flowchart #{i['fc']}.", "flowchart": i["fc"]})),
         ]
 
     def task(self, todo):
         return [
             ("impl", lambda i: ("journal_add", {"body": f"Implements journal#{todo}: done in the parser.", "category": "update", "tags": ["parser"], "flags": ["unverified"]})),
             ("ver", lambda i: ("journal_add", {"body": f"Verifies journal#{i['impl']}: cargo test parser passed, 3 tests, run once on this machine.", "category": "update", "tags": ["parser"], "flags": ["verified"], "proof": ["cargo test parser: 3 passed"]})),
-            ("close", lambda i: ("journal_close", {"id": todo, "resolution": "done and verified"})),
         ]
 
     def answer(self, req):
@@ -108,11 +109,6 @@ class Agent:
                 if key in ("s", "n1", "n2", "end") and "nodes" in got:
                     self.ids[key] = max(n["id"] for n in got["nodes"])
             self.steps.pop(0)
-            # The start's answer names the first task: it is worked at once.
-            if key == "start":
-                first = re.findall(r"is journal#(\d+)", result)
-                if first:
-                    self.steps = self.task(int(first[0]))
         # A callback can come with a tool's answer, in the same message, while a run goes on.
         if "[callback:pipeline:plan]" in said:
             if "final report" in said:
@@ -229,16 +225,18 @@ def shot(name):
 
 r = {}
 pump(6)
-for c in "plan it: the parser, two tasks, then run it as a pipeline and close the session at the end":
+for c in "plan it as a pipeline: the parser, two tasks":
     os.write(fd, c.encode())
     time.sleep(0.005)
 os.write(fd, b"\r")
+r["status_plan_pipeline"] = wait(lambda: "plan + pipeline" in seen, 60)
 r["plan_card_asked"] = wait(lambda: "Two tasks, journal#" in " ".join(seen.split()), 90)
 pump(1)
 shot("1-plan-card.txt")
 os.write(fd, b"1")
-r["approved"] = wait(lambda: "The user approved the plan" in model(), 60)
-r["pipeline_started"] = wait(lambda: '"started"' in model() or "\\\"started\\\"" in model(), 60)
+r["approved_to_debug_pipeline"] = wait(lambda: "debug and pipeline mode are on" in model(), 60)
+r["status_debug_pipeline"] = wait(lambda: "debug + pipeline" in text(), 30)
+r["task_a_given_by_the_harness"] = wait(lambda: "[callback:pipeline:plan]" in model() and f"is journal#{agent.ids.get('a')}" in model(), 60)
 r["first_card"] = wait(lambda: "A: tokenizer" in " ".join(seen.split()) and "B: grammar" in " ".join(seen.split()), 30)
 pump(1.5)
 shot("2-started-card.txt")
@@ -252,22 +250,41 @@ pump(1.5)
 shot("3-after-task-a.txt")
 row = next((l for l in reversed(text().splitlines()) if "A: tokenizer" in l and "B: grammar" in l), "")
 r["after_a_lights_b"] = "B: grammar ▌│" in row and "A: tokenizer ▌│" not in row
-wait(lambda: "final report" in model() or not alive, 120)
-pump(1)
-shot("4-report-asked.txt")
-t = time.time()
-r["window_left_on_its_own"] = wait(lambda: not alive, 60)
-r["left_after_seconds"] = round(time.time() - t, 1)
+r["normal_mode_at_the_end"] = wait(lambda: "Back to normal mode" in " ".join(seen.split()), 120)
+pump(2)
+r["status_normal"] = any("normal" in l and "MODE" in l for l in text().splitlines())
+shot("4-normal-mode.txt")
+r["window_stays"] = alive and not wait(lambda: not alive, 5)
+for c in "/exit\r":
+    os.write(fd, c.encode())
+    time.sleep(0.02)
+pump(2)
 try:
     os.kill(pid, signal.SIGKILL)
 except ProcessLookupError:
     pass
 # The pipeline as the daemon keeps it.
 kept = json.load(open(home + "/data/harness-multitool/pipelines/plan.json"))
-r["report_asked_and_written"] = "final report" in model() and agent.reported
+def agent_calls():
+    """The tools the agent called, from the messages the model was sent (not the tool list)."""
+    names = set()
+    for line in model().splitlines():
+        try:
+            req = json.loads(line)
+        except ValueError:
+            continue
+        for m in req.get("messages") or []:
+            for b in m.get("content") if isinstance(m.get("content"), list) else []:
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    names.add(b.get("name"))
+    return names
+
+
+calls = agent_calls()
+r["agent_never_closed_a_todo"] = "journal_close" not in calls and "plan_pipeline_start" not in calls and "journal_add" in calls
 r["kept_done"] = kept[0]["state"] == "done" and all(t["done"] for t in kept[0]["tasks"])
 r["ids"] = agent.ids
-r["debug"] = {"reported": agent.reported, "requests": agent.n, "log_has_report": "Report: the plan is done" in model()}
+r["debug"] = {"requests": agent.n}
 json.dump(kept, open(os.path.join(OUT, "plan.json"), "w"), indent=1)
 # The daemon of that home, stopped.
 try:
@@ -280,4 +297,4 @@ time.sleep(1)
 subprocess.run(["rm", "-rf", root, home])
 print(json.dumps(r, indent=1))
 json.dump(r, open(os.path.join(OUT, "result.json"), "w"), indent=1)
-sys.exit(0 if all(v for k, v in r.items() if k not in ("left_after_seconds", "ids")) else 1)
+sys.exit(0 if all(v for k, v in r.items() if k not in ("ids", "debug")) else 1)

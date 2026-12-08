@@ -146,25 +146,34 @@ An approved plan run task by task, with no person in the loop, so a large plan c
 (CON-226, the owner's ideas journal#2266 and journal#2269, the design journal#2300 and
 journal#2305).
 
-### Pipeline modes (planned, journal#2371)
+### Two pairs of modes
 
-Being built: the plan pipeline becomes a mode, in two pairs.
-- **Plan + Pipeline.** When the person asks for a plan run as a pipeline, the agent enters plan
-  mode and pipeline mode together (`mode__plan_enter {pipeline: true}`), draws the plan's chart
-  below, and names it in `mode__plan_exit {flowchart}`, which refuses a chart that is not a chain of
-  open todos.
-- **Debug + Pipeline.** The person's approval, however given, switches the session to debug and
-  pipeline and starts the pipeline: no call of the agent's. Each task's `Verifies` entry, flagged
-  verified with its proof, makes the harness close that todo and give the next one, with the chart
-  drawn and the next task lit. After the last task's verification the session is back in normal
-  mode; the window closes only if the person asked for that beforehand (`exit_at_end`).
+Pipeline is a mode (CON-226 as amended, journal#2371). It goes with plan mode first, then with
+debug mode, and the status line shows the pair: `plan + pipeline`, then `debug + pipeline`.
 
-The status line shows `plan + pipeline` and `debug + pipeline`.
+- **Plan + Pipeline.** When the person asks for a plan run as a pipeline ("plan it as a pipeline",
+  "plan + pipeline", "спланируй в пайплайне"), the agent enters plan mode and pipeline mode together:
+  `mode__plan_enter {pipeline: true}`. Already in plan mode, `mode__pipeline {on: true}` adds it
+  (it is switched in plan mode only). The agent plans as in any plan mode, and draws the plan's
+  chart (below). `mode__plan_exit` names it in `flowchart`, and `exit_at_end` only if the person
+  asked for the window to close at the end. It refuses, before the person is asked, a chart that is
+  missing, not a chain, or names a todo that is not open, saying which.
+- **The approval.** However the person approves (their words in `user_said`, the window's card,
+  Telegram's button), the harness switches plan off and debug on, keeps pipeline on, starts the
+  pipeline over the chart, draws the chart with task 1 lit and gives the agent task 1 as
+  `[callback:pipeline:plan]`. The agent calls nothing for it.
+- **Debug + Pipeline.** The agent works only the task it is given: implements it (`Implements
+  journal#T`, unverified), verifies it, and records `Verifies journal#I` flagged verified with its
+  proof. That entry closes the task: the harness closes the todo (which `journal_close` refuses
+  without the evidence, so a todo never closes unverified) and gives the next one. Debug cannot be
+  switched off meanwhile.
+- **The end.** After the last task's verification, debug and pipeline go off by themselves: the
+  session is back in normal mode, and the person is told on Telegram. The window closes only with
+  `exit_at_end`, after the agent's short final report.
 
 ### The plan's chart
 
-In plan mode, when the user wants the plan run this way, the agent draws one more flowchart beside
-its maps: the plan itself.
+In Plan + Pipeline the agent draws one more flowchart beside its maps: the plan itself.
 - One `start` node.
 - One node per todo of the plan, in the order of execution, each with `refs` = [that todo's id].
 - One `end` node.
@@ -176,27 +185,33 @@ a node without its todo, or a node off the chain is refused, saying which.
 
 | Tool | Does |
 |---|---|
-| `plan_pipeline_start {flowchart, exit_at_end?}` | Starts the plan's pipeline, after the plan is approved: refused in plan mode, and for a chart whose todos are not all open. Answers the tasks and the instruction for the first. Called again on a paused pipeline of the same chart, it resumes it. |
+| `mode__plan_enter {pipeline: true}` | Plan + Pipeline at once. |
+| `mode__pipeline {on}` | Pipeline mode on or off, in plan mode only. |
+| `mode__plan_exit {plan, flowchart, exit_at_end?}` | In pipeline mode: checks the chart, then asks the person; approved, Debug + Pipeline. |
+| `plan_pipeline_start {flowchart, exit_at_end?}` | Resumes a paused pipeline of the same chart; or starts one after a plan approved without pipeline mode. Refused in plan mode, and for a chart whose todos are not all open. |
 | `plan_pipeline_edit {exit_at_end}` | Changes whether the window leaves at the end. |
 | `plan_pipeline_stop {why}` | Pauses it, when a task cannot be done: the user is told in the window and on Telegram. |
 | `plan_pipeline_status` | This session's pipelines: their tasks, the current one, and the state. |
 
-### What a close does
+### What a verification does
 
-A todo of the pipeline is closed with `journal_close`, which needs its verified entry with its
-proof (W-43). Then the daemon:
+A `Verifies journal#I` entry flagged verified, where `I` implements (or fixes) the current task's
+todo, makes the daemon close that todo. A close refused for lack of evidence is told to the agent,
+and nothing moves. A close of a pipeline's todo, by the harness or by the agent's own
+`journal_close`, then:
 1. sets the task's node done on the chart;
 2. draws the plan's chart in the session's window as a card in the conversation, with the next
    open task lit and the done ones marked;
 3. wakes the session with `[callback:pipeline:plan]`, naming the next task.
 
-The same happens in a project bound to a shared daemon: the close goes there, the pipeline moves on
-here.
+The same happens in a project bound to a shared daemon: the entry and the close go there, the
+pipeline moves on here.
 
-A task abandoned with `journal_abandon` pauses the pipeline, and so does `plan_pipeline_stop`.
-Nothing goes on until `plan_pipeline_start` resumes it.
+A task abandoned with `journal_abandon` pauses the pipeline, and so does `plan_pipeline_stop`; the
+modes stay. Nothing goes on until `plan_pipeline_start` resumes it.
 
 When the last task closes:
+- debug and pipeline mode go off: the session is back in normal mode;
 - the user is told on Telegram that the plan is done;
 - with `exit_at_end`, the agent is asked for a short final report, and its window leaves once that
   turn ends, as Exit's 'finish the work' does (CON-181, CON-192).
@@ -209,5 +224,6 @@ state, and `exit_at_end`. A daemon restart reads it back, and the next close mov
 ### Not in this version
 
 - branches in the plan's chart;
+- a pipeline mode without plan mode first; two pipelines in one session;
 - one plan over several sessions;
 - the dashboard's view of it, beyond the chart's node states.

@@ -81,6 +81,15 @@ A small program is checked by running it and by tests; a small bug is reproduced
 
 In plan mode, debugging is refused: it comes after the user approves the plan (W-5).
 
+### Pipeline mode
+
+Pipeline mode runs an approved plan task by task with no person in the loop (CON-226, [Pipelines](pipelines.md#plan-pipeline)). It comes in two pairs, and the status line shows them:
+
+- **Plan + Pipeline.** On the person's words ("plan it as a pipeline", "plan + pipeline"), the agent enters both at once with `mode__plan_enter {pipeline: true}`, or adds it in plan mode with `mode__pipeline {on: true}`. Besides the plan, it draws the plan's chart, a chain of its todos, and names it in `mode__plan_exit`'s `flowchart`, which refuses a chart that is not a chain of open todos.
+- **Debug + Pipeline.** The approval, however given, switches plan off and debug on, and the harness starts the pipeline and gives the agent its tasks one by one. Each task's `Verifies` entry, verified with its proof, closes its todo and brings the next. Debug cannot be switched off meanwhile.
+
+After the last task's verification both go off: normal mode. The window closes only if the person asked beforehand (`exit_at_end`).
+
 ### Step-debug
 
 Step-debug is event-driven, step-by-step debugging of the project the agent works on, like an IDE's stepping debugger ([ADR 0013](decisions/0013-step-debug-mode.md)). It pays off for large pipelines spread over services, queues and agents, where no ordinary debugger spans the whole path.
@@ -122,7 +131,8 @@ Several at once are joined with ` + `, as in `orchestrate + plan`. A new tab res
 | Tool | For |
 |---|---|
 | `mode__plan_enter` | enter plan mode; answers with its rules |
-| `mode__plan_exit` | show the plan and ask to leave: `plan`, `user_said` when the user has just said to go, and `unrelated: true` only when the agent found nothing the project knows to be related |
+| `mode__plan_exit` | show the plan and ask to leave: `plan`, `user_said` when the user has just said to go, and `unrelated: true` only when the agent found nothing the project knows to be related; in pipeline mode `flowchart` (the plan's chain) and `exit_at_end` |
+| `mode__pipeline` | pipeline mode on or off, in plan mode only (`on`); `mode__plan_enter` takes `pipeline: true` for both at once |
 | `mode__debug` | debug mode on or off (`on`) |
 | `debug_contract` | the step-debug router's contract, as an OpenAPI document (a utility) |
 | `debug_runs` | saved step-debug runs, to compare (a utility) |
