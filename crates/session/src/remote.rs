@@ -574,7 +574,17 @@ impl DaemonHost {
                 let approved = said.chars().count() >= 2 && last_user.contains(said);
                 let entered = log.iter().rposition(|entry| matches!(&entry.event, harness_api::Event::ToolRequested { call, .. } if call.name.ends_with("plan_enter"))).unwrap_or(0);
                 let called = |tool: &str| log[entered..].iter().any(|entry| matches!(&entry.event, harness_api::Event::ToolRequested { call, .. } if call.name.ends_with(tool)));
-                let missing: Vec<&str> = ["journal_add", "mindmap_new", "flowchart_new"].into_iter().filter(|tool| !called(tool)).collect();
+                // A map or flowchart brought up to date counts as one made (CON-196), as on the
+                // native loop (journal#2377).
+                let missing: Vec<&str> = [
+                    (called("journal_add"), "journal_add"),
+                    (called("mindmap_new") || called("mindmap_add"), "mindmap_new or mindmap_add to a map that covers it"),
+                    (called("flowchart_new") || called("flowchart_add"), "flowchart_new or flowchart_add to a flowchart that covers it"),
+                ]
+                .into_iter()
+                .filter(|(done, _)| !done)
+                .map(|(_, name)| name)
+                .collect();
                 if !missing.is_empty() {
                     return Err(format!("The plan is what the journal and the maps hold, so the next session finds it, and this one has none of: {}. Record it with them, then call this again.", missing.join(", ")));
                 }
