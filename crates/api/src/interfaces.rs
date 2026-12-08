@@ -303,6 +303,15 @@ pub struct BackgroundNews {
 
 pub const TOOL_STOPPED: &str = "Stopped by the user.";
 
+/// An entry that may be related to something just written, not linked to it yet (CON-227 S5).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelatedCandidate {
+    pub id: u64,
+    pub title: String,
+    /// What it shares: `names <subject>` or `words`.
+    pub why: String,
+}
+
 /// A stored journal entry.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct JournalRecord {
@@ -403,6 +412,12 @@ pub trait Memory {
     fn journal_search_also<'a>(&'a self, query: &'a str, also: &'a [String]) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> {
         let _ = also;
         self.journal_search(query)
+    }
+    /// Entries that may be related to `text` and are not yet linked to any of `exclude` nor among
+    /// them, the likeliest first, at most 5 (CON-227 S5). A store that cannot tell answers none.
+    fn journal_related<'a>(&'a self, text: &'a str, exclude: &'a [u64]) -> BoxFuture<'a, PluginResult<Vec<RelatedCandidate>>> {
+        let _ = (text, exclude);
+        Box::pin(async { Ok(Vec::new()) })
     }
     fn journal_get(&self, id: u64) -> BoxFuture<'_, PluginResult<Option<JournalRecord>>>;
     fn journal_close(&self, id: u64, resolution: &str) -> BoxFuture<'_, PluginResult<()>>;

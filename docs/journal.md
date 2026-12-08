@@ -82,7 +82,21 @@ A proof file is kept in the project's `.harness/proofs/`. A todo closes only on 
 
 `journal_search` and `journal_get` answer each entry with its graph: the entries linked to it, each as its id, a title of at most 80 characters and the link that reaches it (CON-118).
 
-They follow links out to `depth` hops, 2 by default, nearest first. An answer holds at most `search_max_linked` linked entries (100 by default, 0 for no paging); `offset` reads the next page. Search is lexical: there is no model and no search by meaning (CON-119).
+They follow links out to `depth` hops, 2 by default, nearest first. An answer holds at most `search_max_linked` linked entries (100 by default, 0 for no paging); `offset` reads the next page. Search is lexical: there is no model and no search by meaning (CON-119). What stands in for meaning is the agent's own: `journal_search` takes `also`, 2 to 6 other wordings of the query (synonyms, the technical terms, the files and components involved, the English form of a question in another language), each searched and the lists fused by weighted RRF, the query counting 1.5 (CON-227).
+
+Search runs in two stages. First the entry points, by words. Then the graph from them: the written links, and after them, marked `derived`, up to 3 `mentions` per hit, the entries that name the same rare subject (a file path under the project's folders, a spec id such as CON-12, a commit hash; rare means at most 1% of entries name it, so a file every other entry names links nothing).
+
+A write is answered with what it may touch: `journal_add`, `mindmap_new`, `flowchart_new` and their `_add` give `possibly_related`, at most 5 entries by rare subject and by words, never one already linked or deprecated. Link those that are. In plan mode, `mode__plan_exit` refuses a plan that points at nothing older than itself (CON-227 S5; see [Modes](modes.md#plan-mode)).
+
+`multitool search bench` measures search on a set of queries over the exported graph (`tools/search-bench`): recall@10, MRR@10, and reach (the answer is a hit or linked from one). Measured 2026-12-08, 58 queries over 2339 entries:
+
+| | recall@10 | MRR@10 | reach |
+|---|---|---|---|
+| the query alone | 0.448 | 0.305 | 0.603 |
+| with `also` | 0.776 | 0.479 | 0.862 |
+| with `also`, Russian queries | 0.773 | 0.413 | 0.864 (0.182 alone) |
+
+The derived mentions change none of these: the set's answers name few rare subjects.
 
 Mind maps and flowcharts join the same graph: their nodes point at the entries they rest on ([Maps](maps.md#refs-to-the-journal)).
 
@@ -90,8 +104,8 @@ Mind maps and flowcharts join the same graph: their nodes point at the entries t
 
 | Tool | For |
 |---|---|
-| `journal_add` | one decision, finding or update, with the why; `blocked_by`, `proof`, `proof_file` as needed |
-| `journal_search` | earlier entries by words, with their linked entries |
+| `journal_add` | one decision, finding or update, with the why; `blocked_by`, `proof`, `proof_file` as needed; answered with `possibly_related` |
+| `journal_search` | earlier entries by words and the agent's `also` wordings, with their linked entries and derived mentions |
 | `journal_get` | one entry in full, with its flags, blockers and links |
 | `journal_list` | entries newest first, by category, tags, flags, feature, open or closed |
 | `journal_agenda` | what is open, on a fresh context: work that can be taken now, `blocked`, `blocker_dropped` |
@@ -144,6 +158,7 @@ The tab lists GitLab, Asana and ClickUp as trackers that are not available yet: 
 - CON-101: evidence first
 - CON-115: `invariant` and `principle` flags
 - CON-118, CON-119: the graph in answers, lexical search
+- CON-227: `also`, derived mentions, `possibly_related`, no island plans, the search bench
 - CON-178, CON-179: `wait-for-decision` and `research`
 - CON-202: `finding` on any entry
 - CON-139 to CON-143: journal todos as GitHub issues

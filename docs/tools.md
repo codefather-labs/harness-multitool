@@ -19,7 +19,7 @@ An agent has two sorts of thing to call:
 
 Before building anything that is not trivial, an agent enters plan mode, even if nobody said plan. After an approved plan, a fix goes on in debug mode; a feature is built, run, then debugged the same way ([ADR 0021](decisions/0021-agent-behaviour.md)).
 
-On a program running as an agent backend, such as Claude Code, the modes come over a second MCP server, `mode`, as `mcp__mode__plan_enter` and so on. Its list is fixed at the start, so outside orchestration those tools are refused rather than absent. There `mode__plan_exit` shows no card: it takes the user's words, quoted, and refuses a plan with no journal entry, mind map or flowchart. The harness cannot refuse that program's own writes as it does on its own loop: plan mode holds from its next message.
+On a program running as an agent backend, such as Claude Code, the modes come over a second MCP server, `mode`, as `mcp__mode__plan_enter` and so on. Its list is fixed at the start, so outside orchestration those tools are refused rather than absent. There `mode__plan_exit` shows no card: it takes the user's words, quoted, and refuses a plan with no journal entry, mind map or flowchart, or one tied to nothing older than itself (CON-227). The harness cannot refuse that program's own writes as it does on its own loop: plan mode holds from its next message.
 
 ## Code and commands
 
@@ -60,8 +60,8 @@ Decisions, findings and work items of the project, kept across sessions.
 
 | Tool | For | Answers |
 |---|---|---|
-| `journal_add` | One decision, finding or update, with the why. `blocked_by` says it cannot close until another entry has; `proof` says in words what shows it was checked; `proof_file`, only if the proof is kept in a file, gives its path, which must exist. | The stored entry. |
-| `journal_search` | Earlier decisions and findings by words, before deciding or redoing something. `depth` says how many hops of links to follow, 2 by default; `offset` asks for the next page of them. | The closest entries whole, with their linked entries as id, title and link (CON-118), how many remain and `next_offset`. |
+| `journal_add` | One decision, finding or update, with the why. `blocked_by` says it cannot close until another entry has; `proof` says in words what shows it was checked; `proof_file`, only if the proof is kept in a file, gives its path, which must exist. | The stored entry, and `possibly_related`: entries it may touch and is not linked to, to link (CON-227). |
+| `journal_search` | Earlier decisions and findings by words, before deciding or redoing something. `also` gives 2 to 6 other wordings: synonyms, the technical terms, file or component names, the English form of a question in another language (CON-227). `depth` says how many hops of links to follow, 2 by default; `offset` asks for the next page of them. | The closest entries whole, with their linked entries as id, title and link (CON-118), then the derived mentions marked `derived` (CON-227), how many remain and `next_offset`. |
 | `journal_get` | One entry in full, before relying on it. `depth` and `offset` as in `journal_search`. | The entry, with its flags, what blocks it and a page of its linked entries as id, title and link (CON-118). |
 | `journal_list` | Entries newest first, by category, tags, flags, feature, open or closed. | A page and the total. |
 | `journal_agenda` | What is open, on a fresh context. Work groups hold what can be taken now; `blocked` waits for another entry; `blocker_dropped` waited for something dropped. | Each entry in brief. |
@@ -86,8 +86,8 @@ Mind maps hold where a long task stands; flowcharts draw how something flows.
 
 | Tool | For | Answers |
 |---|---|---|
-| `mindmap_new`, `flowchart_new` | Starting a map or a chart. | It and its id. |
-| `mindmap_add`, `flowchart_add` | Adding a node, or a symbol with an arrow. A map holds at most `map_max_nodes` nodes (CON-114, 200 by default): past that the add is refused, naming the count and the limit. | The map as it stands, or the refusal. |
+| `mindmap_new`, `flowchart_new` | Starting a map or a chart. | It and its id, and `possibly_related` for its title (CON-227). |
+| `mindmap_add`, `flowchart_add` | Adding a node, or a symbol with an arrow. A map holds at most `map_max_nodes` nodes (CON-114, 200 by default): past that the add is refused, naming the count and the limit. | The map as it stands, with `possibly_related` for the node's text, or the refusal. |
 | `mindmap_show`, `flowchart_show` | Reading one back. | It as an outline. |
 | `map_edit` | A node's text or kind. | The map. |
 | `map_node_state` | A node done, dropped, or open again. | The map. |

@@ -136,7 +136,7 @@ pub fn own_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: plan::EXIT_TOOL.into(),
             description: "HARNESS MODE, not a utility. Show the user the plan and design, after asking what only they can decide and journaling it, and ask to leave plan mode and start the work. Only the user's approval leaves the mode, given by their words in user_said or else when asked: the answer says whether they approved, and if not, what to change.".into(),
-            schema: serde_json::json!({"type": "object", "properties": {"plan": {"type": "string", "description": "The plan in short, with the journal ids of its work items."}, "user_said": {"type": "string", "description": "When the user has just said to implement the plan, their words, quoted exactly from their last message: that is their approval, and they are not asked again. Leave it out otherwise: they will be asked."}}, "required": ["plan"]}),
+            schema: serde_json::json!({"type": "object", "properties": {"plan": {"type": "string", "description": "The plan in short, with the journal ids of its work items."}, "user_said": {"type": "string", "description": "When the user has just said to implement the plan, their words, quoted exactly from their last message: that is their approval, and they are not asked again. Leave it out otherwise: they will be asked."}, "unrelated": {"type": "string", "description": "Only when nothing the project already knows is related to this plan: why. Otherwise tie the plan to what it touches (map_link to the maps it crosses, refs or journal#N to the entries it builds on) and leave this out."}}, "required": ["plan"]}),
         },
         ToolSpec {
             name: ASK_TOOL.into(),
@@ -941,11 +941,14 @@ impl Engine {
     }
 
     /// What this plan lacks, of the calls since plan mode was entered (CON-117).
-    fn plan_lacks(&self) -> Option<String> {
+    /// And whether it is tied to what the project knows (CON-227 S5).
+    fn plan_lacks(&self, exit: &serde_json::Value) -> Option<String> {
         let state = self.state.borrow();
-        let calls: Vec<(&str, &serde_json::Value)> = state.messages.iter().flat_map(|m| &m.content).filter_map(|c| if let Content::ToolUse { name, input, .. } = c { Some((name.as_str(), input)) } else { None }).collect();
-        let from = calls.iter().rposition(|(name, _)| *name == plan::ENTER_TOOL).unwrap_or(0);
-        plan::plan_lacks(calls[from..].iter().copied(), state.orchestra_task)
+        let content = || state.messages.iter().flat_map(|m| &m.content);
+        let outputs: std::collections::HashMap<&str, &str> = content().filter_map(|c| if let Content::ToolResult { id, output, is_error: false } = c { Some((id.as_str(), output.as_str())) } else { None }).collect();
+        let calls: Vec<(&str, &serde_json::Value, Option<&str>)> = content().filter_map(|c| if let Content::ToolUse { id, name, input } = c { Some((name.as_str(), input, outputs.get(id.as_str()).copied())) } else { None }).collect();
+        let from = calls.iter().rposition(|(name, _, _)| *name == plan::ENTER_TOOL).unwrap_or(0);
+        plan::plan_lacks(calls[from..].iter().map(|(n, i, _)| (*n, *i)), state.orchestra_task).or_else(|| plan::plan_unlinked(calls[from..].iter().copied(), exit))
     }
 
     /// The two tools the engine itself answers: the mode is its own state.
@@ -967,7 +970,7 @@ impl Engine {
             return result(reason, true);
         }
         // Every plan holds its strategy and its logic (CON-117).
-        if let Some(lacks) = self.plan_lacks() {
+        if let Some(lacks) = self.plan_lacks(&call.input) {
             return result(lacks, true);
         }
         // Always the user's call: nothing is remembered, and an "always" counts this once.

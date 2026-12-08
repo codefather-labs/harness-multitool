@@ -166,6 +166,12 @@ impl Memory for JournalMemory {
         ready(result.map(|hits| hits.into_iter().map(|h| record(h.entry)).collect()).map_err(fail))
     }
 
+    fn journal_related<'a>(&'a self, text: &'a str, exclude: &'a [u64]) -> BoxFuture<'a, PluginResult<Vec<RelatedCandidate>>> {
+        let exclude: Vec<i64> = exclude.iter().map(|id| *id as i64).collect();
+        let found = journal::related_candidates(&self.conn.borrow(), text, &exclude, journal::RELATED_CANDIDATES);
+        ready(found.map(|c| c.into_iter().map(|(id, title, why)| RelatedCandidate { id: id as u64, title, why }).collect()).map_err(fail))
+    }
+
     fn journal_get(&self, id: u64) -> BoxFuture<'_, PluginResult<Option<JournalRecord>>> {
         let conn = self.conn.borrow();
         let found = journal::get(&conn, id as i64).and_then(|entry| {

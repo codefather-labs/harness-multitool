@@ -310,6 +310,61 @@ fn mentions_of(conn: &Connection, id: i64, skip: &HashSet<i64>) -> Result<Vec<(i
     Ok(ranked.into_iter().take(MENTIONS_PER_HIT).map(|(id, (_, subject))| (id, subject)).collect())
 }
 
+/// The most possibly-related entries a write is answered with (CON-227 S5).
+pub const RELATED_CANDIDATES: usize = 5;
+
+/// Entries that may be related to `text` (CON-227 S5): those naming its rare subjects, and those
+/// lexical search finds for its words, fused by RRF, the subjects weighted higher. Never one of
+/// `exclude`, an entry linked to one of them, or a deprecated one. Each (id, title, why).
+pub fn related_candidates(conn: &Connection, text: &str, exclude: &[i64], k: usize) -> Result<Vec<(i64, String, String)>> {
+    let mut skip: HashSet<i64> = exclude.iter().copied().collect();
+    for id in exclude {
+        skip.extend(links_of(conn, *id)?.into_iter().map(|l| l.id));
+    }
+    let total: f64 = conn.query_row("SELECT COUNT(*) FROM entries", [], |r| r.get::<_, i64>(0))?.max(1) as f64;
+    let cap = ((total * 0.01).ceil() as i64).max(2);
+    // By subject: each other entry scored by the idf of what it shares, its rarest named.
+    let mut by_subject: HashMap<i64, (f64, String)> = HashMap::new();
+    let mut df_of = conn.prepare_cached("SELECT COUNT(*) FROM entry_subjects WHERE subject = ?1")?;
+    let mut naming = conn.prepare_cached("SELECT entry_id FROM entry_subjects WHERE subject = ?1")?;
+    for (subject, _) in subjects(text) {
+        let df: i64 = df_of.query_row(params![subject], |r| r.get(0))?;
+        if df == 0 || df > cap {
+            continue;
+        }
+        let idf = (total / df as f64).ln();
+        for other in naming.query_map(params![subject], |r| r.get::<_, i64>(0))? {
+            let other = other?;
+            if skip.contains(&other) {
+                continue;
+            }
+            let e = by_subject.entry(other).or_insert((0.0, String::new()));
+            if idf > e.0 || e.1.is_empty() {
+                e.1 = subject.clone();
+            }
+            e.0 += idf;
+        }
+    }
+    let mut subject_list: Vec<(i64, f64)> = by_subject.iter().map(|(id, (s, _))| (*id, *s)).collect();
+    subject_list.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal).then(b.0.cmp(&a.0)));
+    // By words: the text's start, as search reads it.
+    let words: String = text.chars().take(1000).collect();
+    let lexical: Vec<(i64, f64)> = lexical_ids(conn, &words, &Filter::default(), (k * 4 + skip.len()).min(200))?.into_iter().filter(|(id, _)| !skip.contains(id)).collect();
+    let mut out = Vec::new();
+    for (id, _) in rrf_lists(&[(subject_list.as_slice(), 1.5), (lexical.as_slice(), 1.0)]) {
+        let Some(entry) = get(conn, id)? else { continue };
+        if entry.flags.iter().any(|f| f.flag == "deprecated") {
+            continue;
+        }
+        let why = by_subject.get(&id).map_or_else(|| "words".to_string(), |(_, s)| format!("names {s}"));
+        out.push((id, title(&entry.body), why));
+        if out.len() == k {
+            break;
+        }
+    }
+    Ok(out)
+}
+
 /// Journals written before links existed get theirs once, from the text.
 fn backfill_links(conn: &mut Connection) -> Result<()> {
     let done: Option<String> =
@@ -2595,6 +2650,30 @@ mod tests {
         c.execute("DELETE FROM entries WHERE id = ?1", params![b]).unwrap();
         let left: i64 = c.query_row("SELECT COUNT(*) FROM entry_subjects WHERE entry_id = ?1", params![b], |r| r.get(0)).unwrap();
         assert_eq!(left, 0);
+    }
+
+    /// CON-227 S5: what a write may be related to, by a rare subject and by words; never itself,
+    /// what it is linked to, or a deprecated entry; nothing for what shares nothing.
+    #[test]
+    fn related_candidates_by_subject_and_words() {
+        let (_d, mut c) = journal();
+        let (_, relay) = add(&mut c, &entry("The relay dir is named by an id, crates/daemon/src/relay.rs.", "decision", &["relay"]), 1).unwrap();
+        let (_, voice) = add(&mut c, &entry("Telegram voice notes are transcribed by whisper on this machine.", "finding", &["voice"]), 2).unwrap();
+        let (_, old) = add(&mut c, &entry("Whisper transcription was slow on the old machine.", "finding", &["voice"]), 3).unwrap();
+        mark(&mut c, old, &["deprecated".to_string()], 5).unwrap();
+        for n in 0..30 {
+            add(&mut c, &entry(&format!("Filler {n} about poker tables."), "note", &["misc"]), 10 + n).unwrap();
+        }
+        let (_, new) = add(&mut c, &entry("A socket path too long in crates/daemon/src/relay.rs on macOS.", "bug", &["relay"]), 100).unwrap();
+        let got = related_candidates(&c, "A socket path too long in crates/daemon/src/relay.rs on macOS.", &[new], 5).unwrap();
+        assert_eq!(got.first().map(|g| (g.0, g.2.as_str())), Some((relay, "names crates/daemon/src/relay.rs")), "{got:?}");
+        assert!(got.iter().all(|g| g.0 != new));
+        let words = related_candidates(&c, "voice transcription with whisper", &[], 5).unwrap();
+        assert_eq!(words.iter().map(|g| (g.0, g.2.as_str())).collect::<Vec<_>>(), vec![(voice, "words")], "the deprecated one left out");
+        assert!(related_candidates(&c, "quantum chromodynamics", &[], 5).unwrap().is_empty());
+        // Linked already: not a candidate.
+        link(&mut c, new, relay, "cites").unwrap();
+        assert!(related_candidates(&c, "A socket path too long in crates/daemon/src/relay.rs on macOS.", &[new], 5).unwrap().iter().all(|g| g.0 != relay));
     }
 
     #[test]

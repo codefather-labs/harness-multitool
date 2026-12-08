@@ -550,6 +550,12 @@ impl DaemonHost {
                 if let Some(lacks) = harness_core::plan::plan_lacks(calls, task) {
                     return Err(lacks);
                 }
+                // Tied to what the project knows (CON-227 S5), by each call and its answer.
+                let outputs: HashMap<&str, &str> = log[entered..].iter().filter_map(|entry| if let harness_api::Event::ToolResult { id, output, is_error: false } = &entry.event { Some((id.as_str(), output.as_str())) } else { None }).collect();
+                let calls = log[entered..].iter().filter_map(|entry| if let harness_api::Event::ToolRequested { call, .. } = &entry.event { Some((call.name.as_str(), &call.input, outputs.get(call.id.as_str()).copied())) } else { None });
+                if let Some(island) = harness_core::plan::plan_unlinked(calls, op) {
+                    return Err(island);
+                }
                 if !approved {
                     // A plan that holds up goes to the user's Telegram as well, with a button to
                     // approve it (CON-161). A slave's plan is its master's, not the user's.

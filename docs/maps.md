@@ -107,7 +107,7 @@ A plan holds both forms ([agent workflow](agent-workflow.md#4-in-plan-mode), W-3
 - a mind map of the strategy: its decisions, its work and the proofs it will produce, with `refs` to journal entries;
 - a flowchart of the logic branches of the planned behaviour, with its outcomes.
 
-`mode__plan_exit` refuses a plan whose map or chart is empty (CON-117). A slave's mind map also points at its task (CON-111). See [Modes](modes.md#plan-mode).
+`mode__plan_exit` refuses a plan whose map or chart is empty (CON-117), and a plan tied to nothing older than itself (CON-227). `mindmap_new`, `flowchart_new` and their `_add` answer with `possibly_related`: the entries a map may build on. A slave's mind map also points at its task (CON-111). See [Modes](modes.md#plan-mode).
 
 A long task or a hunt for a cause keeps a mind map too (W-48): where it is, what it suspects, what is ruled out.
 

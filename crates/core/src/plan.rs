@@ -188,6 +188,53 @@ pub fn plan_lacks<'a>(calls: impl Iterator<Item = (&'a str, &'a serde_json::Valu
     (!lacks.is_empty()).then(|| format!("A plan holds its strategy and its logic, and this one has not: {}. Then call this again.", lacks.join("; and ")))
 }
 
+/// Whether a plan is tied to what the project already knows (CON-227 S5, journal#2349): no island
+/// in the knowledge graph. Of the calls since plan mode was entered, each with its result's text when
+/// there is one, it is when any of them
+/// - links one of its maps to another map (`map_link` with `to_map`);
+/// - points a map node's `refs` (or `map_ref`, a `journal_link`), or cites as `journal#N` in a journal entry's body, an entry this
+///   plan did not make (the ids its journal_add calls answered);
+/// - or the journal was empty before the plan: the first entry it made is #1.
+///
+/// Otherwise the plan is refused, unless plan_exit's `unrelated` says why nothing is related.
+pub fn plan_unlinked<'a>(calls: impl Iterator<Item = (&'a str, &'a serde_json::Value, Option<&'a str>)>, exit: &serde_json::Value) -> Option<String> {
+    if exit["unrelated"].as_str().is_some_and(|why| why.trim().chars().count() >= 10) {
+        return None;
+    }
+    let mut made: Vec<u64> = Vec::new();
+    let mut pointed: Vec<u64> = Vec::new();
+    for (name, input, output) in calls {
+        match name.rsplit("__").next().unwrap_or(name) {
+            // A link between two maps; a link of entries or a map link's refs count by what they point at.
+            "map_link" if input["to_map"].as_u64().is_some_and(|to| Some(to) != input["map"].as_u64()) => return None,
+            "map_link" => pointed.extend(input["refs"].as_array().into_iter().flatten().filter_map(|r| r.as_u64())),
+            "journal_link" => pointed.extend(["from", "to", "id", "other"].iter().filter_map(|k| input[*k].as_u64())),
+            "journal_add" => {
+                if let Some(id) = output.and_then(|o| serde_json::from_str::<serde_json::Value>(o).ok()).and_then(|o| o["id"].as_u64()) {
+                    made.push(id);
+                }
+                pointed.extend(cited(input["body"].as_str().unwrap_or_default()));
+            }
+            "mindmap_add" | "flowchart_add" | "map_ref" => {
+                pointed.extend(["refs", "entries"].iter().flat_map(|k| input[*k].as_array().into_iter().flatten()).filter_map(|r| r.as_u64()));
+            }
+            _ => {}
+        }
+    }
+    if made.iter().min() == Some(&1) || pointed.iter().any(|id| !made.contains(id)) {
+        return None;
+    }
+    Some(
+        "This plan is an island: nothing of it points at what the project already knows. Find what it touches with journal_search (with also), and tie the plan to it: a map_link from its maps to the maps it crosses, a ref or a journal#N to the entries it builds on, or journal_link. Then call this again. If nothing at all is related, say why in plan_exit's unrelated."
+            .to_string(),
+    )
+}
+
+/// The ids an entry's text cites as `journal#N`.
+fn cited(body: &str) -> Vec<u64> {
+    body.split("journal#").skip(1).filter_map(|rest| rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()).collect()
+}
+
 /// How the harness answers a slave's program's request (CON-103).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScriptEdit {
@@ -429,6 +476,31 @@ mod tests {
     }
 
     /// CON-117: every plan; CON-111: a slave's map at its task.
+    /// CON-227 S5: a plan whose maps and entries point only at what the plan made is an island.
+    #[test]
+    fn a_plan_tied_to_nothing_old_is_refused() {
+        use serde_json::json;
+        let made = |id: u64| Some(Box::leak(json!({"id": id}).to_string().into_boxed_str()) as &str);
+        let add = json!({"body": "Todo: the parser."});
+        let at_new = json!({"map": 3, "text": "t", "refs": [40]});
+        let at_old = json!({"map": 3, "text": "t", "refs": [12]});
+        let cites_old = json!({"body": "Todo: the parser, after journal#12."});
+        let own_link = json!({"map": 3, "from": 1, "to": 2});
+        let cross = json!({"map": 3, "from": 1, "to": 5, "to_map": 9});
+        let none = json!({});
+        let island = |calls: &[(&'static str, &'static serde_json::Value, Option<&'static str>)], exit: &serde_json::Value| plan_unlinked(calls.iter().copied(), exit);
+        let leak = |v: serde_json::Value| &*Box::leak(Box::new(v));
+        let (add, at_new, at_old, cites_old, own_link, cross) = (leak(add), leak(at_new), leak(at_old), leak(cites_old), leak(own_link), leak(cross));
+        let refused = island(&[("journal_add", add, made(40)), ("mindmap_add", at_new, None), ("map_link", own_link, None)], &none).expect("an island");
+        assert!(refused.contains("island") && refused.contains("unrelated"), "{refused}");
+        assert!(island(&[("journal_add", add, made(40)), ("mindmap_add", at_old, None)], &none).is_none(), "a ref to an older entry");
+        assert!(island(&[("mcp__harness__journal_add", cites_old, made(40))], &none).is_none(), "a journal#N of an older entry");
+        assert!(island(&[("journal_add", add, made(40)), ("mcp__harness__map_link", cross, None)], &none).is_none(), "a link to another map");
+        assert!(island(&[("journal_add", add, made(1)), ("mindmap_add", leak(json!({"map": 1, "refs": [1]})), None)], &none).is_none(), "the journal was empty");
+        assert!(island(&[("journal_add", add, made(40))], &json!({"unrelated": "a new project, nothing came before it"})).is_none());
+        assert!(island(&[("journal_add", add, made(40))], &json!({"unrelated": "none"})).is_some(), "a reason, not a word");
+    }
+
     #[test]
     fn a_plan_needs_a_map_with_refs_and_a_chart_with_blocks() {
         let at_seven = serde_json::json!({"refs": [575, 7]});

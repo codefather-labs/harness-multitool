@@ -651,6 +651,35 @@ fn plan_mode_refuses_changes_and_only_the_user_ends_it() {
     assert!(requests[0]["tools"].to_string().contains("mode__plan_exit"));
 }
 
+/// CON-227 S5 (journal#2349): a plan that points only at what it made is an island and goes back;
+/// once a map node points at an older entry, the user is asked.
+#[test]
+fn an_island_plan_goes_back_until_it_points_at_what_came_before() {
+    let root = temp_dir("plan-island");
+    let data = temp_dir("plan-island-data");
+    let (url, _) = fake_endpoint(vec![
+        anthropic_turn(Some(("o1", "journal_add", json!({"body": "The parser reads TOML.", "category": "decision", "tags": ["parser"]}))), "Noted."),
+        anthropic_turn(Some(("i1", "mode__plan_enter", json!({}))), "Planning."),
+        anthropic_turn(Some(("i2", "journal_add", json!({"body": "Todo: the parser reads YAML too.", "category": "todo", "tags": ["parser"]}))), ""),
+        anthropic_turn(Some(("i3", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [2]}))), ""),
+        anthropic_turn(Some(("i4", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
+        anthropic_turn(Some(("i5", "mode__plan_exit", json!({"plan": "YAML too."}))), "Asking."),
+        anthropic_turn(Some(("i6", "mindmap_add", json!({"map": 1, "text": "the parser as it is", "refs": [1]}))), ""),
+        anthropic_turn(Some(("i7", "mode__plan_exit", json!({"plan": "YAML too."}))), "Asking."),
+        anthropic_turn(None, "Waiting for you."),
+    ]);
+    let mut s = settings(&url, "k");
+    s.plan_first = Some("off".into());
+    let mut sessions = Sessions::new(hermetic_factory(s, root.clone(), data.clone().into()), root.clone());
+    let (entries, _, asked) = drive(&mut sessions, &["plan YAML"], Answer::AlwaysAllow);
+    let result = |id: &str| entries.iter().find_map(|e| if let Event::ToolResult { id: i, output, is_error } = &e.event { (i == id).then(|| (*is_error, output.clone())) } else { None });
+    let (refused, said) = result("i5").expect("i5 answered");
+    assert!(refused && said.contains("island"), "{said}");
+    let (_, added) = result("i2").unwrap();
+    assert!(added.contains("possibly_related") && added.contains("The parser reads TOML"), "the write names the older entry: {added}");
+    assert_eq!(asked, 1, "the second plan_exit asks the user: {entries:?}");
+}
+
 #[test]
 fn a_refused_plan_stays_on_and_a_resume_restores_the_mode() {
     let root = temp_dir("plan2");

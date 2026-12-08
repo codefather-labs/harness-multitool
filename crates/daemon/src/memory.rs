@@ -35,6 +35,7 @@ pub enum Call {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         also: Vec<String>,
     },
+    JournalRelated { text: String, exclude: Vec<u64> },
     JournalGet { id: u64 },
     JournalClose { id: u64, resolution: String },
     JournalBinding { limit: usize },
@@ -61,6 +62,7 @@ pub fn serve(store: &dyn Memory, call: Call) -> Result<Value, String> {
     match call {
         Call::JournalAdd { entry } => answer(crate::now_ready(store.journal_add(entry))),
         Call::JournalSearch { query, also } => answer(crate::now_ready(store.journal_search_also(&query, &also))),
+        Call::JournalRelated { text, exclude } => answer(crate::now_ready(store.journal_related(&text, &exclude))),
         Call::JournalGet { id } => answer(crate::now_ready(store.journal_get(id))),
         Call::JournalClose { id, resolution } => answer(crate::now_ready(store.journal_close(id, &resolution))),
         Call::JournalBinding { limit } => answer(crate::now_ready(store.journal_binding(limit))),
@@ -118,6 +120,9 @@ impl Memory for DaemonMemory {
     }
     fn journal_search_also<'a>(&'a self, query: &'a str, also: &'a [String]) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> {
         self.ready(Call::JournalSearch { query: query.to_string(), also: also.to_vec() })
+    }
+    fn journal_related<'a>(&'a self, text: &'a str, exclude: &'a [u64]) -> BoxFuture<'a, PluginResult<Vec<RelatedCandidate>>> {
+        self.ready(Call::JournalRelated { text: text.to_string(), exclude: exclude.to_vec() })
     }
     fn journal_get(&self, id: u64) -> BoxFuture<'_, PluginResult<Option<JournalRecord>>> {
         self.ready(Call::JournalGet { id })

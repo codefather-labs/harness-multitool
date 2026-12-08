@@ -304,15 +304,32 @@ fn more<'a>(memory: &'a dyn Memory, op: PluginResult<MemoryOp>) -> BoxFuture<'a,
 
 fn map_new<'a>(memory: &'a dyn Memory, input: &'a Value, kind: MapKind) -> BoxFuture<'a, PluginResult<Value>> {
     let start = require(input, "title").map(|title| memory.map_new(kind, title, input["direction"].as_str()));
-    finish_map(start)
+    finish_map(memory, start, input["title"].as_str().unwrap_or_default(), Vec::new())
 }
 
-/// Waits out a map operation and gives its map as the tool's JSON.
-fn finish_map<'a>(start: PluginResult<BoxFuture<'a, PluginResult<MapData>>>) -> BoxFuture<'a, PluginResult<Value>> {
+/// Waits out a map operation and gives its map as the tool's JSON, with the entries `text` may be
+/// related to (CON-227 S5).
+fn finish_map<'a>(memory: &'a dyn Memory, start: PluginResult<BoxFuture<'a, PluginResult<MapData>>>, text: &'a str, refs: Vec<u64>) -> BoxFuture<'a, PluginResult<Value>> {
     Box::pin(async move {
         let map = start?.await?;
-        Ok(serde_json::to_value(map).expect("a map serialises"))
+        let mut answer = serde_json::to_value(map).expect("a map serialises");
+        with_related(memory, &mut answer, text, &refs).await;
+        Ok(answer)
     })
+}
+
+/// What a write's answer says of the entries it may be related to and is not linked to (CON-227
+/// S5), so the agent links those that are: `possibly_related`, left out when there are none or the
+/// store cannot tell.
+pub const POSSIBLY_RELATED_HOW: &str = "Entries this may be related to and is not linked to. Link those that are: journal_link, a map node's refs, or map_link to their maps.";
+
+async fn with_related(memory: &dyn Memory, answer: &mut Value, text: &str, exclude: &[u64]) {
+    if let Ok(found) = memory.journal_related(text, exclude).await
+        && !found.is_empty()
+        && let Some(object) = answer.as_object_mut()
+    {
+        object.insert("possibly_related".into(), json!({"entries": found, "how": POSSIBLY_RELATED_HOW}));
+    }
 }
 
 fn map_add<'a>(memory: &'a dyn Memory, input: &'a Value) -> BoxFuture<'a, PluginResult<Value>> {
@@ -327,7 +344,7 @@ fn map_add<'a>(memory: &'a dyn Memory, input: &'a Value) -> BoxFuture<'a, Plugin
         };
         Ok(memory.map_add(number(input, "map")?, node))
     })();
-    finish_map(start)
+    finish_map(memory, start, input["text"].as_str().unwrap_or_default(), ids(&input["refs"]))
 }
 
 fn map_show<'a>(memory: &'a dyn Memory, input: &'a Value) -> BoxFuture<'a, PluginResult<Value>> {
@@ -384,8 +401,12 @@ pub fn tool(memory: Rc<dyn Memory>, name: &str, map_max_nodes: u64, search_max_l
                         blocked_by: input["blocked_by"].as_u64(),
                         proofs: strings(&input["proof"]).into_iter().chain(strings(&input["proof_file"])).collect(),
                     };
+                    let body = entry.body.clone();
                     let record = memory.journal_add(entry).await?;
-                    Ok(serde_json::to_value(record).expect("an entry serialises"))
+                    let id = record.id;
+                    let mut answer = serde_json::to_value(record).expect("an entry serialises");
+                    with_related(memory, &mut answer, &body, &[id]).await;
+                    Ok(answer)
                 })
             },
         ),
