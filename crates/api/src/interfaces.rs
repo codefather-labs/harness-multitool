@@ -398,6 +398,12 @@ pub struct NewMapNode {
 pub trait Memory {
     fn journal_add(&self, entry: JournalEntry) -> BoxFuture<'_, PluginResult<JournalRecord>>;
     fn journal_search(&self, query: &str) -> BoxFuture<'_, PluginResult<Vec<JournalRecord>>>;
+    /// journal_search with the agent's other wordings of the query, fused (CON-227 S1). A store
+    /// that cannot fuse answers the query alone.
+    fn journal_search_also<'a>(&'a self, query: &'a str, also: &'a [String]) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> {
+        let _ = also;
+        self.journal_search(query)
+    }
     fn journal_get(&self, id: u64) -> BoxFuture<'_, PluginResult<Option<JournalRecord>>>;
     fn journal_close(&self, id: u64, resolution: &str) -> BoxFuture<'_, PluginResult<()>>;
     /// The specifications and constraints that bind the project, newest first.

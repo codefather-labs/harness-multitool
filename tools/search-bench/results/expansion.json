@@ -1,6 +1,6 @@
 {
   "entries": 2339,
-  "mode": "expansion",
+  "mode": "expansion, query weight 1.5",
   "outcomes": [
     {
       "kind": "paraphrase",
@@ -41,8 +41,8 @@
     {
       "kind": "paraphrase",
       "q": "q07",
-      "rank": null,
-      "reached": false
+      "rank": 9,
+      "reached": true
     },
     {
       "kind": "russian",
@@ -143,7 +143,7 @@
     {
       "kind": "russian",
       "q": "q26",
-      "rank": 1,
+      "rank": 2,
       "reached": true
     },
     {
@@ -185,7 +185,7 @@
     {
       "kind": "russian",
       "q": "q35",
-      "rank": 1,
+      "rank": 2,
       "reached": true
     },
     {
@@ -215,7 +215,7 @@
     {
       "kind": "russian",
       "q": "q41",
-      "rank": 4,
+      "rank": 5,
       "reached": true
     },
     {
@@ -239,7 +239,7 @@
     {
       "kind": "paraphrase",
       "q": "q46",
-      "rank": 7,
+      "rank": 5,
       "reached": true
     },
     {
@@ -281,7 +281,7 @@
     {
       "kind": "russian",
       "q": "q53",
-      "rank": 5,
+      "rank": 8,
       "reached": true
     },
     {
@@ -305,7 +305,7 @@
     {
       "kind": "paraphrase",
       "q": "q58",
-      "rank": 4,
+      "rank": 2,
       "reached": true
     },
     {
@@ -330,13 +330,13 @@
       "kind": "russian",
       "q": "q62",
       "rank": null,
-      "reached": false
+      "reached": true
     },
     {
       "kind": "paraphrase",
       "q": "q64",
       "rank": null,
-      "reached": false
+      "reached": true
     },
     {
       "kind": "russian",
@@ -353,10 +353,10 @@
   ],
   "scores": {
     "all": {
-      "mrr_at_10": 0.491,
+      "mrr_at_10": 0.479,
       "queries": 58,
-      "reach": 0.81,
-      "recall_at_10": 0.759
+      "reach": 0.862,
+      "recall_at_10": 0.776
     },
     "exact": {
       "mrr_at_10": 0.804,
@@ -365,15 +365,15 @@
       "recall_at_10": 1.0
     },
     "paraphrase": {
-      "mrr_at_10": 0.319,
+      "mrr_at_10": 0.338,
       "queries": 22,
-      "reach": 0.682,
-      "recall_at_10": 0.591
+      "reach": 0.773,
+      "recall_at_10": 0.636
     },
     "russian": {
-      "mrr_at_10": 0.464,
+      "mrr_at_10": 0.413,
       "queries": 22,
-      "reach": 0.818,
+      "reach": 0.864,
       "recall_at_10": 0.773
     }
   }

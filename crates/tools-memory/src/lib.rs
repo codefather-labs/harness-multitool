@@ -188,8 +188,14 @@ async fn add_graph(memory: &dyn Memory, name: &str, answer: &mut Value, input: &
 /// What an agent's journal_search answers, whole (CON-218): the closest entries, then `linked`. The
 /// tool answers with it, and so does the project dashboard's search, so both show the same thing.
 /// `input` is the tool's: {query, depth?, offset?}.
+/// What journal_search says to the agent (CON-227 S1, journal#2351): the search matches words, so
+/// the agent gives `also`. The bench's also lists were written from this very text
+/// (tools/search-bench/also-prompt.txt).
+pub const JOURNAL_SEARCH_HOW: &str = "Search the project's journal for earlier decisions and findings, before deciding something or redoing work. The search matches words, not meaning, and the journal is written in English. So give `also`: 2 to 6 other ways the same thing may be worded in an entry, each a short query of its own: synonyms and near words, the technical terms an engineer would write, the names of the components, commands or files it would involve, and the English form when you ask in another language. Each is searched as well and the results are fused. Answers with the closest entries whole, and `linked`: what links reach from them, each only as id, title and link, nearest first. `depth` says how many hops, 2 by default; when `next_offset` is there, the same call with `offset` gives the next page. Trust a replaced or deprecated entry only as history.";
+
 pub async fn search_answer(memory: &dyn Memory, input: &Value, max_linked: u64) -> PluginResult<Value> {
-    let found = memory.journal_search(require(input, "query")?).await?;
+    let also: Vec<String> = input["also"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default();
+    let found = memory.journal_search_also(require(input, "query")?, &also).await?;
     let mut answer = json!({"entries": found});
     add_graph(memory, "journal_search", &mut answer, input, max_linked).await?;
     Ok(answer)
@@ -385,11 +391,12 @@ pub fn tool(memory: Rc<dyn Memory>, name: &str, map_max_nodes: u64, search_max_l
         ),
         "journal_search" => tool(
             "journal_search",
-            "Search the project's journal by words for earlier decisions and findings, before deciding something or redoing work. Answers with the closest entries whole, and `linked`: what links reach from them, each only as id, title and link, nearest first. `depth` says how many hops, 2 by default; when `next_offset` is there, the same call with `offset` gives the next page. Trust a replaced or deprecated entry only as history.",
-            || object(json!({"query": {"type": "string"}, "depth": {"type": "integer"}, "offset": {"type": "integer"}}), &["query"]),
+            JOURNAL_SEARCH_HOW,
+            || object(json!({"query": {"type": "string"}, "also": {"type": "array", "items": {"type": "string"}, "maxItems": 6, "description": "2 to 6 other wordings: synonyms, the technical terms, likely component, command or file names, and the English form of a query in another language."}, "depth": {"type": "integer"}, "offset": {"type": "integer"}}), &["query"]),
             |memory, input| {
                 Box::pin(async move {
-                    let found = memory.journal_search(require(input, "query")?).await?;
+                    let also: Vec<String> = input["also"].as_array().map(|a| a.iter().filter_map(|w| w.as_str().map(str::to_string)).collect()).unwrap_or_default();
+                    let found = memory.journal_search_also(require(input, "query")?, &also).await?;
                     Ok(json!({"entries": found}))
                 })
             },
@@ -796,7 +803,14 @@ mod tests {
     /// search_answer itself, so one function makes both; here it holds the entries and their graph,
     /// with the depth, offset and page it was given.
     #[test]
-    fn search_answer_is_the_entries_and_their_graph() {
+    fn the_search_tool_says_what_the_bench_measured() {
+        // The bench's also lists were written from this text: they must stay one (CON-227 S1).
+        assert_eq!(JOURNAL_SEARCH_HOW, include_str!("../../../tools/search-bench/also-prompt.txt").trim());
+        assert!(JOURNAL_SEARCH_HOW.contains("`also`") && JOURNAL_SEARCH_HOW.contains("English form"));
+    }
+
+    #[test]
+        fn search_answer_is_the_entries_and_their_graph() {
         let memory = Rc::new(Graphs::default());
         let input = json!({"query": "q", "depth": 3, "offset": 2});
         let direct = now(Box::pin(search_answer(memory.as_ref(), &input, 100))).unwrap();

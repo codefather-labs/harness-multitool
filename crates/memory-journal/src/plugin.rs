@@ -161,6 +161,11 @@ impl Memory for JournalMemory {
         ready(result.map(|(_, hits)| hits.into_iter().map(|h| record(h.entry)).collect()).map_err(fail))
     }
 
+    fn journal_search_also<'a>(&'a self, query: &'a str, also: &'a [String]) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> {
+        let result = journal::search_expanded(&self.conn.borrow(), query, also, &journal::Filter::default(), 10);
+        ready(result.map(|hits| hits.into_iter().map(|h| record(h.entry)).collect()).map_err(fail))
+    }
+
     fn journal_get(&self, id: u64) -> BoxFuture<'_, PluginResult<Option<JournalRecord>>> {
         let conn = self.conn.borrow();
         let found = journal::get(&conn, id as i64).and_then(|entry| {

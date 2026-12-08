@@ -25,12 +25,12 @@ pub struct Query {
 }
 
 /// How the queries are searched.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Mode {
     /// The query alone, as journal_search ran before CON-227.
     Lexical,
-    /// The query and its `also`, fused (S1).
-    Expansion,
+    /// The query and its `also`, fused (S1), the query weighted as given.
+    Expansion(f64),
 }
 
 /// One query's outcome.
@@ -103,7 +103,7 @@ pub fn hits(conn: &Connection, q: &Query, mode: Mode) -> Result<Vec<i64>> {
     let filter = journal::Filter::default();
     let ids = match mode {
         Mode::Lexical => journal::search(conn, &q.query, None, journal::SearchMode::Lexical, &filter, 10)?.1.into_iter().map(|h| h.entry.id).collect(),
-        Mode::Expansion => journal::search_expanded(conn, &q.query, &q.also, &filter, 10)?.into_iter().map(|h| h.entry.id).collect(),
+        Mode::Expansion(weight) => journal::search_weighted(conn, &q.query, &q.also, weight, &filter, 10)?.into_iter().map(|h| h.entry.id).collect(),
     };
     Ok(ids)
 }

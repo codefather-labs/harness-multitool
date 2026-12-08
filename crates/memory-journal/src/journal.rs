@@ -1953,11 +1953,20 @@ pub fn search(
 /// The most `also` wordings one search takes (CON-227 S1).
 pub const MAX_ALSO: usize = 6;
 
+/// How much the agent's own query counts in the fusion against each of its `also` wordings
+/// (CON-227 S1): set by the bench.
+pub const QUERY_WEIGHT: f64 = 1.5;
+
 /// journal_search with the agent's other wordings (CON-227 S1, journal#2344): the lexical search
 /// runs for the query and for each of `also` (synonyms, the technical terms, the English form of a
 /// query asked in another language), and the lists are fused by RRF. With no `also` it answers as
 /// `search` in lexical mode does.
 pub fn search_expanded(conn: &Connection, query: &str, also: &[String], filter: &Filter, top_k: usize) -> Result<Vec<Hit>> {
+    search_weighted(conn, query, also, QUERY_WEIGHT, filter, top_k)
+}
+
+/// search_expanded with the query's weight given, for the bench to tune it.
+pub fn search_weighted(conn: &Connection, query: &str, also: &[String], query_weight: f64, filter: &Filter, top_k: usize) -> Result<Vec<Hit>> {
     let wordings: Vec<&str> = also.iter().map(|a| a.trim()).filter(|a| !a.is_empty() && *a != query.trim()).take(MAX_ALSO).collect();
     if wordings.is_empty() {
         return Ok(search(conn, query, None, SearchMode::Lexical, filter, top_k)?.1);
@@ -1968,7 +1977,7 @@ pub fn search_expanded(conn: &Connection, query: &str, also: &[String], filter: 
     for w in &wordings {
         lists.push(lexical_ids(conn, w, filter, candidates)?);
     }
-    let refs: Vec<&[(i64, f64)]> = lists.iter().map(Vec::as_slice).collect();
+    let refs: Vec<(&[(i64, f64)], f64)> = lists.iter().enumerate().map(|(n, l)| (l.as_slice(), if n == 0 { query_weight } else { 1.0 })).collect();
     let mut hits = Vec::new();
     for (id, score) in rrf_lists(&refs).into_iter().take(top_k) {
         if let Some(entry) = get(conn, id)? {
@@ -2014,16 +2023,16 @@ fn dense_ids(conn: &Connection, embedding: &[f32], filter: &Filter, k: usize) ->
 }
 
 fn rrf(a: &[(i64, f64)], b: &[(i64, f64)]) -> Vec<(i64, f64)> {
-    rrf_lists(&[a, b])
+    rrf_lists(&[(a, 1.0), (b, 1.0)])
 }
 
 /// Reciprocal rank fusion of any number of ranked lists (k = RRF_K): an id high in several lists
 /// comes first; ties go to the newer entry.
-fn rrf_lists(lists: &[&[(i64, f64)]]) -> Vec<(i64, f64)> {
+fn rrf_lists(lists: &[(&[(i64, f64)], f64)]) -> Vec<(i64, f64)> {
     let mut scores: HashMap<i64, f64> = HashMap::new();
-    for list in lists {
+    for (list, weight) in lists {
         for (rank, (id, _)) in list.iter().enumerate() {
-            *scores.entry(*id).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
+            *scores.entry(*id).or_default() += weight / (RRF_K + rank as f64 + 1.0);
         }
     }
     let mut out: Vec<(i64, f64)> = scores.into_iter().collect();
@@ -2400,6 +2409,31 @@ mod tests {
             salience: "medium".into(),
             ..Default::default()
         }
+    }
+
+    /// CON-227 S1: an `also` wording finds what the query's own words miss; with none the answer is
+    /// the lexical search's; the fusion is stable.
+    #[test]
+    fn also_wordings_find_what_the_query_misses() {
+        let (_d, mut c) = journal();
+        let (_, parser) = add(&mut c, &entry("The tokenizer splits identifiers at underscores before indexing.", "decision", &["search"]), 1).unwrap();
+        let (_, other) = add(&mut c, &entry("Telegram voice notes are transcribed on this machine.", "finding", &["voice"]), 2).unwrap();
+        let f = Filter::default();
+        let ids = |hits: Vec<Hit>| hits.into_iter().map(|h| h.entry.id).collect::<Vec<_>>();
+        // The query's words are not in the entry: a Russian question.
+        assert!(ids(search_expanded(&c, "как режутся имена при поиске", &[], &f, 10).unwrap()).is_empty());
+        let found = ids(search_expanded(&c, "как режутся имена при поиске", &["tokenizer identifiers".into(), "split names underscores".into()], &f, 10).unwrap());
+        assert_eq!(found, vec![parser], "the English wording finds it, and nothing else");
+        // No also: the same as lexical search.
+        let plain = ids(search(&c, "voice notes", None, SearchMode::Lexical, &f, 10).unwrap().1);
+        assert_eq!(ids(search_expanded(&c, "voice notes", &[], &f, 10).unwrap()), plain);
+        assert_eq!(plain, vec![other]);
+        // The same call twice, the same order.
+        let twice = |_: u8| ids(search_expanded(&c, "voice", &["tokenizer".into(), "notes".into()], &f, 10).unwrap());
+        assert_eq!(twice(1), twice(2));
+        // An `also` equal to the query, or empty, is not searched twice; more than MAX_ALSO are cut.
+        let many: Vec<String> = (0..20).map(|n| format!("w{n}")).collect();
+        assert!(search_expanded(&c, "voice", &many, &f, 10).is_ok());
     }
 
     #[test]
