@@ -90,6 +90,8 @@ pub struct SessionState {
     pub orchestra_task: Option<u64>,
     /// Step-debug mode (ADR 0013).
     pub step_debug: bool,
+    /// Pipeline mode (CON-226 as amended): with plan mode, Plan + Pipeline; with debug, Debug + Pipeline.
+    pub pipeline: bool,
     /// Plan mode (ADR 0016).
     pub plan_mode: bool,
     /// The protocol this conversation is bound to (CON-223), from its approval until its result is
@@ -208,6 +210,7 @@ impl SessionState {
             }
             Event::PlanMode { on, .. } => self.plan_mode = *on,
             Event::StepDebug { on, .. } => self.step_debug = *on,
+            Event::PipelineMode { on, .. } => self.pipeline = *on,
             Event::Protocol { name, title, state, source, text, .. } => match state.as_str() {
                 "bound" => self.protocol = Some(BoundProtocol { name: name.clone(), title: title.clone(), source: source.clone(), text: text.clone().unwrap_or_default() }),
                 "accepted" | "stopped" => self.protocol = None,

@@ -190,7 +190,15 @@ pub trait ConversationHost: Send + Sync {
     fn planning(&self, _session: &str) -> bool {
         false
     }
+    /// The session's plan pipeline is done (CON-226 as amended): debug and pipeline mode go off,
+    /// back to normal mode. False if it is not open.
+    fn pipeline_end(&self, _session: &str) -> bool {
+        false
+    }
 }
+
+/// Said when a pipeline plan names no chart (CON-226 as amended).
+pub const PIPELINE_CHART_NEEDED: &str = "flowchart is the id of the plan's chart, a chain from a start node through one node per todo, in order, each with refs = [that todo], to an end node";
 
 /// The Telegram channel's settings, as they stand when asked.
 pub type TelegramSource = Arc<dyn Fn() -> Option<telegram::Config> + Send + Sync>;
@@ -686,6 +694,12 @@ impl Daemon {
     fn conversation_op(&self, body: &str) -> (u16, Value) {
         let Some(host) = self.host() else { return (503, json!({"error": "this daemon runs no conversations"})) };
         let Ok(input) = serde_json::from_str::<Value>(body) else { return (400, json!({"error": "not JSON"})) };
+        // A pipeline plan's chart, checked before the person is asked (CON-226 as amended): no
+        // session needed.
+        if input["op"] == "plan_pipeline_check" {
+            let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
+            return self.plan_pipeline_op("plan_pipeline_check", "", root, true, &input);
+        }
         let Some(window) = input["window"].as_str() else { return (400, json!({"error": "window is required"})) };
         // An agent's own callback URL (CON-164).
         if input["op"] == "callback_url" {

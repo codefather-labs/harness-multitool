@@ -53,7 +53,7 @@ impl Daemon {
         let total = p.tasks.len();
         match p.tasks.iter().position(|t| !t.done) {
             Some(k) => format!(
-                "Plan pipeline (CON-226), flowchart #{}: task {} of {total} is journal#{}. Read it with journal_get and work it as its test protocol says: implement, verify, and close it with journal_close, which needs its verified entry; the close sends you the next task. Work this task only. If it cannot be done, journal why and call plan_pipeline_stop with the reason. Never approve anything for the user.",
+                "Plan pipeline (CON-226), flowchart #{}: task {} of {total} is journal#{}. Read it with journal_get and work it as its test protocol says: implement it (Implements journal#T, unverified), verify it, and record a Verifies entry flagged verified with its proof. That entry closes the todo: the harness closes it and sends you the next task; do not close it yourself. Work this task only. If it cannot be done, journal why and call plan_pipeline_stop with the reason. Never approve anything for the user.",
                 p.map,
                 k + 1,
                 p.tasks[k].todo
@@ -70,10 +70,40 @@ impl Daemon {
         let _ = crate::telegram::send(self, text, &[], Some(session));
     }
 
-    /// The agent's tools (CON-226): start (or resume), edit, stop, status.
+    /// The plan's chart at `root`, if it is a chain of open todos; else the status and why.
+    fn plan_chart(&self, root: &str, map: u64) -> Result<plan_pipeline::Chain, (u16, String)> {
+        let chart = self.plan_map(root, map).map_err(|why| (404, why))?;
+        let chain = plan_pipeline::chain(&chart).map_err(|why| (400, why))?;
+        for (_, todo) in &chain.2 {
+            let entry = self.plan_memory(root, json!({"op": "journal_get", "id": todo})).unwrap_or(Value::Null);
+            if entry["open"] != true {
+                return Err((400, format!("journal#{todo} is not an open todo: a plan pipeline runs the plan's open todos")));
+            }
+        }
+        Ok(chain)
+    }
+
+    /// The agent's tools (CON-226): start (or resume), edit, stop, status; and, for the harness,
+    /// check (a pipeline plan's chart before the person is asked) and start `by_harness` (the plan
+    /// approved: the first task delivered to the session, CON-226 as amended).
     pub(crate) fn plan_pipeline_op(&self, op: &str, session: &str, root: &str, planning: bool, input: &Value) -> (u16, Value) {
         match op {
+            "plan_pipeline_check" => {
+                let Some(map) = input["flowchart"].as_u64() else { return (400, json!({"error": crate::PIPELINE_CHART_NEEDED})) };
+                match self.plan_chart(root, map) {
+                    Ok((_, _, chain)) => (200, json!({"ok": true, "tasks": chain.iter().map(|(_, todo)| todo).collect::<Vec<_>>()})),
+                    Err((status, why)) => (status, json!({"error": format!("The plan's chart is not a chain of its open todos: {why}. Fix it, then call this again.")})),
+                }
+            }
             "plan_pipeline_start" => {
+                let by_harness = input["by_harness"] == true;
+                // The harness's start after an approval, seen twice (a replay), starts nothing twice.
+                if by_harness
+                    && let Some(map) = input["flowchart"].as_u64()
+                    && self.plan_pipelines.lock().expect("plan pipelines").iter().any(|p| p.session == session && p.map == map && p.state == State::Running)
+                {
+                    return (200, json!({"running": map}));
+                }
                 if planning {
                     return (409, json!({"error": "plan mode is on: a plan pipeline starts once the user has approved the plan (mode__plan_exit)"}));
                 }
@@ -101,20 +131,10 @@ impl Daemon {
                 if let Some(other) = self.plan_pipelines.lock().expect("plan pipelines").iter().find(|p| p.session == session && p.state == State::Running) {
                     return (409, json!({"error": format!("this session runs the plan pipeline of flowchart #{} already: plan_pipeline_stop it first", other.map)}));
                 }
-                let chart = match self.plan_map(root, map) {
-                    Ok(chart) => chart,
-                    Err(why) => return (404, json!({"error": why})),
-                };
-                let (start, end, chain) = match plan_pipeline::chain(&chart) {
+                let (start, end, chain) = match self.plan_chart(root, map) {
                     Ok(c) => c,
-                    Err(why) => return (400, json!({"error": why})),
+                    Err((status, why)) => return (status, json!({"error": why})),
                 };
-                for (_, todo) in &chain {
-                    let entry = self.plan_memory(root, json!({"op": "journal_get", "id": todo})).unwrap_or(Value::Null);
-                    if entry["open"] != true {
-                        return (400, json!({"error": format!("journal#{todo} is not an open todo: a plan pipeline runs the plan's open todos")}));
-                    }
-                }
                 let p = Pipeline {
                     session: session.to_string(),
                     root: root.to_string(),
@@ -132,6 +152,9 @@ impl Daemon {
                     self.plan_save(&all);
                 }
                 self.plan_light(&p);
+                if by_harness && let Some(host) = self.conversations() {
+                    host.deliver_to(session, LABEL, &Self::plan_instruction(&p));
+                }
                 (200, json!({"started": map, "tasks": tasks_of(&p), "exit_at_end": p.exit_at_end, "next": Self::plan_instruction(&p)}))
             }
             "plan_pipeline_edit" => {
@@ -174,6 +197,9 @@ impl Daemon {
     /// A memory call done (CON-226): a close of a running pipeline's todo moves it on; an abandon
     /// pauses it.
     pub(crate) fn plan_pipeline_seen(&self, root: &str, call: &memory::Call) {
+        if let memory::Call::JournalAdd { entry } = call {
+            return self.plan_verified(root, entry);
+        }
         let (id, abandoned, resolution) = match call {
             memory::Call::JournalClose { id, resolution } => (*id, false, resolution.clone()),
             memory::Call::More { more: harness_api::MemoryOp::JournalAbandon { id, resolution } } => (*id, true, resolution.clone()),
@@ -223,6 +249,8 @@ impl Daemon {
             }
             let Some(host) = self.conversations() else { continue };
             if p.state == State::Done {
+                // Debug + Pipeline ends with the last task: the session is back in normal mode.
+                host.pipeline_end(&p.session);
                 let text = format!("The plan pipeline of flowchart #{} is done: all {} tasks are closed with their verification.", p.map, p.tasks.len());
                 let _ = crate::telegram::send(self, &text, &[], Some(&p.session));
                 if p.exit_at_end {
@@ -238,6 +266,47 @@ impl Daemon {
             }
         }
     }
+}
+
+impl Daemon {
+    /// A verified entry added (CON-226 as amended, journal#2369): when it verifies the
+    /// implementation of a running pipeline's current task, the harness closes that todo, which
+    /// moves the pipeline on. A close refused (its evidence lacking) is told to the agent.
+    fn plan_verified(&self, root: &str, entry: &harness_api::JournalEntry) {
+        if !entry.flags.iter().any(|f| f == "verified") {
+            return;
+        }
+        let Some(verified) = cited_after(&entry.body, "Verifies journal#") else { return };
+        let project = crate::project_dash::id_of_folder(&self.data_dir, root);
+        let current: Vec<(String, u64)> = self
+            .plan_pipelines
+            .lock()
+            .expect("plan pipelines")
+            .iter()
+            .filter(|p| p.state == State::Running && crate::project_dash::id_of_folder(&self.data_dir, &p.root) == project)
+            .filter_map(|p| p.current().map(|t| (p.session.clone(), t.todo)))
+            .collect();
+        if current.is_empty() {
+            return;
+        }
+        // The todo the verified entry stands for: it, or the one its Implements or Fixes names.
+        let body = self.plan_memory(root, json!({"op": "journal_get", "id": verified})).ok().and_then(|e| e["body"].as_str().map(str::to_string)).unwrap_or_default();
+        let todo = cited_after(&body, "Implements journal#").or_else(|| cited_after(&body, "Fixes journal#")).unwrap_or(verified);
+        for (session, task) in current.into_iter().filter(|(_, task)| *task == todo) {
+            let resolution = format!("Closed by the plan pipeline: verified by journal#{verified}'s Verifies entry ({}).", entry.body.lines().next().unwrap_or_default().chars().take(200).collect::<String>());
+            if let Err(why) = self.plan_memory(root, json!({"op": "journal_close", "id": task, "resolution": resolution}))
+                && let Some(host) = self.conversations()
+            {
+                host.deliver_to(&session, LABEL, &format!("journal#{task} was not closed by its verification: {why}. Settle that; the next task comes when it closes."));
+            }
+        }
+    }
+}
+
+/// The id written right after `marker` in `body`, as `Verifies journal#12` gives 12.
+fn cited_after(body: &str, marker: &str) -> Option<u64> {
+    let rest = &body[body.find(marker)? + marker.len()..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
 }
 
 fn tasks_of(p: &Pipeline) -> Vec<Value> {

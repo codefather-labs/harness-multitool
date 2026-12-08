@@ -52,12 +52,14 @@ fn add(client: &harness_daemon::client::Client, root: &str, body: &str, flags: &
     memory(client, root, json!({"op": "journal_add", "entry": {"body": body, "category": "update", "tags": ["t"], "flags": flags, "salience": null, "feature": null}}))["id"].as_u64().unwrap()
 }
 
-/// A todo's work done and verified, then closed: the close the pipeline waits for.
+/// A todo's work done and verified: the verification closes a running pipeline's current todo by
+/// itself (CON-226 as amended, journal#2369), and that close moves the pipeline on.
 fn finish(client: &harness_daemon::client::Client, root: &str, todo: u64) {
     let made = add(client, root, &format!("Implements journal#{todo}: done."), &["unverified"]);
     let proof = json!({"op": "journal_add", "entry": {"body": format!("Verifies journal#{made}: the test passed, run once on this machine."), "category": "update", "tags": ["t"], "flags": ["verified"], "salience": null, "feature": null, "proofs": ["cargo test plan_pipeline: ok"]}});
     memory(client, root, proof);
-    memory(client, root, json!({"op": "journal_close", "id": todo, "resolution": "done"}));
+    let entry = memory(client, root, json!({"op": "journal_get", "id": todo}));
+    assert_ne!(entry["open"], json!(true), "the verification closed journal#{todo} by itself: {entry}");
 }
 
 fn node(client: &harness_daemon::client::Client, root: &str, map: u64, kind: &str, text: &str, after: u64, refs: &[u64]) -> u64 {

@@ -395,7 +395,7 @@ impl Tool for TunnelTool {
 pub const PLAN_PIPELINE_TOOLS: [&str; 4] = ["plan_pipeline_start", "plan_pipeline_edit", "plan_pipeline_stop", "plan_pipeline_status"];
 
 /// How a plan pipeline works, said in each of its tools' descriptions (docs/pipelines.md).
-const PLAN_PIPELINE_HOW: &str = "A plan pipeline (CON-226) runs an approved plan task by task with no person in the loop, when the user asked for it: its flowchart is a chain from a start node through one node per todo of the plan, in order, each with refs = [that todo], to an end node. Work only the task you are given; close it with journal_close once its verified entry with proof is in (W-40 to W-43): the close sends you the next task as [callback:pipeline:plan], and the plan's chart is drawn in the window with it lit. A task that cannot be done: journal why and plan_pipeline_stop; the user is told. With exit_at_end, after the last close you are asked for a short report and the window closes once that turn ends.";
+const PLAN_PIPELINE_HOW: &str = "A plan pipeline (CON-226) runs an approved plan task by task with no person in the loop: Plan + Pipeline plans it (mode__plan_enter with pipeline true), and the approval switches to Debug + Pipeline and starts it, by the harness. Its flowchart is a chain from a start node through one node per todo of the plan, in order, each with refs = [that todo], to an end node. Work only the task you are given: implement it, verify it, and record a Verifies entry flagged verified with its proof; that entry makes the harness close the todo and send you the next task as [callback:pipeline:plan], with the plan's chart drawn in the window and it lit. A task that cannot be done: journal why and plan_pipeline_stop; the user is told. After the last task the session is back in normal mode; with exit_at_end you are asked for a short report and the window closes once that turn ends.";
 
 pub struct PlanPipelineTool {
     pub name: &'static str,
@@ -408,7 +408,7 @@ impl Tool for PlanPipelineTool {
     fn spec(&self) -> ToolSpec {
         let (what, schema) = match self.name {
             "plan_pipeline_start" => (
-                "Start the plan's pipeline after the user approved the plan and asked for it (refused in plan mode), or resume a paused one of the same chart. Answers the tasks and the instruction for the first.",
+                "Resume a paused plan pipeline of the same chart, or start one after an approved plan made without pipeline mode (refused in plan mode). An approved Plan + Pipeline starts by itself. Answers the tasks and the instruction for the current one.",
                 json!({"type": "object", "properties": {"flowchart": {"type": "integer", "description": "The plan's flowchart id."}, "exit_at_end": {"type": "boolean", "description": "Close this window once the last task is closed and the report is written. Only when the user asked for it."}}, "required": ["flowchart"]}),
             ),
             "plan_pipeline_edit" => ("Change this session's plan pipeline: whether the window closes at its end.", json!({"type": "object", "properties": {"exit_at_end": {"type": "boolean"}}, "required": ["exit_at_end"]})),
@@ -446,7 +446,7 @@ mod plan_pipeline_tool_tests {
         for name in PLAN_PIPELINE_TOOLS {
             let spec = PlanPipelineTool { name, client: client.clone(), window: "w".into(), tab: 1 }.spec();
             assert_eq!(spec.name, name);
-            for word in ["chain", "refs = [that todo]", "journal_close", "[callback:pipeline:plan]", "plan_pipeline_stop", "exit_at_end"] {
+            for word in ["chain", "refs = [that todo]", "Verifies", "Debug + Pipeline", "[callback:pipeline:plan]", "plan_pipeline_stop", "exit_at_end"] {
                 assert!(spec.description.contains(word), "{name}: {word}");
             }
         }
@@ -593,7 +593,7 @@ impl Tool for AskUser {
 pub const PROTOCOL_MODE_TOOLS: [&str; 2] = ["mode__protocol", "mode__protocol_done"];
 
 /// The plan and debug modes over MCP: on a native loop the engine answers them itself.
-pub const DELEGATE_MODE_TOOLS: [&str; 3] = ["mode__plan_enter", "mode__plan_exit", "mode__debug"];
+pub const DELEGATE_MODE_TOOLS: [&str; 4] = ["mode__plan_enter", "mode__plan_exit", "mode__debug", "mode__pipeline"];
 
 /// How the program of a slave is told to reach [`PermissionAsk`], over the `mode` server.
 pub const PROMPT_TOOL: &str = "mcp__mode__permission_ask";

@@ -86,7 +86,8 @@ fn a_close_forwarded_to_the_shared_daemon_moves_the_local_pipeline_on() {
 
     let made = add(&format!("Implements journal#{}: done.", todos[0]), &["unverified"]);
     memory(json!({"op": "journal_add", "entry": {"body": format!("Verifies journal#{made}: the test passed, run once on this machine."), "category": "update", "tags": ["t"], "flags": ["verified"], "salience": null, "feature": null, "proofs": ["cargo test: ok"]}}));
-    memory(json!({"op": "journal_close", "id": todos[0], "resolution": "done"}));
+    // The verification closes the todo by itself (CON-226 as amended), through the shared daemon.
+    assert_ne!(memory(json!({"op": "journal_get", "id": todos[0]}))["open"], json!(true), "closed by its verification");
     assert!(wait_for("the wake with task 2", 20, || seen.lock().unwrap().iter().any(|r| r.contains("[callback:pipeline:plan]") && r.contains(&format!("journal#{}", todos[1])))));
     // Task 1's node is done on the shared daemon's chart.
     let chart = memory(json!({"op": "map_read", "map": map}));

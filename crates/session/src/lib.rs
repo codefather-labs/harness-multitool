@@ -919,6 +919,8 @@ enum Input {
     StepDebug(bool),
     /// A protocol's state (CON-223).
     Protocol(harness_core::ProtocolChange),
+    /// Pipeline mode from outside the engine (CON-226 as amended).
+    Pipeline(harness_core::PipelineChange),
     Nick(String),
     /// For the user to read; no run.
     Notice { label: String, text: String },
@@ -1352,6 +1354,18 @@ impl Sessions {
         }
     }
 
+    /// Pipeline mode from outside the engine (CON-226 as amended): a delegate's pipeline plan
+    /// approved, or the pipeline's end. Queued as a protocol's change is, and logged once.
+    pub fn pipeline(&mut self, tab: u64, change: harness_core::PipelineChange) {
+        if !self.handles.contains_key(&tab) {
+            self.start(tab, None);
+        }
+        if let Some(handle) = self.handles.get(&tab) {
+            self.modes.entry(tab).or_default().lock().expect("modes").push_back(harness_core::ModeChange::Pipeline(change.clone()));
+            let _ = handle.prompts.send(Input::Pipeline(change));
+        }
+    }
+
     /// The user switches plan mode. It takes effect when the running turn, if any, has ended.
     pub fn plan(&mut self, tab: u64, on: bool) {
         if !self.handles.contains_key(&tab) {
@@ -1523,8 +1537,9 @@ impl Sessions {
                     }
                 };
                 if let Input::Plan(on) = input {
-                    // Between runs this is the last word: what a run left unread is older.
-                    modes.lock().expect("modes").clear();
+                    // Between runs this is the last word on plan mode: what a run left unread of it
+                    // is older. Other modes' changes queued with it stay theirs (CON-226 as amended).
+                    modes.lock().expect("modes").retain(|change| !matches!(change, harness_core::ModeChange::Plan(_)));
                     pollster::block_on(engine.set_plan_mode(on, "user"));
                     continue;
                 }
@@ -1535,7 +1550,7 @@ impl Sessions {
                     continue;
                 }
                 if let Input::StepDebug(on) = input {
-                    modes.lock().expect("modes").clear();
+                    modes.lock().expect("modes").retain(|change| !matches!(change, harness_core::ModeChange::StepDebug(_)));
                     pollster::block_on(engine.set_step_debug(on, "user"));
                     continue;
                 }
@@ -1550,6 +1565,18 @@ impl Sessions {
                     };
                     if waiting {
                         pollster::block_on(engine.set_protocol(change.clone()));
+                    }
+                    continue;
+                }
+                if let Input::Pipeline(change) = &input {
+                    let waiting = {
+                        let mut queue = modes.lock().expect("modes");
+                        let before = queue.len();
+                        queue.retain(|queued| queued != &harness_core::ModeChange::Pipeline(change.clone()));
+                        queue.len() != before
+                    };
+                    if waiting {
+                        pollster::block_on(engine.set_pipeline(change.clone()));
                     }
                     continue;
                 }
@@ -1572,7 +1599,7 @@ impl Sessions {
                     continue;
                 }
                 let end = match input {
-                    Input::Plan(_) | Input::StepDebug(_) | Input::Protocol(_) | Input::Nick(_) | Input::Notice { .. } | Input::Remind { .. } | Input::Role { .. } => unreachable!("handled above"),
+                    Input::Plan(_) | Input::StepDebug(_) | Input::Protocol(_) | Input::Pipeline(_) | Input::Nick(_) | Input::Notice { .. } | Input::Remind { .. } | Input::Role { .. } => unreachable!("handled above"),
                     Input::Next => {
                         let next = {
                             let mut inbox = inbox.lock().expect("inbox");
@@ -1700,7 +1727,7 @@ mod every_tool {
         let modes: Vec<&ToolSpec> = specs.iter().filter(|s| s.name.starts_with("mode__")).collect();
         let mut names: Vec<&str> = modes.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["mode__agent_answer", "mode__agent_close", "mode__agent_models", "mode__agent_read", "mode__agent_spawn", "mode__debug", "mode__orchestrate", "mode__permission_ask", "mode__plan_enter", "mode__plan_exit", "mode__protocol", "mode__protocol_done", "mode__room_close", "mode__room_open"]);
+        assert_eq!(names, ["mode__agent_answer", "mode__agent_close", "mode__agent_models", "mode__agent_read", "mode__agent_spawn", "mode__debug", "mode__orchestrate", "mode__permission_ask", "mode__pipeline", "mode__plan_enter", "mode__plan_exit", "mode__protocol", "mode__protocol_done", "mode__room_close", "mode__room_open"]);
         assert!(modes.iter().all(|s| s.description.starts_with("HARNESS MODE")), "an agent sees it is no utility");
         for old in ["plan_enter", "plan_exit", "debug_mode"] {
             assert!(!specs.iter().any(|s| s.name == old), "{old} is under mode__ now");

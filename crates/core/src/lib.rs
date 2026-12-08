@@ -6,5 +6,5 @@ pub mod plan;
 pub mod registry;
 pub mod tool_search;
 
-pub use engine::{Engine, Inbox, ModeChange, Modes, ProtocolChange, RunEnd, StopFlag};
+pub use engine::{Engine, Inbox, ModeChange, Modes, PipelineChange, ProtocolChange, RunEnd, StopFlag};
 pub use registry::{BuildContext, Parts, Registry, RegistryError, Selection};

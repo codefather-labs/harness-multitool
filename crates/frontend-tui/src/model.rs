@@ -743,6 +743,8 @@ pub struct SessionView {
     pub plan_on: bool,
     /// Debug mode is on.
     pub debug_on: bool,
+    /// Pipeline mode (CON-226 as amended): beside plan, then beside debug.
+    pub pipeline_on: bool,
     /// The title of the protocol the conversation is bound to (CON-223).
     pub protocol: Option<String>,
     /// Its place in an orchestra: `master` or `slave` (CON-100).

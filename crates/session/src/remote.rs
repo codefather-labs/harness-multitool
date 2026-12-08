@@ -406,9 +406,20 @@ struct Orchestra {
     /// Slave to the journal entry that is its task (CON-109).
     #[serde(default)]
     tasks: HashMap<String, u64>,
+    /// Conversations of a delegate in pipeline mode (CON-226 as amended), with the plan's chart its
+    /// last mode__plan_exit named and whether its window closes at the end.
+    #[serde(default)]
+    pipeline: HashMap<String, PipelinePlan>,
     /// Slaves that told their master themselves in this run: no notice of its end.
     #[serde(skip)]
     told: std::collections::HashSet<String>,
+}
+
+/// A delegate's pipeline plan, as its last mode__plan_exit named it (CON-226 as amended).
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct PipelinePlan {
+    flowchart: Option<u64>,
+    exit_at_end: bool,
 }
 
 const MAX_SLAVES: usize = 8;
@@ -510,12 +521,35 @@ impl DaemonHost {
                 let when = {
                     let mut orchestra = self.orchestra.lock().expect("orchestra");
                     let slave = orchestra.slaves.contains_key(&session);
-                    orchestra.planning.insert(session);
+                    orchestra.planning.insert(session.clone());
+                    if op["pipeline"] == true {
+                        orchestra.pipeline.insert(session.clone(), PipelinePlan::default());
+                    }
                     self.save_orchestra(&orchestra);
                     if slave { "Plan mode is on." } else { "Plan mode is on, and takes hold in your process from the next message." }
                 };
                 window.sessions.plan(tab, true);
-                Ok(json!({"text": format!("{when} Until the plan is approved, write nothing but the journal, maps and docs.{}", harness_context_default::PLAN_RULES)}))
+                let pipeline = op["pipeline"] == true;
+                if pipeline {
+                    window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "agent".into(), ..Default::default() });
+                }
+                Ok(json!({"text": format!("{when}{} Until the plan is approved, write nothing but the journal, maps and docs.{}", if pipeline { format!(" {}", harness_core::engine::PLAN_AND_PIPELINE_ON) } else { String::new() }, harness_context_default::PLAN_RULES)}))
+            }
+            "mode__pipeline" => {
+                let on = op["on"].as_bool().ok_or("on is required: true or false")?;
+                let mut orchestra = self.orchestra.lock().expect("orchestra");
+                if !orchestra.planning.contains(&session) {
+                    return Err(harness_core::engine::PIPELINE_ONLY_IN_PLAN.to_string());
+                }
+                if on {
+                    orchestra.pipeline.entry(session.clone()).or_default();
+                } else {
+                    orchestra.pipeline.remove(&session);
+                }
+                self.save_orchestra(&orchestra);
+                drop(orchestra);
+                window.sessions.pipeline(tab, harness_core::PipelineChange { on, by: "agent".into(), ..Default::default() });
+                Ok(json!({"text": if on { harness_core::engine::PLAN_AND_PIPELINE_ON } else { "Pipeline mode is off: the plan will not run as a pipeline." }}))
             }
             "mode__plan_exit" => {
                 if !self.orchestra.lock().expect("orchestra").planning.contains(&session) {
@@ -556,6 +590,16 @@ impl DaemonHost {
                 if let Some(island) = harness_core::plan::plan_unlinked(calls, op) {
                     return Err(island);
                 }
+                // A pipeline plan's chart is a chain of its open todos (CON-226 as amended), checked
+                // by the daemon that will run it; the chart it names is kept for the approval.
+                if self.orchestra.lock().expect("orchestra").pipeline.contains_key(&session) {
+                    let flowchart = op["flowchart"].as_u64().ok_or(harness_core::engine::PIPELINE_CHART_NEEDED)?;
+                    let client = harness_daemon::client::Client::find(&self.data_dir).ok_or("the daemon is not reachable: the plan's chart cannot be checked")?;
+                    client.conversation_op(&json!({"op": "plan_pipeline_check", "root": window.root, "flowchart": flowchart}))?;
+                    let mut orchestra = self.orchestra.lock().expect("orchestra");
+                    orchestra.pipeline.insert(session.clone(), PipelinePlan { flowchart: Some(flowchart), exit_at_end: op["exit_at_end"] == true });
+                    self.save_orchestra(&orchestra);
+                }
                 if !approved {
                     // A plan that holds up goes to the user's Telegram as well, with a button to
                     // approve it (CON-161). A slave's plan is its master's, not the user's.
@@ -588,12 +632,18 @@ impl DaemonHost {
                 window.sessions.plan(tab, false);
                 // Approved by the user's own words: the colleagues' agents hear of it (CON-225 T4).
                 self.team_plan(window, &session, op["plan"].as_str().unwrap_or_default());
+                if self.pipeline_approved(window, tab, &session) {
+                    return Ok(json!({"text": harness_core::engine::APPROVED_PIPELINE}));
+                }
                 Ok(json!({"text": "The user approved the plan. Plan mode is off. A fix: call debug with on true now, reproduce it before changing anything, verify after. A feature: build it, run it, then debug it the same way."}))
             }
             _ => {
                 let on = op["on"] != false;
                 if on && self.orchestra.lock().expect("orchestra").planning.contains(&session) {
                     return Err("You are in plan mode: debugging comes after the user approves the plan.".to_string());
+                }
+                if !on && self.orchestra.lock().expect("orchestra").pipeline.contains_key(&session) {
+                    return Err(harness_core::engine::PIPELINE_KEEPS_DEBUG.to_string());
                 }
                 window.sessions.step_debug(tab, on);
                 Ok(if on { json!({"text": format!("Debug mode is on.{}", harness_context_default::STEP_DEBUG_RULES)}) } else { json!({"text": "Debug mode is off."}) })
@@ -909,6 +959,16 @@ impl DaemonHost {
         });
     }
 
+    /// A delegate's plan approved in pipeline mode (CON-226 as amended): debug comes on, and pipeline
+    /// mode names the chart to run, which the window's watch starts at the daemon. False when it is
+    /// no pipeline plan.
+    fn pipeline_approved(&self, window: &mut Window, tab: u64, session: &str) -> bool {
+        let Some(plan) = self.orchestra.lock().expect("orchestra").pipeline.get(session).cloned() else { return false };
+        window.sessions.step_debug(tab, true);
+        window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "approved".into(), flowchart: plan.flowchart, exit_at_end: plan.exit_at_end });
+        true
+    }
+
     fn decide_plan(&self, window: &mut Window, tab: u64, session: &str, yes: bool, from_telegram: bool, plan: &str) {
         if yes {
             self.team_plan(window, session, plan);
@@ -920,6 +980,7 @@ impl DaemonHost {
                 self.save_orchestra(&orchestra);
             }
             window.sessions.plan(tab, false);
+            self.pipeline_approved(window, tab, session);
         }
         let place = if from_telegram { "в Telegram" } else { "в терминале" };
         let text = if yes { format!("✅ План одобрен {place}. Plan mode is off: go ahead with the plan.") } else { format!("✏️ План не одобрен {place}: спроси, что изменить.") };
@@ -1387,6 +1448,20 @@ impl DaemonHost {
                         {
                             self.remember_nick(session, name);
                         }
+                        // A pipeline plan approved (CON-226 as amended): the daemon starts its
+                        // pipeline and gives the agent the first task.
+                        if let harness_api::Event::PipelineMode { on: true, by, flowchart: Some(flowchart), exit_at_end } = &entry.event
+                            && by == "approved"
+                        {
+                            let (data, op) = (self.data_dir.clone(), json!({"op": "plan_pipeline_start", "by_harness": true, "window": id, "tab": tab, "root": window.root, "flowchart": flowchart, "exit_at_end": exit_at_end}));
+                            std::thread::spawn(move || {
+                                if let Some(client) = harness_daemon::client::Client::find(&data)
+                                    && let Err(why) = client.conversation_op(&op)
+                                {
+                                    eprintln!("multitool: the plan pipeline did not start: {why}");
+                                }
+                            });
+                        }
                         // A slave's question goes to its master (CON-100).
                         if let harness_api::Event::ToolRequested { call, .. } = &entry.event
                             && harness_api::tool_names::is_ask_user(&call.name)
@@ -1793,6 +1868,26 @@ impl ConversationHost for DaemonHost {
         self.orchestra.lock().expect("orchestra").planning.contains(session)
     }
 
+    fn pipeline_end(&self, session: &str) -> bool {
+        {
+            let mut orchestra = self.orchestra.lock().expect("orchestra");
+            if orchestra.pipeline.remove(session).is_some() {
+                self.save_orchestra(&orchestra);
+            }
+        }
+        let mut windows = self.windows.lock().expect("windows");
+        for window in windows.values_mut().filter(|w| w.reachable()) {
+            if let Some((tab, _)) = window.sessions.open().into_iter().find(|(_, s)| s == session) {
+                window.sessions.step_debug(tab, false);
+                window.sessions.pipeline(tab, harness_core::PipelineChange { on: false, by: "done".into(), ..Default::default() });
+                drop(windows);
+                self.wake.notify_all();
+                return true;
+            }
+        }
+        false
+    }
+
     fn rename(&self, session: &str, nick: &str) -> bool {
         let mut windows = self.windows.lock().expect("windows");
         for window in windows.values_mut().filter(|w| w.reachable()) {
@@ -1873,7 +1968,7 @@ impl ConversationHost for DaemonHost {
             self.wake.notify_all();
             return reply;
         }
-        if matches!(name, "mode__plan_enter" | "mode__plan_exit" | "mode__debug") {
+        if matches!(name, "mode__plan_enter" | "mode__plan_exit" | "mode__debug" | "mode__pipeline") {
             let reply = self.delegate_mode_op(window, tab, name, op);
             self.wake.notify_all();
             return reply;

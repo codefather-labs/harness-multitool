@@ -210,6 +210,17 @@ pub enum Event {
     PlanMode { on: bool, by: String },
     /// Step-debug mode on or off (IF-0.5), and who did it.
     StepDebug { on: bool, by: String },
+    /// Pipeline mode on or off (CON-226 as amended, journal#2371), and who did it: `agent` (with plan
+    /// mode, Plan + Pipeline), `user`, or `approved` when the person approved the plan and the
+    /// pipeline is to run over `flowchart` (Debug + Pipeline), or `done` at its end.
+    PipelineMode {
+        on: bool,
+        by: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flowchart: Option<u64>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        exit_at_end: bool,
+    },
     /// A protocol of this conversation (CON-223): `state` is `received` (shown, waiting for the
     /// person's approval), `declined`, `bound` (in work: `text` is its whole file then),
     /// `submitted` (its result shown, waiting for the person to accept), `accepted` or `stopped`;

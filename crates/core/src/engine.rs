@@ -22,6 +22,15 @@ use crate::registry::Parts;
 /// Asks the loop to stop at its next step. Safe to set from another thread.
 /// The tool the engine answers itself: the mode is its own state.
 const DEBUG_MODE_TOOL: &str = "mode__debug";
+pub const PIPELINE_MODE_TOOL: &str = "mode__pipeline";
+/// Said when plan and pipeline mode come on (CON-226 as amended).
+pub const PLAN_AND_PIPELINE_ON: &str = "Plan and pipeline mode are on: Plan + Pipeline. Follow plan mode's rules, and draw the plan's chart, a chain from a start node through one node per todo, in order, each with refs = [that todo], to an end node; mode__plan_exit names it in flowchart and asks the person to approve the plan. Approved, the harness switches to debug + pipeline and gives you the tasks one by one.";
+/// Said when a pipeline plan's exit names no chart (CON-226 as amended).
+pub const PIPELINE_CHART_NEEDED: &str = "Pipeline mode is on: name the plan's chart in flowchart, a chain from a start node through one node per todo of the plan, in order, each with refs = [that todo], to an end node.";
+/// Said when debug is switched off while a pipeline runs (CON-226 as amended).
+pub const PIPELINE_KEEPS_DEBUG: &str = "Debug + Pipeline: debug stays on until the pipeline's last task is verified; it goes off by itself then.";
+/// Said when pipeline mode is switched outside plan mode (CON-226 as amended).
+pub const PIPELINE_ONLY_IN_PLAN: &str = "Pipeline mode is switched in plan mode only: mode__plan_enter with pipeline true. A running pipeline ends by itself with its last task; plan_pipeline_stop pauses it.";
 const NICK_TOOL: &str = "set_nick";
 const ASK_TOOL: &str = "ask_user";
 /// The same call failing the same way, within one user message: said at the first, stopped at
@@ -36,6 +45,8 @@ const MASTER_TOOLS: &str = "mode__agent_";
 const ROOM_MASTER_TOOLS: &str = "mode__room_";
 /// The shortest words of the user that count as saying to go.
 const MIN_QUOTE: usize = 2;
+/// What the agent is told when a pipeline plan is approved (CON-226 as amended).
+pub const APPROVED_PIPELINE: &str = "The user approved the plan. Plan mode is off; debug and pipeline mode are on: the harness starts the plan's pipeline and gives you its first task as [callback:pipeline:plan]. Work only the task you are given: implement it (Implements journal#T, unverified), verify it, and record a Verifies entry flagged verified with its proof. That entry closes the task: the harness closes the todo and gives you the next. Do not close the todos yourself, and do not switch debug off: both modes end with the last task.";
 const APPROVED: &str = "The user approved the plan. Plan mode is off. A fix: call mode__debug with on true now, reproduce it before changing anything, verify after. A feature: build it, run it, then call mode__debug with on true and debug it.";
 
 /// How many binding entries the check for unchecked specifications looks at.
@@ -56,6 +67,20 @@ pub enum ModeChange {
     Protocol(ProtocolChange),
     /// A nick set from outside the engine, as an agent's set_nick through its window (journal#816).
     Nick(String),
+    /// Pipeline mode from outside the engine: a delegate's plan approved, or the pipeline's end
+    /// (CON-226 as amended).
+    Pipeline(PipelineChange),
+}
+
+/// Pipeline mode's change (CON-226 as amended, journal#2371), as the log records it
+/// (`Event::PipelineMode`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PipelineChange {
+    pub on: bool,
+    pub by: String,
+    /// The plan's chart, when the plan was approved and its pipeline is to run.
+    pub flowchart: Option<u64>,
+    pub exit_at_end: bool,
 }
 
 /// A protocol's change of state (CON-223), as the log records it (`Event::Protocol`).
@@ -131,12 +156,12 @@ pub fn own_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: plan::ENTER_TOOL.into(),
             description: "HARNESS MODE, not a utility. Enter plan mode before building an app, a prototype, a feature or a fix, or any change that is not trivial, even if nobody said plan and even if the result was asked for directly. In the mode you can read, search, fetch, run single read-only commands, write under docs/, and use the journal and maps; everything else is refused and your instructions change. It lasts until the user approves mode__plan_exit. Answers with the mode's rules.".into(),
-            schema: serde_json::json!({"type": "object", "properties": {}}),
+            schema: serde_json::json!({"type": "object", "properties": {"pipeline": {"type": "boolean", "description": "True when the person asks for the plan to run as a pipeline ('plan it as a pipeline', 'plan + pipeline', 'спланируй в пайплайне'): plan and pipeline mode come on together (CON-226)."}}}),
         },
         ToolSpec {
             name: plan::EXIT_TOOL.into(),
             description: "HARNESS MODE, not a utility. Show the user the plan and design, after asking what only they can decide and journaling it, and ask to leave plan mode and start the work. Only the user's approval leaves the mode, given by their words in user_said or else when asked: the answer says whether they approved, and if not, what to change.".into(),
-            schema: serde_json::json!({"type": "object", "properties": {"plan": {"type": "string", "description": "The plan in short, with the journal ids of its work items."}, "user_said": {"type": "string", "description": "When the user has just said to implement the plan, their words, quoted exactly from their last message: that is their approval, and they are not asked again. Leave it out otherwise: they will be asked."}, "unrelated": {"type": "boolean", "description": "True only when you found nothing the project already knows that this plan relates to; no reason is needed. Otherwise tie the plan to what it touches (map_link to the maps it crosses, refs or journal#N to the entries it builds on) and leave this out."}}, "required": ["plan"]}),
+            schema: serde_json::json!({"type": "object", "properties": {"plan": {"type": "string", "description": "The plan in short, with the journal ids of its work items."}, "user_said": {"type": "string", "description": "When the user has just said to implement the plan, their words, quoted exactly from their last message: that is their approval, and they are not asked again. Leave it out otherwise: they will be asked."}, "flowchart": {"type": "integer", "description": "In pipeline mode, required: the plan's chart, a chain from a start node through one node per todo, in order, each with refs = [that todo], to an end node. Approved, the harness runs it task by task."}, "exit_at_end": {"type": "boolean", "description": "In pipeline mode: close this window after the last task, only when the person asked for that beforehand."}, "unrelated": {"type": "boolean", "description": "True only when you found nothing the project already knows that this plan relates to; no reason is needed. Otherwise tie the plan to what it touches (map_link to the maps it crosses, refs or journal#N to the entries it builds on) and leave this out."}}, "required": ["plan"]}),
         },
         ToolSpec {
             name: ASK_TOOL.into(),
@@ -147,6 +172,11 @@ pub fn own_tool_specs() -> Vec<ToolSpec> {
             name: NICK_TOOL.into(),
             description: "Change the name you go by in this conversation: it replaces ASSISTANT above your messages, names the tab, and is what /switch in Telegram finds you by. Use it when the user names you or asks you to pick a name. Answers with the name, or why it was refused.".into(),
             schema: serde_json::json!({"type": "object", "properties": {"nick": {"type": "string", "description": "1 to 32 characters, one line."}}, "required": ["nick"]}),
+        },
+        ToolSpec {
+            name: PIPELINE_MODE_TOOL.into(),
+            description: "HARNESS MODE, not a utility: on or off, in plan mode only. Pipeline mode makes the plan run as a pipeline once approved (CON-226): you draw the plan's chart, a chain of its todos, and name it in mode__plan_exit's flowchart; approved, the harness switches to debug + pipeline and gives you the tasks one by one, each closed by its verification. Turn it on when the person asks for that after plan mode began; mode__plan_enter with pipeline true does both at once.".into(),
+            schema: serde_json::json!({"type": "object", "properties": {"on": {"type": "boolean"}}, "required": ["on"]}),
         },
         ToolSpec {
             name: DEBUG_MODE_TOOL.into(),
@@ -570,6 +600,7 @@ impl Engine {
             ModeChange::StepDebug(on) => self.set_step_debug(on, "user").await,
             ModeChange::Protocol(change) => self.set_protocol(change).await,
             ModeChange::Nick(name) => self.set_agent_name_by_user(&name).await,
+            ModeChange::Pipeline(change) => self.set_pipeline(change).await,
         }
     }
 
@@ -579,6 +610,55 @@ impl Engine {
         let ProtocolChange { name, title, state, source, description, text, by } = change;
         self.emit(Event::Protocol { name, title, state, source, description, text, by });
         let _ = self.flush().await;
+    }
+
+    /// Switches pipeline mode (CON-226 as amended). Logged when it changes, and always when it names
+    /// the chart to run.
+    pub async fn set_pipeline(&self, change: PipelineChange) {
+        if self.state.borrow().pipeline == change.on && change.flowchart.is_none() {
+            return;
+        }
+        let PipelineChange { on, by, flowchart, exit_at_end } = change;
+        self.emit(Event::PipelineMode { on, by, flowchart, exit_at_end });
+        let _ = self.flush().await;
+    }
+
+    /// Whether `flowchart` is a plan's chain of open todos (CON-226): the check a pipeline plan's
+    /// exit makes before the person is asked. Why not, if it is not.
+    async fn pipeline_chart_lacks(&self, flowchart: Option<u64>) -> Option<String> {
+        let Some(id) = flowchart else {
+            return Some(PIPELINE_CHART_NEEDED.to_string());
+        };
+        let map = match self.parts.memory.map_read(id).await {
+            Ok(Some(map)) => map,
+            Ok(None) => return Some(format!("flowchart #{id} is not in this project's journal")),
+            Err(e) => return Some(format!("flowchart #{id} could not be read: {e}")),
+        };
+        let (_, _, tasks) = match harness_api::plan_chain::chain(&map) {
+            Ok(chain) => chain,
+            Err(why) => return Some(format!("The plan's chart is not a chain of its todos: {why}. Fix it, then call this again.")),
+        };
+        for (_, todo) in tasks {
+            match self.parts.memory.journal_get(todo).await {
+                Ok(Some(entry)) if entry.open => {}
+                _ => return Some(format!("journal#{todo} is not an open todo: a plan pipeline runs the plan's open todos.")),
+            }
+        }
+        None
+    }
+
+    /// The person approved the plan: with pipeline mode on, debug comes on and the pipeline is to
+    /// run over the plan's chart (CON-226 as amended). What the agent is told.
+    async fn approved(&self, call: &ToolCall) -> String {
+        self.set_plan_mode(false, "user").await;
+        if !self.state.borrow().pipeline {
+            return APPROVED.to_string();
+        }
+        self.set_step_debug(true, "pipeline").await;
+        let flowchart = call.input["flowchart"].as_u64();
+        let exit_at_end = call.input["exit_at_end"].as_bool().unwrap_or(false);
+        self.set_pipeline(PipelineChange { on: true, by: "approved".into(), flowchart, exit_at_end }).await;
+        APPROVED_PIPELINE.to_string()
     }
 
     /// Switches plan mode (ADR 0016). `by` is who did it, for the log.
@@ -957,6 +1037,10 @@ impl Engine {
         let result = |output: String, is_error: bool| self.emit(Event::ToolResult { id: call.id.clone(), output, is_error });
         if call.name == plan::ENTER_TOOL {
             self.set_plan_mode(true, "agent").await;
+            if call.input["pipeline"] == true {
+                self.set_pipeline(PipelineChange { on: true, by: "agent".into(), ..Default::default() }).await;
+                return result(PLAN_AND_PIPELINE_ON.into(), false);
+            }
             return result("Plan mode is on. Follow its rules; mode__plan_exit asks the user to approve the plan.".into(), false);
         }
         if !self.state.borrow().plan_mode {
@@ -973,14 +1057,20 @@ impl Engine {
         if let Some(lacks) = self.plan_lacks(&call.input) {
             return result(lacks, true);
         }
+        // A pipeline plan's chart is a chain of its open todos (CON-226 as amended).
+        if self.state.borrow().pipeline
+            && let Some(lacks) = self.pipeline_chart_lacks(call.input["flowchart"].as_u64()).await
+        {
+            return result(lacks, true);
+        }
         // Always the user's call: nothing is remembered, and an "always" counts this once.
         // The user has said to go (W-3): their own words, checked, are the approval.
         if let Some(said) = call.input["user_said"].as_str().map(str::trim).filter(|said| said.chars().count() >= MIN_QUOTE)
             && self.state.borrow().last_user_text().is_some_and(|text| text.contains(said))
         {
             self.emit(Event::ToolDecision { id: call.id.clone(), allowed: true, by: DecidedBy::User, reason: Some(format!("the user said: {said}")) });
-            self.set_plan_mode(false, "user").await;
-            return result(APPROVED.into(), false);
+            let told = self.approved(call).await;
+            return result(told, false);
         }
         // A slave's plan is its orchestrator's to approve, in words (CON-100).
         if self.state.borrow().orchestra_role.as_deref() == Some("slave") {
@@ -992,8 +1082,8 @@ impl Engine {
             return result("The user did not approve the plan. Plan mode stays on: ask what to change.".into(), true);
         }
         self.emit(Event::ToolDecision { id: call.id.clone(), allowed: true, by: DecidedBy::User, reason: None });
-        self.set_plan_mode(false, "user").await;
-        result(APPROVED.into(), false)
+        let told = self.approved(call).await;
+        result(told, false)
     }
 
     /// What the harness left running: the panel kept true, an end kept for when no run is on.
@@ -1270,11 +1360,25 @@ impl Engine {
             self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
             let (output, is_error) = match call.input["on"].as_bool() {
                 Some(true) if self.state.borrow().plan_mode => ("You are in plan mode: debugging comes after the user approves the plan. Finish the plan, then call mode__plan_exit.".to_string(), true),
+                Some(false) if self.state.borrow().pipeline && !self.state.borrow().plan_mode => (PIPELINE_KEEPS_DEBUG.to_string(), true),
                 Some(on) => {
                     self.set_step_debug(on, "agent").await;
                     (format!("Step-debug mode is {}.", if on { "on" } else { "off" }), false)
                 }
                 None => ("on is required: true or false".to_string(), true),
+            };
+            self.emit(Event::ToolResult { id: call.id.clone(), output, is_error });
+            return;
+        }
+        if call.name == PIPELINE_MODE_TOOL {
+            self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
+            let (output, is_error) = match call.input["on"].as_bool() {
+                None => ("on is required: true or false".to_string(), true),
+                Some(_) if !self.state.borrow().plan_mode => (PIPELINE_ONLY_IN_PLAN.to_string(), true),
+                Some(on) => {
+                    self.set_pipeline(PipelineChange { on, by: "agent".into(), ..Default::default() }).await;
+                    (if on { PLAN_AND_PIPELINE_ON } else { "Pipeline mode is off: the plan will not run as a pipeline." }.to_string(), false)
+                }
             };
             self.emit(Event::ToolResult { id: call.id.clone(), output, is_error });
             return;

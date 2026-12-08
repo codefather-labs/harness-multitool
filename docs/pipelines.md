@@ -146,6 +146,21 @@ An approved plan run task by task, with no person in the loop, so a large plan c
 (CON-226, the owner's ideas journal#2266 and journal#2269, the design journal#2300 and
 journal#2305).
 
+### Pipeline modes (planned, journal#2371)
+
+Being built: the plan pipeline becomes a mode, in two pairs.
+- **Plan + Pipeline.** When the person asks for a plan run as a pipeline, the agent enters plan
+  mode and pipeline mode together (`mode__plan_enter {pipeline: true}`), draws the plan's chart
+  below, and names it in `mode__plan_exit {flowchart}`, which refuses a chart that is not a chain of
+  open todos.
+- **Debug + Pipeline.** The person's approval, however given, switches the session to debug and
+  pipeline and starts the pipeline: no call of the agent's. Each task's `Verifies` entry, flagged
+  verified with its proof, makes the harness close that todo and give the next one, with the chart
+  drawn and the next task lit. After the last task's verification the session is back in normal
+  mode; the window closes only if the person asked for that beforehand (`exit_at_end`).
+
+The status line shows `plan + pipeline` and `debug + pipeline`.
+
 ### The plan's chart
 
 In plan mode, when the user wants the plan run this way, the agent draws one more flowchart beside

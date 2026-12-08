@@ -239,6 +239,17 @@ impl Feed {
                 v.orchestra.clone_from(role);
                 show_mode(v);
             }
+            Event::PipelineMode { on, by, flowchart, .. } => {
+                v.pipeline_on = *on;
+                show_mode(v);
+                let line = match (*on, by.as_str(), flowchart) {
+                    (true, "approved", Some(chart)) => format!("Debug + Pipeline: the plan was approved, and its pipeline runs over flowchart #{chart}, task by task. Each task's verification gives the agent the next."),
+                    (true, _, _) => format!("Pipeline mode is on ({by}): the plan is made to run as a pipeline, its chart a chain of its todos."),
+                    (false, "done", _) => "The plan pipeline is done: every task is verified. Back to normal mode.".to_string(),
+                    (false, _, _) => format!("Pipeline mode is off ({by})."),
+                };
+                v.transcript.push(Item::Tips { label: "PIPELINE".into(), lines: vec![line] });
+            }
             Event::StepDebug { on, by } => {
                 v.debug_on = *on;
                 show_mode(v);
@@ -834,6 +845,9 @@ pub fn show_mode(v: &mut SessionView) {
     if v.debug_on {
         modes.push("debug");
     }
+    if v.pipeline_on {
+        modes.push("pipeline");
+    }
     if v.protocol.is_some() {
         modes.push("protocol");
     }
@@ -1002,6 +1016,25 @@ mod activity_tests {
         feed.apply(&mut tab.view, &LogEntry { seq: 1, at_ms: 0, event: Event::AgentName { name: "multitool-arch".into(), by: "agent".into() } });
         name_tab(&mut tab);
         assert_eq!(tab.title, "multitool-arch");
+    }
+
+    /// CON-226 as amended: the status line names the pairs, and the end is normal mode.
+    #[test]
+    fn the_mode_shows_plan_or_debug_with_pipeline() {
+        let mut f = Feed::new(|_| String::new(), 1000);
+        let mut v = SessionView::default();
+        let mode = |v: &SessionView| v.status.fields.iter().find(|(k, _)| k == "MODE").map(|(_, value)| value.clone()).unwrap_or_default();
+        let pipeline = |on: bool, by: &str, flowchart: Option<u64>| LogEntry { seq: 1, at_ms: 0, event: Event::PipelineMode { on, by: by.into(), flowchart, exit_at_end: false } };
+        f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::PlanMode { on: true, by: "agent".into() } });
+        f.apply(&mut v, &pipeline(true, "agent", None));
+        assert_eq!(mode(&v), "plan + pipeline");
+        f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::PlanMode { on: false, by: "user".into() } });
+        f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::StepDebug { on: true, by: "pipeline".into() } });
+        f.apply(&mut v, &pipeline(true, "approved", Some(9)));
+        assert_eq!(mode(&v), "debug + pipeline");
+        f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::StepDebug { on: false, by: "user".into() } });
+        f.apply(&mut v, &pipeline(false, "done", None));
+        assert_eq!(mode(&v), "normal");
     }
 
     #[test]
