@@ -1,0 +1,398 @@
+[
+ {
+  "q": "q01",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q02",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q03",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q04",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q05",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q06",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q07",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q08",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q09",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q10",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q11",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q12",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q13",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q14",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q15",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q16",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q17",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q18",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['con-107'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q19",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q20",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q21",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['con-110'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q22",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q23",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q24",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q25",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q26",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q27",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['con-120'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q28",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q29",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q30",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q31",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q32",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q33",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['hand_over'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q34",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q35",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q36",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['setsid'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q37",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q38",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q39",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q40",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q41",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q42",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q43",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q44",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q45",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['projectcallbacks'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q46",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q47",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q48",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q49",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q50",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q51",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q52",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q53",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q54",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['acquired'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q55",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q56",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q57",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q58",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q59",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q60",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q61",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q62",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q63",
+  "kind": "exact",
+  "ok": false,
+  "why": "only ['pilot'] of the entry's distinctive terms"
+ },
+ {
+  "q": "q64",
+  "kind": "paraphrase",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q65",
+  "kind": "russian",
+  "ok": true,
+  "why": null
+ },
+ {
+  "q": "q66",
+  "kind": "exact",
+  "ok": true,
+  "why": null
+ }
+]

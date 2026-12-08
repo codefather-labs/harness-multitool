@@ -1,0 +1,373 @@
+{
+ "q01": [
+  "telegram bot token reuse",
+  "separate test bot",
+  "TELEGRAM_BOT_TOKEN harness tests",
+  "getUpdates conflict second consumer",
+  "dedicated bot for testing"
+ ],
+ "q02": [
+  "telegram message approve permission",
+  "telegram permission prompt",
+  "telegram choose session",
+  "permission_ask telegram",
+  "telegram reply select option"
+ ],
+ "q03": [
+  "step debug decision",
+  "MULTITOOL_DEBUG_TOKEN",
+  "debug mode conformance",
+  "debug token check"
+ ],
+ "q04": [
+  "settings wrong provider after save",
+  "Ctrl+S settings provider",
+  "settings page stale provider",
+  "provider display after save"
+ ],
+ "q05": [
+  "Claude Code delegate findings",
+  "claude -p delegate run",
+  "live run Claude Code adapter",
+  "headless Claude Code delegate"
+ ],
+ "q06": [
+  "--setting-sources",
+  "--strict-mcp-config",
+  "CON-61",
+  "oneshot baseline",
+  "claude oneshot flags"
+ ],
+ "q07": [
+  "plan mode",
+  "plan_enter plan_exit",
+  "plan before implementation",
+  "spec first plan approval",
+  "mindmap plan"
+ ],
+ "q08": [
+  "run hangs forever permission request",
+  "window closed pending permission",
+  "permission prompt no answer hang",
+  "permission timeout window closed"
+ ],
+ "q09": [
+  "multitool import",
+  "one-time snapshot import",
+  "fork journal import",
+  "CON-71"
+ ],
+ "q10": [
+  "headless delegate missing tools",
+  "MCP servers missing headless",
+  "claude -p tools unavailable",
+  "delegate allowed tools",
+  "strict-mcp-config"
+ ],
+ "q11": [
+  "adapter switch transcript migration progress",
+  "large conversation transfer",
+  "switch adapter long history",
+  "progress popup migration"
+ ],
+ "q12": [
+  "re-import 380 entries",
+  "plugins_reload",
+  "journal reimport",
+  "import entries count"
+ ],
+ "q13": [
+  "ask_user options",
+  "agent question choices",
+  "ask user list of options",
+  "question picker"
+ ],
+ "q14": [
+  "master choose model per agent",
+  "agent_spawn model adapter",
+  "agent_models",
+  "orchestrate per-agent model"
+ ],
+ "q15": [
+  "sherpa-onnx",
+  "whisper tiny",
+  "parakeet-v3",
+  "speech recognition timing",
+  "voice transcription benchmark"
+ ],
+ "q16": [
+  "tabs different providers",
+  "per-tab model provider",
+  "concurrent providers tabs",
+  "multiple sessions different models"
+ ],
+ "q17": [
+  "slave default permissions",
+  "agent default permissions",
+  "orchestrate permission allowlist",
+  "slaves permission prompts master",
+  "permission_ask master"
+ ],
+ "q19": [
+  "debug screenshot timeout",
+  "screenshot relative path",
+  "output path absolute",
+  "screenshot command hangs"
+ ],
+ "q20": [
+  "Haiku journal_agenda",
+  "agenda first call",
+  "haiku instruction following",
+  "fresh context agenda not called"
+ ],
+ "q22": [
+  "open flag fix plugin",
+  "plugin open flag",
+  "rejected alternative plugin fix",
+  "plugin fix location"
+ ],
+ "q23": [
+  "incoming messages order during run",
+  "message ordering test",
+  "queued messages out of order",
+  "inbound message queue order"
+ ],
+ "q24": [
+  "GPT slave stopped",
+  "codex slave stopped",
+  "owner mistaken retry",
+  "slave stop retry"
+ ],
+ "q25": [
+  "journal search embeddings",
+  "word matching search",
+  "BM25 FTS5",
+  "semantic search model",
+  "journal_search ranking"
+ ],
+ "q26": [
+  "journal commits notify agents",
+  "notify affected agents",
+  "journal commit broadcast",
+  "agent notification journal change"
+ ],
+ "q28": [
+  "ChatGPT login fake server",
+  "test leaked credentials",
+  "codex auth.json test",
+  "mock server real token",
+  "test isolation HOME"
+ ],
+ "q29": [
+  "clean profile Bash denied",
+  "fresh profile permissions",
+  "Bash permission denied",
+  "default allowlist Bash",
+  "settings.json permissions"
+ ],
+ "q30": [
+  "daemon.sock",
+  "socket2 crate",
+  "AF_UNIX Windows",
+  "unix socket Windows",
+  "named pipe"
+ ],
+ "q31": [
+  "flowchart card drag horizontal",
+  "drag flowchart card",
+  "dashboard flowchart drag bug",
+  "large card drag sideways"
+ ],
+ "q32": [
+  "transcript hash",
+  "conversation hash",
+  "full reread form",
+  "rehash transcript",
+  "incremental reread"
+ ],
+ "q34": [
+  "adapter switch progress popup",
+  "switch chat adapter progress",
+  "migration progress dialog",
+  "transcript conversion progress"
+ ],
+ "q35": [
+  "public table log cards leak",
+  "game log hidden cards",
+  "poker public log",
+  "game_history leak",
+  "players saw others cards"
+ ],
+ "q37": [
+  "daemon restart new port",
+  "dashboard port change",
+  "daemon port stable",
+  "restart port stranded dashboard"
+ ],
+ "q38": [
+  "telegram messages not delivered",
+  "getUpdates consumer",
+  "telegram updates stolen",
+  "bot polling conflict",
+  "webhook getUpdates"
+ ],
+ "q39": [
+  "telegram_send files",
+  "telegram photo document",
+  "CON-159",
+  "sendPhoto sendDocument"
+ ],
+ "q40": [
+  "external app reach agent",
+  "daemon API project agent",
+  "agent_send external",
+  "callback url agent",
+  "daemon socket client"
+ ],
+ "q41": [
+  "telegram mini app tunnel",
+  "cloudflared tunnel",
+  "dashboard_tunnel_open",
+  "tunnel fallback",
+  "ngrok"
+ ],
+ "q42": [
+  "recent sessions titles",
+  "pasted_content",
+  "/resume names",
+  "session title",
+  "resume session list"
+ ],
+ "q43": [
+  "Chats tab file picker",
+  "native file dialog",
+  "file selection window",
+  "xdg-desktop-portal file chooser",
+  "rfd file dialog"
+ ],
+ "q44": [
+  "research flag",
+  "journal research entries",
+  "analysis results flag",
+  "flags research"
+ ],
+ "q46": [
+  "startup splash lines",
+  "splash screen removed lines",
+  "splash owner request",
+  "startup banner"
+ ],
+ "q47": [
+  "site plan open source",
+  "public repository site",
+  "website plan repo public",
+  "harness-multitool.dev plan"
+ ],
+ "q48": [
+  "base.html header",
+  "GitHub link header footer",
+  "sed base.html",
+  "site template footer"
+ ],
+ "q49": [
+  "telegram close window",
+  "remote close app window",
+  "telegram bot command close",
+  "telegram shutdown session"
+ ],
+ "q50": [
+  "Windows daemon connection drops five seconds",
+  "Windows connection timeout 5s",
+  "named pipe disconnect",
+  "daemon socket Windows timeout"
+ ],
+ "q51": [
+  "journal PostgreSQL",
+  "graph database Neo4j",
+  "journal storage interface",
+  "journal backend trait",
+  "sqlite journal"
+ ],
+ "q52": [
+  "input history arrow keys",
+  "previous messages up arrow",
+  "prompt history recall",
+  "message history navigation"
+ ],
+ "q53": [
+  "Ollama first token latency",
+  "Ollama slow first response",
+  "model load time",
+  "keep_alive",
+  "num_ctx prompt processing"
+ ],
+ "q55": [
+  "pkill -f own shell",
+  "process match command line",
+  "kill own shell",
+  "pgrep -f",
+  "pty_cleanup"
+ ],
+ "q56": [
+  "e2e three daemon restarts hang",
+  "e2e test hang linux load",
+  "daemon restart test flaky",
+  "e2e timeout under load"
+ ],
+ "q57": [
+  "install_command",
+  "macOS brew",
+  "gperf",
+  "brew install test"
+ ],
+ "q58": [
+  "dashboard flowchart small box",
+  "flowchart rendering card",
+  "flowchart svg size",
+  "mermaid render card"
+ ],
+ "q59": [
+  "pipeline callbacks instance",
+  "callback run id",
+  "pipeline run callback routing",
+  "callback_url instance"
+ ],
+ "q60": [
+  "PASM",
+  "pasm_reply",
+  "reply_url",
+  "opening callback",
+  "pasm_create"
+ ],
+ "q61": [
+  "owner postponed feature",
+  "push to main only",
+  "deferred feature",
+  "deferred"
+ ],
+ "q62": [
+  "protocol location",
+  "agent-workflow.md",
+  "spec main document",
+  "protocol document moved"
+ ],
+ "q64": [
+  "shared team daemon server",
+  "team server daemon",
+  "shared context dev team",
+  "multi-user daemon"
+ ],
+ "q65": [
+  "team daemon live run",
+  "site server live test",
+  "team daemon deploy server",
+  "live run server"
+ ],
+ "q66": [
+  "SUN_LEN",
+  "macOS TMPDIR socket path",
+  "relay_with",
+  "unix socket path length",
+  "sun_path 104"
+ ]
+}

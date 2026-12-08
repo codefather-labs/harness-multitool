@@ -1,0 +1,380 @@
+{
+  "entries": 2339,
+  "mode": "expansion",
+  "outcomes": [
+    {
+      "kind": "paraphrase",
+      "q": "q01",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q02",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q03",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q04",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "russian",
+      "q": "q05",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "exact",
+      "q": "q06",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q07",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "russian",
+      "q": "q08",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "exact",
+      "q": "q09",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q10",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "russian",
+      "q": "q11",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "exact",
+      "q": "q12",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q13",
+      "rank": 8,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q14",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q15",
+      "rank": 4,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q16",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "russian",
+      "q": "q17",
+      "rank": 4,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q19",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q20",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q22",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q23",
+      "rank": null,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q24",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q25",
+      "rank": null,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q26",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q28",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q29",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q30",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q31",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q32",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q34",
+      "rank": null,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q35",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q37",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q38",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q39",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q40",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q41",
+      "rank": 4,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q42",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q43",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q44",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q46",
+      "rank": 7,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q47",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q48",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q49",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "russian",
+      "q": "q50",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q51",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q52",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q53",
+      "rank": 5,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q55",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q56",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q57",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q58",
+      "rank": 4,
+      "reached": true
+    },
+    {
+      "kind": "russian",
+      "q": "q59",
+      "rank": 2,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q60",
+      "rank": 1,
+      "reached": true
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q61",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "russian",
+      "q": "q62",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "paraphrase",
+      "q": "q64",
+      "rank": null,
+      "reached": false
+    },
+    {
+      "kind": "russian",
+      "q": "q65",
+      "rank": 3,
+      "reached": true
+    },
+    {
+      "kind": "exact",
+      "q": "q66",
+      "rank": 3,
+      "reached": true
+    }
+  ],
+  "scores": {
+    "all": {
+      "mrr_at_10": 0.491,
+      "queries": 58,
+      "reach": 0.81,
+      "recall_at_10": 0.759
+    },
+    "exact": {
+      "mrr_at_10": 0.804,
+      "queries": 14,
+      "reach": 1.0,
+      "recall_at_10": 1.0
+    },
+    "paraphrase": {
+      "mrr_at_10": 0.319,
+      "queries": 22,
+      "reach": 0.682,
+      "recall_at_10": 0.591
+    },
+    "russian": {
+      "mrr_at_10": 0.464,
+      "queries": 22,
+      "reach": 0.818,
+      "recall_at_10": 0.773
+    }
+  }
+}

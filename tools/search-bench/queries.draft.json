@@ -1,0 +1,530 @@
+[
+ {
+  "q": "q01",
+  "kind": "paraphrase",
+  "query": "Why didn't we reuse the other tool's Telegram bot token for harness testing?",
+  "expected": [
+   73
+  ]
+ },
+ {
+  "q": "q02",
+  "kind": "russian",
+  "query": "Может ли сообщение из телеграма одобрить разрешение или выбрать сессию агенту?",
+  "expected": [
+   80
+  ]
+ },
+ {
+  "q": "q03",
+  "kind": "exact",
+  "query": "step-debug decisions MULTITOOL_DEBUG_TOKEN conformance check",
+  "expected": [
+   132
+  ]
+ },
+ {
+  "q": "q04",
+  "kind": "paraphrase",
+  "query": "Why does the settings page show the wrong provider after I press Ctrl+S?",
+  "expected": [
+   176
+  ]
+ },
+ {
+  "q": "q05",
+  "kind": "russian",
+  "query": "Что выяснили, когда реально гоняли Claude Code как делегата харнеса?",
+  "expected": [
+   200
+  ]
+ },
+ {
+  "q": "q06",
+  "kind": "exact",
+  "query": "setting-sources strict-mcp-config CON-61 oneshot baseline",
+  "expected": [
+   214
+  ]
+ },
+ {
+  "q": "q07",
+  "kind": "paraphrase",
+  "query": "What must an agent do in plan mode before anything gets built?",
+  "expected": [
+   224
+  ]
+ },
+ {
+  "q": "q08",
+  "kind": "russian",
+  "query": "Почему прогон зависал навсегда, если окно закрыли до ответа на запрос разрешения?",
+  "expected": [
+   275
+  ]
+ },
+ {
+  "q": "q09",
+  "kind": "exact",
+  "query": "multitool import one-time snapshot fork CON-71",
+  "expected": [
+   302
+  ]
+ },
+ {
+  "q": "q10",
+  "kind": "paraphrase",
+  "query": "Which tools and MCP servers go missing when Claude runs headless as the delegate?",
+  "expected": [
+   315
+  ]
+ },
+ {
+  "q": "q11",
+  "kind": "russian",
+  "query": "Что окно показывает, пока долго переносится огромная переписка при смене адаптера?",
+  "expected": [
+   350
+  ]
+ },
+ {
+  "q": "q12",
+  "kind": "exact",
+  "query": "re-import took 380 entries plugins_reload",
+  "expected": [
+   381
+  ]
+ },
+ {
+  "q": "q13",
+  "kind": "paraphrase",
+  "query": "How does the agent ask the user a question with a list of options?",
+  "expected": [
+   397
+  ]
+ },
+ {
+  "q": "q14",
+  "kind": "russian",
+  "query": "Может ли мастер выбрать конкретную модель и адаптер для каждого запускаемого агента?",
+  "expected": [
+   414
+  ]
+ },
+ {
+  "q": "q15",
+  "kind": "exact",
+  "query": "sherpa-onnx whisper tiny parakeet-v3 timing",
+  "expected": [
+   439
+  ]
+ },
+ {
+  "q": "q16",
+  "kind": "paraphrase",
+  "query": "Can two tabs use different providers and models at the same time?",
+  "expected": [
+   481
+  ]
+ },
+ {
+  "q": "q17",
+  "kind": "russian",
+  "query": "Какие разрешения слейвы получают по умолчанию, чтобы не дёргать мастера?",
+  "expected": [
+   514
+  ]
+ },
+ {
+  "q": "q18",
+  "kind": "exact",
+  "query": "/tabs command ADAPTER MODEL columns CON-107",
+  "expected": [
+   533
+  ]
+ },
+ {
+  "q": "q19",
+  "kind": "paraphrase",
+  "query": "Debug screenshot command times out when the output path isn't absolute",
+  "expected": [
+   545
+  ]
+ },
+ {
+  "q": "q20",
+  "kind": "russian",
+  "query": "Почему Haiku не всегда сначала вызывает повестку журнала, хотя инструкция одинаковая?",
+  "expected": [
+   559
+  ]
+ },
+ {
+  "q": "q21",
+  "kind": "exact",
+  "query": "CON-110 orchestrator reminder every 10 minutes",
+  "expected": [
+   571
+  ]
+ },
+ {
+  "q": "q22",
+  "kind": "paraphrase",
+  "query": "Where was the open-flag fix put in the plugin, and what was rejected?",
+  "expected": [
+   593
+  ]
+ },
+ {
+  "q": "q23",
+  "kind": "russian",
+  "query": "Тест показал, что входящие сообщения во время прогона идут не в том порядке?",
+  "expected": [
+   667
+  ]
+ },
+ {
+  "q": "q24",
+  "kind": "exact",
+  "query": "GPT slave stopped owner mistaken retry",
+  "expected": [
+   673
+  ]
+ },
+ {
+  "q": "q25",
+  "kind": "paraphrase",
+  "query": "Does journal search use embeddings or a model, or only word matching?",
+  "expected": [
+   712
+  ]
+ },
+ {
+  "q": "q26",
+  "kind": "russian",
+  "query": "Стоит ли делать коммиты для журнала с оповещением всех затронутых агентов?",
+  "expected": [
+   726
+  ]
+ },
+ {
+  "q": "q27",
+  "kind": "exact",
+  "query": "CON-120 default profile Claude Code directory",
+  "expected": [
+   767
+  ]
+ },
+ {
+  "q": "q28",
+  "kind": "paraphrase",
+  "query": "Why did a test send my real ChatGPT login to the fake server?",
+  "expected": [
+   786
+  ]
+ },
+ {
+  "q": "q29",
+  "kind": "russian",
+  "query": "Почему на чистом профиле агенту отказывают во всех командах Bash?",
+  "expected": [
+   814
+  ]
+ },
+ {
+  "q": "q30",
+  "kind": "exact",
+  "query": "daemon.sock socket2 crate AF_UNIX Windows",
+  "expected": [
+   862
+  ]
+ },
+ {
+  "q": "q31",
+  "kind": "paraphrase",
+  "query": "Dragging a big flowchart card sideways stopped working, where is that tracked?",
+  "expected": [
+   886
+  ]
+ },
+ {
+  "q": "q32",
+  "kind": "russian",
+  "query": "Как считается хеш переписки и когда форму перечитывают целиком?",
+  "expected": [
+   931
+  ]
+ },
+ {
+  "q": "q33",
+  "kind": "exact",
+  "query": "hand_over holds duplicate last answer Codex",
+  "expected": [
+   935
+  ]
+ },
+ {
+  "q": "q34",
+  "kind": "paraphrase",
+  "query": "What does the progress popup show while a chat is switched between adapters?",
+  "expected": [
+   950
+  ]
+ },
+ {
+  "q": "q35",
+  "kind": "russian",
+  "query": "Почему в публичном логе стола игроки видели чужие карты?",
+  "expected": [
+   997
+  ]
+ },
+ {
+  "q": "q36",
+  "kind": "exact",
+  "query": "daemon restart delegate survives setsid process group",
+  "expected": [
+   1021
+  ]
+ },
+ {
+  "q": "q37",
+  "kind": "paraphrase",
+  "query": "Why did a restart bring the daemon up on a new port, stranding the dashboard?",
+  "expected": [
+   1054
+  ]
+ },
+ {
+  "q": "q38",
+  "kind": "russian",
+  "query": "Почему сообщения из бота никому не доходили, и кто забирал апдейты?",
+  "expected": [
+   1107
+  ]
+ },
+ {
+  "q": "q39",
+  "kind": "exact",
+  "query": "telegram_send files photo document CON-159",
+  "expected": [
+   1128
+  ]
+ },
+ {
+  "q": "q40",
+  "kind": "paraphrase",
+  "query": "How can an outside app reach the agent of a given project via the daemon?",
+  "expected": [
+   1192
+  ]
+ },
+ {
+  "q": "q41",
+  "kind": "russian",
+  "query": "Какой туннель выбрали для мини-приложения в телеге и что запасной?",
+  "expected": [
+   1237
+  ]
+ },
+ {
+  "q": "q42",
+  "kind": "exact",
+  "query": "Recent sessions titles pasted_content /resume names",
+  "expected": [
+   1254
+  ]
+ },
+ {
+  "q": "q43",
+  "kind": "paraphrase",
+  "query": "How does the Chats tab bring up the native file selection window?",
+  "expected": [
+   1296
+  ]
+ },
+ {
+  "q": "q44",
+  "kind": "russian",
+  "query": "Как в журнале отмечать записи с итогами изысканий и разборов?",
+  "expected": [
+   1328
+  ]
+ },
+ {
+  "q": "q45",
+  "kind": "exact",
+  "query": "Settings button Callbacks empty ProjectCallbacks",
+  "expected": [
+   1380
+  ]
+ },
+ {
+  "q": "q46",
+  "kind": "paraphrase",
+  "query": "Which lines on the startup splash were removed or added at the owner's request?",
+  "expected": [
+   1430
+  ]
+ },
+ {
+  "q": "q47",
+  "kind": "russian",
+  "query": "Что поменялось в плане сайта после того, как репозиторий открыли всем?",
+  "expected": [
+   1456
+  ]
+ },
+ {
+  "q": "q48",
+  "kind": "exact",
+  "query": "sed base.html header GitHub link footer",
+  "expected": [
+   1498
+  ]
+ },
+ {
+  "q": "q49",
+  "kind": "paraphrase",
+  "query": "Can I shut down an app window remotely from the Telegram bot?",
+  "expected": [
+   1553
+  ]
+ },
+ {
+  "q": "q50",
+  "kind": "russian",
+  "query": "Почему на Windows соединение с демоном рвётся через пять секунд?",
+  "expected": [
+   1583
+  ]
+ },
+ {
+  "q": "q51",
+  "kind": "exact",
+  "query": "journal interface PostgreSQL graph database Neo4j",
+  "expected": [
+   1611
+  ]
+ },
+ {
+  "q": "q52",
+  "kind": "paraphrase",
+  "query": "How do I bring back my earlier sent messages with the arrow keys?",
+  "expected": [
+   1635
+  ]
+ },
+ {
+  "q": "q53",
+  "kind": "russian",
+  "query": "Почему локальная модель в Ollama так долго молчит перед первым ответом?",
+  "expected": [
+   1655
+  ]
+ },
+ {
+  "q": "q54",
+  "kind": "exact",
+  "query": "macos-15 job not acquired rerun release",
+  "expected": [
+   1676
+  ]
+ },
+ {
+  "q": "q55",
+  "kind": "paraphrase",
+  "query": "Why did matching processes by command text hit my own shell?",
+  "expected": [
+   1684
+  ]
+ },
+ {
+  "q": "q56",
+  "kind": "russian",
+  "query": "Почему e2e тест с тремя рестартами демона виснет на линуксе под нагрузкой?",
+  "expected": [
+   1748
+  ]
+ },
+ {
+  "q": "q57",
+  "kind": "exact",
+  "query": "install_command macOS brew test gperf",
+  "expected": [
+   1782
+  ]
+ },
+ {
+  "q": "q58",
+  "kind": "paraphrase",
+  "query": "Why did flowcharts on the dashboard look like a small colored box inside the card?",
+  "expected": [
+   1820
+  ]
+ },
+ {
+  "q": "q59",
+  "kind": "russian",
+  "query": "Как колбэки одного запуска пайплайна находят свой экземпляр?",
+  "expected": [
+   1898
+  ]
+ },
+ {
+  "q": "q60",
+  "kind": "exact",
+  "query": "PASM pasm_reply reply_url opening callback",
+  "expected": [
+   1900
+  ]
+ },
+ {
+  "q": "q61",
+  "kind": "paraphrase",
+  "query": "Which feature did the owner postpone that day, asking only for a push to main?",
+  "expected": [
+   2053
+  ]
+ },
+ {
+  "q": "q62",
+  "kind": "russian",
+  "query": "Где теперь лежит протокол и как называется его главный документ?",
+  "expected": [
+   2101
+  ]
+ },
+ {
+  "q": "q63",
+  "kind": "exact",
+  "query": "N3 pilot approved N4 slides CON-224",
+  "expected": [
+   2140
+  ]
+ },
+ {
+  "q": "q64",
+  "kind": "paraphrase",
+  "query": "Can a whole dev team share one server daemon to keep context in sync?",
+  "expected": [
+   2166
+  ]
+ },
+ {
+  "q": "q65",
+  "kind": "russian",
+  "query": "Как решили провести живой прогон командного демона на сервере сайта?",
+  "expected": [
+   2240
+  ]
+ },
+ {
+  "q": "q66",
+  "kind": "exact",
+  "query": "SUN_LEN macOS TMPDIR socket path relay_with",
+  "expected": [
+   2316
+  ]
+ }
+]

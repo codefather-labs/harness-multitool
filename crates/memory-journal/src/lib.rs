@@ -2,6 +2,7 @@
 //! with entries, flags, links and lexical search (CON-21). The daemon that owns these files is a
 //! later slice; `plugin` serves the same store in-process behind the `Memory` interface.
 
+pub mod bench;
 pub mod journal;
 pub mod mindmap;
 pub mod mindmap_flow;

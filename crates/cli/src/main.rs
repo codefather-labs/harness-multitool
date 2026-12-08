@@ -215,6 +215,28 @@ enum RemoteAction {
 }
 
 #[derive(Subcommand)]
+enum SearchAction {
+    /// Measures the journal's search on a fixed set of queries over a graph export (CON-227,
+    /// journal#2343): recall@10, MRR@10 and reach, per kind of query and in all.
+    Bench {
+        /// The queries: [{q, kind, query, expected: [ids]}].
+        queries: std::path::PathBuf,
+        /// The agents' `also` wordings, {q: [strings]}, for --mode expansion.
+        #[arg(long)]
+        also: Option<std::path::PathBuf>,
+        /// The graph export to search in.
+        #[arg(long, default_value = ".harness/graph/graph.json")]
+        graph: std::path::PathBuf,
+        /// lexical (the query alone) or expansion (the query and its `also`).
+        #[arg(long, default_value = "lexical")]
+        mode: String,
+        /// Where to write the results as JSON.
+        #[arg(long)]
+        out: Option<std::path::PathBuf>,
+    },
+}
+
+#[derive(Subcommand)]
 enum GraphAction {
     /// Write .harness/graph/graph.json, one item a line, before a push of main. Only in a project
     /// that turned it on (the folder .harness/graph is there); refused when a private word is left.
@@ -462,6 +484,11 @@ enum Command {
         #[command(subcommand)]
         action: GraphAction,
     },
+    /// The journal's search, measured (CON-227).
+    Search {
+        #[command(subcommand)]
+        action: SearchAction,
+    },
     /// The address of this folder's project dashboard (CON-212, CON-213): its journal, maps, flowcharts,
     /// agents, updates and games; it keeps working across daemon restarts.
     Dashboard {
@@ -703,6 +730,7 @@ fn main() -> Result<()> {
             println!("{}", if gone { "forgotten" } else { "no token was kept for that address" });
             Ok(())
         }
+        Command::Search { action: SearchAction::Bench { queries, also, graph, mode, out } } => search_bench(&queries, also.as_deref(), &graph, &mode, out.as_deref()),
         Command::Graph { action: GraphAction::Export { enable } } => {
             let data = config::data_dir()?;
             let here = std::env::current_dir()?;
@@ -4133,6 +4161,39 @@ fn label_ollama(session: &harness_session::Settings) {
         format!("ollama@{}", rest.split('/').next().unwrap_or(rest))
     });
     frontend_tui::live::set_adapter_label("ollama", label);
+}
+
+/// `multitool search bench` (CON-227 S0, journal#2343): the graph export loaded into a journal of
+/// its own in a temporary folder, the queries run, the scores printed and kept.
+fn search_bench(queries: &std::path::Path, also: Option<&std::path::Path>, graph: &std::path::Path, mode: &str, out: Option<&std::path::Path>) -> Result<()> {
+    use harness_memory_journal::bench;
+    let mode = match mode {
+        "lexical" => bench::Mode::Lexical,
+        "expansion" => bench::Mode::Expansion,
+        other => return Err(anyhow!("--mode is lexical or expansion, not {other}")),
+    };
+    let mut set: Vec<bench::Query> = serde_json::from_str(&std::fs::read_to_string(queries).with_context(|| format!("reading {}", queries.display()))?)?;
+    if let Some(also) = also {
+        let wordings: std::collections::HashMap<String, Vec<String>> = serde_json::from_str(&std::fs::read_to_string(also).with_context(|| format!("reading {}", also.display()))?)?;
+        for q in &mut set {
+            q.also = wordings.get(&q.q).cloned().unwrap_or_default();
+        }
+    }
+    let export: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(graph).with_context(|| format!("reading {}", graph.display()))?)?;
+    let dir = tempfile::tempdir()?;
+    let mut conn = harness_memory_journal::journal::open_at(&dir.path().join("bench.db"), std::path::Path::new("bench"), true)?.ok_or_else(|| anyhow!("the bench journal did not open"))?;
+    let loaded = bench::load_graph(&mut conn, &export)?;
+    let (outcomes, by_kind) = bench::run(&conn, &set, mode)?;
+    println!("{loaded} entries, {} queries, mode {}", set.len(), if mode == bench::Mode::Lexical { "lexical" } else { "expansion" });
+    println!("{:<12} {:>7} {:>10} {:>8} {:>7}", "kind", "queries", "recall@10", "MRR@10", "reach");
+    for (kind, s) in &by_kind {
+        println!("{kind:<12} {:>7} {:>10.3} {:>8.3} {:>7.3}", s.queries, s.recall_at_10, s.mrr_at_10, s.reach);
+    }
+    if let Some(out) = out {
+        let result = serde_json::json!({"mode": if mode == bench::Mode::Lexical { "lexical" } else { "expansion" }, "entries": loaded, "scores": by_kind, "outcomes": outcomes});
+        std::fs::write(out, serde_json::to_string_pretty(&result)? + "\n").with_context(|| format!("writing {}", out.display()))?;
+    }
+    Ok(())
 }
 
 /// A value for a query string: unreserved characters and '/' as they are, the rest %XX.

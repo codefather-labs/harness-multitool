@@ -1950,6 +1950,35 @@ pub fn search(
     Ok((effective, hits))
 }
 
+/// The most `also` wordings one search takes (CON-227 S1).
+pub const MAX_ALSO: usize = 6;
+
+/// journal_search with the agent's other wordings (CON-227 S1, journal#2344): the lexical search
+/// runs for the query and for each of `also` (synonyms, the technical terms, the English form of a
+/// query asked in another language), and the lists are fused by RRF. With no `also` it answers as
+/// `search` in lexical mode does.
+pub fn search_expanded(conn: &Connection, query: &str, also: &[String], filter: &Filter, top_k: usize) -> Result<Vec<Hit>> {
+    let wordings: Vec<&str> = also.iter().map(|a| a.trim()).filter(|a| !a.is_empty() && *a != query.trim()).take(MAX_ALSO).collect();
+    if wordings.is_empty() {
+        return Ok(search(conn, query, None, SearchMode::Lexical, filter, top_k)?.1);
+    }
+    let top_k = top_k.clamp(1, MAX_TOP_K);
+    let candidates = (top_k * 4).min(200);
+    let mut lists = vec![lexical_ids(conn, query, filter, candidates)?];
+    for w in &wordings {
+        lists.push(lexical_ids(conn, w, filter, candidates)?);
+    }
+    let refs: Vec<&[(i64, f64)]> = lists.iter().map(Vec::as_slice).collect();
+    let mut hits = Vec::new();
+    for (id, score) in rrf_lists(&refs).into_iter().take(top_k) {
+        if let Some(entry) = get(conn, id)? {
+            hits.push(Hit { score, snippet: snippet(&entry.body, query), entry });
+        }
+    }
+    hits.sort_by_key(|h| h.entry.flags.iter().any(|f| f.flag == "deprecated"));
+    Ok(hits)
+}
+
 fn lexical_ids(conn: &Connection, query: &str, filter: &Filter, k: usize) -> Result<Vec<(i64, f64)>> {
     let Some(fts) = fts_query(query) else { return Ok(Vec::new()) };
     let (where_sql, mut values) = filter.sql();
@@ -1985,8 +2014,14 @@ fn dense_ids(conn: &Connection, embedding: &[f32], filter: &Filter, k: usize) ->
 }
 
 fn rrf(a: &[(i64, f64)], b: &[(i64, f64)]) -> Vec<(i64, f64)> {
+    rrf_lists(&[a, b])
+}
+
+/// Reciprocal rank fusion of any number of ranked lists (k = RRF_K): an id high in several lists
+/// comes first; ties go to the newer entry.
+fn rrf_lists(lists: &[&[(i64, f64)]]) -> Vec<(i64, f64)> {
     let mut scores: HashMap<i64, f64> = HashMap::new();
-    for list in [a, b] {
+    for list in lists {
         for (rank, (id, _)) in list.iter().enumerate() {
             *scores.entry(*id).or_default() += 1.0 / (RRF_K + rank as f64 + 1.0);
         }
