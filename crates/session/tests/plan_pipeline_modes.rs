@@ -159,7 +159,21 @@ fn plan_and_pipeline_then_debug_and_pipeline_then_normal() {
 #[test]
 fn a_delegates_pipeline_plan_approved_in_words_or_on_telegram_starts_the_pipeline() {
     use harness_session::remote::{DaemonHost, MakeHost};
+    // A step that never returns fails the run, naming the step, instead of hanging the CI job
+    // (it hung on windows-latest, journal#2390): printed past the test harness's capture.
+    let step = Arc::new(std::sync::Mutex::new(String::from("start")));
+    {
+        let step = step.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(120));
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr(), "plan_pipeline_modes: stuck at step '{}'", step.lock().unwrap());
+            std::process::exit(101);
+        });
+    }
+    let at = |name: String| *step.lock().unwrap() = name;
     for telegram in [false, true] {
+        at(format!("telegram {telegram}: daemon start"));
         let data = temp_dir(if telegram { "pipeline-modes-tg-data" } else { "pipeline-modes-dg-data" });
         let root = temp_dir(if telegram { "pipeline-modes-tg-app" } else { "pipeline-modes-dg-app" });
         git(&root, &["init", "-q", "-b", "main"]);
@@ -170,6 +184,7 @@ fn a_delegates_pipeline_plan_approved_in_words_or_on_telegram_starts_the_pipelin
         let client = harness_daemon::client::Client::find(std::path::Path::new(&data)).unwrap();
         assert!(wait_for("the daemon", 5, || client.current()));
 
+        at(format!("telegram {telegram}: journal and chart"));
         let todo = add(&client, &root, "The only todo of the plan.", &["todo"]);
         let chart = memory(&client, &root, json!({"op": "map_new", "kind": "flowchart", "title": "the plan", "direction": "right"}));
         let (chart, chart_root) = (chart["id"].as_u64().unwrap(), chart["root"].as_u64().unwrap());
@@ -193,17 +208,22 @@ fn a_delegates_pipeline_plan_approved_in_words_or_on_telegram_starts_the_pipelin
             let (status, reply) = client.request("POST", "/conversations", "", &op.to_string()).unwrap();
             if status == 200 { Ok(reply) } else { Err(reply["error"].as_str().unwrap_or_default().to_string()) }
         };
+        at(format!("telegram {telegram}: open"));
         op(json!({"op": "open", "root": root, "settings": settings(&url, "k")})).unwrap();
         op(json!({"op": "prompt", "tab": 1, "text": "hi"})).unwrap();
         assert!(wait_for("the first turn", 15, || seen.lock().unwrap().len() == 1));
+        at(format!("telegram {telegram}: plan_enter"));
         let entered = op(json!({"op": "mode__plan_enter", "tab": 1, "pipeline": true})).unwrap();
         assert!(entered.to_string().contains("Plan + Pipeline"), "{entered}");
+        at(format!("telegram {telegram}: the plan prompt"));
         op(json!({"op": "prompt", "tab": 1, "text": "plan it as a pipeline, go ahead"})).unwrap();
         assert!(wait_for("the plan's calls", 20, || seen.lock().unwrap().len() >= 6));
         std::thread::sleep(Duration::from_millis(500));
         // A pipeline plan with no chart is refused; with it, approved.
+        at(format!("telegram {telegram}: plan_exit without a chart"));
         let refused = op(json!({"op": "mode__plan_exit", "tab": 1, "plan": "one task"})).unwrap_err();
         assert!(refused.contains("flowchart"), "{refused}");
+        at(format!("telegram {telegram}: plan_exit with the chart"));
         if telegram {
             let asked = op(json!({"op": "mode__plan_exit", "tab": 1, "plan": "one task", "flowchart": chart})).unwrap_err();
             assert!(asked.contains("Only the user approves"), "{asked}");
@@ -213,14 +233,18 @@ fn a_delegates_pipeline_plan_approved_in_words_or_on_telegram_starts_the_pipelin
             let approved = op(json!({"op": "mode__plan_exit", "tab": 1, "plan": "one task", "flowchart": chart, "user_said": "go ahead"})).unwrap();
             assert!(approved.to_string().contains("debug and pipeline mode are on"), "{approved}");
         }
+        at(format!("telegram {telegram}: the pipeline start"));
         assert!(
             wait_for("the pipeline started by the harness", 20, || harness_daemon::plan_pipeline::load(std::path::Path::new(&data)).iter().any(|p| p.map == chart && p.current().map(|t| t.todo) == Some(todo))),
             "telegram: {telegram}"
         );
         assert!(wait_for("task 1 given", 20, || seen.lock().unwrap().iter().any(|r| r.contains("[callback:pipeline:plan]") && r.contains(&format!("journal#{todo}")))));
         // Debug stays on while it runs.
+        at(format!("telegram {telegram}: debug off"));
         let kept_on = op(json!({"op": "mode__debug", "tab": 1, "on": false})).unwrap_err();
         assert!(kept_on.contains("debug stays on"), "{kept_on}");
+        at(format!("telegram {telegram}: shut_down"));
         daemon.shut_down();
     }
+    at("done".into());
 }
