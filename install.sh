@@ -121,11 +121,16 @@ while [ $# -gt 0 ]; do
   shift
 done
 
+# Whether a terminal can be asked: /dev/tty can be opened, not only readable by its mode. Under a
+# service or a cron job it exists and is readable, yet opening it fails ("No such device or
+# address"), which read took for a no (journal#2400).
+has_tty() { ( : < /dev/tty ) 2>/dev/null; }
+
 # A prompt reads the terminal, so a piped install can still ask; with neither it is a no.
 confirm() {
   [ "$ASSUME_YES" = true ] && return 0
   local answer=""
-  if [ -r /dev/tty ]; then
+  if has_tty; then
     printf '%s [y/N] ' "$1" > /dev/tty
     read -r answer < /dev/tty || true
   fi
@@ -206,7 +211,7 @@ may_restart() {
   local n waited=0
   n=$(busy_agents)
   [ "$n" -eq 0 ] && return 0
-  if [ "$ASSUME_YES" != true ] && [ -r /dev/tty ]; then
+  if [ "$ASSUME_YES" != true ] && has_tty; then
     local answer=""
     printf '%s agent(s) are working: restarting the daemon now ends their running commands. Restart now? [y/N] ' "$n" > /dev/tty
     read -r answer < /dev/tty || true
