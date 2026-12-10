@@ -1,6 +1,6 @@
-# Delegates: Claude Code and Codex inside the harness
+# Delegates: Claude Code, Codex and Antigravity inside the harness
 
-A delegate is a vendor's own agent CLI, Claude Code or Codex, that the harness runs as the agent of a conversation. The harness does not patch, wrap or imitate these programs. It runs the unmodified binaries in their documented JSON-stream modes, reads their events, and adds its own tools through MCP. The user signs in to each program through the vendor's own flow, and the harness never touches those credentials.
+A delegate is a vendor's own agent CLI — Claude Code, Codex, or Google Antigravity (`agy`) — that the harness runs as the agent of a conversation. The harness does not patch, wrap or imitate these programs. It runs the unmodified binaries in their documented JSON-stream or ACP modes, reads their events, and adds its own tools through MCP. The user signs in to each program through the vendor's own flow, and the harness never touches those credentials.
 
 ## What it is
 
@@ -50,13 +50,28 @@ codex exec resume <thread> ...
 - The harness's MCP server is given to Codex through its own configuration flags (`-c mcp_servers.harness…`).
 - Codex is signed in in the profile's own Codex folder (`CODEX_HOME`), by Codex itself.
 
+### Google Antigravity (`agy`)
+
+The harness starts the unmodified `agy` binary in its documented Agent Client Protocol mode over stdio (`crates/backend-agy/src/lib.rs`, [ADR 0033](decisions/0033-agy-delegate.md), CON-229):
+
+```sh
+agy acp --stdio ...
+```
+
+- One live `agy acp` process is held per session tab across turns, speaking JSON-RPC 2.0 on stdin and stdout. `session/update` notifications and `session/prompt` responses become the log's events.
+- `session/new`, `session/resume` and `session/fork` pass the harness's `harness` and `mode` stdio MCP servers in memory, append the harness's system prompt notes through `_meta.antigravity.systemPrompt.append`, and expose the workflow directory via `additionalDirectories`.
+- With `--include-default-customizations=false`, an isolated delegate or orchestra slave ignores the user's own Antigravity rules, plugins and global MCP servers (CON-61, CON-108).
+- `session/request_permission` routes tool approvals through the daemon's `slave_ask` flow to the window's card, Telegram, or an orchestrating master, while refusing `ask_question` so the model calls `ask_user` on the `mode` server (CON-200).
+- Plan mode is enforced by the harness (`harness_plans = true`, CON-117) so plans record journal entries, mind maps and flowcharts rather than Antigravity's internal Markdown artifact.
+- Antigravity is signed in through the unmodified `agy login` (`multitool login agy`), checked only via `agy login --status`.
+
 ### Isolated or the user's own
 
-A delegate either runs in the user's own Claude Code or Codex setup, with their plugins, servers and rules (CON-145), or isolated, with none of them. A slave of an orchestra always runs isolated (CON-108).
+A delegate either runs in the user's own Claude Code, Codex or Antigravity setup, with their plugins, servers and rules (CON-145), or isolated, with none of them. A slave of an orchestra always runs isolated (CON-108).
 
 ### One conversation in every form
 
-A conversation can move between the harness's own loop, Claude Code and Codex. The daemon writes it into each program's own session format and keeps the forms in step, so each program reads a session of its own kind ([ADR 0025](decisions/0025-one-conversation-in-every-form.md), CON-134, CON-136). See [Adapters and providers](adapters.md#one-conversation-in-every-form).
+A conversation can move between the harness's own loop, Claude Code, Codex and Antigravity (`agy`). The daemon writes it into each program's own session format and keeps the forms in step, so each program reads a session of its own kind ([ADR 0025](decisions/0025-one-conversation-in-every-form.md), [ADR 0033](decisions/0033-agy-delegate.md), CON-134, CON-136, CON-229). See [Adapters and providers](adapters.md#one-conversation-in-every-form).
 
 ## Terms and subscriptions
 
@@ -68,7 +83,7 @@ What the harness does:
 
 - runs only the **unmodified** vendor binaries, never a patched or repackaged one;
 
-- uses only their **documented** headless interfaces: `claude -p` with `stream-json`, and `codex exec --json`;
+- uses only their **documented** headless interfaces: `claude -p` with `stream-json`, `codex exec --json`, and `agy acp --stdio`;
 
 - leaves the **sign-in to the vendor's own flow** in the vendor's own program. It never reads, stores or passes the credentials, so a delegate is not an `Auth` adapter (CON-57, [ADR 0020](decisions/0020-claude-code-delegate.md));
 
@@ -96,7 +111,7 @@ What is for the project's owner, not for the users:
 
 ## Limits and status
 
-- Built: Claude Code in the `oneshot` mode, and Codex. The `session` mode, one long process per tab, is a choice left to measurement (Q-34). Long sessions are Q-35.
+- Built: Claude Code in the `oneshot` mode, Codex, and Google Antigravity (`agy`) over ACP. The `session` mode for Claude Code, one long process per tab, is a choice left to measurement (Q-34). Long sessions are Q-35.
 - Ollama runs in the harness's own loop, on its own API (CON-190), not as a delegate. A delegate against Ollama stays open (journal#1222).
 - What a delegate can do depends on its own program and version; the harness shows its events and does not change them.
 - Claude Code must know `--permission-prompts`, which the harness's permission rules use. An older one (2.1.251 had none) answers 'unknown option'; the harness then says its version and to run `claude update` (journal#1619).
@@ -104,6 +119,7 @@ What is for the project's owner, not for the users:
 ## Specs and decisions
 
 - [ADR 0020](decisions/0020-claude-code-delegate.md): Claude Code as a delegate agent.
+- [ADR 0033](decisions/0033-agy-delegate.md): Google Antigravity CLI (`agy`) as a delegate agent.
 - [ADR 0019](decisions/0019-vendor-documented-sign-in.md): a subscription sign-in ships only where the vendor documents one.
 - [ADR 0023](decisions/0023-the-log-is-the-conversation.md) and [ADR 0025](decisions/0025-one-conversation-in-every-form.md): the log is the conversation, in every form.
-- IF-17, CON-57, CON-58, CON-61, CON-108, CON-133, CON-134, CON-136, CON-145, Q-33, Q-34, Q-35.
+- IF-17, CON-57, CON-58, CON-61, CON-108, CON-133, CON-134, CON-136, CON-145, CON-229, Q-33, Q-34, Q-35.

@@ -167,13 +167,16 @@ static USERS_CLAUDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static USERS_CLAUDE_VAR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
 /// `CODEX_HOME` as this process found it, the user's own Codex folder when set (journal#913).
 static USERS_CODEX_VAR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+/// `MULTITOOL_AGY_GEMINI_DIR` as this process found it, the user's own Gemini folder when set.
+static USERS_AGY_VAR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
 
-/// The user's own `CLAUDE_CONFIG_DIR` and `CODEX_HOME`, as the first multitool of a chain found
-/// them, empty when unset (journal#1025). A multitool sets its profile's in its own environment,
-/// which every multitool started from it inherits (a reloaded window, a daemon, one an agent
-/// runs): these tell it the user's own all the same.
+/// The user's own `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `MULTITOOL_AGY_GEMINI_DIR`, as the first
+/// multitool of a chain found them, empty when unset (journal#1025). A multitool sets its profile's
+/// in its own environment, which every multitool started from it inherits (a reloaded window, a
+/// daemon, one an agent runs): these tell it the user's own all the same.
 pub const OWN_CLAUDE_VAR: &str = "MULTITOOL_OWN_CLAUDE_CONFIG_DIR";
 pub const OWN_CODEX_VAR: &str = "MULTITOOL_OWN_CODEX_HOME";
+pub const OWN_AGY_VAR: &str = "MULTITOOL_OWN_AGY_GEMINI_DIR";
 
 /// The user's own value: the marker when there is one (empty: none), else the plain variable.
 /// A folder inside the harness's own profiles (`profiles`) is a profile's, never the user's: a
@@ -198,7 +201,7 @@ fn own_var(marker: &str, plain: &str) -> Option<std::ffi::OsString> {
 /// The markers to set before this process sets its profile's variables: the ones not set yet,
 /// with the value the environment has now (journal#1025).
 pub fn own_markers() -> Vec<(&'static str, std::ffi::OsString)> {
-    [(OWN_CLAUDE_VAR, "CLAUDE_CONFIG_DIR"), (OWN_CODEX_VAR, "CODEX_HOME")]
+    [(OWN_CLAUDE_VAR, "CLAUDE_CONFIG_DIR"), (OWN_CODEX_VAR, "CODEX_HOME"), (OWN_AGY_VAR, harness_backend_agy::GEMINI_DIR_VAR)]
         .into_iter()
         .filter(|(marker, _)| std::env::var_os(marker).is_none())
         .map(|(marker, plain)| (marker, own_value(None, std::env::var_os(plain), &profiles_root()).unwrap_or_default()))
@@ -266,6 +269,7 @@ pub fn select(name: &str) -> Result<()> {
     let _ = USERS_CLAUDE.set(users_claude_dir()?);
     let _ = USERS_CLAUDE_VAR.set(own_var(OWN_CLAUDE_VAR, "CLAUDE_CONFIG_DIR"));
     let _ = USERS_CODEX_VAR.set(own_var(OWN_CODEX_VAR, "CODEX_HOME"));
+    let _ = USERS_AGY_VAR.set(own_var(OWN_AGY_VAR, harness_backend_agy::GEMINI_DIR_VAR));
     *CURRENT.write().map_err(|_| anyhow!("the profile lock is poisoned"))? = Some(name.to_string());
     Ok(())
 }
@@ -334,6 +338,80 @@ pub fn users_codex_dir() -> Result<PathBuf> {
     Ok(dirs::home_dir().ok_or_else(|| anyhow!("this OS reports no home directory"))?.join(".codex"))
 }
 
+/// A profile's Antigravity Gemini folder: its own settings, and through links in `antigravity-cli`
+/// and `config` the user's conversations and customizations (ADR 0033, CON-126, CON-145).
+#[allow(dead_code)]
+pub fn agy_dir(name: &str) -> Result<PathBuf> {
+    Ok(profile_dir(name)?.join("agy"))
+}
+
+/// The user's own Antigravity Gemini folder: `MULTITOOL_AGY_GEMINI_DIR` as this process found it,
+/// else `~/.gemini`.
+#[allow(dead_code)]
+pub fn users_agy_dir() -> Result<PathBuf> {
+    if let Some(noted) = USERS_AGY_VAR.get() {
+        return match noted {
+            Some(dir) => Ok(PathBuf::from(dir)),
+            None => Ok(dirs::home_dir().ok_or_else(|| anyhow!("this OS reports no home directory"))?.join(".gemini")),
+        };
+    }
+    if let Some(dir) = own_var(OWN_AGY_VAR, harness_backend_agy::GEMINI_DIR_VAR) {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(dirs::home_dir().ok_or_else(|| anyhow!("this OS reports no home directory"))?.join(".gemini"))
+}
+
+/// Makes a profile's Antigravity Gemini folder, sharing `conversations` (and existing `annotations`,
+/// `brain`, `presence`) under `antigravity-cli/` and customizations under `config/`.
+#[allow(dead_code)]
+pub fn prepare_agy(dir: &std::path::Path, users: &std::path::Path) -> Result<()> {
+    private_dir(dir)?;
+    let (app_dir, users_app) = (dir.join("antigravity-cli"), users.join("antigravity-cli"));
+    let (cfg_dir, users_cfg) = (dir.join("config"), users.join("config"));
+    private_dir(&app_dir)?;
+    private_dir(&cfg_dir)?;
+    let conv_link = app_dir.join("conversations");
+    if std::fs::symlink_metadata(&conv_link).is_err() {
+        let target = users_app.join("conversations");
+        std::fs::create_dir_all(&target).with_context(|| format!("making {}", target.display()))?;
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&target, &conv_link);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(&target, &conv_link);
+        made.with_context(|| format!("linking {} to {}", conv_link.display(), target.display()))?;
+    }
+    share(&app_dir, &users_app, AGY_APP_SHARED)?;
+    share(&cfg_dir, &users_cfg, AGY_CONFIG_SHARED)?;
+    share_settings(&app_dir, &users_app)
+}
+
+/// The Antigravity (`agy`) program a profile runs: its `agy` row's `binary`, else `agy`.
+pub fn agy_binary(c: &Config) -> String {
+    c.session
+        .providers
+        .values()
+        .find(|row| row["kind"] == harness_backend_agy::NAME)
+        .and_then(|row| row["binary"].as_str())
+        .unwrap_or("agy")
+        .to_string()
+}
+
+/// Whether Antigravity (`agy`) is installed and signed in, from `<binary> login --status`, with its
+/// account summary (`email (Google OAuth)`): `None` when `agy` cannot be run.
+pub fn agy_account(binary: &str) -> Option<(bool, Option<String>)> {
+    let mut command = std::process::Command::new(harness_platform_native::scope::program_path(binary));
+    command.args(["login", "--status"]).stdin(std::process::Stdio::null());
+    let out = command.output().ok()?;
+    let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    Some(harness_backend_agy::parse_login_status(out.status.success(), &combined))
+}
+
+/// Whether Antigravity (`agy`) is signed in: the yes or no of [`agy_account`].
+#[cfg(test)]
+pub fn agy_signed_in(binary: &str) -> Option<bool> {
+    agy_account(binary).map(|(signed, _)| signed)
+}
+
 /// Makes a profile's Codex folder, with `sessions` a link to the user's Codex sessions when it has
 /// none; the user's `sessions` is made if it is not there yet. A `sessions` already in the profile,
 /// link or folder, is left as it is.
@@ -389,6 +467,12 @@ pub fn prepare_claude(dir: &std::path::Path, users: &std::path::Path) -> Result<
 pub const CLAUDE_SHARED: &[&str] = &["plugins", "skills", "agents", "commands", "hooks", "rules", "CLAUDE.md"];
 /// What of the user's own Codex folder a profile's links to (CON-145). Its auth.json never.
 pub const CODEX_SHARED: &[&str] = &["config.toml", "plugins", "skills", "prompts", "AGENTS.md"];
+/// What of the user's own `~/.gemini/antigravity-cli` a profile's links to (CON-126, CON-145).
+#[allow(dead_code)]
+pub const AGY_APP_SHARED: &[&str] = &["conversations", "annotations", "brain", "presence"];
+/// What of the user's own `~/.gemini/config` a profile's links to (CON-145).
+#[allow(dead_code)]
+pub const AGY_CONFIG_SHARED: &[&str] = &["mcp_config.json", "plugins", "skills", "GEMINI.md", "AGENTS.md", "config.json"];
 /// The keys of Claude Code's settings.json that can carry a login or credentials: a profile keeps
 /// its own (CON-145, CON-56).
 pub const LOGIN_KEYS: &[&str] = &["env", "apiKeyHelper", "awsAuthRefresh", "awsCredentialExport", "otelHeadersHelper", "forceLoginMethod", "forceLoginOrgUUID"];
@@ -545,6 +629,9 @@ pub fn sign_in_vars(name: &str) -> Result<(SignInVars, Option<String>)> {
             vars.push(("CODEX_HOME", codex));
         }
     }
+    // Antigravity (`agy`) authenticates via the OS keyring rather than a credential file inside
+    // `~/.gemini`, so every profile shares the user's own `~/.gemini/antigravity-cli` directly
+    // unless `MULTITOOL_AGY_GEMINI_DIR` / `MULTITOOL_AGY_DIR` was explicitly set by the caller.
     let dir = claude_dir(name)?;
     let users = users_claude_dir()?;
     if let Err(e) = prepare_claude(&dir, &users) {
@@ -578,8 +665,15 @@ pub fn environment_for(base: std::collections::BTreeMap<String, String>, name: &
     env.remove(harness_session::CHATGPT_DIR_VAR);
     // The start may have set it for the profile it began on; the user's own value goes back.
     env.remove("CODEX_HOME");
+    env.remove(harness_backend_agy::GEMINI_DIR_VAR);
+    env.remove(harness_backend_agy::conversations::AGY_DIR_VAR);
     if let Some(Some(own)) = USERS_CODEX_VAR.get() {
         env.insert("CODEX_HOME".to_string(), own.to_string_lossy().into_owned());
+    }
+    if let Some(Some(own)) = USERS_AGY_VAR.get() {
+        let own_path = PathBuf::from(own);
+        env.insert(harness_backend_agy::GEMINI_DIR_VAR.to_string(), own_path.to_string_lossy().into_owned());
+        env.insert(harness_backend_agy::conversations::AGY_DIR_VAR.to_string(), own_path.join("antigravity-cli").to_string_lossy().into_owned());
     }
     if let Some(Some(own)) = USERS_CLAUDE_VAR.get() {
         env.insert("CLAUDE_CONFIG_DIR".to_string(), own.to_string_lossy().into_owned());
@@ -633,7 +727,7 @@ pub fn delete(name: &str) -> Result<()> {
 /// A line of the Profiles tab.
 pub struct ProfileLine {
     pub name: String,
-    /// What its adapter signs in to: `claude-code`, `chatgpt` (a plan), or `key`.
+    /// What its adapter signs in to: `claude-code`, `agy`, `chatgpt` (a plan), or `key`.
     pub kind: String,
     /// The Claude account it is signed in as, in words (journal#808).
     pub claude_account: Option<String>,
@@ -641,6 +735,8 @@ pub struct ProfileLine {
     pub model: String,
     pub claude: Option<bool>,
     pub chatgpt: bool,
+    pub agy: Option<bool>,
+    pub agy_account: Option<String>,
 }
 
 /// What a profile's chosen adapter signs in to.
@@ -648,6 +744,8 @@ pub fn sign_in_kind(session: &harness_session::Settings) -> String {
     let id = session.provider.as_str();
     if session.providers.get(id).is_some_and(|row| row["kind"] == "claude-code") {
         "claude-code".to_string()
+    } else if session.providers.get(id).is_some_and(|row| row["kind"] == harness_backend_agy::NAME) {
+        "agy".to_string()
     } else if id == "chatgpt" || session.auth.get(id).is_some_and(|a| a["oauth"] == "chatgpt") {
         "chatgpt".to_string()
     } else {
@@ -664,8 +762,12 @@ pub fn overview() -> Result<Vec<ProfileLine>> {
         let claude = account.as_ref().map(|a| a.signed_in);
         let claude_account = account.as_ref().and_then(claude_account_words);
         let chatgpt = harness_auth_chatgpt::status(&harness_auth_chatgpt::Store::at(&profile_dir(&name)?.join("chatgpt"))).0;
+        let (agy, agy_account) = match agy_account(&agy_binary(&c)) {
+            Some((signed, acc)) => (Some(signed), acc),
+            None => (None, None),
+        };
         let kind = sign_in_kind(&c.session);
-        lines.push(ProfileLine { name, kind, claude_account, provider: c.session.provider, model: c.session.model, claude, chatgpt });
+        lines.push(ProfileLine { name, kind, claude_account, provider: c.session.provider, model: c.session.model, claude, chatgpt, agy, agy_account });
     }
     Ok(lines)
 }
@@ -1320,5 +1422,31 @@ mod tests {
         assert!(text.contains("map_max_nodes = 0"), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap().session.map_max_nodes, 0);
         assert_eq!(toml::from_str::<Config>("[session]\nmap_max_nodes = 42\n").unwrap().session.map_max_nodes, 42);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_profiles_agy_shares_conversations_and_customizations() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = temp_root("agy-prof");
+        let users = root.join("dot-gemini");
+        std::fs::create_dir_all(users.join("antigravity-cli/conversations")).unwrap();
+        std::fs::write(users.join("antigravity-cli/conversations/c1.db"), "db").unwrap();
+        std::fs::write(users.join("antigravity-cli/settings.json"), r#"{"theme":"dark","env":{"SECRET":"x"}}"#).unwrap();
+        std::fs::create_dir_all(users.join("config")).unwrap();
+        std::fs::write(users.join("config/mcp_config.json"), r#"{"mcpServers":{}}"#).unwrap();
+
+        let dir = root.join("home/profiles/work/agy");
+        prepare_agy(&dir, &users).unwrap();
+        assert!(dir.join("antigravity-cli/conversations/c1.db").is_file());
+        assert!(dir.join("config/mcp_config.json").is_file());
+        let shared_settings = std::fs::read_to_string(dir.join("antigravity-cli/settings.json")).unwrap();
+        assert!(shared_settings.contains("theme") && !shared_settings.contains("SECRET"), "{shared_settings}");
+
+        let fake = root.join("agy");
+        std::fs::write(&fake, "#!/bin/sh\necho 'Signed in as dev@example.com (Google OAuth).'\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(agy_signed_in(fake.to_str().unwrap()), Some(true));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

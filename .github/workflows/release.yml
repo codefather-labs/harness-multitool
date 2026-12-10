@@ -92,7 +92,7 @@ jobs:
         if: matrix.container == ''
         run: rustup default stable
       - name: Build
-        run: cargo build --release --locked -p multitool
+        run: cargo build --release --locked -p multitool -p multitool-daemon
       - name: Smoke test
         run: target/release/multitool${{ matrix.exe }} --version
       - name: Package
@@ -118,6 +118,9 @@ jobs:
           $cargo = $env:VERSION.Split('+')[0]
           Write-Host "installed: $said, sha256 $installed"
           if ("$said" -ne "multitool $cargo") { throw "the installed multitool says $said, not multitool $cargo" }
+          # The daemon's windowless launcher came with it (CON-228).
+          $launcher = Join-Path $env:LOCALAPPDATA 'harness-multitool\bin\multitool-daemon.exe'
+          if (-not (Test-Path $launcher)) { throw "the launcher $launcher was not installed" }
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.target }}

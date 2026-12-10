@@ -7,7 +7,8 @@
 //! 3. the project's `.mcp.json`, only the servers approved for it, as Claude Code asks for them;
 //! 4. Claude Code's user scope, `mcpServers` of `.claude.json`;
 //! 5. Claude Code's enabled plugins, as `plugin_<plugin>_<server>`, Claude Code's own name for them;
-//! 6. Codex's `config.toml`, `[mcp_servers]`.
+//! 6. Codex's `config.toml`, `[mcp_servers]`;
+//! 7. Antigravity's `<gemini_dir>/config/mcp_config.json` and enabled Antigravity plugins.
 //!
 //! Only stdio servers (a `command`) are taken; one over HTTP or SSE is not (journal#1660).
 
@@ -39,6 +40,8 @@ pub struct Places {
     pub claude_jsons: Vec<PathBuf>,
     /// Codex's folder: `CODEX_HOME`, else `~/.codex`.
     pub codex_home: Option<PathBuf>,
+    /// Antigravity's Gemini folder: `MULTITOOL_AGY_GEMINI_DIR`, else `~/.gemini`.
+    pub agy_gemini_dir: Option<PathBuf>,
     /// The harness's own servers, `{name: {command, args, env}}`.
     pub own: BTreeMap<String, Value>,
 }
@@ -63,7 +66,8 @@ impl Places {
             claude_jsons.push(profile);
         }
         let codex_home = set("CODEX_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".codex")));
-        Places { root: root.to_string(), claude_dir, claude_jsons, codex_home, own }
+        let agy_gemini_dir = set("MULTITOOL_AGY_GEMINI_DIR").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".gemini")));
+        Places { root: root.to_string(), claude_dir, claude_jsons, codex_home, agy_gemini_dir, own }
     }
 }
 
@@ -188,6 +192,18 @@ pub fn servers(places: &Places, env: &dyn Fn(&str) -> Option<String>) -> Vec<Ser
             add(Some(server));
         }
     }
+    if let Some(gemini) = &places.agy_gemini_dir {
+        for server in agy_servers(&gemini.join("config").join("mcp_config.json"), "agy", &vars) {
+            add(Some(server));
+        }
+    }
+    for plugin in enabled_agy_plugins(places) {
+        let p_root = plugin.root.to_string_lossy().into_owned();
+        let p_vars = |name: &str| if name == "PLUGIN_ROOT" { Some(p_root.clone()) } else { vars(name) };
+        for server in agy_servers(&plugin.root.join("mcp_config.json"), &format!("agy plugin {}", plugin.name), &p_vars) {
+            add(Some(server));
+        }
+    }
     found
 }
 
@@ -274,6 +290,62 @@ fn codex_servers(file: &Path, vars: &dyn Fn(&str) -> Option<String>) -> Vec<Serv
         .collect()
 }
 
+/// An enabled Antigravity plugin (`<root>/.agents/plugins/<dir>` or `<gemini>/config/plugins/<dir>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgyPlugin {
+    pub name: String,
+    pub root: PathBuf,
+}
+
+/// Antigravity plugins enabled for this workspace or user (`config.json` `plugins.<dir>.enabled`
+/// overriding `plugin.json` `disabled`, workspace plugins before global ones).
+pub fn enabled_agy_plugins(places: &Places) -> Vec<AgyPlugin> {
+    let config = places
+        .agy_gemini_dir
+        .as_ref()
+        .and_then(|g| json_file(&g.join("config").join("config.json")))
+        .unwrap_or_default();
+    let mut dirs = vec![Path::new(&places.root).join(".agents").join("plugins")];
+    if let Some(g) = &places.agy_gemini_dir {
+        dirs.push(g.join("config").join("plugins"));
+    }
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for base in dirs {
+        let Ok(entries) = std::fs::read_dir(&base) else { continue };
+        let mut items: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        items.sort();
+        for folder in items {
+            let Some(dir_name) = folder.file_name().and_then(|n| n.to_str()).map(str::to_string) else { continue };
+            let manifest = json_file(&folder.join("plugin.json")).unwrap_or_default();
+            let default_on = manifest.get("disabled").and_then(Value::as_bool) != Some(true);
+            let enabled = config["plugins"][&dir_name]
+                .get("enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(default_on);
+            if !enabled {
+                continue;
+            }
+            let name = manifest.get("name").and_then(Value::as_str).filter(|s| !s.is_empty()).unwrap_or(&dir_name).to_string();
+            if !seen.contains(&name) {
+                seen.push(name.clone());
+                out.push(AgyPlugin { name, root: folder });
+            }
+        }
+    }
+    out
+}
+
+/// Antigravity's stdio MCP servers from `mcp_config.json` (`disabled: true` is skipped).
+fn agy_servers(file: &Path, source: &str, vars: &dyn Fn(&str) -> Option<String>) -> Vec<Server> {
+    let Some(v) = json_file(file) else { return Vec::new() };
+    server_map(&v)
+        .into_iter()
+        .filter(|(_, cfg)| cfg.get("disabled").and_then(Value::as_bool) != Some(true))
+        .filter_map(|(name, cfg)| stdio(&name, source, &cfg, vars))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -315,7 +387,13 @@ mod tests {
         write(&installed("uv").join(".mcp.json"), &json!({"browser-use": {"command": "uvx", "args": ["${CLAUDE_PLUGIN_DATA}"]}}).to_string());
         write(&installed("off").join(".mcp.json"), &json!({"x": {"command": "no"}}).to_string());
         write(&codex.join("config.toml"), "[mcp_servers.cx]\ncommand = \"codex-srv\"\nargs = [\"a\"]\n[mcp_servers.cx.env]\nT = \"1\"\n[mcp_servers.dead]\ncommand = \"d\"\nenabled = false\n");
-        let places = Places { root: root_s.clone(), claude_dir: Some(claude.clone()), claude_jsons: vec![users_json], codex_home: Some(codex), own: [("mine".to_string(), json!({"command": "own"}))].into() };
+        let agy = t.path().join("gemini");
+        write(&agy.join("config/mcp_config.json"), &json!({"mcpServers": {"agy-srv": {"command": "agy-mcp", "args": ["--x"]}, "agy-off": {"command": "no", "disabled": true}}}).to_string());
+        write(&agy.join("config/plugins/my-plug/plugin.json"), &json!({"name": "my-plug"}).to_string());
+        write(&agy.join("config/plugins/my-plug/mcp_config.json"), &json!({"mcpServers": {"plug-srv": {"command": "${PLUGIN_ROOT}/bin"}}}).to_string());
+        write(&agy.join("config/plugins/off-plug/plugin.json"), &json!({"name": "off-plug", "disabled": true}).to_string());
+        write(&agy.join("config/plugins/off-plug/mcp_config.json"), &json!({"mcpServers": {"dead-plug": {"command": "no"}}}).to_string());
+        let places = Places { root: root_s.clone(), claude_dir: Some(claude.clone()), claude_jsons: vec![users_json], codex_home: Some(codex), agy_gemini_dir: Some(agy.clone()), own: [("mine".to_string(), json!({"command": "own"}))].into() };
         let found = servers(&places, &|_| None);
         let names: Vec<(&str, &str, &str)> = found.iter().map(|s| (s.name.as_str(), s.source.as_str(), s.command.as_str())).collect();
         assert_eq!(
@@ -328,6 +406,8 @@ mod tests {
                 ("plugin_cd_chrome-devtools", "plugin cd", "npx"),
                 ("plugin_uv_browser-use", "plugin uv", "uvx"),
                 ("cx", "codex", "codex-srv"),
+                ("agy-srv", "agy", "agy-mcp"),
+                ("plug-srv", "agy plugin my-plug", &format!("{}/bin", agy.join("config/plugins/my-plug").display())),
             ]
         );
         let get = |n: &str| found.iter().find(|s| s.name == n).unwrap().clone();

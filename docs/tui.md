@@ -42,7 +42,7 @@ multitool chat load <file.zip>  # into this folder's project: new ids every time
 multitool daemon restart        # stop the daemon, its runs included, and start this build's on the same port (CON-128),
                                 # through its user service when one is installed (CON-162)
 multitool daemon stop           # stop it and start none; --pid N only if it is that process (the service's ExecStop)
-systemd-cgtop multitool.slice   # each delegate (claude, codex) runs in a scope of its own under multitool-agents.slice (CON-166);
+systemd-cgtop multitool.slice   # each delegate (claude, codex, agy) runs in a scope of its own under multitool-agents.slice (CON-166);
                                 # `multitool daemon --status` gives the daemon's own rss_mb and peak_mb
 ./run.sh                        # build (release) from this checkout and open the TUI at the splash
 ./run.sh preview main-session   # open on a named state (see `screen --list`)
@@ -81,7 +81,7 @@ Terminals with a graphics protocol (kitty, WezTerm, Ghostty; sixel where enabled
 
 ## Profiles
 
-A profile is a separate set of the harness's settings and sign-ins ([ADR 0026](decisions/0026-profiles.md)). It holds its provider, model and keys, and its own Claude Code sign-in, ChatGPT sign-in and Codex sign-in. Each lives in a folder of its own under `~/.harness/profiles/<name>/` (`profile.toml`, `claude/`, `chatgpt/`, `codex/`).
+A profile is a separate set of the harness's settings and sign-ins ([ADR 0026](decisions/0026-profiles.md)). It holds its provider, model and keys, and its own Claude Code sign-in, ChatGPT sign-in, Codex sign-in and Antigravity (`agy`) settings. Each lives in a folder of its own under `~/.harness/profiles/<name>/` (`profile.toml`, `claude/`, `chatgpt/`, `codex/`, `agy/`).
 
 Conversations are not the profile's. They belong to the daemon, and every profile sees the same ones (CON-126). Moving a window to another profile moves its tabs too (CON-127).
 

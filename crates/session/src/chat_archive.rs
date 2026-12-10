@@ -120,18 +120,26 @@ pub fn resolve(data_dir: &str, root: &str, wanted: &str) -> Result<String, Strin
     }
 }
 
-/// What the log says of a session: its linked Claude Code id and its nick.
-fn of_log(log: &str) -> (Option<String>, Option<String>) {
-    let (mut claude, mut nick) = (None, None);
+/// What the log says of a session: its linked Claude Code id, its nick, and its delegate source.
+fn of_log(log: &str) -> (Option<String>, Option<String>, Option<String>) {
+    let (mut claude, mut nick, mut source_name) = (None, None, None);
     for line in log.lines() {
         let Ok(entry) = harness_api::event::from_line(line) else { continue };
         match entry.event {
-            Event::ConversationImported { source, id, .. } | Event::FormSynced { source, id, .. } if source == "claude-code" => claude = Some(id),
+            Event::ConversationImported { source, id, .. } | Event::FormSynced { source, id, .. } => {
+                if source == "claude-code" {
+                    claude = Some(id);
+                }
+                source_name = Some(source);
+            }
+            Event::TurnStarted { provider, .. } if matches!(provider.as_str(), "claude-code" | "codex" | "agy") => {
+                source_name = Some(provider);
+            }
             Event::AgentName { name, .. } => nick = Some(name),
             _ => {}
         }
     }
-    (claude, nick)
+    (claude, nick, source_name)
 }
 
 /// A name fit for a file's.
@@ -235,7 +243,7 @@ fn free_path(root: &Path, stem: &str) -> PathBuf {
 fn dump_with(data_dir: &str, root: &str, session: &str, out: Option<&Path>, claude: Option<PathBuf>, progress: &dyn Fn(u64, u64)) -> Result<Dumped, String> {
     let log = log_path(data_dir, root, session);
     let text = std::fs::read_to_string(&log).map_err(|_| format!("no conversation {session} in this project"))?;
-    let (claude_id, nick) = of_log(&text);
+    let (claude_id, nick, log_adapter) = of_log(&text);
     let name = crate::recent(data_dir, root).into_iter().find(|s| s.id == session).map_or_else(|| session.to_string(), |s| s.title);
     let short: String = claude_id.as_deref().unwrap_or(session).chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
     let path = match out {
@@ -251,7 +259,7 @@ fn dump_with(data_dir: &str, root: &str, session: &str, out: Option<&Path>, clau
         .ok()
         .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
         .and_then(|v| v[session]["provider"].as_str().map(str::to_string))
-        .unwrap_or_else(|| if claude_id.is_some() { "claude-code".to_string() } else { "native".to_string() });
+        .unwrap_or_else(|| log_adapter.unwrap_or_else(|| if claude_id.is_some() { "claude-code".to_string() } else { "native".to_string() }));
     let manifest = Manifest { format: FORMAT, session: session.to_string(), name: name.clone(), nick, project: root.to_string(), adapter, claude_id: claude_id.clone(), dumped_at_ms: now_ms() };
     // What goes in, known before the first byte is packed, so the progress has its total.
     let mut sources = vec![(format!("multitool/{session}.jsonl"), log.clone())];
@@ -543,11 +551,16 @@ fn listed_with(data_dir: &str, root: &str, claude: Option<PathBuf>) -> Vec<(crat
     crate::recent(data_dir, root)
         .into_iter()
         .map(|s| {
-            let adapter = adapters.get(&s.id).cloned().unwrap_or_else(|| if s.imported.is_some() { "claude-code".to_string() } else { "native".to_string() });
             let log = log_path(data_dir, root, &s.id);
+            let log_info = std::fs::read_to_string(&log).ok().map(|t| of_log(&t));
+            let adapter = adapters
+                .get(&s.id)
+                .cloned()
+                .or_else(|| log_info.as_ref().and_then(|(_, _, src)| src.clone()))
+                .unwrap_or_else(|| if s.imported.is_some() { "claude-code".to_string() } else { "native".to_string() });
             let mut bytes = std::fs::metadata(&log).map_or(0, |m| m.len());
             // The Claude Code form: the import's id when there is one, else the log's own link.
-            let claude_id = s.imported.clone().or_else(|| std::fs::read_to_string(&log).ok().and_then(|t| of_log(&t).0));
+            let claude_id = if adapter == "claude-code" { s.imported.clone().or_else(|| log_info.and_then(|(c, _, _)| c)) } else { log_info.and_then(|(c, _, _)| c) };
             if let (Some(id), Some(claude)) = (claude_id, &claude) {
                 let folder = claude_folder(claude, root);
                 bytes += std::fs::metadata(folder.join(format!("{id}.jsonl"))).map_or(0, |m| m.len());

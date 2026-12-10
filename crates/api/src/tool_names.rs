@@ -21,6 +21,31 @@ const PAIRS: &[Pair] = &[
     ("ToolSearch", "tool_search", &[("query", "query"), ("max_results", "max_results")]),
 ];
 
+/// Antigravity CLI's (`agy`) built-in tools and the own loop's, with their argument names.
+const AGY_PAIRS: &[Pair] = &[
+    ("read_file", "read", &[("Path", "path")]),
+    ("edit_file", "edit", &[("Path", "path"), ("Target", "old_text"), ("Replacement", "new_text")]),
+    ("run_command", "shell", &[("CommandLine", "command"), ("IsDaemon", "run_in_background")]),
+    ("grep_search", "search", &[("Query", "text"), ("SearchPath", "path")]),
+    ("read_url_content", "fetch", &[("Url", "url")]),
+];
+
+/// Built-in tool names of `agy` that have no MCP wrapper.
+const AGY_BUILTINS: &[&str] = &[
+    "read_file",
+    "edit_file",
+    "write_file",
+    "run_command",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "search_web",
+    "read_url_content",
+    "update_steps",
+    "ask_question",
+    "call_mcp_tool",
+];
+
 /// The prefixes the harness's MCP servers give its tools in Claude Code.
 const HARNESS_PREFIX: &str = "mcp__harness__";
 const MODE_PREFIX: &str = "mcp__mode__";
@@ -40,14 +65,40 @@ fn renamed(input: &Value, args: &[(&str, &str)], forward: bool) -> Value {
     Value::Object(out)
 }
 
-/// A Claude Code call as the own loop names it, when there is an equivalent.
+/// Unwraps `agy`'s `call_mcp_tool` meta-call (`{ServerName, ToolName, Arguments}`) into the
+/// canonical `mcp__<server>__<tool>` name and inner arguments object; returns any other call as-is.
+pub fn normalize_agy_mcp(name: &str, input: &Value) -> (String, Value) {
+    if name == "call_mcp_tool"
+        && let (Some(server), Some(tool)) = (input["ServerName"].as_str(), input["ToolName"].as_str())
+        && !server.is_empty()
+        && !tool.is_empty()
+    {
+        let args = if input["Arguments"].is_object() { input["Arguments"].clone() } else { json!({}) };
+        return (format!("mcp__{server}__{tool}"), args);
+    }
+    (name.to_string(), input.clone())
+}
+
+/// A delegate call (Claude Code, Codex, or `agy`) as the own loop names it, when there is an equivalent.
 pub fn to_own_loop(name: &str, input: &Value) -> Option<(String, Value)> {
+    if name == "call_mcp_tool" {
+        let (unwrapped, args) = normalize_agy_mcp(name, input);
+        if unwrapped != "call_mcp_tool" {
+            return to_own_loop(&unwrapped, &args).or(Some((unwrapped, args)));
+        }
+    }
     if let Some((_, own, args)) = PAIRS.iter().find(|(cc, _, _)| *cc == name) {
+        return Some((own.to_string(), renamed(input, args, true)));
+    }
+    if let Some((_, own, args)) = AGY_PAIRS.iter().find(|(agy, _, _)| *agy == name) {
         return Some((own.to_string(), renamed(input, args, true)));
     }
     if name == "Write" {
         // The own loop's edit with old_text empty writes the whole file.
         return Some(("edit".to_string(), json!({"path": input["file_path"], "old_text": "", "new_text": input["content"]})));
+    }
+    if name == "write_file" {
+        return Some(("edit".to_string(), json!({"path": input["Path"], "old_text": "", "new_text": input["Content"]})));
     }
     // ask_user is the own loop's own tool, without mode__ (CON-200).
     if is_ask_user(name) && name != "ask_user" {
@@ -66,8 +117,17 @@ pub fn to_own_loop(name: &str, input: &Value) -> Option<(String, Value)> {
     None
 }
 
-/// An own-loop call as Claude Code names it. A name already Claude Code's stays.
+/// An own-loop (or other delegate's) call as Claude Code names it. A name already Claude Code's stays.
 pub fn to_claude_code(name: &str, input: &Value) -> (String, Value) {
+    // Normalize `agy` or Codex calls through the own loop first so cross-delegate moves speak native names.
+    if (name == "call_mcp_tool" || name == "write_file" || name.starts_with(CODEX_HARNESS_PREFIX) || AGY_PAIRS.iter().any(|(agy, _, _)| *agy == name))
+        && let Some((own, own_in)) = to_own_loop(name, input)
+    {
+        if name == "write_file" {
+            return ("Write".to_string(), json!({"file_path": input["Path"], "content": input["Content"]}));
+        }
+        return to_claude_code(&own, &own_in);
+    }
     if let Some((cc, _, args)) = PAIRS.iter().find(|(_, own, _)| *own == name) {
         return (cc.to_string(), renamed(input, args, false));
     }
@@ -82,6 +142,37 @@ pub fn to_claude_code(name: &str, input: &Value) -> (String, Value) {
         return (format!("{MODE_PREFIX}{rest}"), input.clone());
     }
     (format!("{HARNESS_PREFIX}{name}"), input.clone())
+}
+
+/// A history call (from the own loop, Claude Code, Codex, or `agy`) as `agy` names and shapes it:
+/// built-in file/command tools use `agy`'s PascalCase argument schemas, and MCP tools use `call_mcp_tool`.
+pub fn to_agy(name: &str, input: &Value) -> (String, Value) {
+    if AGY_BUILTINS.contains(&name) {
+        return (name.to_string(), input.clone());
+    }
+    if name == "Write" {
+        return ("write_file".to_string(), json!({"Path": input["file_path"], "Content": input["content"], "Overwrite": true}));
+    }
+    let (own_name, own_input) = to_own_loop(name, input).unwrap_or_else(|| (name.to_string(), input.clone()));
+    if own_name == "edit" && own_input["old_text"].as_str().is_some_and(str::is_empty) {
+        return ("write_file".to_string(), json!({"Path": own_input["path"], "Content": own_input["new_text"], "Overwrite": true}));
+    }
+    if let Some((agy, _, args)) = AGY_PAIRS.iter().find(|(_, own, _)| *own == own_name) {
+        return (agy.to_string(), renamed(&own_input, args, false));
+    }
+    let args = if own_input.is_object() { own_input } else { json!({}) };
+    if own_name == "ask_user" {
+        return ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": "ask_user", "Arguments": args}));
+    }
+    if let Some(rest) = own_name.strip_prefix("mode__") {
+        return ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": rest, "Arguments": args}));
+    }
+    if let Some(rest) = own_name.strip_prefix("mcp__")
+        && let Some((server, tool)) = rest.split_once("__")
+    {
+        return ("call_mcp_tool".to_string(), json!({"ServerName": server, "ToolName": tool, "Arguments": args}));
+    }
+    ("call_mcp_tool".to_string(), json!({"ServerName": "harness", "ToolName": own_name, "Arguments": args}))
 }
 
 /// Whether a call is ask_user under any adapter's name for it: the own loop's `ask_user`, Claude
@@ -155,5 +246,33 @@ mod tests {
         assert_eq!(unknown_hint("mcp__harness__journal_add", &offered).as_deref(), Some("this session's tool for it is journal_add"));
         assert_eq!(unknown_hint("SHELL", &offered).as_deref(), Some("this session's tool for it is shell {command, run_in_background}"));
         assert_eq!(unknown_hint("Glob", &offered), None);
+        assert_eq!(unknown_hint("read_file", &offered).as_deref(), Some("this session's tool for it is read {path}"));
+    }
+
+    #[test]
+    fn agy_tools_and_call_mcp_tool_map_across_every_adapter() {
+        assert_eq!(to_own_loop("read_file", &json!({"Path": "/p/a.rs", "StartLine": 1})), Some(("read".to_string(), json!({"path": "/p/a.rs"}))));
+        assert_eq!(to_own_loop("edit_file", &json!({"Path": "a.rs", "Target": "old", "Replacement": "new"})), Some(("edit".to_string(), json!({"path": "a.rs", "old_text": "old", "new_text": "new"}))));
+        assert_eq!(to_own_loop("write_file", &json!({"Path": "b.rs", "Content": "fn main() {}"})), Some(("edit".to_string(), json!({"path": "b.rs", "old_text": "", "new_text": "fn main() {}"}))));
+        assert_eq!(to_own_loop("run_command", &json!({"CommandLine": "cargo test", "IsDaemon": false, "WaitMsBeforeAsync": 5000})), Some(("shell".to_string(), json!({"command": "cargo test", "run_in_background": false}))));
+        let mcp_call = json!({"ServerName": "harness", "ToolName": "journal_add", "Arguments": {"body": "note"}});
+        assert_eq!(normalize_agy_mcp("call_mcp_tool", &mcp_call), ("mcp__harness__journal_add".to_string(), json!({"body": "note"})));
+        assert_eq!(to_own_loop("call_mcp_tool", &mcp_call), Some(("journal_add".to_string(), json!({"body": "note"}))));
+        let ask_call = json!({"ServerName": "mode", "ToolName": "ask_user", "Arguments": {"question": "which?"}});
+        assert_eq!(to_own_loop("call_mcp_tool", &ask_call), Some(("ask_user".to_string(), json!({"question": "which?"}))));
+
+        assert_eq!(to_agy("Read", &json!({"file_path": "/p/a.rs"})), ("read_file".to_string(), json!({"Path": "/p/a.rs"})));
+        assert_eq!(to_agy("Write", &json!({"file_path": "b.rs", "content": "hi"})), ("write_file".to_string(), json!({"Path": "b.rs", "Content": "hi", "Overwrite": true})));
+        assert_eq!(to_agy("edit", &json!({"path": "b.rs", "old_text": "", "new_text": "hi"})), ("write_file".to_string(), json!({"Path": "b.rs", "Content": "hi", "Overwrite": true})));
+        assert_eq!(to_agy("edit", &json!({"path": "b.rs", "old_text": "a", "new_text": "b"})), ("edit_file".to_string(), json!({"Path": "b.rs", "Target": "a", "Replacement": "b"})));
+        assert_eq!(to_agy("Bash", &json!({"command": "ls"})), ("run_command".to_string(), json!({"CommandLine": "ls"})));
+        assert_eq!(to_agy("journal_add", &json!({"body": "x"})), ("call_mcp_tool".to_string(), json!({"ServerName": "harness", "ToolName": "journal_add", "Arguments": {"body": "x"}})));
+        assert_eq!(to_agy("mode__plan_enter", &json!({})), ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": "plan_enter", "Arguments": {}})));
+        assert_eq!(to_agy("ask_user", &json!({"question": "q"})), ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": "ask_user", "Arguments": {"question": "q"}})));
+
+        assert_eq!(to_claude_code("read_file", &json!({"Path": "a.rs"})), ("Read".to_string(), json!({"file_path": "a.rs"})));
+        assert_eq!(to_claude_code("write_file", &json!({"Path": "a.rs", "Content": "hi"})), ("Write".to_string(), json!({"file_path": "a.rs", "content": "hi"})));
+        assert_eq!(to_claude_code("run_command", &json!({"CommandLine": "ls"})), ("Bash".to_string(), json!({"command": "ls"})));
+        assert_eq!(to_claude_code("call_mcp_tool", &mcp_call), ("mcp__harness__journal_add".to_string(), json!({"body": "note"})));
     }
 }

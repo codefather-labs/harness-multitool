@@ -73,9 +73,9 @@ enum DebugAction {
     /// Write a conversation of this directory from one provider's form into another's, as the
     /// daemon does when it is moved (CON-134), and print the new id. The original is only read.
     Convert {
-        /// `claude-code` or `codex`
+        /// `claude-code`, `codex` or `agy`
         from: String,
-        /// `claude-code` or `codex`
+        /// `claude-code`, `codex` or `agy`
         to: String,
         id: String,
     },
@@ -650,6 +650,8 @@ fn main() -> Result<()> {
         Command::Login { provider } if provider == "claude-code" => claude_code_auth("login"),
         Command::Login { provider } if provider == "codex" => codex_auth(&config::current(), true),
         Command::Logout { provider } if provider == "codex" => codex_auth(&config::current(), false),
+        Command::Login { provider } if provider == "agy" => agy_auth(&config::current(), true),
+        Command::Logout { provider } if provider == "agy" => agy_auth(&config::current(), false),
         Command::Login { provider } => login(&provider),
         Command::Logout { provider } if provider == "claude-code" => claude_code_auth("logout"),
         Command::Profile { action: ProfileAction::Add { name } } => {
@@ -1113,6 +1115,7 @@ fn provider_label(provider: &str) -> String {
     match provider {
         "claude-code" => "Claude Code".to_string(),
         "codex" => "Codex".to_string(),
+        "agy" => "Antigravity".to_string(),
         other => other.to_string(),
     }
 }
@@ -2020,6 +2023,8 @@ impl Live {
                     chatgpt: l.chatgpt,
                     kind: l.kind,
                     claude_account: l.claude_account,
+                    agy: l.agy,
+                    agy_account: l.agy_account,
                 })
                 .collect(),
             Err(e) => return frontend_tui::model::ProfilesPage { status: format!("The profiles cannot be read: {e:#}"), ..Default::default() },
@@ -2352,6 +2357,12 @@ impl Live {
         page.claude_account = account.as_ref().and_then(config::claude_account_words);
         // Codex in this profile's own folder (journal#913); none when it is not on this machine.
         page.codex_signed = config::load().ok().and_then(|c| config::codex_signed_in(&config::codex_binary(&c), &config::codex_dir(&config::current()).ok()?));
+        // Antigravity (`agy`) CLI on this machine (ADR 0033); none when `agy` is not installed.
+        page.agy_row = session.providers.get("agy").map_or((true, false), |row| (row["environment"] == "user", row["permissions"] == "skip"));
+        if let Some((signed, agy_acc)) = config::load().ok().and_then(|c| config::agy_account(&config::agy_binary(&c))) {
+            page.agy_signed = Some(signed);
+            page.agy_account = agy_acc;
+        }
         page
     }
 
@@ -2463,6 +2474,19 @@ impl Live {
                 let Some(token) = token.or((id == "local").then(String::new)) else { continue };
                 let answer = harness_auth_chatgpt::list_models(&provider_base_url(&session, &id), &token);
                 let _ = sender.send((row.to_string(), answer.map(|m| choices(row, m))));
+            }
+            let agy_bin = session.providers.values().find(|r| r["kind"] == "agy").and_then(|r| r["binary"].as_str()).unwrap_or("agy").to_string();
+            if let Ok(out) = std::process::Command::new(harness_platform_native::scope::program_path(&agy_bin)).arg("models").stdin(std::process::Stdio::null()).output()
+                && out.status.success()
+            {
+                let parsed = harness_backend_agy::parse_models_output(&String::from_utf8_lossy(&out.stdout));
+                if !parsed.is_empty() {
+                    let agy_choices = parsed
+                        .into_iter()
+                        .map(|(id, detail)| frontend_tui::model::ModelChoice { id, detail, context: Some(1_048_576) })
+                        .collect();
+                    let _ = sender.send((frontend_tui::model::AGY_PROVIDER.to_string(), Ok(agy_choices)));
+                }
             }
         });
     }
@@ -2585,6 +2609,9 @@ impl Live {
         if provider == "codex" {
             c.session.providers.entry("codex".to_string()).or_insert_with(|| serde_json::json!({"kind": "codex", "context_window": 272_000}));
         }
+        if provider == "agy" {
+            c.session.providers.entry("agy".to_string()).or_insert_with(|| serde_json::json!({"kind": "agy", "context_window": 1_048_576}));
+        }
         if provider == "ollama" {
             c.session.providers.entry("ollama".to_string()).or_insert_with(|| serde_json::json!({"kind": "ollama", "base_url": harness_provider_ollama::DEFAULT_BASE_URL}));
             c.session.auth.entry("ollama".to_string()).or_insert_with(|| serde_json::json!({"none": true}));
@@ -2598,8 +2625,10 @@ impl Live {
             c.session.auth.entry("chatgpt".to_string()).or_insert_with(|| serde_json::json!({"oauth": "chatgpt"}));
         }
         // What the server said this model holds: TOKENS and compaction go by it.
-        // How the user has Claude Code run: their word alone (CON-70).
-        if let (Some((own, skip)), Some(object)) = (delegate, c.session.providers.get_mut("claude-code").and_then(|row| row.as_object_mut())) {
+        // How the user has Claude Code or Antigravity run: their word alone (CON-70).
+        if matches!(provider, "claude-code" | "agy")
+            && let (Some((own, skip)), Some(object)) = (delegate, c.session.providers.get_mut(provider).and_then(|row| row.as_object_mut()))
+        {
             if own {
                 object.insert("environment".to_string(), serde_json::json!("user"));
             } else {
@@ -2655,19 +2684,21 @@ impl Live {
         state.header.cwd = shown_cwd();
         state.header.branch = git_branch();
         self.recent = config::data_dir().map(|d| harness_session::recent(&d.to_string_lossy(), &self.root)).unwrap_or_default();
-        // Claude Code's conversations of this folder too, those not linked already, or that went on
-        // in Claude Code past a copy from before links.
-        if let Ok(conversations) = harness_session::conversation_source("claude-code") {
-            // Held by a session of this folder: its own run's, or brought in; never a second row (journal#1649).
-            let linked: Vec<String> = self.recent.iter().filter(|s| s.linked).filter_map(|s| s.imported.clone()).chain(self.recent.iter().flat_map(|s| s.holds.iter().cloned())).collect();
-            for c in conversations.list(&self.root).unwrap_or_default() {
-                if !linked.contains(&c.id) {
-                    let title = if c.title.is_empty() { c.id.chars().take(8).collect() } else { c.title.clone() };
-                    self.recent.push(harness_session::SessionInfo { id: c.id, title, model: "claude-code".to_string(), last_ms: c.last_ms, imported: None, linked: false, foreign: true, holds: Vec::new() });
+        // Claude Code's and Antigravity's conversations of this folder too, those not linked already,
+        // or that went on past a copy from before links.
+        let mut linked: Vec<String> = self.recent.iter().filter(|s| s.linked).filter_map(|s| s.imported.clone()).chain(self.recent.iter().flat_map(|s| s.holds.iter().cloned())).collect();
+        for source_name in ["claude-code", "agy"] {
+            if let Ok(conversations) = harness_session::conversation_source(source_name) {
+                for c in conversations.list(&self.root).unwrap_or_default() {
+                    if !linked.contains(&c.id) {
+                        linked.push(c.id.clone());
+                        let title = if c.title.is_empty() { c.id.chars().take(8).collect() } else { c.title.clone() };
+                        self.recent.push(harness_session::SessionInfo { id: c.id, title, model: source_name.to_string(), last_ms: c.last_ms, imported: None, linked: false, foreign: true, holds: Vec::new() });
+                    }
                 }
             }
-            self.recent.sort_by_key(|s| std::cmp::Reverse(s.last_ms));
         }
+        self.recent.sort_by_key(|s| std::cmp::Reverse(s.last_ms));
         if !self.real {
             self.recent.clear();
         }
@@ -2715,14 +2746,20 @@ impl Live {
                     }
                 }));
                 let linked = (|| -> Result<harness_session::SessionInfo, String> {
-                    let imported = harness_session::conversation_source("claude-code")?.read(&root, &info.id).map_err(|e| e.to_string())?;
+                    let source_name = if info.model == "agy" { "agy" } else { "claude-code" };
+                    let imported = harness_session::conversation_source(source_name)?.read(&root, &info.id).map_err(|e| e.to_string())?;
                     let now_ms = chrono::Utc::now().timestamp_millis() as u64;
                     let id = harness_session::store_imported(&data.to_string_lossy(), &root, &imported, now_ms)?;
                     // Linked needs the adapter known, whichever one is chosen now.
                     if let Ok(mut c) = config::load()
-                        && !c.session.providers.contains_key("claude-code")
+                        && !c.session.providers.contains_key(source_name)
                     {
-                        c.session.providers.insert("claude-code".to_string(), serde_json::json!({"kind": "claude-code", "environment": "user"}));
+                        let row = if source_name == "agy" {
+                            serde_json::json!({"kind": "agy", "environment": "user", "context_window": 1_048_576})
+                        } else {
+                            serde_json::json!({"kind": "claude-code", "environment": "user"})
+                        };
+                        c.session.providers.insert(source_name.to_string(), row);
                         let _ = config::save(&c);
                     }
                     Ok(harness_session::SessionInfo { id, foreign: false, ..info })
@@ -2958,6 +2995,7 @@ impl Live {
                 Outgoing::ProfileClaude { name, login } => self.terminal_wanted = Some((name, if login { ClaudeStep::Login } else { ClaudeStep::Logout })),
                 Outgoing::ProfileClaudeSwitch { name } => self.terminal_wanted = Some((name, ClaudeStep::Switch)),
                 Outgoing::ProfileCodex { name, login } => self.terminal_wanted = Some((name, if login { ClaudeStep::CodexLogin } else { ClaudeStep::CodexLogout })),
+                Outgoing::ProfileAgy { name, login } => self.terminal_wanted = Some((name, if login { ClaudeStep::AgyLogin } else { ClaudeStep::AgyLogout })),
                 Outgoing::JournalCheck => self.check_journal_issues("Checking gh...".to_string()),
                 // CON-171: a dump or a load runs off the window's thread; its outcome comes back.
                 Outgoing::ChatDump { session } => {
@@ -3750,6 +3788,9 @@ enum ClaudeStep {
     /// Codex's own sign-in and sign-out, in the profile's Codex folder (journal#913).
     CodexLogin,
     CodexLogout,
+    /// Antigravity's own `agy login` and `agy logout` (ADR 0033).
+    AgyLogin,
+    AgyLogout,
     /// gh's own sign-in, in a project's gh folder (ADR 0028); the name carries the folder.
     GhLogin,
 }
@@ -3918,6 +3959,32 @@ fn codex_auth(profile: &str, login: bool) -> Result<()> {
     Ok(())
 }
 
+/// `multitool login|logout agy`: the unmodified `agy login` (or `agy logout`), handing the terminal
+/// to it (ADR 0033, CON-123). The harness never reads or stores what `agy` saves in the keyring.
+fn agy_auth(profile: &str, login: bool) -> Result<()> {
+    let c = config::load_profile(profile)?;
+    let binary = config::agy_binary(&c);
+    let what = if login { "login" } else { "logout" };
+    println!("Running `{binary} {what}`:");
+    if login {
+        println!("In the browser, sign in with your Google account for Antigravity.");
+    }
+    let status = std::process::Command::new(harness_platform_native::scope::program_path(&binary))
+        .arg(what)
+        .status()
+        .with_context(|| format!("running {binary}"))?;
+    if !status.success() {
+        bail!("`{binary} {what}` ended with {status}");
+    }
+    match config::agy_account(&binary) {
+        Some((true, Some(acc))) => println!("Antigravity: signed in as {acc}"),
+        Some((true, None)) => println!("Antigravity: signed in"),
+        Some((false, _)) => println!("Antigravity: not signed in"),
+        None => println!("Antigravity: cannot be asked"),
+    }
+    Ok(())
+}
+
 fn claude_code_auth(what: &str) -> Result<()> {
     claude_code_auth_for(&config::current(), what)
 }
@@ -3963,8 +4030,14 @@ fn list_profiles() -> Result<()> {
             None => "unknown".to_string(),
         };
         let chatgpt = if harness_auth_chatgpt::status(&harness_auth_chatgpt::Store::at(&config::profile_dir(&name)?.join("chatgpt"))).0 { "signed in" } else { "not signed in" };
+        let agy_tail = match config::agy_account(&config::agy_binary(&c)) {
+            Some((true, Some(acc))) => format!("  Antigravity: {acc}"),
+            Some((true, None)) => "  Antigravity: signed in".to_string(),
+            Some((false, _)) => "  Antigravity: not signed in".to_string(),
+            None => String::new(),
+        };
         let mark = if name == config::current() { "*" } else { " " };
-        println!("{mark} {name:<16} {:<14} {:<24} Claude Code: {claude:<32} ChatGPT: {chatgpt}", c.session.provider, c.session.model);
+        println!("{mark} {name:<16} {:<14} {:<24} Claude Code: {claude:<32} ChatGPT: {chatgpt}{agy_tail}", c.session.provider, c.session.model);
     }
     Ok(())
 }
@@ -3973,7 +4046,7 @@ fn only_chatgpt(provider: &str) -> Result<()> {
     match provider {
         "chatgpt" => Ok(()),
         "claude" | "anthropic" => bail!("the harness takes no Claude subscription token (CON-56): sign this profile's Claude Code in with `multitool login claude-code`, which runs Claude Code's own sign-in, or set ANTHROPIC_API_KEY with a key from Claude Console"),
-        other => bail!("no sign-in for {other:?}: chatgpt or claude-code"),
+        other => bail!("no sign-in for {other:?}: chatgpt, claude-code, codex or agy"),
     }
 }
 
@@ -4664,6 +4737,8 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                     ClaudeStep::Switch => ("Claude Code", "account switch"),
                     ClaudeStep::CodexLogin => ("Codex", "login"),
                     ClaudeStep::CodexLogout => ("Codex", "logout"),
+                    ClaudeStep::AgyLogin => ("Antigravity", "login"),
+                    ClaudeStep::AgyLogout => ("Antigravity", "logout"),
                     ClaudeStep::GhLogin => ("gh", "auth login"),
                 };
                 let done = match step {
@@ -4673,6 +4748,8 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                     ClaudeStep::Switch => claude_code_auth_for(&profile, "logout").and_then(|()| claude_code_auth_for(&profile, "login")),
                     ClaudeStep::CodexLogin => codex_auth(&profile, true),
                     ClaudeStep::CodexLogout => codex_auth(&profile, false),
+                    ClaudeStep::AgyLogin => agy_auth(&profile, true),
+                    ClaudeStep::AgyLogout => agy_auth(&profile, false),
                     ClaudeStep::GhLogin => {
                         println!("gh auth login, in {profile} (GH_CONFIG_DIR)");
                         let _ = std::fs::create_dir_all(&profile);

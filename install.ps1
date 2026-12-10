@@ -41,6 +41,8 @@ $UserHome = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }
 $DataHome = Join-Path $LocalHome 'harness-multitool'
 $BinDir = Join-Path $DataHome 'bin'
 $Exe = Join-Path $BinDir 'multitool.exe'
+# The daemon's windowless launcher (CON-228): the task runs it, so no terminal window opens at logon.
+$Launcher = Join-Path $BinDir 'multitool-daemon.exe'
 # The harness's own data (sessions, journals, the daemon): the roaming AppData, as the dirs crate gives it.
 $AppData = Join-Path $RoamingHome 'harness-multitool'
 $TaskName = 'multitool-daemon'
@@ -123,7 +125,9 @@ function Stop-RunningDaemon {
 function Install-Service {
     if (-not $OnWindows) { Log-Warn 'not Windows: no Scheduled Task here'; return }
     Stop-RunningDaemon
-    $action = New-ScheduledTaskAction -Execute $Exe -Argument 'daemon'
+    # The launcher shows no window and starts the daemon with none (CON-228); a build without it
+    # (an older release zip) runs multitool.exe as before.
+    $action = if (Test-Path $Launcher) { New-ScheduledTaskAction -Execute $Launcher } else { New-ScheduledTaskAction -Execute $Exe -Argument 'daemon' }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
@@ -135,7 +139,7 @@ function Install-Service {
 function Start-InBackground {
     Log-Warn 'no task: the daemon is started in the background, and does not come back after you log out'
     if (-not (Test-DaemonRuns)) {
-        Start-Process -FilePath $Exe -ArgumentList 'daemon' -WindowStyle Hidden
+        if (Test-Path $Launcher) { Start-Process -FilePath $Launcher } else { Start-Process -FilePath $Exe -ArgumentList 'daemon' -WindowStyle Hidden }
     }
 }
 
@@ -297,6 +301,7 @@ if ($Uninstall) {
     Uninstall-Service
     Uninstall-AgentSetup
     if (Test-Path $Exe) { Remove-Item $Exe -Force; Log-Ok "removed $Exe" } else { Log-Info "nothing installed at $Exe" }
+    if (Test-Path $Launcher) { Remove-Item $Launcher -Force; Log-Ok "removed $Launcher" }
     if ($OnWindows) { Remove-FromPath; Log-Ok 'removed it from your user PATH' }
     Log-Info 'kept your data, delete it yourself if you want it gone:'
     Log-Info "  $AppData (sessions, journals, speech models, the daemon)"
@@ -452,7 +457,7 @@ try {
     if ($NoBuild) {
         Log-Info 'installing the build beside this script (-NoBuild)'
     } else {
-        $cargoArgs = @('build', '--release', '-p', 'multitool')
+        $cargoArgs = @('build', '--release', '-p', 'multitool', '-p', 'multitool-daemon')
         if ($NoClaudeCode) { $cargoArgs += '--no-default-features' }
         Log-Info ('building: cargo ' + ($cargoArgs -join ' '))
         Push-Location $src
@@ -467,6 +472,8 @@ try {
     if (-not $NoService) { Stop-RunningDaemon }
     Copy-Item (Join-Path $src 'target\release\multitool.exe') $Exe -Force
     Log-Ok "installed $Exe"
+    $builtLauncher = Join-Path $src 'target\release\multitool-daemon.exe'
+    if (Test-Path $builtLauncher) { Copy-Item $builtLauncher $Launcher -Force; Log-Ok "installed $Launcher" }
 
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($path -split ';') -notcontains $BinDir) {

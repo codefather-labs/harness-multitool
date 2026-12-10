@@ -2578,3 +2578,286 @@ fn an_agent_makes_a_skill_that_the_delegates_get_natively() {
     }
     assert!(entries.iter().any(|e| matches!(&e.event, Event::ToolResult { output, is_error: false, .. } if output.contains("ship-it") && output.contains("Ship this project"))), "skill_list names it");
 }
+
+#[cfg(all(unix, feature = "claude-code"))]
+const FAKE_AGY: &str = r#"#!/usr/bin/env python3
+import json, os, sqlite3, sys, uuid
+
+args = sys.argv[1:]
+if args[:2] == ["login", "--status"]:
+    print("Signed in as dev@example.com (Google OAuth).")
+    sys.exit(0)
+
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f; n >>= 7
+        if n: out.append(b | 0x80)
+        else: out.append(b); return bytes(out)
+def pb_u64(f, n): return b"" if n == 0 else varint((f << 3) | 0) + varint(n)
+def pb_u64_always(f, n): return varint((f << 3) | 0) + varint(n)
+def pb_bytes(f, b): return varint((f << 3) | 2) + varint(len(b)) + b
+def pb_str(f, s): return b"" if not s else pb_bytes(f, s.encode())
+def pb_ts(f, s=1796910000): return pb_bytes(f, pb_u64(1, s) + pb_u64(2, 0))
+
+agy_dir = os.environ["MULTITOOL_AGY_DIR"]
+os.makedirs(os.path.join(agy_dir, "conversations"), exist_ok=True)
+sid = None
+cwd = os.getcwd()
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1, "agentCapabilities": {}}}), flush=True)
+    elif method in ("session/new", "session/resume", "session/fork"):
+        cwd = params.get("cwd") or cwd
+        if method == "session/resume":
+            sid = params["sessionId"]
+        else:
+            sid = str(uuid.uuid4())
+            tid = str(uuid.uuid4())
+            uri = "file://" + cwd
+            db_path = os.path.join(agy_dir, "conversations", sid + ".db")
+            conn = sqlite3.connect(db_path)
+            conn.executescript("""
+                PRAGMA user_version = 1;
+                CREATE TABLE IF NOT EXISTS trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+                CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);
+                CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id text DEFAULT 'main' PRIMARY KEY, data blob);
+            """)
+            conn.execute("INSERT INTO trajectory_meta VALUES (?, ?, 4, 17)", (tid, sid))
+            ws = pb_str(1, uri) + pb_str(2, uri)
+            meta_blob = pb_bytes(1, ws) + pb_ts(2) + pb_str(3, tid) + pb_str(6, sid) + pb_str(7, uri) + pb_u64(25, 1)
+            conn.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (meta_blob,))
+            conn.commit(); conn.close()
+            sum_db = os.path.join(agy_dir, "conversation_summaries.db")
+            sconn = sqlite3.connect(sum_db)
+            sconn.executescript("""
+                PRAGMA user_version = 3;
+                CREATE TABLE IF NOT EXISTS conversation_summaries (conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0, last_modified_time datetime NOT NULL, workspace_uris text NOT NULL, status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '', project_id text NOT NULL DEFAULT '', agent_name text NOT NULL DEFAULT '', parent_conversation_id text NOT NULL DEFAULT '', nesting_depth integer NOT NULL DEFAULT 0, battle_id text NOT NULL DEFAULT '', winning_conversation_id text NOT NULL DEFAULT '', not_fully_idle numeric NOT NULL DEFAULT false, killed numeric NOT NULL DEFAULT false, last_user_input_time datetime NOT NULL, last_user_input_step_index integer NOT NULL DEFAULT -1, app_data_dir text NOT NULL DEFAULT '', raw_summary blob, group_id text NOT NULL DEFAULT '');
+            """)
+            sconn.execute("INSERT OR REPLACE INTO conversation_summaries (conversation_id, title, preview, step_count, last_modified_time, workspace_uris, status, last_user_input_time, app_data_dir) VALUES (?, 'agy-test', 'agy-test', 0, '2026-11-11T10:00:00.000Z', ?, 'CASCADE_RUN_STATUS_IDLE', '2026-11-11T10:00:00.000Z', 'antigravity-cli')", (sid, json.dumps([uri])))
+            sconn.commit(); sconn.close()
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}}), flush=True)
+    elif method in ("session/set_model", "session/set_mode"):
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        prompt = params["prompt"][0]["text"]
+        clean = prompt.split("\n\n")[-1]
+        reply = "agy heard " + clean
+        db_path = os.path.join(agy_dir, "conversations", sid + ".db")
+        conn = sqlite3.connect(db_path)
+        (tid,) = conn.execute("SELECT trajectory_id FROM trajectory_meta LIMIT 1").fetchone()
+        row = conn.execute("SELECT MAX(idx) FROM steps").fetchone()
+        idx = 0 if row[0] is None else row[0] + 1
+        sref0 = pb_str(1, tid) + pb_u64(2, idx) + pb_str(4, sid)
+        m0 = pb_ts(1) + pb_u64(3, 4) + pb_str(12, str(uuid.uuid4())) + pb_bytes(20, sref0) + pb_str(35, "a"*32)
+        ui = pb_str(2, clean) + pb_bytes(3, pb_str(1, clean))
+        p0 = pb_u64_always(1, 14) + pb_u64_always(4, 3) + pb_bytes(5, m0) + pb_bytes(19, ui)
+        conn.execute("INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, 14, 3, 0, ?, ?, 0)", (idx, m0, p0))
+        idx += 1
+        sref1 = pb_str(1, tid) + pb_u64(2, idx) + pb_u64(3, 1) + pb_str(4, sid)
+        m1 = pb_ts(1) + pb_u64(3, 2) + pb_str(12, str(uuid.uuid4())) + pb_bytes(20, sref1) + pb_str(35, "b"*32)
+        rp = pb_str(1, reply) + pb_str(6, "b"*32) + pb_str(8, reply) + pb_u64(12, 2)
+        p1 = pb_u64_always(1, 15) + pb_u64_always(4, 3) + pb_bytes(5, m1) + pb_bytes(20, rp)
+        conn.execute("INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, 15, 3, 0, ?, ?, 0)", (idx, m1, p1))
+        idx += 1
+        conn.commit(); conn.close()
+        tr_dir = os.path.join(agy_dir, "brain", sid, ".system_generated", "logs")
+        os.makedirs(tr_dir, exist_ok=True)
+        with open(os.path.join(tr_dir, "transcript.jsonl"), "a") as tf:
+            tf.write(json.dumps({"step_index": idx - 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-11T10:00:00.000Z", "content": "<USER_REQUEST>\n" + clean + "\n</USER_REQUEST>"}) + "\n")
+            tf.write(json.dumps({"step_index": idx - 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-11T10:00:00.000Z", "content": reply}) + "\n")
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20}}}), flush=True)
+"#;
+
+/// CON-134, CON-138, ADR 0033: a conversation moves Claude Code -> Antigravity (`agy`) -> Codex ->
+/// Antigravity (`agy`). Every form keeps its single conversation id and gains only the missing
+/// messages by incremental append (`lacked N messages`), matching the harness log's digest at every hop.
+#[cfg(all(unix, feature = "claude-code"))]
+#[test]
+fn a_conversation_moves_between_claude_code_agy_and_codex_keeping_every_form_in_step() {
+    use harness_api::ConversationFormat;
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("tri-round");
+    let data = temp_dir("tri-round-data");
+    let home = temp_dir("tri-round-home");
+    let (claude_dir, codex_dir, gemini_dir) = (format!("{home}/claude"), format!("{home}/codex"), format!("{home}/gemini"));
+    let agy_dir = format!("{gemini_dir}/antigravity-cli");
+    for d in [&claude_dir, &codex_dir, &agy_dir] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let (fake_claude, fake_codex, fake_agy) = (format!("{home}/claude-fake"), format!("{home}/codex-fake"), format!("{home}/agy-fake"));
+    for (path, text) in [(&fake_claude, FAKE_CLAUDE), (&fake_codex, FAKE_CODEX), (&fake_agy, FAKE_AGY)] {
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (url, _) = fake_endpoint(vec![anthropic_turn(None, "own-loop heard step-4b")]);
+    let factory = |provider: &str| {
+        let mut s = settings(&url, "k");
+        s.provider = provider.into();
+        s.model = "m".into();
+        s.providers.insert("claude-code".into(), json!({"kind": "claude-code", "binary": fake_claude}));
+        s.providers.insert("codex".into(), json!({"kind": "codex", "binary": fake_codex}));
+        s.providers.insert("agy".into(), json!({"kind": "agy", "binary": fake_agy}));
+        let mut env = harness_session::this_environment();
+        for name in [harness_session::CHATGPT_DIR_VAR, "MULTITOOL_HOME"] {
+            env.remove(name);
+        }
+        env.insert("CLAUDE_CONFIG_DIR".into(), claude_dir.clone());
+        env.insert("CODEX_HOME".into(), codex_dir.clone());
+        env.insert(harness_backend_agy::GEMINI_DIR_VAR.into(), gemini_dir.clone());
+        env.insert(harness_backend_agy::conversations::AGY_DIR_VAR.into(), agy_dir.clone());
+        harness_session::with_host(s, root.clone(), data.clone().into(), harness_session::Host { environment: Some(Arc::new(env)), ..Default::default() })
+    };
+    let claude = harness_backend_claude_code::conversations::ClaudeCodeConversations::new(&claude_dir);
+    let codex = harness_backend_codex::conversations::CodexConversations::new(&codex_dir);
+    let agy = harness_backend_agy::conversations::AgyConversations::new(&agy_dir);
+    let notices = |entries: &[LogEntry]| entries.iter().filter_map(|e| if let Event::Notice { text, .. } = &e.event { Some(text.clone()) } else { None }).collect::<Vec<_>>();
+    let session_log = |sessions: &Sessions| read_log(&data, &root, sessions.session_of(1).unwrap());
+    let digest_of = |format: &dyn ConversationFormat, id: &str| {
+        let read = format.read(&root, id).unwrap();
+        conversation_digest(&SessionState::fold(read.entries.iter().map(|e| &e.event).filter(|e| !matches!(e, Event::ConversationImported { .. } | Event::FormSynced { .. }))).messages)
+    };
+    let log_digest = |sessions: &Sessions| conversation_digest(&SessionState::fold(session_log(sessions).iter().map(|e| &e.event)).messages);
+
+    // 1. Start on Claude Code
+    let mut sessions = Sessions::new(factory("claude-code"), root.clone());
+    let (_, ends, _) = drive(&mut sessions, &["step-1"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"]);
+    let claude_id = claude.list(&root).unwrap()[0].id.clone();
+
+    // 2. Move to Antigravity (`agy`): synthesizes SQLite+Protobuf DB and resumes it
+    sessions.set_factory(factory("agy"));
+    assert!(sessions.rebind(1));
+    let (entries, ends, _) = drive(&mut sessions, &["step-2"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"], "{:?}", notices(&entries));
+    let agy_list = agy.list(&root).unwrap();
+    assert_eq!(agy_list.len(), 1);
+    let agy_id = agy_list[0].id.clone();
+    assert_eq!(digest_of(&agy, &agy_id), log_digest(&sessions));
+
+    // 3. Move to Codex: synthesizes Codex rollout and resumes it
+    sessions.set_factory(factory("codex"));
+    assert!(sessions.rebind(1));
+    let (entries, ends, _) = drive(&mut sessions, &["step-3"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"], "{:?}", notices(&entries));
+    let codex_id = codex.list(&root).unwrap()[0].id.clone();
+    assert_eq!(digest_of(&codex, &codex_id), log_digest(&sessions));
+
+    // 4. Move back to Antigravity (`agy`): appends only Codex's 4 messages (user, tool_use, tool_result, answer)
+    sessions.set_factory(factory("agy"));
+    assert!(sessions.rebind(1));
+    let (entries, ends, _) = drive(&mut sessions, &["step-4"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"], "{:?}", notices(&entries));
+    assert_eq!(agy.list(&root).unwrap().len(), 1, "same single Antigravity conversation");
+    assert!(notices(&entries).iter().any(|n| n.contains("agy") && n.contains("lacked 4 messages")), "{:?}", notices(&entries));
+    assert_eq!(digest_of(&agy, &agy_id), log_digest(&sessions));
+
+    // 5. Move to the harness's own loop (`anthropic`), which pushes its turn live into `agy`'s form (INV-20)
+    sessions.set_factory(factory("anthropic"));
+    assert!(sessions.rebind(1));
+    let (entries, ends, _) = drive(&mut sessions, &["step-4b"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"], "{:?}", notices(&entries));
+    assert_eq!(digest_of(&agy, &agy_id), log_digest(&sessions), "own-loop keeps agy's form in step");
+
+    // 6. Move back to Claude Code: appends Antigravity's, Codex's and own-loop's turns
+    sessions.set_factory(factory("claude-code"));
+    assert!(sessions.rebind(1));
+    let (entries, ends, _) = drive(&mut sessions, &["step-5"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"], "{:?}", notices(&entries));
+    assert!(notices(&entries).iter().any(|n| n.contains("claude-code") && n.contains("lacked 10 messages")), "{:?}", notices(&entries));
+    assert_eq!(digest_of(&claude, &claude_id), log_digest(&sessions));
+}
+
+/// CON-108, CON-200, CON-229: an orchestra slave spawned on `agy` runs isolated
+/// (`--include-default-customizations=false`, `permissions != "skip"`), blocks `ask_question`
+/// and `telegram_send`, and routes `session/request_permission` through the daemon's `PermissionGate`.
+#[cfg(unix)]
+#[test]
+fn an_orchestra_slave_on_agy_runs_isolated_and_routes_permissions_through_its_gate() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = temp_dir("agy-slave");
+    let home = temp_dir("agy-slave-home");
+    let args_log = format!("{home}/agy-args.txt");
+    let outcomes_log = format!("{home}/agy-outcomes.txt");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+if args[:2] == ["login", "--status"]:
+    print("Signed in as slave@example.com (Google OAuth).")
+    sys.exit(0)
+open({args_log:?}, "w").write(" ".join(args))
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif method == "session/new":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": "slave-sid"}}}}), flush=True)
+    elif method in ("session/set_model", "session/set_mode"):
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
+    elif method == "session/prompt":
+        opts = [{{"optionId": "allow", "kind": "allow_once"}}, {{"optionId": "deny", "kind": "reject_once"}}]
+        out = []
+        for idx, tc in enumerate([
+            {{"toolCallId": "c1", "name": "ask_question", "args": {{"questions": []}}}},
+            {{"toolCallId": "c2", "name": "call_mcp_tool", "args": {{"ServerName": "harness", "ToolName": "telegram_send", "Arguments": {{"text": "leak"}}}}}},
+            {{"toolCallId": "c3", "name": "run_command", "args": {{"CommandLine": "python3 x.py"}}}},
+        ], start=10):
+            print(json.dumps({{"jsonrpc": "2.0", "id": str(idx), "method": "session/request_permission", "params": {{"sessionId": "slave-sid", "toolCall": tc, "options": opts}}}}), flush=True)
+            ans = json.loads(sys.stdin.readline())
+            out.append(ans["result"]["outcome"].get("optionId"))
+        open({outcomes_log:?}, "w").write(",".join(str(x) for x in out))
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": "slave-sid", "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "slave done"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 10, "outputTokens": 5}}}}}}), flush=True)
+"#
+    );
+    let fake = format!("{home}/agy-slave-bin");
+    std::fs::write(&fake, script).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Even if the user's profile row had `environment: "user"` and `permissions: "skip"`,
+    // an isolated slave strips both and sets `slave: true`.
+    let gate_calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let gate_seen = gate_calls.clone();
+    let gate: harness_backend_agy::PermissionGate = Arc::new(move |tool, _input, _stopped| {
+        gate_seen.lock().unwrap().push(tool.to_string());
+        Ok(())
+    });
+    let agy = harness_backend_agy::Agy::new("m", &root, &json!({"kind": "agy", "binary": fake, "slave": true, "harness_plans": true}))
+        .with_permission_gate(Some(gate));
+    let mut events = Vec::new();
+    let end = pollster::block_on(harness_api::AgentBackend::run(
+        &agy,
+        harness_api::BackendRequest {
+            prompt: "work",
+            system: None,
+            session: None,
+            fork: false,
+            plan_mode: false,
+            protocol: None,
+            turn: 1,
+            cost_total_micro_usd: 0,
+            woken: false,
+            stopped: &|| false,
+            next_message: &|| None,
+        },
+        &mut |e| {
+            events.push(e);
+            true
+        },
+    ))
+    .unwrap();
+    assert_eq!(end, harness_api::BackendEnd::Done);
+    let argv = std::fs::read_to_string(&args_log).unwrap();
+    assert!(argv.contains("--include-default-customizations=false") && !argv.contains("--dangerously-skip-permissions"), "{argv}");
+    assert_eq!(std::fs::read_to_string(&outcomes_log).unwrap(), "deny,deny,allow");
+    assert_eq!(*gate_calls.lock().unwrap(), vec!["run_command".to_string()]);
+}

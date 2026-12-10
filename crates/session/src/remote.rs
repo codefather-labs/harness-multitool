@@ -329,12 +329,24 @@ fn program_may(tool: &str, input: &Value, root: &str, planning: bool) -> bool {
     if tool.starts_with("mcp__harness__") || tool.starts_with("mcp__mode__") {
         return true;
     }
+    if tool == "call_mcp_tool" && matches!(input["ServerName"].as_str(), Some("harness" | "mode")) {
+        return true;
+    }
+    if tool == "update_steps" {
+        return true;
+    }
     let text = |field: &str| input[field].as_str().unwrap_or_default().to_string();
     let capability = match tool {
         "Read" => Capability::ReadPath(text("file_path")),
+        "read_file" => Capability::ReadPath(text("Path")),
         "Glob" | "Grep" => Capability::ReadPath(input["path"].as_str().unwrap_or(root).to_string()),
+        "grep_search" => Capability::ReadPath(input["SearchPath"].as_str().unwrap_or(root).to_string()),
+        "find_by_name" => Capability::ReadPath(input["SearchDirectory"].as_str().unwrap_or(root).to_string()),
+        "list_dir" => Capability::ReadPath(input["DirectoryPath"].as_str().unwrap_or(root).to_string()),
         "Edit" | "Write" | "NotebookEdit" => Capability::WritePath(text("file_path")),
+        "edit_file" | "write_file" => Capability::WritePath(text("Path")),
         "Bash" => Capability::Command(text("command")),
+        "run_command" => Capability::Command(text("CommandLine")),
         _ => return false,
     };
     if !harness_core::plan::slave_basics(std::slice::from_ref(&capability), root) {
@@ -355,7 +367,10 @@ fn program_may(tool: &str, input: &Value, root: &str, planning: bool) -> bool {
 
 /// What an answer of always covers: this tool, on this command or file.
 fn ask_key(tool: &str, input: &Value) -> String {
-    let target = ["command", "file_path", "path", "url"].iter().find_map(|field| input[*field].as_str()).map_or_else(|| input.to_string(), str::to_string);
+    let target = ["command", "CommandLine", "file_path", "Path", "path", "SearchPath", "SearchDirectory", "DirectoryPath", "url", "Url"]
+        .iter()
+        .find_map(|field| input[*field].as_str())
+        .map_or_else(|| input.to_string(), str::to_string);
     format!("{tool} {target}")
 }
 
@@ -2021,8 +2036,13 @@ impl ConversationHost for DaemonHost {
             };
             let planning = self.orchestra.lock().expect("orchestra").planning.contains(&session);
             // An edit by script is answered here: the file tools do it with no one asked (journal#674).
-            if tool == "Bash"
-                && let harness_core::plan::ScriptEdit::Refused(why) = harness_core::plan::script_edit(input["command"].as_str().unwrap_or_default())
+            let shell_cmd = match tool {
+                "Bash" => input["command"].as_str(),
+                "run_command" => input["CommandLine"].as_str(),
+                _ => None,
+            };
+            if let Some(cmd) = shell_cmd
+                && let harness_core::plan::ScriptEdit::Refused(why) = harness_core::plan::script_edit(cmd)
             {
                 return Ok(json!({"refused": why}));
             }
@@ -2923,6 +2943,17 @@ mod read_agent_tests {
         assert!(!may("Bash", json!({"command": "cargo test | tail"}), true));
         assert!(!may("Bash", json!({"command": "cargo test > f"}), false));
         assert!(!may("WebFetch", json!({"url": "https://x"}), false));
+        // Antigravity (`agy`) built-in and MCP tools follow the same slave boundaries.
+        assert!(may("call_mcp_tool", json!({"ServerName": "harness", "ToolName": "journal_add", "Arguments": {}}), true));
+        assert!(may("call_mcp_tool", json!({"ServerName": "mode", "ToolName": "plan_exit", "Arguments": {}}), true));
+        assert!(may("edit_file", json!({"Path": "/p/src/a.rs", "Target": "a", "Replacement": "b"}), false));
+        assert!(!may("edit_file", json!({"Path": "/p/src/a.rs", "Target": "a", "Replacement": "b"}), true));
+        assert!(may("write_file", json!({"Path": "/p/docs/a.md", "Content": "ok"}), true));
+        assert!(!may("edit_file", json!({"Path": "/etc/passwd", "Target": "a", "Replacement": "b"}), false));
+        assert!(may("run_command", json!({"CommandLine": "cargo test -p x"}), false));
+        assert!(!may("run_command", json!({"CommandLine": "cargo test -p x"}), true));
+        assert!(may("run_command", json!({"CommandLine": "git status"}), true));
+        assert!(!may("read_url_content", json!({"Url": "https://x"}), false));
     }
 
     /// W-3, W-42: what comes after a long field still shows, so a master can check it.

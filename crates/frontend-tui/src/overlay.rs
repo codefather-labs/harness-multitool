@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::input::{Key, Outcome};
-use crate::model::{AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, PLAN_PROVIDER, ProfilesMode, ProfilesPage, Toast};
+use crate::model::{AGY_PROVIDER, AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, PLAN_PROVIDER, ProfilesMode, ProfilesPage, Toast};
 use crate::model::{
     Item, Overlay, PermissionView, ProviderOption, Role, SettingsPane, SettingsView, Tone, ToolBody, ToolCall, ToolIcon, ToolState, Workspace, Outgoing, CallbacksPage, StandardRow, CustomRow, ConditionRow, ProjectCallbackRow,
 };
@@ -100,6 +100,10 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
         let at = s.providers.len();
         s.providers.insert(at, ProviderOption { name: CODEX_PROVIDER.into(), description: "runs your signed-in Codex CLI as an agent".into(), local_build: false, disabled: None });
     }
+    if s.auth.agy_signed.is_some() {
+        let at = s.providers.len();
+        s.providers.insert(at, ProviderOption { name: AGY_PROVIDER.into(), description: "runs your signed-in Antigravity CLI (agy) as an agent".into(), local_build: false, disabled: None });
+    }
     // Yesterday's outcome is not news; an address still waiting to be opened is.
     if !s.auth.pending {
         s.auth.message.clear();
@@ -127,8 +131,9 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     s.saved = (s.provider, s.model.clone());
     s.context = chosen_context(&s);
     s.saved_context = s.context;
-    (s.delegate_own, s.delegate_skip) = s.auth.delegate_row;
-    s.saved_delegate = s.auth.delegate_row;
+    let delegate_flags = if on_agy(&s) { s.auth.agy_row } else { s.auth.delegate_row };
+    (s.delegate_own, s.delegate_skip) = delegate_flags;
+    s.saved_delegate = delegate_flags;
     s
 }
 
@@ -488,8 +493,13 @@ fn profiles_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
                 // The sign-ins first: what is cut off at a narrow width is the model's name, not them.
                 let claude = match row.claude { Some(true) => "Claude ✓", Some(false) => "Claude ✗", None => "Claude ?" };
                 let chatgpt = if row.chatgpt { "GPT ✓" } else { "GPT ✗" };
+                let agy = match row.agy {
+                    Some(true) => "  agy ✓",
+                    Some(false) => "  agy ✗",
+                    None => "",
+                };
                 let mark = if row.current { "●" } else { " " };
-                let line = format!(" {mark} {:<12} {claude}  {chatgpt}  {} {}", row.name, row.provider, row.model);
+                let line = format!(" {mark} {:<12} {claude}  {chatgpt}{agy}  {} {}", row.name, row.provider, row.model);
                 let clipped: String = line.chars().take(inner as usize).collect();
                 (vec![Span::styled(format!("{clipped:<w$}", w = inner as usize), if under { strong.add_modifier(Modifier::BOLD) } else { strong })], if under && focus { t.surface_raised } else { bg })
             }
@@ -534,6 +544,8 @@ fn profiles_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
                 text(f, r.x, y + 1, r.width, vec![Span::styled(format!(" {}", row.folder), muted)], bg);
                 if let Some(account) = &row.claude_account {
                     text(f, r.x, y + 2, r.width, vec![Span::styled(format!(" Claude: {account}"), strong)], bg);
+                } else if let Some(account) = &row.agy_account {
+                    text(f, r.x, y + 2, r.width, vec![Span::styled(format!(" Antigravity: {account}"), strong)], bg);
                 }
             }
             text(f, r.x, y + 3, r.width, vec![Span::styled(" ● this window. Enter uses the line. Edit: its adapter and sign-ins.", muted)], bg);
@@ -1696,6 +1708,11 @@ fn login_label(s: &SettingsView) -> &'static str {
             Some(false) => "Login",
             None => "Codex not found",
         },
+        (false, ..) if on_agy(s) => match s.auth.agy_signed {
+            Some(true) => "Sign in again",
+            Some(false) => "Login",
+            None => "agy not found",
+        },
         (false, ..) => "Enter a key",
     }
 }
@@ -1766,6 +1783,10 @@ fn on_codex(s: &SettingsView) -> bool {
     s.providers.get(s.provider).is_some_and(|p| p.name == CODEX_PROVIDER)
 }
 
+fn on_agy(s: &SettingsView) -> bool {
+    s.providers.get(s.provider).is_some_and(|p| p.name == AGY_PROVIDER)
+}
+
 fn on_plan(s: &SettingsView) -> bool {
     s.providers.get(s.provider).is_some_and(|p| p.name == PLAN_PROVIDER)
 }
@@ -1796,6 +1817,15 @@ fn sign_in_rows(f: &mut Frame, r: Rect, mut y: u16, s: &SettingsView, t: &Theme,
             Some(true) => format!("Codex signed in for {}. o signs out only this profile", a.profile),
             Some(false) => format!("Not signed in for {}", a.profile),
             None => "Codex is not on this machine".to_string(),
+        }
+    } else if on_agy(s) {
+        match a.agy_signed {
+            Some(true) => match &a.agy_account {
+                Some(account) => format!("{account}. o signs out"),
+                None => "Antigravity signed in. o signs out".to_string(),
+            },
+            Some(false) => "Not signed in to Antigravity".to_string(),
+            None => "Antigravity CLI (agy) is not on this machine".to_string(),
         }
     } else { a.keys.iter().find(|(p, _)| p == provider).map_or("not set".to_string(), |(_, w)| format!("key {w}")) };
     text(f, r.x, y, r.width, vec![label("Sign-in"), Span::styled(status, Style::default().fg(if on_plan(s) && a.signed_in { t.success } else { t.text_muted }))], bg);
@@ -1880,6 +1910,11 @@ fn press_sign_in(w: &mut Workspace) {
             Some(_) => w.outbox.push(Outgoing::ProfileCodex { name: s.auth.profile.clone(), login: true }),
             None => s.auth.message = vec!["Codex is not on this machine's PATH.".to_string()],
         },
+        // Antigravity's own sign-in: the terminal is handed to `agy login` (ADR 0033).
+        (false, ..) if on_agy(s) => match s.auth.agy_signed {
+            Some(_) => w.outbox.push(Outgoing::ProfileAgy { name: s.auth.profile.clone(), login: true }),
+            None => s.auth.message = vec!["Antigravity CLI (agy) is not on this machine's PATH.".to_string()],
+        },
         (false, ..) => s.auth.entry = Some(String::new()),
     }
 }
@@ -1946,6 +1981,11 @@ fn choose_provider(w: &mut Workspace, i: usize) {
     s.provider = i;
     fit_model(s);
     s.context = chosen_context(s);
+    if on_agy(s) {
+        (s.delegate_own, s.delegate_skip) = s.auth.agy_row;
+    } else if on_delegate(s) {
+        (s.delegate_own, s.delegate_skip) = s.auth.delegate_row;
+    }
     save_now(w);
 }
 
@@ -1953,7 +1993,7 @@ fn choose_provider(w: &mut Workspace, i: usize) {
 /// staying open (journal#806). A model still to be typed waits for its name.
 fn save_now(w: &mut Workspace) {
     let Some(Overlay::Settings(s)) = &mut w.overlay else { return };
-    if !w.live || s.run_on || s.model.trim().is_empty() {
+    if !w.live || s.run_on || (s.model.trim().is_empty() && !on_codex(s) && !on_agy(s)) {
         return;
     }
     s.saved = (s.provider, s.model.clone());
@@ -2053,7 +2093,7 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
     }
     out.hits.push(Hit { rect: Rect::new(r.x, model_y, r.width, 1), target: Target::ModelRow });
     out.hits.push(Hit { rect: Rect::new(r.x, model_y + 1, r.width, 1), target: Target::ContextRow });
-    if on_delegate(s) {
+    if on_delegate(s) || on_agy(s) {
         let n = s.providers.len() + 1;
         let tick = |on: bool, words: &str| -> Vec<Span<'static>> {
             vec![Span::styled(if on { "[x]" } else { "[ ]" }, Style::default().fg(if on { t.success } else { t.text_muted })), Span::styled(format!("  {words}"), Style::default().fg(if on { t.text } else { t.text_muted }))]
@@ -2576,8 +2616,8 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                 // Save: the session's status line shows the chosen adapter and model.
                 let adapter = s.providers[s.provider].name.to_lowercase().replace(' ', "-");
                 let model = s.model.clone();
-                // Codex with no model named runs its own default (journal#926): nothing to choose.
-                if model.trim().is_empty() && !on_codex(s) {
+                // Codex and Antigravity with no model named run their own default (journal#926): nothing to choose.
+                if model.trim().is_empty() && !on_codex(s) && !on_agy(s) {
                     w.toast = Some(system_toast("Choose a model first."));
                     return Some(Outcome::Stay);
                 }
@@ -2613,7 +2653,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             },
             Key::Down => match s.focus {
                 SettingsPane::Sections => s.section = (s.section + 1).min(s.sections.len() - 1),
-                SettingsPane::Page => s.cursor = (s.cursor + 1).min(s.providers.len() + if on_delegate(s) { 6 } else { 4 }),
+                SettingsPane::Page => s.cursor = (s.cursor + 1).min(s.providers.len() + if on_delegate(s) || on_agy(s) { 6 } else { 4 }),
             },
             // Enter types a model's name; the list only knows a few.
             Key::Enter if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() + 1 && !on_plan(s) && models_for(s).is_empty() => s.editing_model = true,
@@ -2625,6 +2665,9 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             }
             Key::Char('o') if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() && on_codex(s) && s.auth.codex_signed == Some(true) => {
                 w.outbox.push(Outgoing::ProfileCodex { name: s.auth.profile.clone(), login: false });
+            }
+            Key::Char('o') if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() && on_agy(s) && s.auth.agy_signed == Some(true) => {
+                w.outbox.push(Outgoing::ProfileAgy { name: s.auth.profile.clone(), login: false });
             }
             // k on Ollama's Server line types its optional key (CON-190 point 12).
             Key::Char('k') if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() && on_ollama(s) => s.auth.entry = Some(String::new()),
@@ -2655,11 +2698,11 @@ fn activate(w: &mut Workspace) {
             s.timeout_s = TIMEOUTS[(at + 1) % TIMEOUTS.len()];
         }
         i if i == n + 4 => s.fallback = !s.fallback,
-        i if i == n + 5 && on_delegate(s) => {
+        i if i == n + 5 && (on_delegate(s) || on_agy(s)) => {
             s.delegate_own = !s.delegate_own;
             save_now(w);
         }
-        i if i == n + 6 && on_delegate(s) => {
+        i if i == n + 6 && (on_delegate(s) || on_agy(s)) => {
             s.delegate_skip = !s.delegate_skip;
             save_now(w);
         }
@@ -3720,7 +3763,7 @@ mod tests {
         let mut s = sample_settings();
         s.section = s.sections.iter().position(|n| n == PROFILES_SECTION).unwrap();
         s.focus = SettingsPane::Page;
-        let row = |name: &str, current: bool| crate::model::ProfileRow { name: name.into(), provider: "claude-code".into(), model: "m".into(), claude: Some(current), chatgpt: false, current, folder: format!("/h/.harness/profiles/{name}"), kind: "claude-code".into(), claude_account: None };
+        let row = |name: &str, current: bool| crate::model::ProfileRow { name: name.into(), provider: "claude-code".into(), model: "m".into(), claude: Some(current), chatgpt: false, current, folder: format!("/h/.harness/profiles/{name}"), kind: "claude-code".into(), claude_account: None, agy: None, agy_account: None };
         s.profiles.rows = vec![row("default", true), row("max", false)];
         w.overlay = Some(Overlay::Settings(s));
     }
@@ -3827,6 +3870,36 @@ mod tests {
         w.overlay = Some(Overlay::Settings(s));
         press_sign_in(&mut w);
         assert!(matches!(w.outbox.pop(), Some(Outgoing::ProfileCodex { name, login: true }) if name == "max"));
+    }
+
+    #[test]
+    fn agy_is_listed_where_it_is_installed_with_account_and_toggles() {
+        let mut w = on_provider_page();
+        w.overlay = None;
+        w.auth = Some(AuthPage { profile: "default".into(), agy_signed: None, ..Default::default() });
+        assert!(!settings_for(&w).providers.iter().any(|p| p.name == AGY_PROVIDER), "not installed: not listed");
+        w.auth = Some(AuthPage {
+            profile: "default".into(),
+            agy_signed: Some(true),
+            agy_account: Some("dev@example.com (Google OAuth)".into()),
+            agy_row: (true, false),
+            ..Default::default()
+        });
+        w.view_mut().status.fields = vec![("ADAPTER".into(), "agy".into()), ("MODEL".into(), "gemini-4-carbon-medium".into())];
+        let s = settings_for(&w);
+        assert_eq!(s.providers.last().map(|p| p.name.as_str()), Some(AGY_PROVIDER));
+        assert_eq!(s.providers[s.provider].name, AGY_PROVIDER);
+        assert_eq!((s.delegate_own, s.delegate_skip), (true, false));
+        let backend = ratatui::backend::TestBackend::new(100, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::builtin("dark").unwrap();
+        terminal.draw(|f| provider_page(f, f.area(), &s, &theme, Color::Reset, &mut Drawn::default())).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..24).map(|y| (0..100).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("dev@example.com (Google OAuth)") && screen.contains("Your environment"), "{screen}");
+        w.overlay = Some(Overlay::Settings(s));
+        press_sign_in(&mut w);
+        assert!(matches!(w.outbox.pop(), Some(Outgoing::ProfileAgy { name, login: true }) if name == "default"));
     }
 
     /// journal#806: choosing an adapter on the Provider page saves it to the window's profile at once,

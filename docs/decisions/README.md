@@ -36,3 +36,4 @@ One file per decision: what was decided, by whom, why, and what was rejected. A 
 | [0030](0030-harness-skills.md) | Skills of the harness's own (.harness/skills), the same on every adapter | accepted (the owner's standing approval, journal#971) |
 | [0031](0031-custom-callbacks-are-project-handlers.md) | Custom callbacks are project handlers: Rust programs in .harness/callbacks, per conversation | accepted (the owner, 2026-11-19) |
 | [0032](0032-shared-daemon.md) | A shared daemon, one context for a project's team: a local daemon binds the project with MULTITOOL_DAEMON_URL; agents and sign-ins stay local | accepted (the owner, 2026-12-04), amended 2026-12-05 (journal#2252); built and proven live (journal#2278) |
+| [0033](0033-agy-delegate.md) | Google Antigravity CLI (`agy`) as a delegate agent over `agy acp --stdio`, with SQLite + Protobuf conversation synthesis | accepted (the owner, 2026-12-10) |

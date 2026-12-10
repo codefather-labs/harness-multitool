@@ -1,0 +1,21 @@
+[package]
+name = "harness-backend-agy"
+description = "Runs a session through the unmodified Antigravity CLI (agy acp), signed in by the user (IF-17, IF-18, ADR 0033)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-api = { version = "0.1.0-dev", path = "../api" }
+harness-platform-native = { version = "0.1.0-dev", path = "../platform-native" }
+rusqlite = { version = "0.31", features = ["bundled", "vtab"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+pollster = "0.4"
+tempfile = "3"

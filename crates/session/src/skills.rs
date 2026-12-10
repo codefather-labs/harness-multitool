@@ -81,10 +81,12 @@ pub fn skills(root: &str, users: Option<&Path>) -> Vec<Skill> {
     found
 }
 
-/// The skills of Claude Code and Codex for the project (CON-201), by precedence: Claude Code's
-/// project's, its own, its enabled plugins', then Codex's.
+/// The skills of Claude Code, Codex and Antigravity for the project (CON-201), by precedence:
+/// Claude Code's project's, `.agents/skills`, Claude Code's own, its enabled plugins', Codex's,
+/// then Antigravity's global skills and enabled plugins.
 pub fn agents_skills(places: &harness_tools_mcp::discovery::Places) -> Vec<Skill> {
     let mut found = read_folder(&Path::new(&places.root).join(".claude").join("skills"), "claude project");
+    found.extend(read_folder(&Path::new(&places.root).join(".agents").join("skills"), "agy project"));
     if let Some(dir) = &places.claude_dir {
         found.extend(read_folder(&dir.join("skills"), "claude"));
     }
@@ -93,6 +95,12 @@ pub fn agents_skills(places: &harness_tools_mcp::discovery::Places) -> Vec<Skill
     }
     if let Some(codex) = &places.codex_home {
         found.extend(read_folder(&codex.join("skills"), "codex"));
+    }
+    if let Some(gemini) = &places.agy_gemini_dir {
+        found.extend(read_folder(&gemini.join("config").join("skills"), "agy"));
+    }
+    for plugin in harness_tools_mcp::discovery::enabled_agy_plugins(places) {
+        found.extend(read_named(&plugin.root.join("skills"), &format!("agy plugin {}", plugin.name), &format!("{}:", plugin.name)));
     }
     found
 }
@@ -209,6 +217,8 @@ pub struct SkillPlaces {
     pub claude_dir: Option<PathBuf>,
     /// Codex's home (its skills are `<it>/skills`).
     pub codex_home: Option<PathBuf>,
+    /// Antigravity's Gemini folder (its user skills are `<it>/config/skills`).
+    pub agy_gemini_dir: Option<PathBuf>,
 }
 
 /// The marker a delegate's copy carries: only a folder with it is the harness's to change.
@@ -219,12 +229,18 @@ impl SkillPlaces {
     /// every user folder inside `own_home` and never writes to the user's.
     pub fn from_env(read: &dyn Fn(&str) -> Option<String>, root: &str, sandboxed: Option<&Path>) -> SkillPlaces {
         if let Some(home) = sandboxed {
-            return SkillPlaces { root: root.into(), harness_skills: Some(home.join("skills")), claude_dir: None, codex_home: None };
+            return SkillPlaces { root: root.into(), harness_skills: Some(home.join("skills")), claude_dir: None, codex_home: None, agy_gemini_dir: None };
         }
         let places = harness_tools_mcp::discovery::Places::from_env(read, root, Default::default());
         let set = |n: &str| read(n).filter(|v| !v.is_empty());
         let harness = set("MULTITOOL_HOME").map(PathBuf::from).or_else(|| set("HOME").or_else(|| set("USERPROFILE")).map(|h| PathBuf::from(h).join(".harness")));
-        SkillPlaces { root: root.into(), harness_skills: harness.map(|h| h.join("skills")), claude_dir: places.claude_dir, codex_home: places.codex_home }
+        SkillPlaces {
+            root: root.into(),
+            harness_skills: harness.map(|h| h.join("skills")),
+            claude_dir: places.claude_dir,
+            codex_home: places.codex_home,
+            agy_gemini_dir: places.agy_gemini_dir,
+        }
     }
 
     fn source(&self, scope: &str, name: &str) -> Result<PathBuf, String> {
@@ -246,6 +262,9 @@ impl SkillPlaces {
         }
         if let Some(dir) = &self.codex_home {
             out.push(("Codex", dir.join("skills").join(name)));
+        }
+        if let Some(dir) = &self.agy_gemini_dir {
+            out.push(("Antigravity", dir.join("config").join("skills").join(name)));
         }
         out
     }
@@ -573,7 +592,13 @@ mod tests {
     }
 
     fn places(t: &Path) -> std::sync::Arc<SkillPlaces> {
-        std::sync::Arc::new(SkillPlaces { root: t.join("p"), harness_skills: Some(t.join("harness/skills")), claude_dir: Some(t.join("claude")), codex_home: Some(t.join("codex")) })
+        std::sync::Arc::new(SkillPlaces {
+            root: t.join("p"),
+            harness_skills: Some(t.join("harness/skills")),
+            claude_dir: Some(t.join("claude")),
+            codex_home: Some(t.join("codex")),
+            agy_gemini_dir: Some(t.join("gemini")),
+        })
     }
 
     fn call(places: &std::sync::Arc<SkillPlaces>, tool: &'static str, input: Value) -> Result<String, String> {

@@ -81,10 +81,12 @@ fn start_daemon(program: &Path, data_dir: &Path) -> std::io::Result<()> {
 #[cfg(windows)]
 fn start_daemon(program: &Path, _data_dir: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
-    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    // A console with no window (CON-228): the programs the daemon starts share it and show none.
+    // DETACHED_PROCESS gave it no console at all, so each console child opened a window of its own.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let mut command = std::process::Command::new(program);
     command.arg("daemon").stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    command.creation_flags(DETACHED_PROCESS);
+    command.creation_flags(CREATE_NO_WINDOW);
     command.spawn().map(|_| ())
 }
 

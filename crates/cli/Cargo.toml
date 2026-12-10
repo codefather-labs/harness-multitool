@@ -25,6 +25,7 @@ harness-auth-apikey = { version = "0.1.0-dev", path = "../auth-apikey" }
 harness-provider-openai = { version = "0.1.0-dev", path = "../provider-openai" }
 harness-provider-ollama = { version = "0.1.0-dev", path = "../provider-ollama" }
 harness-provider-anthropic = { version = "0.1.0-dev", path = "../provider-anthropic" }
+harness-backend-agy = { version = "0.1.0-dev", path = "../backend-agy" }
 harness-session = { version = "0.1.0-dev", path = "../session" }
 harness-core = { version = "0.1.0-dev", path = "../core" }
 harness-api = { version = "0.1.0-dev", path = "../api" }

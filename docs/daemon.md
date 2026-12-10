@@ -75,6 +75,8 @@ The window starts the daemon when it needs one. Installed with `./install.sh --l
 
 Elsewhere it starts in the background with a warning. `--no-service` installs only the binary. Before restarting a daemon, the installer checks whether agents are working and asks first (CON-176).
 
+On Windows the daemon shows no window (CON-228, being built). The task runs `multitool-daemon.exe`, a small launcher beside `multitool.exe` that has no window of its own. It starts `multitool.exe daemon` with no console window, and the programs the daemon starts (Claude Code, Codex, git, MCP servers, the agents' commands) share that windowless console, so none of them opens one either. The launcher holds the daemon in a job object: when the task is ended, by `multitool daemon restart` or in Task Scheduler, the daemon ends with it. A daemon a window starts itself, with no task installed, is started the same way. It is not a Windows Service: a service runs in session 0, where it cannot open the user's terminals for Telegram's `/open` and `/new`, and it would need admin rights and the user's password to run as the user, whose Claude Code and Codex sign-ins it uses.
+
 ```bash
 multitool daemon                # run it in the foreground; --port picks the port on localhost
 multitool daemon --status       # what it counts: conversations, Telegram, its rss_mb and peak_mb

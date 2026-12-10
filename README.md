@@ -44,11 +44,11 @@ cd harness-multitool
 ./run.sh            # builds it and opens the terminal UI (Windows: run.ps1)
 ```
 
-Open the settings with `Ctrl+,` and choose an adapter. The options are: Claude Code or Codex, each signed in by its own program; a key for an API; a local model on Ollama; or your ChatGPT plan through `gpt-subscription`, which signs in on OpenAI's own page.
+Open the settings with `Ctrl+,` and choose an adapter. The options are: Claude Code, Codex or Google Antigravity (`agy`), each signed in by its own program; a key for an API; a local model on Ollama; or your ChatGPT plan through `gpt-subscription`, which signs in on OpenAI's own page.
 
 ## What it does today
 
-- **One harness, many adapters.** The unmodified Claude Code and Codex CLIs run as delegates over their JSON streams. The harness's own loop runs on Anthropic and OpenAI-compatible APIs, Ollama and other local servers, or a ChatGPT plan. A conversation moves between them and stays one conversation ([Adapters](docs/adapters.md), [Delegates](docs/delegates.md)).
+- **One harness, many adapters.** The unmodified Claude Code, Codex and Antigravity (`agy`) CLIs run as delegates over their JSON streams and ACP. The harness's own loop runs on Anthropic and OpenAI-compatible APIs, Ollama and other local servers, or a ChatGPT plan. A conversation moves between them and stays one conversation ([Adapters](docs/adapters.md), [Delegates](docs/delegates.md)).
 - **The agent loop in a terminal UI:** streaming answers with Markdown and tables, tool calls with permission prompts, tabs and sessions that resume. Profiles keep their own sign-ins, and the status line shows what the agent is doing ([Terminal UI](docs/tui.md)).
 - **Knowledge graph.** A project journal holds the decisions, findings and changes, with mind maps and live flowcharts linked to it. The agent's context is built from it ([Journal](docs/journal.md), [Maps](docs/maps.md)).
 - **Done means proven.** A task closes only on a verification entry with its evidence ([Agent workflow](docs/agent-workflow.md)).
@@ -100,7 +100,7 @@ Every rule in these documents has an id (`P-…`, `INV-…`, `CON-…`, `IF-…`
 
 The harness never collects or routes anyone's credentials.
 
-- **Claude Code and Codex** run as their vendors ship them. Each user signs in to their own copy through the vendor's own flow, so a Claude subscription works inside Claude Code ([Delegates](docs/delegates.md), [ADR 0020](docs/decisions/0020-claude-code-delegate.md)).
+- **Claude Code, Codex and Antigravity (`agy`)** run as their vendors ship them. Each user signs in to their own copy through the vendor's own flow, so a vendor subscription works inside its own CLI ([Delegates](docs/delegates.md), [ADR 0020](docs/decisions/0020-claude-code-delegate.md), [ADR 0033](docs/decisions/0033-agy-delegate.md)).
 - **The harness's own loop** takes API keys. It offers a subscription sign-in only where the vendor documents one for apps like this ([ADR 0019](docs/decisions/0019-vendor-documented-sign-in.md)):
   - a ChatGPT plan signs in through OpenAI's flow for open-source apps;
   - Anthropic models take an API key, as Anthropic's terms do not permit a Claude.ai login in other apps.

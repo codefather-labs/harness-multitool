@@ -1151,6 +1151,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-backend-agy"
+version = "0.1.0-dev"
+dependencies = [
+ "harness-api",
+ "harness-platform-native",
+ "libc",
+ "pollster",
+ "rusqlite",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "harness-backend-claude-code"
 version = "0.1.0-dev"
 dependencies = [
@@ -1358,6 +1372,7 @@ dependencies = [
  "harness-api",
  "harness-auth-apikey",
  "harness-auth-chatgpt",
+ "harness-backend-agy",
  "harness-backend-claude-code",
  "harness-backend-codex",
  "harness-context-default",
@@ -1991,6 +2006,7 @@ dependencies = [
  "harness-api",
  "harness-auth-apikey",
  "harness-auth-chatgpt",
+ "harness-backend-agy",
  "harness-core",
  "harness-daemon",
  "harness-docs-mirror",
@@ -2011,6 +2027,13 @@ dependencies = [
  "tempfile",
  "toml",
  "tui-snapshot",
+]
+
+[[package]]
+name = "multitool-daemon"
+version = "0.1.0-dev"
+dependencies = [
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

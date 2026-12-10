@@ -634,12 +634,27 @@ impl Tool for PermissionAsk {
 
 /// `Err` says why it is denied.
 fn wait_for_master(ask: &PermissionAsk, input: &Value) -> Result<(), String> {
+    let tool_name = input["tool_name"].as_str().unwrap_or_default();
+    ask_daemon_permission(&ask.client, &ask.window, ask.tab, tool_name, &input["input"], &|| false)
+}
+
+/// Asks the daemon (`slave_ask` / `slave_asked`) whether `tool_name` may execute with `input` in
+/// `(window, tab)`: in a user's own tab that prompts the user card / Telegram (journal#814), on an
+/// orchestra slave it asks the master (CON-108). Checks `stopped()` while waiting.
+pub fn ask_daemon_permission(
+    client: &harness_daemon::client::Client,
+    window: &str,
+    tab: u64,
+    tool_name: &str,
+    input: &Value,
+    stopped: &dyn Fn() -> bool,
+) -> Result<(), String> {
     let op = |name: &str, more: Value| {
-        let mut op = json!({"window": ask.window, "op": name, "tab": ask.tab});
+        let mut op = json!({"window": window, "op": name, "tab": tab});
         op.as_object_mut().expect("an object").extend(more.as_object().cloned().unwrap_or_default());
-        ask.client.conversation_op(&op)
+        client.conversation_op(&op)
     };
-    let asked = op("slave_ask", json!({"tool": input["tool_name"], "input": input["input"]}))?;
+    let asked = op("slave_ask", json!({"tool": tool_name, "input": input}))?;
     if let Some(why) = asked["refused"].as_str() {
         return Err(why.to_string());
     }
@@ -650,6 +665,9 @@ fn wait_for_master(ask: &PermissionAsk, input: &Value) -> Result<(), String> {
     let whose = if asked["user"] == true { "The user" } else { "Your orchestrator" };
     let end = std::time::Instant::now() + PERMISSION_WAIT;
     while std::time::Instant::now() < end {
+        if stopped() {
+            return Err("stopped".to_string());
+        }
         let state = op("slave_asked", json!({"id": id}))?;
         match state["answer"].as_str() {
             Some("deny") if whose == "The user" => return Err("The user did not allow this. Do not try it another way; say why you need it if your work does.".to_string()),

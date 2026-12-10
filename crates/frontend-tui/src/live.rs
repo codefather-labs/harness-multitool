@@ -147,7 +147,11 @@ impl Feed {
             Event::ToolDecision { .. } => {}
             Event::ToolResult { id, output, is_error } => {
                 let started = self.calls.get(id).map(|c| c.started_ms);
-                let diff = self.calls.get(id).filter(|c| c.name == "edit" && !*is_error).and_then(|c| edit_diff(&c.input));
+                let diff = self
+                    .calls
+                    .get(id)
+                    .filter(|c| matches!(c.name.as_str(), "edit" | "Edit" | "edit_file") && !*is_error)
+                    .and_then(|c| edit_diff(&c.input));
                 let memory_card = self.calls.get(id).filter(|_| !*is_error).and_then(|c| memory_card(harness_tool(&c.name), output, &time));
                 let words = self.calls.get(id).filter(|_| !*is_error).and_then(|c| memory_words(harness_tool(&c.name), output));
                 if let Some(card) = memory_card {
@@ -925,13 +929,31 @@ fn hook_outcome(outcome: &LogOutcome) -> HookOutcome {
     }
 }
 
-/// An `edit` call as a diff: what it replaced with what.
+/// An `edit`, `Edit` or `edit_file` call as a diff: what it replaced with what.
 fn edit_diff(input: &Value) -> Option<(Diff, u32, u32)> {
-    let (old, new) = (input["old_text"].as_str()?, input["new_text"].as_str()?);
+    let (old, new) = if let (Some(o), Some(n)) = (input["old_text"].as_str(), input["new_text"].as_str()) {
+        (o, n)
+    } else if let (Some(o), Some(n)) = (input["old_string"].as_str(), input["new_string"].as_str()) {
+        (o, n)
+    } else if let (Some(o), Some(n)) = (input["Target"].as_str(), input["Replacement"].as_str()) {
+        (o, n)
+    } else if let Some(first) = input["Edits"].as_array().and_then(|a| a.first())
+        && let (Some(o), Some(n)) = (first["Target"].as_str(), first["Replacement"].as_str())
+    {
+        (o, n)
+    } else {
+        return None;
+    };
+    let path = input["path"]
+        .as_str()
+        .or_else(|| input["file_path"].as_str())
+        .or_else(|| input["Path"].as_str())
+        .unwrap_or_default()
+        .to_string();
     let mut lines: Vec<DiffLine> = old.lines().take(OUTPUT_LINES).map(|l| DiffLine::Removed(l.to_string())).collect();
     lines.extend(new.lines().take(OUTPUT_LINES).map(|l| DiffLine::Added(l.to_string())));
     let (added, removed) = (new.lines().count() as u32, old.lines().count() as u32);
-    Some((Diff { hunk: format!("@@ -{removed} +{added} @@"), context: input["path"].as_str().unwrap_or_default().to_string(), lines }, added, removed))
+    Some((Diff { hunk: format!("@@ -{removed} +{added} @@"), context: path, lines }, added, removed))
 }
 
 /// A call's arguments on one line: what the call is about, or else compact JSON.
@@ -946,7 +968,23 @@ pub fn tool_title(name: &str) -> (&str, Option<&str>) {
 
 /// A tool's arguments in words: the one that says what it does, or each by its name.
 fn summary(input: &Value) -> String {
-    const MAIN_FIELDS: [&str; 7] = ["command", "file_path", "path", "url", "text", "query", "pattern"];
+    const MAIN_FIELDS: &[&str] = &[
+        "command",
+        "CommandLine",
+        "file_path",
+        "path",
+        "Path",
+        "DirectoryPath",
+        "SearchPath",
+        "SearchDirectory",
+        "url",
+        "Url",
+        "text",
+        "query",
+        "Query",
+        "pattern",
+        "Pattern",
+    ];
     let main = MAIN_FIELDS.iter().find_map(|f| input[*f].as_str()).map(str::to_string);
     let text = match (main, input) {
         (Some(main), _) => main,

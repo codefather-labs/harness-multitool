@@ -94,6 +94,8 @@ impl Settings {
         // An Ollama row runs its model with the window it is sent (CON-190).
         let usual = if self.provider == "anthropic" {
             1_000_000
+        } else if row.is_some_and(|p| p["kind"] == harness_backend_agy::NAME) {
+            1_048_576
         } else if row.is_some_and(|p| p["kind"] == "ollama") {
             harness_provider_ollama::DEFAULT_CONTEXT
         } else {
@@ -416,15 +418,15 @@ pub fn store_imported(data_dir: &str, root: &str, imported: &ImportedConversatio
     Ok(id)
 }
 
-/// The Claude Code conversations a log's events hold: the one its run started (BackendSession),
+/// The delegate conversations a log's events hold: the one its run started (BackendSession),
 /// and those it keeps in step (FormSynced). A copy brought in before links holds none: that
-/// conversation may have gone on in Claude Code past it, and stays listed.
-fn claude_code_ids<'a>(events: impl Iterator<Item = &'a Event>) -> Vec<String> {
+/// conversation may have gone on in the delegate past it, and stays listed.
+fn delegate_ids<'a>(events: impl Iterator<Item = &'a Event>) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
     for e in events {
         let id = match e {
             Event::BackendSession { id } => id,
-            Event::FormSynced { source, id, .. } if source == "claude-code" => id,
+            Event::FormSynced { source, id, .. } if matches!(source.as_str(), "claude-code" | "codex" | "agy") => id,
             _ => continue,
         };
         if !ids.contains(id) {
@@ -436,7 +438,7 @@ fn claude_code_ids<'a>(events: impl Iterator<Item = &'a Event>) -> Vec<String> {
 
 /// The session of this project that holds this conversation of a provider, if there is one:
 /// bringing it in again is opening it (INV-21). An import linked to it, or a session that runs it
-/// on Claude Code itself (journal#1649), whose copy would only be a cut-off second one.
+/// on the delegate itself (journal#1649), whose copy would only be a cut-off second one.
 pub fn linked_session(data_dir: &str, root: &str, source: &str, id: &str) -> Option<String> {
     let short: String = id.chars().take(8).collect();
     let prefix = format!("imported-{short}-");
@@ -446,12 +448,12 @@ pub fn linked_session(data_dir: &str, root: &str, source: &str, id: &str) -> Opt
     if let Some(found) = names.iter().rev().filter(|n| n.starts_with(&prefix)).find(|name| read_log(data_dir, root, name).iter().rev().any(|e| matches!(&e.event, Event::FormSynced { source: s, id: i, .. } if s == source && i == id))) {
         return Some(found.clone());
     }
-    if source != "claude-code" {
+    if !matches!(source, "claude-code" | "codex" | "agy") {
         return None;
     }
     names.into_iter().rev().filter(|n| !n.starts_with("imported-")).find(|name| {
         let mut held = false;
-        each_logged(data_dir, root, name, |e| held |= matches!(&e.event, Event::BackendSession { id: i } if i == id) || matches!(&e.event, Event::FormSynced { source: s, id: i, .. } if s == "claude-code" && i == id));
+        each_logged(data_dir, root, name, |e| held |= matches!(&e.event, Event::BackendSession { id: i } if i == id) || matches!(&e.event, Event::FormSynced { source: s, id: i, .. } if s == source && i == id));
         held
     })
 }
@@ -537,7 +539,7 @@ pub fn recent(data_dir: &str, root: &str) -> Vec<SessionInfo> {
                 _ => None,
             });
             let linked = imported.is_some() && log.iter().rev().any(|e| matches!(&e.event, Event::FormSynced { .. }));
-            let holds = claude_code_ids(log.iter().map(|e| &e.event));
+            let holds = delegate_ids(log.iter().map(|e| &e.event));
             Some(SessionInfo { id, title, model: model.unwrap_or_default(), last_ms: log.last().map_or(0, |e| e.at_ms), imported, linked, foreign: false, holds })
         })
         .collect();
@@ -575,6 +577,15 @@ fn isolate_slave(settings: &mut Settings) {
     if row["kind"] == harness_backend_codex::NAME {
         if let Some(row) = row.as_object_mut() {
             row.remove("permissions");
+        }
+        return;
+    }
+    if row["kind"] == harness_backend_agy::NAME {
+        if let Some(row) = row.as_object_mut() {
+            row.remove("environment");
+            row.remove("permissions");
+            row.insert("harness_plans".to_string(), json!(true));
+            row.insert("slave".to_string(), json!(true));
         }
         return;
     }
@@ -773,15 +784,37 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             {
                 row.insert("permission_prompt_tool".to_string(), json!(host_tools::PROMPT_TOOL));
             }
-            parts.backend = Some(delegate(&settings, &root, host.environment.clone(), mcp, spec_dir)?);
+            let permission_gate: Option<harness_backend_agy::PermissionGate> = host.window.as_ref().and_then(|window| {
+                let client = harness_daemon::client::Client::find(&data_dir)?;
+                let window = window.clone();
+                Some(Arc::new(move |tool: &str, input: &serde_json::Value, stopped: &dyn Fn() -> bool| {
+                    host_tools::ask_daemon_permission(&client, &window, tab, tool, input, stopped)
+                }) as harness_backend_agy::PermissionGate)
+            });
+            parts.backend = Some(delegate(&settings, &root, host.environment.clone(), mcp, spec_dir, permission_gate)?);
         }
         // A connected provider's form is kept in line whichever provider runs the session (INV-20).
-        // A session on Codex keeps Codex's form, which its program resumes from (journal#914).
-        let running = settings.providers.get(&settings.provider).is_some_and(|p| p["kind"] == harness_backend_codex::NAME);
-        if running {
+        // A session on Codex or Antigravity keeps that delegate's form, which its program resumes from (journal#914).
+        let active_kind = settings.providers.get(&settings.provider).and_then(|p| p["kind"].as_str());
+        if active_kind == Some(harness_backend_codex::NAME) {
             parts.conversations = conversation_source_in(harness_backend_codex::NAME, &*read).ok().map(Rc::from);
-        } else if settings.providers.values().any(|p| p["kind"] == "claude-code") {
+        } else if active_kind == Some(harness_backend_agy::NAME) {
+            parts.conversations = conversation_source_in(harness_backend_agy::NAME, &*read).ok().map(Rc::from);
+        } else if active_kind == Some("claude-code") {
             parts.conversations = conversation_source_in("claude-code", &*read).ok().map(Rc::from);
+        } else {
+            let last_synced = read_log(&data, &root, session).into_iter().rev().find_map(|e| match e.event {
+                Event::FormSynced { source, .. } => Some(source),
+                _ => None,
+            });
+            let fallback = last_synced
+                .filter(|s| matches!(s.as_str(), "claude-code" | "agy" | "codex"))
+                .or_else(|| settings.providers.values().any(|p| p["kind"] == "claude-code").then(|| "claude-code".to_string()))
+                .or_else(|| settings.providers.values().any(|p| p["kind"] == harness_backend_agy::NAME).then(|| harness_backend_agy::NAME.to_string()))
+                .or_else(|| settings.providers.values().any(|p| p["kind"] == harness_backend_codex::NAME).then(|| harness_backend_codex::NAME.to_string()));
+            if let Some(name) = fallback {
+                parts.conversations = conversation_source_in(&name, &*read).ok().map(Rc::from);
+            }
         }
         Ok(parts)
     })
@@ -812,12 +845,19 @@ pub const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis
 
 /// Whether a provider row runs a delegate program rather than a provider through the harness's loop.
 pub fn is_delegate_row(row: &serde_json::Value) -> bool {
-    row["kind"] == "claude-code" || row["kind"] == harness_backend_codex::NAME
+    row["kind"] == "claude-code" || row["kind"] == harness_backend_codex::NAME || row["kind"] == harness_backend_agy::NAME
 }
 
-/// The delegate of the chosen row: Codex in every build (journal#913), Claude Code in a build that
-/// has it (ADR 0020).
-fn delegate(settings: &Settings, root: &str, environment: Option<WindowEnv>, mcp: Option<String>, readable_dir: Option<String>) -> Result<Rc<dyn AgentBackend>, String> {
+/// The delegate of the chosen row: Codex and Antigravity in every build (journal#913, ADR 0033),
+/// Claude Code in a build that has it (ADR 0020).
+fn delegate(
+    settings: &Settings,
+    root: &str,
+    environment: Option<WindowEnv>,
+    mcp: Option<String>,
+    readable_dir: Option<String>,
+    permission_gate: Option<harness_backend_agy::PermissionGate>,
+) -> Result<Rc<dyn AgentBackend>, String> {
     let row = settings.providers.get(&settings.provider).cloned().unwrap_or_default();
     if row["kind"] == harness_backend_codex::NAME {
         let codex = harness_backend_codex::Codex::new(&settings.model, root, &row);
@@ -828,6 +868,19 @@ fn delegate(settings: &Settings, root: &str, environment: Option<WindowEnv>, mcp
         return Ok(Rc::new(match environment {
             Some(environment) => codex.with_environment(environment),
             None => codex,
+        }));
+    }
+    if row["kind"] == harness_backend_agy::NAME {
+        let agy = harness_backend_agy::Agy::new(&settings.model, root, &row)
+            .with_readable_dir(readable_dir)
+            .with_permission_gate(permission_gate);
+        let agy = match mcp {
+            Some(mcp) => agy.with_mcp(mcp),
+            None => agy,
+        };
+        return Ok(Rc::new(match environment {
+            Some(environment) => agy.with_environment(environment),
+            None => agy,
         }));
     }
     claude_code_delegate(settings, root, environment, mcp, readable_dir)
@@ -857,6 +910,9 @@ fn conversation_source_in(name: &str, env: &dyn Fn(&str) -> Option<String>) -> R
     if name == harness_backend_codex::NAME {
         return Ok(Box::new(harness_backend_codex::conversations::CodexConversations::from_lookup(env).map_err(|e| e.to_string())?));
     }
+    if name == harness_backend_agy::NAME {
+        return Ok(Box::new(harness_backend_agy::conversations::AgyConversations::from_lookup(env).map_err(|e| e.to_string())?));
+    }
     claude_code_source_in(name, env)
 }
 
@@ -864,13 +920,13 @@ fn conversation_source_in(name: &str, env: &dyn Fn(&str) -> Option<String>) -> R
 fn claude_code_source_in(name: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Box<dyn ConversationFormat>, String> {
     match name {
         harness_backend_claude_code::NAME => Ok(Box::new(harness_backend_claude_code::conversations::ClaudeCodeConversations::from_lookup(env).map_err(|e| e.to_string())?)),
-        other => Err(format!("no conversations from {other}; known: {}, {}", harness_backend_claude_code::NAME, harness_backend_codex::NAME)),
+        other => Err(format!("no conversations from {other}; known: {}, {}, {}", harness_backend_claude_code::NAME, harness_backend_codex::NAME, harness_backend_agy::NAME)),
     }
 }
 
 #[cfg(not(feature = "claude-code"))]
 fn claude_code_source_in(name: &str, _env: &dyn Fn(&str) -> Option<String>) -> Result<Box<dyn ConversationFormat>, String> {
-    Err(format!("no conversations from {name} in this build; known: {}", harness_backend_codex::NAME))
+    Err(format!("no conversations from {name} in this build; known: {}, {}", harness_backend_codex::NAME, harness_backend_agy::NAME))
 }
 
 #[cfg(not(feature = "claude-code"))]

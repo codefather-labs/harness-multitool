@@ -70,6 +70,8 @@ The next pull starts at that position and the next push at that count, so neithe
 | Provider | Its form | Reading it | Writing it |
 |---|---|---|---|
 | Claude Code | a transcript file it keeps, per directory (IF-18); `claude --resume` keeps its id and file | its real chain, whole on import and past the position after that | lines appended on its chain, and a new transcript for a session that has none (CON-74) |
+| Codex CLI | a rollout `.jsonl` file under `$CODEX_HOME/sessions/` | numbered items from its rollout | appended rollout items, or a new rollout file |
+| Google Antigravity (`agy`) | SQLite + Protobuf `conversations/<id>.db` (`PRAGMA user_version = 1`), `conversation_summaries.db` (`PRAGMA user_version = 3`), `annotations/<id>.pbtxt` and `transcript.jsonl` ([ADR 0033](../decisions/0033-agy-delegate.md), CON-229) | trajectory steps (`14`, `15`, `132`) from SQLite, with `transcript.jsonl` fallback | synthesized or appended trajectory steps, summary rows and NDJSON transcript lines |
 | ChatGPT plan, OpenAI-compatible, Ollama | the history in each request; nothing is kept with the provider | — | built from the log for every request |
 | Anthropic API | the history in each request | — | built from the log for every request, with the blocks this model signed |
 

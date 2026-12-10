@@ -255,7 +255,15 @@ move_to_service() {
 install_service() {
   if has_user_systemd; then
     mkdir -p "$(dirname "$SYSTEMD_UNIT")"
-    # PATH as it is now: the daemon starts claude and codex, and a service's own PATH is bare.
+    # PATH as it is now, plus Antigravity CLI's default install folder when present: the daemon
+    # starts claude, codex and agy, and a service's own PATH is bare.
+    SERVICE_PATH="$PATH"
+    if [ -d "$HOME/.gemini/antigravity-cli/bin" ]; then
+      case ":$SERVICE_PATH:" in
+        *":$HOME/.gemini/antigravity-cli/bin:"*) ;;
+        *) SERVICE_PATH="$SERVICE_PATH:$HOME/.gemini/antigravity-cli/bin" ;;
+      esac
+    fi
     cat > "$SYSTEMD_UNIT" <<UNIT
 [Unit]
 Description=harness-multitool daemon
@@ -268,7 +276,7 @@ ExecStop=$BIN_DIR/multitool daemon stop --pid \$MAINPID
 ExecStopPost=$BIN_DIR/multitool daemon reap
 Restart=on-failure
 RestartSec=3
-Environment=PATH=$PATH
+Environment=PATH=$SERVICE_PATH
 
 [Install]
 WantedBy=default.target

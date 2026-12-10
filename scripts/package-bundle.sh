@@ -4,8 +4,9 @@
 # The bundle is shaped like a checkout, so the bundled install.sh installs it with
 # `install.sh --local --no-build`: install.sh, Cargo.toml, assets/claude/,
 # target/release/multitool and VERSION. Beside it goes its .sha256.
-# For Windows (x86_64-pc-windows-msvc) it is a .zip with install.ps1 and target/release/multitool.exe,
-# installed with `install.ps1 -Local -NoBuild` (CON-194).
+# For Windows (x86_64-pc-windows-msvc) it is a .zip with install.ps1, target/release/multitool.exe
+# and the daemon's windowless launcher multitool-daemon.exe built beside it (CON-228), installed with
+# `install.ps1 -Local -NoBuild` (CON-194).
 # A Linux binary that needs a glibc newer than GLIBC_MAX is refused: it would not run on the
 # systems the install line promises.
 set -euo pipefail
@@ -50,6 +51,9 @@ out="$(cd "$out" && pwd)"
 if [ "$windows" = true ]; then
   cp install.ps1 "$stage/"
   cp "$binary" "$stage/target/release/multitool.exe"
+  launcher="$(dirname "$binary")/multitool-daemon.exe"
+  [ -f "$launcher" ] || { echo "package-bundle: $launcher is missing: build -p multitool-daemon too (CON-228)" >&2; exit 1; }
+  cp "$launcher" "$stage/target/release/multitool-daemon.exe"
   name="multitool-$version-$target.zip"
   rm -f "$out/$name"
   # 7-Zip is on GitHub's Windows runners; zip where it is installed.
