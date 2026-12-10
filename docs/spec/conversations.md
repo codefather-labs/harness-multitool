@@ -1,6 +1,6 @@
 # Conversations
 
-How the harness stores a conversation and carries it between providers. It is the specification behind [ADR 0022](../decisions/0022-claude-code-conversations.md), [ADR 0023](../decisions/0023-the-log-is-the-conversation.md) and [ADR 0024](../decisions/0024-conversations-live-in-the-daemon.md) and [ADR 0025](../decisions/0025-one-conversation-in-every-form.md).
+How the harness stores a conversation and carries it between providers. It is the specification behind [ADR 0022](../decisions/0022-claude-code-conversations.md), [ADR 0023](../decisions/0023-the-log-is-the-conversation.md), [ADR 0024](../decisions/0024-conversations-live-in-the-daemon.md), [ADR 0025](../decisions/0025-one-conversation-in-every-form.md) and [ADR 0033](../decisions/0033-agy-delegate.md) (see also [agy-adapter.md](agy-adapter.md)).
 
 ## The invariants
 
@@ -71,7 +71,7 @@ The next pull starts at that position and the next push at that count, so neithe
 |---|---|---|---|
 | Claude Code | a transcript file it keeps, per directory (IF-18); `claude --resume` keeps its id and file | its real chain, whole on import and past the position after that | lines appended on its chain, and a new transcript for a session that has none (CON-74) |
 | Codex CLI | a rollout `.jsonl` file under `$CODEX_HOME/sessions/` | numbered items from its rollout | appended rollout items, or a new rollout file |
-| Google Antigravity (`agy`) | SQLite + Protobuf `conversations/<id>.db` (`PRAGMA user_version = 1`), `conversation_summaries.db` (`PRAGMA user_version = 3`), `annotations/<id>.pbtxt` and `transcript.jsonl` ([ADR 0033](../decisions/0033-agy-delegate.md), CON-229) | trajectory steps (`14`, `15`, `132`) from SQLite, with `transcript.jsonl` fallback | synthesized or appended trajectory steps, summary rows and NDJSON transcript lines |
+| Google Antigravity (`agy`) | SQLite + Protobuf `conversations/<id>.db` (`PRAGMA user_version = 1`), `conversation_summaries.db` (`PRAGMA user_version = 3`), `annotations/<id>.pbtxt` and `transcript.jsonl` ([ADR 0033](../decisions/0033-agy-delegate.md), [agy-adapter.md](agy-adapter.md), CON-229) | trajectory steps (`14`, `15`, `132`) from SQLite (including sibling `~/.gemini/antigravity`), with `transcript.jsonl` fallback | synthesized or appended trajectory steps, summary rows and NDJSON transcript lines |
 | ChatGPT plan, OpenAI-compatible, Ollama | the history in each request; nothing is kept with the provider | — | built from the log for every request |
 | Anthropic API | the history in each request | — | built from the log for every request, with the blocks this model signed |
 
@@ -102,8 +102,8 @@ Reading a provider's form leaves things out, on purpose (CON-72):
 ## Switching
 
 - **To a provider with no form of its own:** the next request is built from the log. A form the session has stays linked, and gets these turns too.
-- **To Claude Code, with a form:** that same conversation goes on: what other providers said was appended to it, and it resumes by its own id.
-- **To Claude Code, with no form yet:** the log is written as a new transcript, and that one is the session's form from then on.
+- **To Claude Code, Codex or Antigravity (`agy`), with a form:** that same conversation goes on: what other providers said was appended to it, and it resumes by its own id.
+- **To Claude Code, Codex or Antigravity (`agy`), with no form yet:** the log is written as a new transcript, rollout or SQLite + Protobuf trajectory, and that one is the session's form from then on. On `agy`, oversized histories compact proactively (`≤ 200k` estimated tokens) and `> 18 MiB` trajectories strip raw binary tool payloads before resuming ([agy-adapter.md](agy-adapter.md)).
 
 ### The harness's tools for a delegate
 
@@ -154,9 +154,9 @@ Choosing another adapter or model in the harness's settings moves every open con
 
 ## Moving between the harness and a provider's program
 
-- **Onto the harness:** open it. A provider's conversation listed for this directory or brought in with `multitool import` is linked, not copied: opening it pulls what it gained. Importing it again gives the same session.
+- **Onto the harness:** open it from the startup `Recent sessions` screen, with `/resume [id|title]` inside any live session, with `[ Open ]` (`o`) in `Settings > Chats`, with `multitool --resume <id|title>`, or with `multitool import claude-code|agy [id]`. A provider's conversation is linked, not copied: opening it pulls what it gained. Importing it again gives the same session.
 
-- **Back:** open the same id in the provider's program, `claude --resume <id>`. Every turn made in the harness is already in its file, on any provider. Turns made there come back the same way at the next open.
+- **Back:** open the same id in the provider's program (`claude --resume <id>`, `agy --conversation <id>`). Every turn made in the harness is already in its file or SQLite trajectory, on any provider. Turns made there come back the same way at the next open.
 
 - **One writer at a time:** while the provider's own program has the conversation open, the harness shows it live but refuses to send, naming the program (CON-78). Leave it there and send again.
 
@@ -177,6 +177,7 @@ Choosing another adapter or model in the harness's settings moves every open con
 | The daemon stops | Its windows say so. The log keeps everything up to its last flush, and the conversation opens again. |
 | A daemon of another build | Replaced when idle. If it is running conversations, the window works on its own. |
 | Claude Code will not load a transcript | An error on screen, not a silent loss of context. Its format is undocumented and can change with its version. |
+| `agy` rejects a turn with `prompt is too long` or `FAILED_PRECONDITION: The message size … exceeds 31.457MB limit.` | Intercepted before polluting the transcript: binary tool blobs are stripped without dropping text turns (or earlier history is compacted to `≤ 200k` tokens into a new trajectory), `agy acp` resets, and the turn retries transparently ([agy-adapter.md](agy-adapter.md)). |
 | A damaged line in a provider's file | Passed over and counted (CON-72). |
 
 ## How it is checked
@@ -188,5 +189,5 @@ Choosing another adapter or model in the harness's settings moves every open con
 | `tools/pty_attach.py` | A TUI killed with a run on: the next window takes the run over with its prompt, and nothing shows twice |
 | `tools/real_transform.py` | One session through real providers, each naming what the earlier ones were told |
 | `tools/pty_import.py` | A conversation brought in: drawn, forked at the first message, then resumed; the original's bytes unchanged |
-| `crates/session/tests/e2e.rs` | The daemon and a client in one process; a session brought in going on with another provider |
-| `crates/api/src/model.rs`, `crates/backend-claude-code/src/conversations.rs` | The rules of transformation; a written transcript reading back equal |
+| `crates/session/tests/e2e.rs` | The daemon and a client in one process; a session brought in going on with another provider; `claude-code` ↔ `agy` ↔ `codex` ↔ own-loop sync, `agy` slave isolation, and `agy` context/31.457 MB overflow recovery |
+| `crates/api/src/model.rs`, `crates/backend-claude-code/src/conversations.rs`, `crates/backend-agy/src/conversations.rs` | The rules of transformation; written transcripts and SQLite + Protobuf trajectories reading back equal |

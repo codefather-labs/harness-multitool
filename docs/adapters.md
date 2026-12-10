@@ -66,7 +66,7 @@ How the harness runs the vendors' own CLIs, unmodified, over their JSON streams,
 |---|---|---|
 | Claude Code (`claude-code`) | the unmodified `claude`: `claude -p` with stream-json per message and `--resume` for the next (CON-58); always with `--chrome` (CON-133) | only by the unmodified `claude auth login`, in the profile's own folder (CON-123) |
 | Codex CLI (`codex`) | the unmodified `codex`: one `codex exec --json` per message and `resume <thread>` for the next, the prompt on stdin (CON-137) | only by its own `codex login`, in the profile's own Codex folder |
-| Google Antigravity (`agy`) | the unmodified `agy`: `agy acp --stdio` held per session tab across turns, resuming by `sessionId` ([ADR 0033](decisions/0033-agy-delegate.md), CON-229) | only by its own `agy login`, in the user's OS keyring |
+| Google Antigravity (`agy`) | the unmodified `agy`: `agy acp --stdio` held per session tab across turns, resuming by `sessionId` ([ADR 0033](decisions/0033-agy-delegate.md), [spec/agy-adapter.md](spec/agy-adapter.md), CON-229) | only by its own `agy login`, in the user's OS keyring |
 
 The harness never reads, stores or passes on a delegate's credentials (CON-57, CON-137).
 
@@ -96,7 +96,7 @@ A conversation is the harness's own log, which depends on no provider (INV-17). 
 |---|---|
 | Claude Code | a transcript file it keeps per folder; lines are appended on its chain |
 | Codex CLI | its own session files under `$CODEX_HOME/sessions/` (`crates/backend-codex/src/conversations.rs`) |
-| Google Antigravity (`agy`) | SQLite + Protobuf trajectory databases under `~/.gemini/antigravity-cli/conversations/` and `conversation_summaries.db` (`crates/backend-agy/src/conversations.rs`, CON-229) |
+| Google Antigravity (`agy`) | SQLite + Protobuf trajectory databases under `~/.gemini/antigravity-cli/conversations/` (and sibling `~/.gemini/antigravity/conversations/`) and `conversation_summaries.db` (`crates/backend-agy/src/conversations.rs`, [spec/agy-adapter.md](spec/agy-adapter.md), CON-229) |
 | ChatGPT plan, OpenAI-compatible, Ollama, Anthropic API | the history in each request, built from the log every time |
 
 Before each step the daemon pulls what a form gained into the log and pushes what the log gained to the form (INV-20). A conversation is linked, never copied or forked, and keeps its id ([ADR 0025](decisions/0025-one-conversation-in-every-form.md)).
@@ -107,24 +107,24 @@ What a provider receives is always valid for it: two user messages in a row beco
 
 #### Tool names across adapters (CON-191)
 
-Each program names its tools its own way: Claude Code's `Read {file_path}`, `Bash`, `mcp__harness__journal_add` are the own loop's `read {path}`, `shell`, `journal_add`. A model imitates the history it is given, so a moved conversation is given in the names of the program it is now in. One table maps a past call and its arguments:
+Each program names its tools its own way: Claude Code's `Read {file_path}`, `Bash`, `mcp__harness__journal_add` are Antigravity's `read_file {Path}`, `run_command {CommandLine}`, `call_mcp_tool {ServerName: "harness", ToolName: "journal_add", Arguments}` and the own loop's `read {path}`, `shell`, `journal_add`. A model imitates the history it is given, so a moved conversation is given in the names of the program it is now in. One table maps a past call and its arguments:
 
-| Claude Code | the own loop |
-|---|---|
-| `Read {file_path}` | `read {path}` |
-| `Edit {file_path, old_string, new_string}` | `edit {path, old_text, new_text}` |
-| `Write {file_path, content}` | `edit {path, old_text: "", new_text}` (one way) |
-| `Bash {command}` | `shell {command}` |
-| `Grep {pattern, path}` | `search {text, path}` |
-| `WebFetch {url}` | `fetch {url}` |
-| `mcp__harness__<name>` | `<name>` |
-| `mcp__mode__<name>` | `mode__<name>` |
-| `ToolSearch {query, max_results}` | `tool_search {query, max_results}` |
-| `mcp__<server>__<tool>` of another server | the same name (CON-201) |
+| Claude Code | Google Antigravity (`agy`) | the own loop |
+|---|---|---|
+| `Read {file_path}` | `read_file {Path}` | `read {path}` |
+| `Edit {file_path, old_string, new_string}` | `edit_file {Path, Target, Replacement}` | `edit {path, old_text, new_text}` |
+| `Write {file_path, content}` | `write_file {Path, Content}` | `edit {path, old_text: "", new_text}` (one way) |
+| `Bash {command}` | `run_command {CommandLine}` | `shell {command}` |
+| `Grep {pattern, path}` | `grep_search {Query, SearchPath}` | `search {text, path}` |
+| `WebFetch {url}` | `view_url_content {Url}` | `fetch {url}` |
+| `mcp__harness__<name>` | `call_mcp_tool {ServerName: "harness", ToolName: "<name>", Arguments}` | `<name>` |
+| `mcp__mode__<name>` | `call_mcp_tool {ServerName: "mode", ToolName: "<name>", Arguments}` | `mode__<name>` |
+| `ToolSearch {query, max_results}` | — | `tool_search {query, max_results}` |
+| `mcp__<server>__<tool>` of another server | `call_mcp_tool {ServerName: "<server>", ToolName: "<tool>", Arguments}` | the same name (CON-201) |
 
-On the own loop the mapping is made on each request, and the log keeps what was said. In Claude Code's form the calls are written under Claude Code's names. A call to a tool the session does not have is answered with the one meant: "no tool named Read; this session's tool for it is read {path}". Codex names the harness's tools `harness__<name>`, which the own loop takes as `<name>`; its shell calls keep their own names, and the own loop's names going into Codex's form are to come.
+On the own loop the mapping is made on each request, and the log keeps what was said. In Claude Code's and Antigravity's forms the calls are written under each program's native names. A call to a tool the session does not have is answered with the one meant: "no tool named Read; this session's tool for it is read {path}". Codex names the harness's tools `harness__<name>`, which the own loop takes as `<name>`; its shell calls keep their own names, and the own loop's names going into Codex's form are to come.
 
-You can also leave the harness: `claude --resume <id>` opens the same conversation in Claude Code, with every turn made in the harness already in its file. While Claude Code has it open, the harness shows it but refuses to send (CON-78).
+You can also leave the harness: `claude --resume <id>` or `agy --conversation <id>` opens the same conversation in the vendor's own CLI, with every turn made in the harness already in its transcript or SQLite trajectory. While that CLI has it open, the harness shows it but refuses to send (CON-78).
 
 ## Using it
 
@@ -135,11 +135,12 @@ You can also leave the harness: `claude --resume <id>` opens the same conversati
 From the command line:
 
 ```bash
-multitool login chatgpt|claude-code|codex     # sign the current profile in; logout signs it out
+multitool login chatgpt|claude-code|codex|agy # sign the current profile in; logout signs it out
 multitool profile list
 multitool profile add work                    # a clean profile: defaults, no key, no sign-in
 multitool --profile work                      # this run only
-multitool import claude-code [id]             # list or link this folder's Claude Code conversations
+multitool import claude-code|agy [id]         # list or link this folder's Claude Code or Antigravity conversations
+multitool --resume <id|title>                 # resume a harness, Claude Code or Antigravity conversation directly
 ```
 
 In the configuration, a provider row looks like this (`config.toml`, see `multitool setup`):
@@ -173,18 +174,18 @@ While the daemon writes a conversation's form for another adapter or profile, th
 
 - A delegate runs as `claude -p` or `codex exec`, so a program's interactive-only tools (asking with options, its own plan mode) are the harness's own there, or absent.
 
-- Background tasks shown above the composer come only from the Claude Code delegate today; the other adapters are a deferred todo (journal#402).
+- Background tasks shown above the composer come from the Claude Code and Antigravity (`agy`) delegates today; the remaining adapters are a deferred todo (journal#402).
 
 ## Specs and decisions
 
 - [ADR 0006](decisions/0006-providers.md) providers from v1; [ADR 0019](decisions/0019-vendor-documented-sign-in.md) subscription sign-in only where the vendor documents it.
 
-- [ADR 0020](decisions/0020-claude-code-delegate.md) Claude Code as a delegate; [ADR 0022](decisions/0022-claude-code-conversations.md) moving a Claude Code conversation onto the harness.
+- [ADR 0020](decisions/0020-claude-code-delegate.md) Claude Code as a delegate; [ADR 0022](decisions/0022-claude-code-conversations.md) moving a Claude Code conversation onto the harness; [ADR 0033](decisions/0033-agy-delegate.md) and [spec/agy-adapter.md](spec/agy-adapter.md) Google Antigravity (`agy`) as a delegate.
 
 - [ADR 0024](decisions/0024-conversations-live-in-the-daemon.md) conversations live in the daemon; [ADR 0025](decisions/0025-one-conversation-in-every-form.md) one conversation in every form; [ADR 0026](decisions/0026-profiles.md) profiles.
 
 - [Conversations](spec/conversations.md): INV-15 to INV-21.
 
-- [Constraints](spec/constraints.md): CON-56, CON-57, CON-58, CON-73, CON-78, CON-79, CON-120, CON-123, CON-126, CON-133, CON-134, CON-136, CON-137, CON-138, CON-144, CON-145, CON-166.
+- [Constraints](spec/constraints.md): CON-56, CON-57, CON-58, CON-73, CON-78, CON-79, CON-120, CON-123, CON-126, CON-133, CON-134, CON-136, CON-137, CON-138, CON-144, CON-145, CON-166, CON-191, CON-201, CON-204, CON-229.
 
-- [Terminal UI](tui.md): [Profiles](tui.md#profiles), [Provider, model and keys](tui.md#provider-model-and-keys), [Claude Code and Codex as delegates](tui.md#claude-code-and-codex-as-delegates).
+- [Terminal UI](tui.md): [Profiles](tui.md#profiles), [Provider, model and keys](tui.md#provider-model-and-keys), [Claude Code, Codex and Antigravity as delegates](tui.md#claude-code-codex-and-antigravity-as-delegates).

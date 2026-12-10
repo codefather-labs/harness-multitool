@@ -133,7 +133,7 @@ Built today:
 - `crates/doubles` (a test double per interface);
 - `crates/scenarios` (named runs of the real loop on doubles);
 
-- the default plugins (`platform-native`, `auth-apikey`, `provider-anthropic`, `provider-openai`, `tools-builtin`, `policy-default`, `context-default`, `session-files`, `verifier-protocol`, `router-default`, `hooks-shell`, `memory-journal`, `tools-memory`);
+- the default plugins (`platform-native`, `auth-apikey`, `auth-chatgpt`, `provider-anthropic`, `provider-openai`, `provider-ollama`, `backend-claude-code`, `backend-codex`, `backend-agy`, `tools-builtin`, `tools-mcp`, `policy-default`, `context-default`, `session-files`, `verifier-protocol`, `router-default`, `hooks-shell`, `memory-journal`, `tools-memory`);
 
 - `crates/session` (the plugins from the configuration, a thread per session);
 - `crates/daemon` (the callback entry, a URL per window);

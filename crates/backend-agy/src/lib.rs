@@ -997,8 +997,9 @@ impl Live {
                         }
                         return Ok(msg["result"].clone());
                     }
-                    // Keep notifications arriving during handshake for the mapper if needed.
-                    if msg.get("method").is_some() {
+                    // Ignore historical `session/update` replay notifications streamed during
+                    // `session/resume` or `session/fork`; only buffer server-initiated requests.
+                    if msg.get("method").is_some() && !msg["id"].is_null() {
                         self.buffered.push_back(line);
                     }
                 }

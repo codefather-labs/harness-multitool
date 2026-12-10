@@ -11,10 +11,10 @@ On [harness-multitool.dev](https://harness-multitool.dev/docs/how-to/move-conver
 
 ## In the real harness
 
-- Settings > Provider, choose another adapter, Ctrl+S: every open conversation of the window moves onto it.
-- A conversation is the harness's own log; Claude Code's transcript, Codex's session files and an API's request history are its forms, kept in step before each step (INV-17, INV-20).
-- `claude --resume <id>` opens the same conversation in Claude Code itself.
+- Settings > Provider, choose another adapter (such as Claude Code, Codex, Google Antigravity `agy`, Ollama or an API provider), Ctrl+S: every open conversation of the window moves onto it.
+- A conversation is the harness's own log; Claude Code's transcript, Codex's session files, Antigravity's SQLite + Protobuf trajectory databases and an API's request history are its forms, kept in step before each step (INV-17, INV-20, CON-229).
+- `claude --resume <id>` or `agy --conversation <id>` opens the same conversation in the vendor's CLI itself, while `/resume [id|title]`, `Settings > Chats` (`[ Open ]`), `Recent sessions` and `multitool --resume <id|title>` link native Claude Code and Antigravity sessions into the harness.
 
 ## See also
 
-[Adapters: one conversation in every form](../adapters.md#one-conversation-in-every-form), ADR 0025, CON-134, CON-136, CON-138, CON-144.
+[Adapters: one conversation in every form](../adapters.md#one-conversation-in-every-form), [Antigravity adapter spec](../spec/agy-adapter.md), ADR 0025, ADR 0033, CON-134, CON-136, CON-138, CON-144, CON-229.

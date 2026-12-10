@@ -72,6 +72,8 @@ pub enum Target {
     ChatDump,
     /// The [ Edit ] button under an opened conversation (CON-189).
     ChatEdit,
+    /// The [ Open ] button under an opened conversation, to resume or link it in a tab.
+    ChatOpen,
     /// A card of the conversation editor (CON-189).
     EditCard(usize),
     ChatLoad,

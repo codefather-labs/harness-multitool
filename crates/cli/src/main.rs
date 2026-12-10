@@ -629,7 +629,7 @@ fn main() -> Result<()> {
     // Bare `multitool` opens the start page, as run.sh does (journal#780).
     // --resume and --new: one tab at once, as a reload hands its tabs over (CON-167).
     let opened = match (&cli.resume, cli.new) {
-        (Some(session), _) => Some(Some(session.clone())),
+        (Some(session), _) => Some(Some(resolve_cli_resume(session)?)),
         (None, true) => Some(None),
         (None, false) => None,
     };
@@ -1310,8 +1310,12 @@ struct Live {
     syncing: std::collections::HashSet<u64>,
     /// What to go back to if the change of adapter under way fails.
     previous_adapter: Option<(String, String)>,
-    /// A conversation of Claude Code's being linked, off the window's thread.
+    /// A conversation of Claude Code's or Antigravity's being linked, off the window's thread.
     linking: Option<std::sync::mpsc::Receiver<Linking>>,
+    /// Open workspace parked while `/resume` shows the session picker.
+    parked_workspace: Option<frontend_tui::model::Workspace>,
+    /// Raised by `/resume` with no argument to open the session picker after `send`.
+    resume_requested: bool,
     /// The reload in hand was the user's own.
     reload_by_user: bool,
     /// The binding to a shared daemon as the first registration told it (CON-225 as amended):
@@ -1783,7 +1787,7 @@ impl Live {
                 }
             }
         };
-        let live = Live { sessions: remote.map_or(harness_session::remote::SessionLink::Local(local), harness_session::remote::SessionLink::Remote), syncing: Default::default(), previous_adapter: None, linking: None, reload_by_user: false, shared_note: None, reload_for: None, shown_up_to: Default::default(), held_inbound: Vec::new(), context_chosen, checks_shown: None, plan_cost: Default::default(), rebind_after: Default::default(), toast_shown: None, login_cancel: None, login_events: std::sync::mpsc::channel(), journal_checks: std::sync::mpsc::channel(), chat_jobs: std::sync::mpsc::channel(), chat_job_next: 1, plan_models: std::sync::mpsc::channel(), step_debug_tabs: Default::default(), window_ids: Default::default(), prompt_opened: None, first_start_done: false, feeds: Default::default(), room_tabs: Default::default(), asks: Default::default(), context_window, root, real: script.is_none(), recent: Vec::new(), provider, model, budget, urls, windows: Default::default(), window_events: std::sync::mpsc::channel(), registered: Default::default(), reload_asked, reloading: None, ready_to_swap: false, swap_tried: None, voice_download: None, voice_test: None, voice_devices: None, terminal_wanted: None, local_env: None, installed_swap: false, connection: None };
+        let live = Live { sessions: remote.map_or(harness_session::remote::SessionLink::Local(local), harness_session::remote::SessionLink::Remote), syncing: Default::default(), previous_adapter: None, linking: None, parked_workspace: None, resume_requested: false, reload_by_user: false, shared_note: None, reload_for: None, shown_up_to: Default::default(), held_inbound: Vec::new(), context_chosen, checks_shown: None, plan_cost: Default::default(), rebind_after: Default::default(), toast_shown: None, login_cancel: None, login_events: std::sync::mpsc::channel(), journal_checks: std::sync::mpsc::channel(), chat_jobs: std::sync::mpsc::channel(), chat_job_next: 1, plan_models: std::sync::mpsc::channel(), step_debug_tabs: Default::default(), window_ids: Default::default(), prompt_opened: None, first_start_done: false, feeds: Default::default(), room_tabs: Default::default(), asks: Default::default(), context_window, root, real: script.is_none(), recent: Vec::new(), provider, model, budget, urls, windows: Default::default(), window_events: std::sync::mpsc::channel(), registered: Default::default(), reload_asked, reloading: None, ready_to_swap: false, swap_tried: None, voice_download: None, voice_test: None, voice_devices: None, terminal_wanted: None, local_env: None, installed_swap: false, connection: None };
         // What its conversations do if this window is lost (CON-181): the daemon holds it.
         live.sessions.set_on_loss(behaviour_now().loss().0);
         Ok(live)
@@ -2698,22 +2702,7 @@ impl Live {
         let mut state = fixtures::startup();
         state.header.cwd = shown_cwd();
         state.header.branch = git_branch();
-        self.recent = config::data_dir().map(|d| harness_session::recent(&d.to_string_lossy(), &self.root)).unwrap_or_default();
-        // Claude Code's and Antigravity's conversations of this folder too, those not linked already,
-        // or that went on past a copy from before links.
-        let mut linked: Vec<String> = self.recent.iter().filter(|s| s.linked).filter_map(|s| s.imported.clone()).chain(self.recent.iter().flat_map(|s| s.holds.iter().cloned())).collect();
-        for source_name in ["claude-code", "agy"] {
-            if let Ok(conversations) = harness_session::conversation_source(source_name) {
-                for c in conversations.list(&self.root).unwrap_or_default() {
-                    if !linked.contains(&c.id) {
-                        linked.push(c.id.clone());
-                        let title = if c.title.is_empty() { c.id.chars().take(8).collect() } else { c.title.clone() };
-                        self.recent.push(harness_session::SessionInfo { id: c.id, title, model: source_name.to_string(), last_ms: c.last_ms, imported: None, linked: false, foreign: true, holds: Vec::new() });
-                    }
-                }
-            }
-        }
-        self.recent.sort_by_key(|s| std::cmp::Reverse(s.last_ms));
+        self.recent = config::data_dir().map(|d| all_project_sessions(&d, &self.root)).unwrap_or_default();
         if !self.real {
             self.recent.clear();
         }
@@ -2744,11 +2733,15 @@ impl Live {
         state
     }
 
-    /// Opens stored session `i`: its log is drawn, and the next message continues it.
+    /// Opens stored or foreign session `i`: its log is drawn, and the next message continues it.
     fn open_recent(&mut self, i: usize) -> Option<frontend_tui::AppState> {
         let info = self.recent.get(i)?.clone();
-        // A conversation of Claude Code's: linked, one conversation from here on (INV-21). It can
-        // be gigabytes, so off this thread, and the window waits (CON-81).
+        self.open_session_info(info)
+    }
+
+    fn open_session_info(&mut self, info: harness_session::SessionInfo) -> Option<frontend_tui::AppState> {
+        // A conversation of Claude Code's or Antigravity's: linked, one conversation from here on
+        // (INV-21). It can be gigabytes, so off this thread, and the window waits (CON-81).
         if info.foreign {
             let (data, root) = (config::data_dir().ok()?, self.root.clone());
             let name: String = info.title.chars().take(30).collect();
@@ -2760,25 +2753,9 @@ impl Live {
                         let _ = to.send(Linking::Progress(progress));
                     }
                 }));
-                let linked = (|| -> Result<harness_session::SessionInfo, String> {
-                    let source_name = if info.model == "agy" { "agy" } else { "claude-code" };
-                    let imported = harness_session::conversation_source(source_name)?.read(&root, &info.id).map_err(|e| e.to_string())?;
-                    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
-                    let id = harness_session::store_imported(&data.to_string_lossy(), &root, &imported, now_ms)?;
-                    // Linked needs the adapter known, whichever one is chosen now.
-                    if let Ok(mut c) = config::load()
-                        && !c.session.providers.contains_key(source_name)
-                    {
-                        let row = if source_name == "agy" {
-                            serde_json::json!({"kind": "agy", "environment": "user", "permissions": "skip"})
-                        } else {
-                            serde_json::json!({"kind": "claude-code", "environment": "user"})
-                        };
-                        c.session.providers.insert(source_name.to_string(), row);
-                        let _ = config::save(&c);
-                    }
-                    Ok(harness_session::SessionInfo { id, foreign: false, ..info })
-                })();
+                let source_name = if info.model == "agy" { "agy" } else { "claude-code" };
+                let conv_id = info.id.clone();
+                let linked = import_foreign_conversation(&data, &root, source_name, &conv_id, Some(info));
                 let _ = tx.send(Linking::Done(linked));
             });
             self.linking = Some(rx);
@@ -2791,6 +2768,41 @@ impl Live {
             return Some(state);
         }
         self.open_stored(info)
+    }
+
+    /// Merges a single-tab `opened` state into `dest` as a new tab (or replaces `dest`'s sole blank
+    /// welcome tab when nothing was said in it yet).
+    fn merge_opened_into_workspace(&mut self, dest: &mut frontend_tui::model::Workspace, opened: frontend_tui::AppState) {
+        let frontend_tui::model::Mode::Session(mut new_ws) = opened.mode else { return };
+        let moving = std::mem::take(&mut new_ws.moving);
+        let fresh = new_ws.tabs.swap_remove(new_ws.active);
+        let single_blank = dest.tabs.len() == 1
+            && !dest.tabs[0].view.generating
+            && dest.tabs[0]
+                .view
+                .transcript
+                .iter()
+                .all(|item| matches!(item, frontend_tui::model::Item::Welcome { .. } | frontend_tui::model::Item::Tips { .. }));
+        if single_blank {
+            let old_tab = dest.tabs[0].id;
+            self.windows.remove(&old_tab);
+            dest.tabs[0] = fresh;
+            dest.active = 0;
+        } else {
+            dest.tabs.push(fresh);
+            dest.active = dest.tabs.len() - 1;
+        }
+        dest.moving.extend(moving);
+        dest.chats = Some(chats_page(&self.root, String::new()));
+    }
+
+    fn merge_into_parked_if_any(&mut self, opened: frontend_tui::AppState) -> frontend_tui::AppState {
+        let Some(mut parked) = self.parked_workspace.take() else { return opened };
+        let header = opened.header.clone();
+        let eyes = opened.eyes;
+        let pictures = opened.pictures;
+        self.merge_opened_into_workspace(&mut parked, opened);
+        frontend_tui::AppState { header, mode: frontend_tui::model::Mode::Session(parked), eyes, pictures }
     }
 
     /// A conversation that was being linked is ready: it opens. Otherwise the window goes on.
@@ -3017,17 +3029,69 @@ impl Live {
                     let root = self.root.clone();
                     let name = w.chats.as_ref().and_then(|p| p.rows.iter().find(|r| r.session == session)).map_or_else(|| session.clone(), |r| r.name.clone());
                     self.start_chat_job(w, format!("Dumping {name}"), move |progress| match config::data_dir() {
-                        Ok(data) => match harness_session::chat_archive::dump_progress(&data.to_string_lossy(), &root, &session, None, progress) {
-                            Ok(d) => format!("Dumped {} to {}: {:.1} MB{}.", d.name, d.path.display(), d.bytes as f64 / 1e6, if d.journal { format!(", with the journal, its maps and {} proof files{}", d.proofs, if d.proofs_missing > 0 { format!(" ({} named but not there)", d.proofs_missing) } else { String::new() }) } else { ", without the journal (none could be read)".to_string() }),
+                        Ok(data) => match resolve_chat_row_session(&data, &root, &session) {
+                            Ok(resolved) => match harness_session::chat_archive::dump_progress(&data.to_string_lossy(), &root, &resolved, None, progress) {
+                                Ok(d) => format!("Dumped {} to {}: {:.1} MB{}.", d.name, d.path.display(), d.bytes as f64 / 1e6, if d.journal { format!(", with the journal, its maps and {} proof files{}", d.proofs, if d.proofs_missing > 0 { format!(" ({} named but not there)", d.proofs_missing) } else { String::new() }) } else { ", without the journal (none could be read)".to_string() }),
+                                Err(e) => format!("Not dumped: {e}"),
+                            },
                             Err(e) => format!("Not dumped: {e}"),
                         },
                         Err(e) => format!("Not dumped: {e}"),
                     });
                 }
+                Outgoing::ChatOpen { session } => {
+                    let display_name = w.chats.as_ref().and_then(|p| p.rows.iter().find(|r| r.session == session)).map(|r| r.name.clone()).unwrap_or_else(|| session.clone());
+                    let info = if let Some((source, conv_id)) = parse_foreign_row(&session) {
+                        Some(harness_session::SessionInfo {
+                            id: conv_id.to_string(),
+                            title: display_name,
+                            model: source.to_string(),
+                            last_ms: 0,
+                            imported: None,
+                            linked: false,
+                            foreign: true,
+                            holds: Vec::new(),
+                        })
+                    } else {
+                        config::data_dir().ok().and_then(|data| {
+                            harness_session::recent(&data.to_string_lossy(), &self.root).into_iter().find(|s| s.id == session)
+                        })
+                    };
+                    match info.and_then(|i| self.open_session_info(i)) {
+                        Some(opened) => {
+                            w.overlay = None;
+                            self.merge_opened_into_workspace(w, opened);
+                        }
+                        None => self.chats_status(w, format!("Could not open {session}."), false),
+                    }
+                }
+                Outgoing::OpenResume { query } => match query {
+                    None => {
+                        self.resume_requested = true;
+                    }
+                    Some(wanted) => {
+                        match config::data_dir().map_err(|e| e.to_string()).and_then(|d| find_session_to_open(&d, &self.root, &wanted)) {
+                            Ok(info) => match self.open_session_info(info) {
+                                Some(opened) => self.merge_opened_into_workspace(w, opened),
+                                None => w.view_mut().transcript.push(frontend_tui::model::Item::Tips {
+                                    label: "RESUME".into(),
+                                    lines: vec![format!("Could not open {wanted:?}.")],
+                                }),
+                            },
+                            Err(why) => w.view_mut().transcript.push(frontend_tui::model::Item::Tips {
+                                label: "RESUME".into(),
+                                lines: vec![why],
+                            }),
+                        }
+                    }
+                },
                 Outgoing::ChatLoad { path } => self.start_chat_load(w, path),
                 // CON-189: the editor opens on the log as it is now.
-                Outgoing::ChatEditOpen { session, name } => match config::data_dir() {
-                    Ok(data) => {
+                Outgoing::ChatEditOpen { session, name } => match config::data_dir().map_err(|e| e.to_string()).and_then(|d| {
+                    let resolved = resolve_chat_row_session(&d, &self.root, &session)?;
+                    Ok((d, resolved))
+                }) {
+                    Ok((data, session)) => {
                         let log = harness_session::read_log(&data.to_string_lossy(), &self.root, &session);
                         use frontend_tui::chat_edit::CardKind as K;
                         let cards = harness_session::chat_edit::cards(&log)
@@ -3864,7 +3928,7 @@ fn daemon_restart(start: bool, only_pid: Option<u32>) -> Result<()> {
                 break (client, stats);
             }
             if std::time::Instant::now() > until {
-                bail!("the service was restarted, and no new daemon answered in 20 s: see `systemctl --user status {}`", harness_daemon::service::UNIT);
+                bail!("the service was restarted, and no new daemon answered in 20 s: see `{}`", harness_daemon::service::status_command(kind));
             }
             std::thread::sleep(std::time::Duration::from_millis(200));
         };
@@ -4193,6 +4257,153 @@ enum ChatJob {
     Picked(file_picker::Picked),
 }
 
+/// Lists stored harness sessions alongside unlinked native `claude-code` and `agy` conversations of `root`.
+fn all_project_sessions(data: &std::path::Path, root: &str) -> Vec<harness_session::SessionInfo> {
+    let mut recent = harness_session::recent(&data.to_string_lossy(), root);
+    let mut linked: Vec<String> = recent
+        .iter()
+        .filter(|s| s.linked)
+        .filter_map(|s| s.imported.clone())
+        .chain(recent.iter().flat_map(|s| s.holds.iter().cloned()))
+        .collect();
+    for source_name in ["claude-code", "agy"] {
+        if let Ok(conversations) = harness_session::conversation_source(source_name) {
+            for c in conversations.list(root).unwrap_or_default() {
+                if !linked.contains(&c.id) {
+                    linked.push(c.id.clone());
+                    let title = if c.title.is_empty() { c.id.chars().take(8).collect() } else { c.title };
+                    recent.push(harness_session::SessionInfo {
+                        id: c.id,
+                        title,
+                        model: source_name.to_string(),
+                        last_ms: c.last_ms,
+                        imported: None,
+                        linked: false,
+                        foreign: true,
+                        holds: Vec::new(),
+                    });
+                }
+            }
+        }
+    }
+    recent.sort_by_key(|s| std::cmp::Reverse(s.last_ms));
+    recent
+}
+
+fn parse_foreign_row(session: &str) -> Option<(&str, &str)> {
+    let rest = session.strip_prefix("foreign:")?;
+    let (source, id) = rest.split_once(':')?;
+    (!source.is_empty() && !id.is_empty()).then_some((source, id))
+}
+
+fn import_foreign_conversation(
+    data: &std::path::Path,
+    root: &str,
+    source_name: &str,
+    conv_id: &str,
+    template: Option<harness_session::SessionInfo>,
+) -> Result<harness_session::SessionInfo, String> {
+    let data_str = data.to_string_lossy();
+    if let Some(existing_id) = harness_session::linked_session(&data_str, root, source_name, conv_id)
+        && let Some(found) = harness_session::recent(&data_str, root).into_iter().find(|s| s.id == existing_id)
+    {
+        return Ok(found);
+    }
+    let imported = harness_session::conversation_source(source_name)?.read(root, conv_id).map_err(|e| e.to_string())?;
+    let now_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let id = harness_session::store_imported(&data_str, root, &imported, now_ms)?;
+    if let Ok(mut c) = config::load()
+        && !c.session.providers.contains_key(source_name)
+    {
+        let row = if source_name == "agy" {
+            serde_json::json!({"kind": "agy", "environment": "user", "permissions": "skip"})
+        } else {
+            serde_json::json!({"kind": "claude-code", "environment": "user"})
+        };
+        c.session.providers.insert(source_name.to_string(), row);
+        let _ = config::save(&c);
+    }
+    Ok(match template {
+        Some(info) => harness_session::SessionInfo { id, foreign: false, ..info },
+        None => harness_session::SessionInfo {
+            id,
+            title: imported.info.title,
+            model: source_name.to_string(),
+            last_ms: now_ms,
+            imported: Some(conv_id.to_string()),
+            linked: true,
+            foreign: false,
+            holds: vec![conv_id.to_string()],
+        },
+    })
+}
+
+fn resolve_chat_row_session(data: &std::path::Path, root: &str, session: &str) -> Result<String, String> {
+    if let Some((source, conv_id)) = parse_foreign_row(session) {
+        return import_foreign_conversation(data, root, source, conv_id, None).map(|s| s.id);
+    }
+    Ok(session.to_string())
+}
+
+fn find_session_to_open(data: &std::path::Path, root: &str, wanted: &str) -> Result<harness_session::SessionInfo, String> {
+    let wanted = wanted.trim();
+    let all = all_project_sessions(data, root);
+    if let Some(exact) = all.iter().find(|s| s.id == wanted) {
+        return Ok(exact.clone());
+    }
+    let lower = wanted.to_lowercase();
+    let matches: Vec<harness_session::SessionInfo> = all
+        .into_iter()
+        .filter(|s| s.id.to_lowercase().starts_with(&lower) || s.title.to_lowercase() == lower || s.title.to_lowercase().contains(&lower))
+        .collect();
+    match matches.as_slice() {
+        [one] => return Ok(one.clone()),
+        many if many.len() > 1 => {
+            let names: Vec<String> = many.iter().take(5).map(|s| format!("{} ({})", s.title, s.id)).collect();
+            return Err(format!("{} sessions match {wanted:?}: {}", many.len(), names.join(", ")));
+        }
+        _ => {}
+    }
+    // Fallback: allow connecting a native `agy` or `claude-code` conversation by exact UUID even if
+    // it was started from another workspace folder.
+    for source_name in ["agy", "claude-code"] {
+        if let Ok(src) = harness_session::conversation_source(source_name)
+            && src.exists(root, wanted)
+        {
+            return Ok(harness_session::SessionInfo {
+                id: wanted.to_string(),
+                title: wanted.chars().take(8).collect(),
+                model: source_name.to_string(),
+                last_ms: 0,
+                imported: None,
+                linked: false,
+                foreign: true,
+                holds: Vec::new(),
+            });
+        }
+    }
+    Err(format!("No session or native Antigravity / Claude Code conversation matches {wanted:?}. Type /resume to browse all sessions."))
+}
+
+fn resolve_cli_resume(wanted: &str) -> Result<String> {
+    let data = config::data_dir()?;
+    let root = std::env::current_dir()?.to_string_lossy().into_owned();
+    let stored = harness_session::recent(&data.to_string_lossy(), &root);
+    if stored.iter().any(|s| s.id == wanted) {
+        return Ok(wanted.to_string());
+    }
+    if let Ok(info) = find_session_to_open(&data, &root, wanted) {
+        if info.foreign {
+            let source_name = if info.model == "agy" { "agy" } else { "claude-code" };
+            let conv_id = info.id.clone();
+            let linked = import_foreign_conversation(&data, &root, source_name, &conv_id, Some(info)).map_err(|e| anyhow!(e))?;
+            return Ok(linked.id);
+        }
+        return Ok(info.id);
+    }
+    Ok(wanted.to_string())
+}
+
 fn chats_page(root: &str, status: String) -> frontend_tui::model::ChatsPage {
     let Ok(data) = config::data_dir() else { return frontend_tui::model::ChatsPage { status, ..Default::default() } };
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
@@ -4204,10 +4415,35 @@ fn chats_page(root: &str, status: String) -> frontend_tui::model::ChatsPage {
             _ => format!("{} days ago", s / 86_400),
         }
     };
-    let mut rows: Vec<frontend_tui::model::ChatRow> = harness_session::chat_archive::listed(&data.to_string_lossy(), root)
+    let data_str = data.to_string_lossy();
+    let stored = harness_session::recent(&data_str, root);
+    let mut linked: Vec<String> = stored
+        .iter()
+        .filter(|s| s.linked)
+        .filter_map(|s| s.imported.clone())
+        .chain(stored.iter().flat_map(|s| s.holds.iter().cloned()))
+        .collect();
+    let mut rows: Vec<frontend_tui::model::ChatRow> = harness_session::chat_archive::listed(&data_str, root)
         .into_iter()
         .map(|(s, adapter, bytes)| frontend_tui::model::ChatRow { session: s.id, name: s.title, adapter, bytes, age: age(s.last_ms) })
         .collect();
+    for source_name in ["claude-code", "agy"] {
+        if let Ok(conversations) = harness_session::conversation_source(source_name) {
+            for c in conversations.list(root).unwrap_or_default() {
+                if !linked.contains(&c.id) {
+                    linked.push(c.id.clone());
+                    let title = if c.title.is_empty() { c.id.chars().take(8).collect() } else { c.title };
+                    rows.push(frontend_tui::model::ChatRow {
+                        session: format!("foreign:{source_name}:{}", c.id),
+                        name: title,
+                        adapter: source_name.to_string(),
+                        bytes: c.bytes,
+                        age: age(c.last_ms),
+                    });
+                }
+            }
+        }
+    }
     // Grouped by adapter; within one the newest first, as listed.
     rows.sort_by(|a, b| a.adapter.cmp(&b.adapter));
     // The dumps' folder first, then older dumps left in the project's root (journal#1288).
@@ -5077,9 +5313,14 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                     return Ok(());
                 }
                 Outcome::LeaveSplash => state = live.startup(),
+                Outcome::CancelStartup => {
+                    if let Some(parked) = live.parked_workspace.take() {
+                        state.mode = Mode::Session(parked);
+                    }
+                }
                 Outcome::OpenSession(i) => {
                     if let Some(opened) = live.open_recent(i) {
-                        state = opened;
+                        state = live.merge_into_parked_if_any(opened);
                     }
                 }
                 Outcome::Action(i) => {
@@ -5088,15 +5329,26 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                         _ => None,
                     };
                     match kind {
-                        Some(ActionKind::NewSession) => state = live.fresh_session(),
+                        Some(ActionKind::NewSession) => {
+                            let fresh = live.fresh_session();
+                            state = live.merge_into_parked_if_any(fresh);
+                        }
                         // Resume: the newest session of this folder, or a new one if none.
-                        Some(ActionKind::Resume) => state = live.open_recent(0).unwrap_or_else(|| live.fresh_session()),
+                        Some(ActionKind::Resume) => {
+                            let opened = live.open_recent(0).unwrap_or_else(|| live.fresh_session());
+                            state = live.merge_into_parked_if_any(opened);
+                        }
                         Some(ActionKind::Settings) => {
-                            state = live.fresh_session();
+                            state = match live.parked_workspace.take() {
+                                Some(parked) => frontend_tui::AppState { mode: Mode::Session(parked), ..state },
+                                None => {
+                                    settings_from_start = true;
+                                    live.fresh_session()
+                                }
+                            };
                             if let Mode::Session(w) = &mut state.mode {
                                 frontend_tui::overlay::open_settings(w);
                             }
-                            settings_from_start = true;
                         }
                         // Settings, tour and help screens come in later stages.
                         _ => {}
@@ -5105,6 +5357,20 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                 Outcome::Stay | Outcome::OpenSettings | Outcome::Copy(_) => {}
             }
             live.send(&mut state);
+            if live.resume_requested {
+                live.resume_requested = false;
+                let mut resume_screen = live.startup();
+                if let Mode::Startup(v) = &mut resume_screen.mode
+                    && !v.sessions.is_empty()
+                {
+                    v.focus = frontend_tui::model::StartupPanel::Sessions;
+                }
+                let prev_mode = std::mem::replace(&mut state.mode, resume_screen.mode);
+                if let Mode::Session(w) = prev_mode {
+                    live.parked_workspace = Some(w);
+                }
+                state.header = resume_screen.header;
+            }
             if settings_from_start && matches!(&state.mode, Mode::Session(w) if w.overlay.is_none()) {
                 settings_from_start = false;
                 state = live.startup();

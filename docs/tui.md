@@ -10,7 +10,7 @@ A new session is real. A plain message goes to the agent loop, and what the loop
 
 In any session the composer's `/` commands publish every kind of transcript item, so each component can be looked at live.
 
-The startup page lists this folder's real sessions. Opening one draws its log, and the next message continues it.
+The startup page lists this folder's real sessions — stored harness sessions alongside unlinked native Claude Code and Google Antigravity (`agy`) conversations. Opening one draws its log, links it if foreign, and the next message continues it. Inside any running session, `/resume [id|title]` opens the same picker (parking existing tabs; `Esc` returns) or links and opens a matching session directly.
 
 ## Run
 
@@ -36,7 +36,7 @@ The download names its size and, in a terminal, shows its progress: GitHub can b
 
 ```bash
 multitool --profile work        # on another profile for this run only, as autostart wants it (CON-127)
-multitool --dir ~/p --new         # a new session tab in that folder at once; --resume <id> opens that conversation (CON-167)
+multitool --dir ~/p --new         # a new session tab in that folder at once; --resume <id|title> opens a harness, Claude Code or Antigravity conversation (CON-167, CON-229)
 multitool chat dump [id|name]   # a conversation, its Claude Code form and the project's whole graph (journal, maps, links between maps, proof files), into multitool_dumps/ here (CON-171); named with the time of the dump, -2, -3… if taken; progress on stderr (CON-172)
 multitool chat load <file.zip>  # into this folder's project: new ids every time (CON-175), paths moved, the graph once (no map doubled, proofs never over another file); `chat list` lists
 multitool daemon restart        # stop the daemon, its runs included, and start this build's on the same port (CON-128),
@@ -97,7 +97,7 @@ A sign-in is never copied: each profile signs in for itself.
 
 - **Settings > Provider**: signs the current profile in or out. Claude Code is signed in only by the unmodified `claude auth login` in the profile's own folder; the harness never reads, stores or passes on a Claude.ai token (CON-123, CON-56). The line shows the account's email and plan.
 
-- From the command line: `multitool profile list`, `multitool profile add <name>` (a clean profile: defaults, no key, no sign-in), `multitool login claude-code|codex|chatgpt` and `multitool logout ...` for the current profile, and `--profile <name>` for one run only, as autostart wants it.
+- From the command line: `multitool profile list`, `multitool profile add <name>` (a clean profile: defaults, no key, no sign-in), `multitool login claude-code|codex|agy|chatgpt` and `multitool logout ...` for the current profile, and `--profile <name>` for one run only, as autostart wants it.
 
 - `default` runs Claude Code on the user's own folder until its own is signed in (CON-120, CON-122).
 
@@ -109,9 +109,9 @@ splash (the key points of the harness as bullets, ideas and concepts tagged; OK 
 
 | Where | Key | Does |
 |---|---|---|
-| splash, startup | Esc | quit |
+| splash, startup | Esc | quit (or return to open tabs when `/resume` opened the session picker) |
 | startup | ↑ ↓ · Tab / ← → · Enter · `n` `r` `s` `t` `?` | move · switch panel · choose · quick action |
-| session | Enter | send the composer line (text → your message; `/…` → a command) |
+| session | Enter | send the composer line (text → your message; `/…` → a command; `/resume [id\|title]` → open or pick a session) |
 | session | `/exit`, `/quit`, `/q`, Ctrl+C | quit |
 | session | Esc | stop a generating agent, else close the notification toast |
 | session | PageUp / PageDown · Home / End · mouse wheel | scroll the transcript · to the start / back to the newest |
@@ -259,12 +259,13 @@ In an initialized project:
 - it gets one reminder at the end of a turn if the documentation and the journal disagree;
 - `multitool docs check` runs the same check by hand or in CI. It looks at ids and statuses, never at the prose.
 
-### Claude Code and Codex as delegates
+### Claude Code, Codex and Antigravity as delegates
 
-Claude Code as a delegate is in the default build ([ADR 0020](decisions/0020-claude-code-delegate.md)); `./run.sh --no-claude-code` builds without it.
+Claude Code as a delegate is in the default build ([ADR 0020](decisions/0020-claude-code-delegate.md)); `./run.sh --no-claude-code` builds without it. Codex and Google Antigravity (`agy`) are built into every native build ([ADR 0033](decisions/0033-agy-delegate.md), [spec/agy-adapter.md](spec/agy-adapter.md), CON-229).
 
 - The `claude-code` row runs the unmodified `claude`, signed in by itself, and shows what it does. It always runs with `--chrome`, so its browser tools are there in every tab and every agent (CON-133).
-- A `codex` row runs the unmodified Codex CLI the same way. The Provider page lists Codex where it is installed. It is signed in by `multitool login codex` or the page's button, in the profile's own Codex folder (CON-137). It does not see your own hooks or servers, and for now it can only read.
+- A `codex` row runs the unmodified Codex CLI the same way. The Provider page lists Codex where it is installed. It is signed in by `multitool login codex` or the page's button, in the profile's own Codex folder (CON-137).
+- An `agy` row runs the unmodified Google Antigravity CLI over `agy acp --stdio`, signed in through `multitool login agy` or the Provider page's button in the OS keyring. Interactive user sessions default to `[x] Your environment` and `[x] No permission prompts` (`--dangerously-skip-permissions`), whereas orchestra slaves always run isolated with permission prompts routed through their orchestrator (CON-108, CON-229).
 
 ### The status line
 
@@ -310,7 +311,7 @@ Ctrl+S saves the choice, and the open sessions go on under it with their history
 
 ### Tools
 
-Settings > Tools lists the MCP servers the harness's own loop finds here (CON-201): Claude Code's, its plugins', the project's approved `.mcp.json`, Codex's and the harness's own `[session.mcp_servers]`. Each row shows on or off, the server's name, how many tools it listed when it last ran (or 'not listed yet') and where it came from. Enter or Space turns the row under the cursor on or off and saves it for the profile (`[session] mcp_off`); a server off is neither started nor offered. A session already running keeps its tools until it restarts. A delegate runs its own servers and is not changed by this page.
+Settings > Tools lists the MCP servers the harness finds here (CON-201, CON-229): `[session.mcp_servers]`, Claude Code's local and user scope, its enabled plugins, the project's approved `.mcp.json`, Codex's `config.toml`, and Antigravity's `mcp_config.json` and enabled plugins. Each row shows on or off, the server's name, how many tools it listed when it last ran (or 'not listed yet') and where it came from. Enter or Space turns the row under the cursor on or off and saves it for the profile (`[session] mcp_off`); a server off is neither started nor offered on the own loop or on `agy` (`environment = "user"`). A session already running keeps its tools until it restarts. Claude Code and Codex run their own servers directly.
 
 ### Memory
 
@@ -332,15 +333,15 @@ It is per project, off until turned on. gh runs with the project's own folder (o
 
 ### Chats
 
-Settings > Chats lists the window's project's conversations by adapter (CON-171).
+Settings > Chats lists the window's project's conversations by adapter (CON-171), including unlinked native Claude Code and Antigravity (`agy`) conversations discovered for this folder.
 
-A click on one (or Enter) shows a [ Dump ] button under it. It dumps the conversation into the project's multitool_dumps/ (named with the time, never over a file) with a progress toast (CON-172).
+A click on one (or Enter) shows `[ Dump ]`, `[ Edit ]` and `[ Open ]` buttons under it. `[ Open ]` (`o`) links a native conversation if needed and opens it in a tab; `[ Dump ]` (`d`) packs the conversation into the project's `multitool_dumps/` (named with the time, never over a file) with a progress toast (CON-172).
 
-[ Load… ] is always there. It opens the system's file picker for a .zip: zenity or kdialog on Linux, the Finder on macOS, the Windows dialog. It loads the archive with its toast, always under new ids, so the same archive twice is two conversations (CON-175).
+`[ Load… ]` is always there. It opens the system's file picker for a .zip: zenity or kdialog on Linux, the Finder on macOS, the Windows dialog. It loads the archive with its toast, always under new ids, so the same archive twice is two conversations (CON-175).
 
-With no picker or no graphical session, the page says why. It lists the archives of multitool_dumps/ and the project's root, with a path to type (CON-173).
+With no picker or no graphical session, the page says why. It lists the archives of `multitool_dumps/` and the project's root, with a path to type (CON-173).
 
-Keys: d dump, l load, e edit. A loaded copy shows under 'native' until it is opened.
+Keys: `o` open, `d` dump, `l` load, `e` edit. A loaded copy shows under 'native' until it is opened.
 
 #### Editing a conversation (CON-189)
 

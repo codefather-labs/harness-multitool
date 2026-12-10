@@ -174,6 +174,10 @@ pub enum Outgoing {
     SavePipelineRetention { days: u64 },
     /// A conversation of this project packed into a .zip in its folder (CON-171).
     ChatDump { session: String },
+    /// Open or link a conversation from Settings > Chats into a tab.
+    ChatOpen { session: String },
+    /// Open the session resume picker (`/resume`), or resume `<query>` directly.
+    OpenResume { query: Option<String> },
     /// Open the editor on a conversation of this project (CON-189).
     ChatEditOpen { session: String, name: String },
     /// Save a copy of `session` without the `deleted` events, named '<name> (edited)' (CON-189).

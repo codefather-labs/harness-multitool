@@ -827,18 +827,34 @@ impl Engine {
         )
     }
 
+    fn estimate_str_tokens(text: &str, structured: bool) -> u64 {
+        let ascii_div = if structured { 3 } else { 4 };
+        if text.is_ascii() {
+            return text.len() as u64 / ascii_div;
+        }
+        let mut ascii = 0u64;
+        let mut non_ascii = 0u64;
+        for ch in text.chars() {
+            if ch.is_ascii() {
+                ascii += 1;
+            } else {
+                non_ascii += 1;
+            }
+        }
+        ascii / ascii_div + (non_ascii * 3).div_ceil(5)
+    }
+
     fn estimate_tokens(messages: &[harness_api::Message]) -> u64 {
-        let bytes: usize = messages
+        messages
             .iter()
             .flat_map(|m| &m.content)
             .map(|c| match c {
-                Content::Text { text } => text.len(),
-                Content::ToolUse { input, name, .. } => input.to_string().len() + name.len(),
-                Content::ToolResult { output, .. } => output.len(),
-                Content::Opaque { block } => block.to_string().len(),
+                Content::Text { text } => Self::estimate_str_tokens(text, false),
+                Content::ToolUse { input, name, .. } => 36 + Self::estimate_str_tokens(&input.to_string(), true) + Self::estimate_str_tokens(name, true),
+                Content::ToolResult { output, .. } => 36 + Self::estimate_str_tokens(output, true),
+                Content::Opaque { block } => Self::estimate_str_tokens(&block.to_string(), true),
             })
-            .sum();
-        bytes as u64 / 4
+            .sum()
     }
 
     fn valid_cuts(messages: &[harness_api::Message], start: usize, end: usize) -> Vec<usize> {
@@ -848,11 +864,15 @@ impl Engine {
             .collect()
     }
 
-    /// Compacts active history when it exceeds the model's context budget (or by half when
-    /// `force_cut` is true after a token-limit rejection), or re-synthesizes the active form
-    /// without dropping recent text turns when `strip_blobs` or `format.oversized()` indicates raw
-    /// binary payloads bloated the external trajectory file past API byte-size limits.
+    /// Compacts active history when it exceeds the model's context budget (or when `force_cut` is
+    /// true after a token-limit rejection), targeting at most ~200k estimated tokens after a cut so
+    /// multi-step delegate tool loops do not re-bill 700k+ tokens on every step, or re-synthesizes
+    /// the active form without dropping recent text turns when `strip_blobs` or `format.oversized()`
+    /// indicates raw binary payloads bloated the external trajectory file past API byte-size limits.
     async fn compact_for_delegate(&self, force_cut: bool, strip_blobs: bool, holding_prompt: bool) -> Result<bool, String> {
+        const DELEGATE_POST_COMPACT_CAP: u64 = 200_000;
+        const DELEGATE_SCHEMA_OVERHEAD: u64 = 35_000;
+
         let state = self.state.borrow().clone();
         let from = state.compacted_upto.min(state.messages.len());
         let pending_user = holding_prompt && state.messages.last().is_some_and(|m| m.role == harness_api::Role::User);
@@ -861,24 +881,49 @@ impl Engine {
         if max_cut <= from && !force_cut && !strip_blobs && !disk_oversized {
             return Ok(false);
         }
-        let built = self.parts.context.build(&state, self.parts.memory.as_ref(), 0).await.ok();
+        let realistic_before = Self::estimate_tokens(&state.messages[from..]);
+        let simple_before: u64 = state.messages[from..]
+            .iter()
+            .flat_map(|m| &m.content)
+            .map(|c| match c {
+                Content::Text { text } => text.len() as u64 / 4,
+                Content::ToolUse { input, name, .. } => (input.to_string().len() + name.len()) as u64 / 4,
+                Content::ToolResult { output, .. } => output.len() as u64 / 4,
+                Content::Opaque { block } => block.to_string().len() as u64 / 4,
+            })
+            .sum();
+        let schema_overhead = if realistic_before > 120_000 { DELEGATE_SCHEMA_OVERHEAD } else { 0 };
+        let extra_fixed = (realistic_before + schema_overhead).saturating_sub(simple_before);
+        let built = self.parts.context.build(&state, self.parts.memory.as_ref(), extra_fixed).await.ok();
+        let tighten_cut = |base_upto: usize| -> usize {
+            let points = Self::valid_cuts(&state.messages, base_upto.max(from + 1), max_cut);
+            if Self::estimate_tokens(&state.messages[base_upto..]) <= DELEGATE_POST_COMPACT_CAP {
+                return base_upto;
+            }
+            points
+                .iter()
+                .copied()
+                .find(|&i| Self::estimate_tokens(&state.messages[i..]) <= DELEGATE_POST_COMPACT_CAP)
+                .or_else(|| points.last().copied())
+                .unwrap_or(base_upto)
+        };
         let chosen = if let Some(cut) = built.and_then(|c| c.compacted) {
-            let upto = if cut.upto <= max_cut {
+            let base = if cut.upto <= max_cut {
                 cut.upto
             } else {
                 Self::valid_cuts(&state.messages, from + 1, max_cut).last().copied().unwrap_or(max_cut)
             };
+            let upto = tighten_cut(base);
             (upto > from || force_cut || strip_blobs || disk_oversized)
-                .then(|| (upto, cut.tokens_before, Self::estimate_tokens(&state.messages[upto..])))
+                .then(|| (upto, cut.tokens_before.max(realistic_before), Self::estimate_tokens(&state.messages[upto..])))
         } else if force_cut {
             let points = Self::valid_cuts(&state.messages, from + 1, max_cut);
-            let upto = if !points.is_empty() { points[points.len() / 2] } else { max_cut };
-            let before = Self::estimate_tokens(&state.messages[from..]);
+            let half = if !points.is_empty() { points[points.len() / 2] } else { max_cut };
+            let upto = tighten_cut(half);
             let after = Self::estimate_tokens(&state.messages[upto..]);
-            Some((upto, before, after))
+            Some((upto, realistic_before, after))
         } else if strip_blobs || disk_oversized {
-            let est = Self::estimate_tokens(&state.messages[from..]);
-            Some((from, est, est))
+            Some((from, realistic_before, realistic_before))
         } else {
             None
         };

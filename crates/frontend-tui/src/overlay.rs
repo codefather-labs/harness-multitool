@@ -727,11 +727,13 @@ fn chats_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color, ou
                 out.hits.push(Hit { rect: Rect::new(r.x + 5, y, 8, 1), target: Target::ChatDump });
                 text(f, r.x + 15, y, 10, vec![Span::styled("[ Edit ]", button(false))], bg);
                 out.hits.push(Hit { rect: Rect::new(r.x + 15, y, 8, 1), target: Target::ChatEdit });
+                text(f, r.x + 25, y, 10, vec![Span::styled("[ Open ]", button(false))], bg);
+                out.hits.push(Hit { rect: Rect::new(r.x + 25, y, 8, 1), target: Target::ChatOpen });
                 y += 1;
             }
         }
     }
-    let help = if p.loading { "Up and Down choose, type a path on its row, Enter loads, Esc back." } else { "Click a conversation for Dump and Edit. Keys: Enter, d dump, e edit, l load." };
+    let help = if p.loading { "Up and Down choose, type a path on its row, Enter loads, Esc back." } else { "Click a conversation for Dump, Edit and Open. Keys: Enter, o open, d dump, e edit, l load." };
     // The status wraps, up to three lines, so a refusal's reason is read whole (journal#1278).
     let mut notes = wrap_chars(&p.status, r.width.saturating_sub(2) as usize, 3);
     // The keys wrap too, so a narrow window still shows e edit (CON-189).
@@ -822,6 +824,7 @@ fn chats_key(p: &mut ChatsPage, k: Key, outbox: &mut Vec<Outgoing>) {
             p.opened = None;
         }
         Key::Enter => toggle_chat(p, p.cursor),
+        Key::Char('o') => open_chat(p, p.cursor, outbox),
         Key::Char('d') => dump_chat(p, p.cursor, outbox),
         Key::Char('e') => edit_chat(p, p.cursor, outbox),
         Key::Char('l') => pick_chat(p, outbox),
@@ -834,6 +837,13 @@ fn toggle_chat(p: &mut ChatsPage, i: usize) {
     if i < p.rows.len() {
         p.cursor = i;
         p.opened = if p.opened == Some(i) { None } else { Some(i) };
+    }
+}
+
+fn open_chat(p: &mut ChatsPage, i: usize, outbox: &mut Vec<Outgoing>) {
+    if let Some(row) = p.rows.get(i) {
+        p.status = format!("Opening {}...", row.name);
+        outbox.push(Outgoing::ChatOpen { session: row.session.clone() });
     }
 }
 
@@ -2796,6 +2806,12 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
                 edit_chat(&mut s.chats, i, &mut w.outbox);
             }
         }
+        (Some(Overlay::Settings(s)), Target::ChatOpen) => {
+            s.focus = SettingsPane::Page;
+            if let Some(i) = s.chats.opened {
+                open_chat(&mut s.chats, i, &mut w.outbox);
+            }
+        }
         (Some(Overlay::Settings(s)), Target::ChatLoad) if !s.chats.loading => {
             s.focus = SettingsPane::Page;
             pick_chat(&mut s.chats, &mut w.outbox);
@@ -2894,6 +2910,9 @@ mod tests {
         click(&mut w, Target::ChatRow(1));
         let (hits, screen) = draw(&w);
         assert!(hits.contains(&Target::ChatDump) && screen.contains("[ Dump ]"));
+        assert!(hits.contains(&Target::ChatOpen) && screen.contains("[ Open ]"));
+        click(&mut w, Target::ChatOpen);
+        assert!(matches!(w.outbox.pop(), Some(Outgoing::ChatOpen { session }) if session == "s-two"));
         click(&mut w, Target::ChatDump);
         assert!(matches!(w.outbox.pop(), Some(Outgoing::ChatDump { session }) if session == "s-two"));
         click(&mut w, Target::ChatRow(1));

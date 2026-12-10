@@ -14,7 +14,7 @@
   <a href="docs/spec/roadmap.md">Roadmap</a>
 </p>
 
-**The next generation of AI harness: plugin-first, in Rust.** One harness for Claude Code, OpenAI and Ollama. Its agents write code, run tools and keep the project's knowledge in a journal, mind maps and flowcharts. Almost every part of it is an interface you can replace. Try it in your browser at [harness-multitool.dev](https://harness-multitool.dev).
+**The next generation of AI harness: plugin-first, in Rust.** One harness for Claude Code, Codex, Google Antigravity (`agy`), OpenAI and Ollama. Its agents write code, run tools and keep the project's knowledge in a journal, mind maps and flowcharts. Almost every part of it is an interface you can replace. Try it in your browser at [harness-multitool.dev](https://harness-multitool.dev).
 
 ## Install
 
@@ -83,7 +83,7 @@ Open the settings with `Ctrl+,` and choose an adapter. The options are: Claude C
 | [Terminal UI](docs/tui.md) | running it, keys, debug commands, screens as images |
 | [Journal](docs/journal.md), [Maps](docs/maps.md) | the project's knowledge graph: the journal, mind maps and flowcharts |
 | [Modes](docs/modes.md), [Orchestration](docs/orchestration.md) | plan, debug and orchestrate: what each mode gives an agent |
-| [Adapters](docs/adapters.md), [Delegates](docs/delegates.md) | Claude Code, Codex, Ollama and APIs; how the vendors' CLIs run inside the harness, within their terms |
+| [Adapters](docs/adapters.md), [Delegates](docs/delegates.md), [Antigravity spec](docs/spec/agy-adapter.md) | Claude Code, Codex, Antigravity (`agy`), Ollama and APIs; how the vendors' CLIs run inside the harness, within their terms |
 | [Agents](docs/agents.md), [Daemon](docs/daemon.md), [Telegram](docs/telegram.md) | agents that message each other, the daemon that hosts them, and Telegram |
 | [Agent workflow](docs/agent-workflow.md) | what an agent must do in each situation; ships with the harness, and agents are given its path |
 | [Tools and modes](docs/tools.md) | what an agent can call, and how the harness's modes differ from utilities |

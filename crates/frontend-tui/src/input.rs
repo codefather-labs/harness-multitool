@@ -35,6 +35,8 @@ pub enum Outcome {
     Quit,
     /// The splash was confirmed: show the startup page.
     LeaveSplash,
+    /// Esc on the startup/resume page: return to an open session if `/resume` parked one.
+    CancelStartup,
     /// Open recent session `i` of the startup page.
     OpenSession(usize),
     /// Run quick action `i` of the startup page.
@@ -102,6 +104,7 @@ pub fn key(s: &mut AppState, k: Key) -> Outcome {
                         StartupPanel::Actions => Outcome::Action(v.selected_action),
                     };
                 }
+                Key::Esc => return Outcome::CancelStartup,
                 Key::Char(c) => {
                     if let Some(i) = v.actions.iter().position(|a| a.key == c) {
                         v.focus = StartupPanel::Actions;

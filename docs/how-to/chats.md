@@ -12,7 +12,7 @@ On [harness-multitool.dev](https://harness-multitool.dev/docs/how-to/chats) this
 
 ## In the real harness
 
-- Settings > Chats: Enter on a conversation shows [ Dump ]; [ Load… ] opens the system's file picker. Keys: `d` dump, `l` load.
+- Settings > Chats: Enter on a conversation shows `[ Dump ]`, `[ Edit ]` and `[ Open ]` (including unlinked native Claude Code and Antigravity `agy` conversations of this folder); `[ Load… ]` opens the system's file picker. Keys: `o` open, `d` dump, `e` edit, `l` load.
 - From the command line: `multitool chat dump [id|name]` and `multitool chat load <file.zip>`.
 
 ## See also

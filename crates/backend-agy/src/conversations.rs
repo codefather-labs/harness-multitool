@@ -123,6 +123,118 @@ impl AgyConversations {
             .map_err(|e| PluginError::new(format!("{}: {e}", db.display())))?;
         Ok(Some(u64::try_from(next.max(0)).unwrap_or(0)))
     }
+
+    /// Sibling Antigravity IDE / Desktop app-data directory (`~/.gemini/antigravity`) when `dir`
+    /// is the default CLI directory (`~/.gemini/antigravity-cli`), so native conversations started
+    /// in either Antigravity surface can be listed and resumed in the harness.
+    fn secondary_dir(&self) -> Option<PathBuf> {
+        if self.dir.file_name().and_then(|n| n.to_str()) != Some("antigravity-cli") {
+            return None;
+        }
+        let sibling = self.dir.parent()?.join("antigravity");
+        sibling.is_dir().then_some(sibling)
+    }
+
+    fn list_in_dir(base: &Path, root: &str, seen: &mut HashSet<String>, out: &mut Vec<ConversationInfo>) -> PluginResult<()> {
+        let summaries = base.join("conversation_summaries.db");
+        let annotation_of = |id: &str| -> Option<String> {
+            let text = std::fs::read_to_string(base.join("annotations").join(format!("{id}.pbtxt"))).ok()?;
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("title:") {
+                    let unquoted = rest.trim().strip_prefix('"')?.strip_suffix('"')?;
+                    let title = unquoted.replace("\\\"", "\"").replace("\\\\", "\\");
+                    if !title.is_empty() {
+                        return Some(title);
+                    }
+                }
+            }
+            None
+        };
+        let transcript_of = |id: &str| base.join("brain").join(id).join(".system_generated").join("logs").join("transcript.jsonl");
+
+        if summaries.is_file()
+            && let Ok(conn) = Connection::open_with_flags(&summaries, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
+            && let Ok(mut stmt) = conn.prepare(
+                "SELECT conversation_id, title, preview, workspace_uris, nesting_depth, last_modified_time
+                 FROM conversation_summaries
+                 WHERE killed = 0",
+            )
+            && let Ok(rows) = stmt.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1).unwrap_or_default(),
+                    r.get::<_, String>(2).unwrap_or_default(),
+                    r.get::<_, String>(3).unwrap_or_default(),
+                    r.get::<_, i64>(4).unwrap_or(0),
+                    r.get::<_, String>(5).unwrap_or_default(),
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                let (id, db_title, preview, uris, depth, modified_str) = row;
+                if depth > 0 || seen.contains(&id) {
+                    continue;
+                }
+                let db_file = base.join("conversations").join(format!("{id}.db"));
+                let transcript = transcript_of(&id);
+                let db_matches = matches_workspace(&uris, root) || db_matches_workspace(&db_file, root);
+                if !db_matches {
+                    continue;
+                }
+                let db_meta = std::fs::metadata(&db_file).ok();
+                let tr_meta = std::fs::metadata(&transcript).ok();
+                if db_meta.is_none() && tr_meta.is_none() {
+                    continue;
+                }
+                seen.insert(id.clone());
+                let file_ms = db_meta
+                    .as_ref()
+                    .or(tr_meta.as_ref())
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64);
+                let parsed_ms = millis(&modified_str).unwrap_or(0);
+                let last_ms = parsed_ms.max(file_ms);
+                let bytes = db_meta.map_or(0, |m| m.len()) + tr_meta.map_or(0, |m| m.len());
+                let title = annotation_of(&id)
+                    .or_else(|| (!db_title.is_empty()).then_some(db_title))
+                    .or_else(|| clean_preview_title(&preview))
+                    .or_else(|| first_user_title_db(&db_file))
+                    .unwrap_or_default();
+                out.push(ConversationInfo { id, title, last_ms, bytes });
+            }
+        }
+
+        // Fallback scan of `conversations/*.db` for trajectories whose summary row was not written
+        // yet or whose workspace URI lives only in `trajectory_metadata_blob`.
+        if let Ok(entries) = std::fs::read_dir(base.join("conversations")) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+                let Some(id) = name.strip_suffix(".db") else { continue };
+                if id.ends_with(".partial") || seen.contains(id) {
+                    continue;
+                }
+                if !db_matches_workspace(&path, root) {
+                    continue;
+                }
+                let Ok(db_meta) = entry.metadata() else { continue };
+                seen.insert(id.to_string());
+                let transcript = transcript_of(id);
+                let tr_meta = std::fs::metadata(&transcript).ok();
+                let last_ms = db_meta
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64);
+                let bytes = db_meta.len() + tr_meta.map_or(0, |m| m.len());
+                let title = annotation_of(id).or_else(|| first_user_title_db(&path)).unwrap_or_default();
+                out.push(ConversationInfo { id: id.to_string(), title, last_ms, bytes });
+            }
+        }
+        Ok(())
+    }
 }
 
 fn root_uri(root: &str) -> String {
@@ -135,12 +247,116 @@ fn root_uri(root: &str) -> String {
     }
 }
 
-fn matches_workspace(uris_json: &str, root: &str) -> bool {
-    let wanted = root_uri(root);
-    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(uris_json) {
-        return items.iter().filter_map(Value::as_str).any(|u| u.trim_end_matches('/') == wanted.trim_end_matches('/') || u == root);
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
     }
-    uris_json.contains(&wanted)
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn normalize_uri_or_path(s: &str) -> String {
+    let decoded = percent_decode(s.trim());
+    let stripped = decoded.strip_prefix("file://").unwrap_or(&decoded);
+    stripped.trim_end_matches('/').to_string()
+}
+
+fn matches_single_uri(candidate: &str, wanted_norm: &str, canonical_norm: Option<&str>) -> bool {
+    let cand = normalize_uri_or_path(candidate);
+    if cand.is_empty() {
+        return false;
+    }
+    if cand == wanted_norm || canonical_norm == Some(cand.as_str()) {
+        return true;
+    }
+    std::fs::canonicalize(&cand)
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.trim_end_matches('/').to_string()))
+        .is_some_and(|canon| canon == wanted_norm || canonical_norm == Some(canon.as_str()))
+}
+
+fn matches_workspace(uris_json: &str, root: &str) -> bool {
+    let wanted_norm = normalize_uri_or_path(&root_uri(root));
+    let canonical = std::fs::canonicalize(root).ok().and_then(|p| p.to_str().map(|s| s.trim_end_matches('/').to_string()));
+    if let Ok(Value::Array(items)) = serde_json::from_str::<Value>(uris_json) {
+        return items.iter().filter_map(Value::as_str).any(|u| matches_single_uri(u, &wanted_norm, canonical.as_deref()));
+    }
+    let wanted_uri = root_uri(root);
+    uris_json.contains(&wanted_uri) || (!wanted_norm.is_empty() && percent_decode(uris_json).contains(&wanted_norm))
+}
+
+fn db_matches_workspace(db_file: &Path, root: &str) -> bool {
+    if !db_file.is_file() {
+        return false;
+    }
+    let Ok(conn) = Connection::open_with_flags(db_file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX) else {
+        return false;
+    };
+    let Ok(blob) = conn.query_row("SELECT data FROM trajectory_metadata_blob LIMIT 1", [], |r| r.get::<_, Vec<u8>>(0)) else {
+        return false;
+    };
+    let wanted_norm = normalize_uri_or_path(&root_uri(root));
+    let canonical = std::fs::canonicalize(root).ok().and_then(|p| p.to_str().map(|s| s.trim_end_matches('/').to_string()));
+    let text = String::from_utf8_lossy(&blob);
+    for part in text.split("file://").skip(1) {
+        let end = part.find(|c: char| c.is_control() || matches!(c, '"' | '\'' | '\u{fffd}')).unwrap_or(part.len());
+        let uri = format!("file://{}", &part[..end]);
+        if matches_single_uri(&uri, &wanted_norm, canonical.as_deref()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_internal_session_title(title: &str) -> bool {
+    let t = title.trim();
+    if t.starts_with("imported-") {
+        return true;
+    }
+    if let Some((a, b)) = t.split_once('-')
+        && a.len() >= 10
+        && a.chars().all(|c| c.is_ascii_digit())
+        && !b.is_empty()
+        && b.chars().all(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    false
+}
+
+fn clean_preview_title(preview: &str) -> Option<String> {
+    let clean = unwrap_user_request(preview).unwrap_or_else(|| preview.trim().to_string());
+    let first = clean.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("[from the harness]") && !l.starts_with("[a summary of the conversation") && !l.starts_with("[The earlier part of this conversation"))?;
+    Some(first.chars().take(120).collect())
+}
+
+fn first_user_title_db(db_file: &Path) -> Option<String> {
+    if !db_file.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(db_file, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+    let mut stmt = conn.prepare("SELECT step_payload FROM steps WHERE step_type = 14 AND status = 3 ORDER BY idx ASC LIMIT 3").ok()?;
+    let rows = stmt.query_map([], |r| r.get::<_, Vec<u8>>(0)).ok()?;
+    for payload in rows.flatten() {
+        if let Some(DecodedStep::User { text, .. }) = proto::decode_step(14, &payload)
+            && let Some(title) = clean_preview_title(&text)
+        {
+            return Some(title);
+        }
+    }
+    None
 }
 
 impl ConversationFormat for AgyConversations {
@@ -149,68 +365,44 @@ impl ConversationFormat for AgyConversations {
     }
 
     fn list(&self, root: &str) -> PluginResult<Vec<ConversationInfo>> {
-        let summaries = self.summaries_path();
-        if !summaries.is_file() {
-            return Ok(Vec::new());
-        }
-        let conn = Connection::open_with_flags(&summaries, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
-            .map_err(|e| PluginError::new(format!("{}: {e}", summaries.display())))?;
-        let mut stmt = match conn.prepare(
-            "SELECT conversation_id, title, preview, workspace_uris, nesting_depth, CAST(strftime('%s', last_modified_time) AS INTEGER)
-             FROM conversation_summaries
-             WHERE killed = 0",
-        ) {
-            Ok(s) => s,
-            Err(_) => return Ok(Vec::new()),
-        };
-        let rows = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1).unwrap_or_default(),
-                    r.get::<_, String>(2).unwrap_or_default(),
-                    r.get::<_, String>(3).unwrap_or_default(),
-                    r.get::<_, i64>(4).unwrap_or(0),
-                    r.get::<_, Option<i64>>(5).unwrap_or(None),
-                ))
-            })
-            .map_err(|e| PluginError::new(format!("{}: {e}", summaries.display())))?;
-
+        let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for row in rows.flatten() {
-            let (id, db_title, preview, uris, depth, secs) = row;
-            if depth > 0 || !matches_workspace(&uris, root) {
-                continue;
-            }
-            let db_file = self.dir.join("conversations").join(format!("{id}.db"));
-            let transcript = self.transcript_path(&id);
-            let db_meta = std::fs::metadata(&db_file).ok();
-            let tr_meta = std::fs::metadata(&transcript).ok();
-            if db_meta.is_none() && tr_meta.is_none() {
-                continue;
-            }
-            let file_ms = db_meta
-                .as_ref()
-                .or(tr_meta.as_ref())
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map_or(0, |d| d.as_millis() as u64);
-            let last_ms = secs.and_then(|s| u64::try_from(s).ok()).map(|s| s * 1000).filter(|&ms| ms > 0).unwrap_or(file_ms).max(file_ms);
-            let bytes = db_meta.map_or(0, |m| m.len()) + tr_meta.map_or(0, |m| m.len());
-            let title = self
-                .annotation_title(&id)
-                .or_else(|| (!db_title.is_empty()).then_some(db_title))
-                .or_else(|| preview.lines().next().filter(|l| !l.is_empty()).map(str::to_string))
-                .unwrap_or_default();
-            out.push(ConversationInfo { id, title, last_ms, bytes });
+        Self::list_in_dir(&self.dir, root, &mut seen, &mut out)?;
+        if let Some(secondary) = self.secondary_dir() {
+            let _ = Self::list_in_dir(&secondary, root, &mut seen, &mut out);
         }
         out.sort_by_key(|c| std::cmp::Reverse(c.last_ms));
         Ok(out)
     }
 
-    fn read(&self, _root: &str, id: &str) -> PluginResult<ImportedConversation> {
-        let db = self.db_path(id)?;
-        let transcript = self.transcript_path(id);
+    fn read(&self, root: &str, id: &str) -> PluginResult<ImportedConversation> {
+        let mut db = self.db_path(id)?;
+        let mut transcript = self.transcript_path(id);
+        let mut base = self.dir.clone();
+        if !db.is_file() && !transcript.is_file()
+            && let Some(secondary) = self.secondary_dir()
+        {
+            let sec_db = secondary.join("conversations").join(format!("{id}.db"));
+            let sec_tr = secondary.join("brain").join(id).join(".system_generated").join("logs").join("transcript.jsonl");
+            if sec_db.is_file() || sec_tr.is_file() {
+                // Materialize into `antigravity-cli` when possible so `agy acp` can resume it directly.
+                if sec_db.is_file()
+                    && std::fs::create_dir_all(self.dir.join("conversations")).is_ok()
+                    && std::fs::copy(&sec_db, &db).is_ok()
+                {
+                    let now = now_millis();
+                    let uri = root_uri(root);
+                    let meta_blob = proto::encode_trajectory_metadata(id, id, &uri, now);
+                    let next = Self::step_count_db(&db)?.unwrap_or(0);
+                    let title = summary_title(&secondary.join("conversation_summaries.db"), id).unwrap_or_default();
+                    let _ = upsert_summary(&self.summaries_path(), id, id, &title, &title, next, -1, &uri, now, now, &meta_blob);
+                } else {
+                    db = sec_db;
+                    transcript = sec_tr;
+                    base = secondary;
+                }
+            }
+        }
         if !db.is_file() && !transcript.is_file() {
             return Err(PluginError::new(format!("no {NAME} conversation {id} in {}", self.dir.display())));
         }
@@ -224,10 +416,10 @@ impl ConversationFormat for AgyConversations {
         };
         let title = self
             .annotation_title(id)
-            .or_else(|| summary_title(&self.summaries_path(), id))
+            .or_else(|| summary_title(&base.join("conversation_summaries.db"), id))
             .or_else(|| {
                 entries.iter().find_map(|e| match &e.event {
-                    Event::UserMessage { text } => text.lines().next().map(str::to_string),
+                    Event::UserMessage { text } => clean_preview_title(text).or_else(|| text.lines().next().map(str::to_string)),
                     _ => None,
                 })
             })
@@ -276,9 +468,10 @@ impl ConversationFormat for AgyConversations {
             std::fs::create_dir_all(parent).map_err(|e| PluginError::new(format!("{}: {e}", parent.display())))?;
         }
         std::fs::write(&tr_path, transcript_lines.as_bytes()).map_err(|e| PluginError::new(format!("{}: {e}", tr_path.display())))?;
-        let _ = self.write_annotation(&id, title);
         let preview = first_user_preview(history);
-        upsert_summary(&self.summaries_path(), &id, &trajectory_id, title, &preview, next_idx, last_user_idx, &uri, now, now, &meta_blob)?;
+        let display_title = if is_internal_session_title(title) && !preview.is_empty() { preview.as_str() } else { title };
+        let _ = self.write_annotation(&id, display_title);
+        upsert_summary(&self.summaries_path(), &id, &trajectory_id, display_title, &preview, next_idx, last_user_idx, &uri, now, now, &meta_blob)?;
         Ok(id)
     }
 
@@ -321,23 +514,23 @@ impl ConversationFormat for AgyConversations {
             return Ok(PulledForm { entries: Vec::new(), cursor: cursor.to_string(), rewound: false });
         }
         let (old_bytes, old_idx) = parse_cursor(cursor)?;
-        if transcript.is_file() {
-            let tr_end = complete_length(&transcript).map_err(|e| PluginError::new(format!("{}: {e}", transcript.display())))?;
-            if tr_end < old_bytes {
-                return Err(PluginError::new(format!("{NAME} conversation {id} is shorter than when the harness last read it: it was changed outside Antigravity")));
-            }
-        }
         if db.is_file() {
             let next_db = Self::step_count_db(&db)?.unwrap_or(0);
             if next_db < old_idx {
                 return Err(PluginError::new(format!("{NAME} conversation {id} has fewer steps than when the harness last read it: it was changed outside Antigravity")));
             }
-            let tr_end = if transcript.is_file() { complete_length(&transcript).unwrap_or(0) } else { 0 };
             if next_db == old_idx {
-                return Ok(PulledForm { entries: Vec::new(), cursor: format!("{tr_end}:{old_idx}"), rewound: false });
+                return Ok(PulledForm { entries: Vec::new(), cursor: cursor.to_string(), rewound: false });
             }
+            let tr_end = if transcript.is_file() { complete_length(&transcript).unwrap_or(0) } else { 0 };
             let (entries, new_idx, _) = read_db_steps(&db, old_idx)?;
             return Ok(PulledForm { entries, cursor: format!("{tr_end}:{new_idx}"), rewound: false });
+        }
+        if transcript.is_file() {
+            let tr_end = complete_length(&transcript).map_err(|e| PluginError::new(format!("{}: {e}", transcript.display())))?;
+            if tr_end < old_bytes {
+                return Err(PluginError::new(format!("{NAME} conversation {id} is shorter than when the harness last read it: it was changed outside Antigravity")));
+            }
         }
         let tr_end = complete_length(&transcript).map_err(|e| PluginError::new(format!("{}: {e}", transcript.display())))?;
         if tr_end == old_bytes {
@@ -352,7 +545,7 @@ impl ConversationFormat for AgyConversations {
         if !db.is_file() {
             return Err(PluginError::new(format!("no {NAME} conversation database {}", db.display())));
         }
-        let (old_bytes, old_idx) = parse_cursor(cursor)?;
+        let (_old_bytes, old_idx) = parse_cursor(cursor)?;
         let transcript = self.transcript_path(id);
         let tr_now = if transcript.is_file() {
             complete_length(&transcript).map_err(|e| PluginError::new(format!("{}: {e}", transcript.display())))?
@@ -360,7 +553,7 @@ impl ConversationFormat for AgyConversations {
             0
         };
         let db_now = Self::step_count_db(&db)?.unwrap_or(0);
-        if db_now != old_idx || (transcript.is_file() && tr_now != old_bytes) {
+        if db_now != old_idx {
             return Err(PluginError::new(format!("{NAME} conversation {id} moved past the position it was to go on from")));
         }
 
@@ -1026,16 +1219,35 @@ fn rfc3339(millis: i64) -> String {
 }
 
 fn millis(stamp: &str) -> Option<u64> {
+    let stamp = stamp.trim();
     let number = |range: std::ops::Range<usize>| stamp.get(range)?.parse::<i64>().ok();
     let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
     let (hour, minute, second) = (number(11..13)?, number(14..16)?, number(17..19)?);
-    let fraction = stamp.get(20..23).and_then(|f| f.parse::<i64>().ok()).unwrap_or(0);
+    let rest = stamp.get(19..).unwrap_or("");
+    let (fraction, tz_str) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits_len = after_dot.bytes().take_while(u8::is_ascii_digit).count();
+        let mut ms = 0i64;
+        for i in 0..3 {
+            ms = ms * 10 + i64::from(after_dot.as_bytes().get(i).filter(|b| b.is_ascii_digit()).map_or(0, |b| b - b'0'));
+        }
+        (ms, &after_dot[digits_len..])
+    } else {
+        (0, rest)
+    };
+    let tz_offset_secs = if let Some(tz) = tz_str.strip_prefix('+').or_else(|| tz_str.strip_prefix('-')) {
+        let sign = if tz_str.starts_with('-') { -1i64 } else { 1i64 };
+        let tz_h = tz.get(0..2).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        let tz_m = tz.get(3..5).or_else(|| tz.get(2..4)).and_then(|s| s.parse::<i64>().ok()).unwrap_or(0);
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        0
+    };
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
-    u64::try_from((days * 86_400 + hour * 3600 + minute * 60 + second) * 1000 + fraction).ok()
+    u64::try_from((days * 86_400 + hour * 3600 + minute * 60 + second - tz_offset_secs) * 1000 + fraction).ok()
 }
 
 #[cfg(test)]
@@ -1138,6 +1350,61 @@ mod tests {
         assert_eq!(said(&pulled.entries), ["three", "four"]);
         assert_eq!(pulled.cursor, next_cursor);
         assert!(form.pull("/work/p", &id, &pulled.cursor).unwrap().entries.is_empty());
+
+        // Async transcript flush without new DB steps keeps the cursor stable and still allows append.
+        std::fs::OpenOptions::new().append(true).open(&tr_path).unwrap().write_all(b"\n").unwrap();
+        let idle = form.pull("/work/p", &id, &next_cursor).unwrap();
+        assert!(idle.entries.is_empty() && idle.cursor == next_cursor, "no spurious cursor drift on async transcript flush");
+        let after_async = form.append("/work/p", &id, &next_cursor, &[Message::user("five")]).unwrap();
+        assert!(after_async.ends_with(":5"), "{after_async}");
+    }
+
+    #[test]
+    fn native_agy_listing_parses_go_nanosecond_timestamps_fallback_dbs_and_sibling_ide_dir() {
+        let gemini = tempfile::tempdir().unwrap();
+        let cli_dir = gemini.path().join("antigravity-cli");
+        let ide_dir = gemini.path().join("antigravity");
+        std::fs::create_dir_all(&cli_dir).unwrap();
+        std::fs::create_dir_all(&ide_dir).unwrap();
+
+        let cli_form = AgyConversations::new(&cli_dir);
+        let ide_form = AgyConversations::new(&ide_dir);
+
+        // 1. Internal session ID as title derives a clean human title from the first user prompt.
+        let id1 = cli_form
+            .write("/work/my app", "imported-fea526b9-1794407475691", &[Message::user("Native agy prompt in folder with space")])
+            .unwrap();
+        // Simulate Go's nanosecond timestamp + percent-encoded workspace URI in conversation_summaries.db.
+        let conn = Connection::open(cli_form.summaries_path()).unwrap();
+        conn.execute(
+            "UPDATE conversation_summaries SET workspace_uris = ?1, last_modified_time = '2026-12-10 21:10:56.646907997+00:00' WHERE conversation_id = ?2",
+            params![r#"["file:///work/my%20app"]"#, id1],
+        )
+        .unwrap();
+        drop(conn);
+
+        // 2. Orphan `.db` in `conversations/` whose summary row was removed: still discovered via `trajectory_metadata_blob`.
+        let id2 = cli_form.write("/work/my app", "", &[Message::user("Orphan db trajectory question")]).unwrap();
+        let conn = Connection::open(cli_form.summaries_path()).unwrap();
+        conn.execute("DELETE FROM conversation_summaries WHERE conversation_id = ?1", params![id2]).unwrap();
+        drop(conn);
+
+        // 3. Conversation created in sibling Antigravity IDE directory (`~/.gemini/antigravity`).
+        let id3 = ide_form.write("/work/my app", "IDE Native Session", &[Message::user("Started in Antigravity IDE")]).unwrap();
+
+        let listed = cli_form.list("/work/my app").unwrap();
+        let ids: Vec<&str> = listed.iter().map(|c| c.id.as_str()).collect();
+        assert!(ids.contains(&id1.as_str()) && ids.contains(&id2.as_str()) && ids.contains(&id3.as_str()), "found all 3: {listed:?}");
+        let info1 = listed.iter().find(|c| c.id == id1).unwrap();
+        assert_eq!(info1.title, "Native agy prompt in folder with space");
+        assert!(info1.last_ms >= 1_796_937_056_646, "Go nanosecond timestamp parsed: {}", info1.last_ms);
+        let info2 = listed.iter().find(|c| c.id == id2).unwrap();
+        assert_eq!(info2.title, "Orphan db trajectory question");
+
+        // Reading `id3` through `cli_form` imports it and materializes `<id3>.db` into `antigravity-cli`.
+        let imported3 = cli_form.read("/work/my app", &id3).unwrap();
+        assert_eq!(imported3.info.title, "IDE Native Session");
+        assert!(cli_dir.join("conversations").join(format!("{id3}.db")).is_file(), "materialized for agy acp resume");
     }
 
     #[test]

@@ -40,6 +40,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/toast [text]", "notification toast"),
     ("/tab [name]", "open a session tab"),
     ("/tabs", "list the open tabs with their adapters and models"),
+    ("/resume [id|title]", "resume a session (multitool, agy, claude-code) from the picker or by id/title"),
     ("/skills", "the harness's skills here: the project's and yours (.harness/skills)"),
     ("/protocols", "the protocols here: the project's and yours (.harness/protocols)"),
     ("/protocol name|file|link [off]", "propose a protocol for this conversation: you approve its card; off stops it"),
@@ -641,6 +642,14 @@ fn command(w: &mut Workspace, cmd: &str) {
         "tab" => {
             let title = or(arg, &format!("session-{}", w.tabs.len() + 1)).to_string();
             open_tab(w, &title);
+        }
+        "resume" => {
+            if w.live {
+                let query = Some(arg.trim().to_string()).filter(|q| !q.is_empty());
+                w.outbox.push(Outgoing::OpenResume { query });
+            } else {
+                w.view_mut().transcript.push(Item::Tips { label: "RESUME".into(), lines: vec!["Only a live window lists and resumes project conversations.".into()] });
+            }
         }
         "tabs" => {
             // CON-107: one row per tab, in order, from the tab's own ADAPTER and MODEL; read only.

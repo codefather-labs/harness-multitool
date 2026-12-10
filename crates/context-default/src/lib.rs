@@ -48,19 +48,36 @@ pub struct JournalAware {
     pub mode_rules: bool,
 }
 
-/// A rough size: four characters a token. It only has to be stable and on the safe side.
+/// Estimates token count for `text`: 4 bytes/token for pure ASCII, and ~0.6 tokens per non-ASCII
+/// Unicode scalar (e.g. Cyrillic/CJK) where 2-3 UTF-8 bytes encode denser BPE subwords.
+fn estimate_str(text: &str) -> u64 {
+    if text.is_ascii() {
+        return text.len() as u64 / 4;
+    }
+    let mut ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    ascii / 4 + (non_ascii * 3).div_ceil(5)
+}
+
+/// A rough size: four characters a token on ASCII, accounting for denser non-ASCII scripts.
 fn estimate(messages: &[Message]) -> u64 {
-    let chars: usize = messages
+    messages
         .iter()
         .flat_map(|m| &m.content)
         .map(|c| match c {
-            Content::Text { text } => text.len(),
-            Content::ToolUse { input, name, .. } => input.to_string().len() + name.len(),
-            Content::ToolResult { output, .. } => output.len(),
-            Content::Opaque { block } => block.to_string().len(),
+            Content::Text { text } => estimate_str(text),
+            Content::ToolUse { input, name, .. } => estimate_str(&input.to_string()) + estimate_str(name),
+            Content::ToolResult { output, .. } => estimate_str(output),
+            Content::Opaque { block } => estimate_str(&block.to_string()),
         })
-        .sum();
-    chars as u64 / 4
+        .sum()
 }
 
 fn is_user_text(m: &Message) -> bool {
