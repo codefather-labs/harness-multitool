@@ -118,9 +118,15 @@ jobs:
           $cargo = $env:VERSION.Split('+')[0]
           Write-Host "installed: $said, sha256 $installed"
           if ("$said" -ne "multitool $cargo") { throw "the installed multitool says $said, not multitool $cargo" }
-          # The daemon's windowless launcher came with it (CON-228).
+          # The daemon's windowless launcher came with it and registers/unregisters the Windows Service cleanly (CON-228).
           $launcher = Join-Path $env:LOCALAPPDATA 'harness-multitool\bin\multitool-daemon.exe'
           if (-not (Test-Path $launcher)) { throw "the launcher $launcher was not installed" }
+          $sid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+          $p = Start-Process -FilePath $launcher -ArgumentList @('--install-service', '--sid', $sid) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "multitool-daemon --install-service exited with $($p.ExitCode)" }
+          if ((Get-Service -Name 'multitool-daemon').Status -ne 'Running') { throw 'the Windows Service multitool-daemon did not reach Running' }
+          $u = Start-Process -FilePath $launcher -ArgumentList @('--uninstall-service') -Wait -PassThru
+          if ($u.ExitCode -ne 0 -or (Get-Service -Name 'multitool-daemon' -ErrorAction SilentlyContinue)) { throw 'multitool-daemon --uninstall-service did not remove the service' }
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-${{ matrix.target }}

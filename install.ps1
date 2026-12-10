@@ -174,8 +174,12 @@ function Install-Service {
     $sid = Get-CurrentUserSid
     $registered = $false
     if (Test-IsElevated) {
-        $code = Invoke-Quiet { & $Launcher --install-service --sid $sid }
-        $registered = ($code -eq 0)
+        try {
+            $proc = Start-Process -FilePath $Launcher -ArgumentList @('--install-service', '--sid', $sid) -Wait -PassThru -ErrorAction Stop
+            $registered = ($proc.ExitCode -eq 0)
+        } catch {
+            $registered = $false
+        }
     } else {
         Log-Info "requesting UAC elevation to register the Windows Service $ServiceName for your account ($sid)"
         try {
@@ -214,7 +218,10 @@ function Uninstall-Service {
         $removed = $false
         if (Test-Path $Launcher) {
             if (Test-IsElevated) {
-                $removed = ((Invoke-Quiet { & $Launcher --uninstall-service }) -eq 0)
+                try {
+                    $proc = Start-Process -FilePath $Launcher -ArgumentList @('--uninstall-service') -Wait -PassThru -ErrorAction Stop
+                    $removed = ($proc.ExitCode -eq 0)
+                } catch { $removed = $false }
             } else {
                 try {
                     $proc = Start-Process -FilePath $Launcher -ArgumentList @('--uninstall-service') -Verb RunAs -Wait -PassThru -ErrorAction Stop
