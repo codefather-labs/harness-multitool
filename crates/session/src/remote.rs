@@ -604,8 +604,13 @@ impl DaemonHost {
                 // by the daemon that will run it; the chart it names is kept for the approval.
                 if self.orchestra.lock().expect("orchestra").pipeline.contains_key(&session) {
                     let flowchart = op["flowchart"].as_u64().ok_or(harness_core::engine::PIPELINE_CHART_NEEDED)?;
-                    let client = harness_daemon::client::Client::find(&self.data_dir).ok_or("the daemon is not reachable: the plan's chart cannot be checked")?;
-                    client.conversation_op(&json!({"op": "plan_pipeline_check", "root": window.root, "flowchart": flowchart}))?;
+                    // Checked by the daemon before this op came (journal#2390): asking it now, with
+                    // the windows held, could wait on itself.
+                    match &op["chart_check"] {
+                        check if check["ok"] == true => {}
+                        check if check["error"].is_string() => return Err(check["error"].as_str().unwrap_or_default().to_string()),
+                        _ => return Err("the plan's chart was not checked: the op came without the daemon's check; call this again".to_string()),
+                    }
                     let mut orchestra = self.orchestra.lock().expect("orchestra");
                     orchestra.pipeline.insert(session.clone(), PipelinePlan { flowchart: Some(flowchart), exit_at_end: op["exit_at_end"] == true });
                     self.save_orchestra(&orchestra);

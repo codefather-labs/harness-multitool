@@ -793,6 +793,21 @@ impl Daemon {
                 Err(error) => (400, json!({"error": error})),
             };
         }
+        // A delegate's plan exit that names its chart (CON-226 as amended): the chart is checked
+        // here, before the window takes the op, and the window gets the verdict with it. The window
+        // holds its lock while it handles an op, so it asks the daemon nothing then (journal#2390).
+        let window = window.to_string();
+        let window = window.as_str();
+        let mut input = input.clone();
+        if input["op"] == "mode__plan_exit"
+            && let Some(map) = input["flowchart"].as_u64()
+            && let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()).map(str::to_string).or_else(|| host.open_windows().into_iter().find(|w| w.id == window).map(|w| w.root))
+        {
+            input["chart_check"] = match self.plan_pipeline_op("plan_pipeline_check", "", &root, true, &json!({"flowchart": map})) {
+                (200, _) => json!({"ok": true}),
+                (_, reply) => json!({"error": reply["error"]}),
+            };
+        }
         match host.op(window, &input) {
             Ok(reply) => (200, reply),
             Err(error) => (400, json!({"error": error})),
