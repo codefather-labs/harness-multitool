@@ -46,6 +46,19 @@ const INTERRUPT_WAIT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const ENDING: Duration = Duration::from_secs(3);
 
+/// Context window in tokens for an Antigravity model id (`claude-*` = 1,000,000;
+/// `gpt-oss-*` = 128,000; `gemini-*` and default = 1,048,576).
+pub fn model_context_window(model: &str) -> u64 {
+    let m = model.trim().to_ascii_lowercase();
+    if m.starts_with("claude-") {
+        1_000_000
+    } else if m.starts_with("gpt-oss-") {
+        128_000
+    } else {
+        1_048_576
+    }
+}
+
 /// What one ACP notification or prompt response maps to in the harness's event log.
 #[derive(Debug, PartialEq)]
 pub enum Mapped {
@@ -65,6 +78,8 @@ pub struct Mapper {
     active_bg: BTreeMap<String, BackgroundTask>,
     last_used_tokens: Option<u64>,
     last_window_tokens: Option<u64>,
+    error_probe: String,
+    probe_released: bool,
 }
 
 impl Mapper {
@@ -76,6 +91,22 @@ impl Mapper {
         if !self.started {
             self.started = true;
             out.push(Mapped::Event(Event::TurnStarted { turn: self.turn, provider: NAME.to_string(), model: self.model.clone() }));
+            if self.last_window_tokens.is_none() && !self.model.is_empty() {
+                let tokens = model_context_window(&self.model);
+                self.last_window_tokens = Some(tokens);
+                out.push(Mapped::Event(Event::ContextWindow { tokens }));
+            }
+        }
+    }
+
+    fn flush_probe(&mut self, out: &mut Vec<Mapped>) {
+        if !self.probe_released {
+            self.probe_released = true;
+            if !self.error_probe.is_empty() {
+                self.ensure_started(out);
+                let text = std::mem::take(&mut self.error_probe);
+                out.push(Mapped::Event(Event::TextDelta { text }));
+            }
         }
     }
 
@@ -93,14 +124,29 @@ impl Mapper {
             if !msg["error"].is_null() {
                 let err_msg = msg["error"]["message"].as_str().unwrap_or("Antigravity reported an error").to_string();
                 if self.interrupted {
+                    self.flush_probe(&mut out);
                     self.finish_turn(&Value::Null, StopReason::EndTurn, &mut out);
                     out.push(Mapped::End(Ok(())));
+                } else if harness_api::is_prompt_too_long(&err_msg) {
+                    self.error_probe.clear();
+                    self.probe_released = false;
+                    self.started = false;
+                    out.push(Mapped::End(Err(format!("{} {err_msg}", harness_api::PROMPT_TOO_LONG_PREFIX))));
                 } else {
+                    self.flush_probe(&mut out);
                     out.push(Mapped::Event(Event::Error { source: NAME.to_string(), message: err_msg.clone() }));
                     out.push(Mapped::End(Err(err_msg)));
                 }
                 return out;
             }
+            if !self.probe_released && !self.error_probe.is_empty() && harness_api::is_prompt_too_long(&self.error_probe) {
+                let detail = std::mem::take(&mut self.error_probe).trim().to_string();
+                self.probe_released = false;
+                self.started = false;
+                out.push(Mapped::End(Err(format!("{} {detail}", harness_api::PROMPT_TOO_LONG_PREFIX))));
+                return out;
+            }
+            self.flush_probe(&mut out);
             let result = &msg["result"];
             let stop = match result["stopReason"].as_str() {
                 Some("max_tokens") => StopReason::MaxTokens,
@@ -131,6 +177,8 @@ impl Mapper {
         let usage = Usage { input, output, cache_read, cache_write };
         out.push(Mapped::Event(Event::TurnFinished { turn: self.turn, stop, usage, cost_micro_usd: None }));
         self.started = false;
+        self.probe_released = false;
+        self.error_probe.clear();
         self.turn += 1;
     }
 
@@ -138,15 +186,29 @@ impl Mapper {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
         match kind {
             "agent_thought_chunk" => {
+                self.flush_probe(out);
                 self.ensure_started(out);
                 if let Some(text) = update["content"]["text"].as_str().filter(|t| !t.is_empty()) {
                     out.push(Mapped::Event(Event::ThinkingDelta { text: text.to_string() }));
                 }
             }
             "agent_message_chunk" => {
-                self.ensure_started(out);
                 if let Some(text) = update["content"]["text"].as_str().filter(|t| !t.is_empty()) {
-                    out.push(Mapped::Event(Event::TextDelta { text: text.to_string() }));
+                    if !self.probe_released {
+                        self.error_probe.push_str(text);
+                        let trimmed = self.error_probe.trim_start();
+                        let might_be_error = trimmed.is_empty()
+                            || trimmed.starts_with('⚠')
+                            || trimmed.starts_with("request failed")
+                            || "⚠".starts_with(trimmed)
+                            || "request failed".starts_with(trimmed);
+                        if !might_be_error || self.error_probe.len() > 1024 {
+                            self.flush_probe(out);
+                        }
+                    } else {
+                        self.ensure_started(out);
+                        out.push(Mapped::Event(Event::TextDelta { text: text.to_string() }));
+                    }
                 }
             }
             "usage_update" => {
@@ -161,6 +223,7 @@ impl Mapper {
                 }
             }
             "tool_call" | "tool_call_update" => {
+                self.flush_probe(out);
                 self.ensure_started(out);
                 let id = update["toolCallId"].as_str().unwrap_or_default().to_string();
                 if id.is_empty() {
@@ -326,20 +389,28 @@ pub struct Agy {
 
 impl Agy {
     /// Settings: `binary` (default `"agy"`), `environment` (`"isolated"` by default, or `"user"`),
-    /// `permissions` (`"skip"` to bypass prompts), `sandbox` (`true` for `--sandbox`),
+    /// `permissions` (`"skip"` by default for user sessions; `"ask"` to prompt on tool calls; always
+    /// `"ask"` on orchestra slaves), `sandbox` (`true` for `--sandbox`),
     /// `harness_plans` (`true` when the harness holds plan mode instead of `agy`'s own artifact mode).
     pub fn new(model: &str, root: &str, settings: &Value) -> Self {
+        let is_slave = settings["slave"] == true;
+        let skip_permissions = !is_slave
+            && match settings.get("permissions") {
+                Some(Value::String(s)) => !matches!(s.as_str(), "ask" | "prompt"),
+                Some(Value::Bool(b)) => *b,
+                _ => true,
+            };
         Agy {
             binary: settings["binary"].as_str().unwrap_or("agy").to_string(),
             model: model.to_string(),
             root: root.to_string(),
             own_environment: settings["environment"] == "user",
-            skip_permissions: settings["permissions"] == "skip",
+            skip_permissions,
             sandbox: settings["sandbox"] == true,
             // Default to the harness's plan mode so plans write journal entries, mind maps and
             // flowcharts (CON-117) instead of Antigravity's internal implementation_plan.md artifact.
             harness_plans: settings.get("harness_plans").and_then(Value::as_bool).unwrap_or(true),
-            is_slave: settings["slave"] == true,
+            is_slave,
             environment: None,
             mcp: None,
             readable_dir: None,
@@ -773,7 +844,12 @@ impl Agy {
                             if mapper.interrupted {
                                 return Ok(stopped_end(&unechoed));
                             }
-                            res.map_err(PluginError::new)?;
+                            if let Err(err) = res {
+                                if harness_api::is_prompt_too_long(&err) {
+                                    *slot = None;
+                                }
+                                return Err(PluginError::new(err));
+                            }
                             break;
                         }
                     }
@@ -1062,11 +1138,17 @@ mod tests {
         let isolated = Agy::new("m1", "/r", &json!({})).with_environment(env.clone()).with_mcp(harness_mcp.clone()).with_readable_dir(Some("/specs".into()));
         let iso_args = isolated.args();
         assert!(iso_args.contains(&"--include-default-customizations=false".to_string()));
+        assert!(iso_args.contains(&"--dangerously-skip-permissions".to_string()), "skip permissions is on by default for user sessions");
         assert!(iso_args.windows(2).any(|w| w[0] == "--gemini-dir" && w[1] == gemini.to_string_lossy()));
         assert!(iso_args.windows(2).any(|w| w == ["--add-dir", "/specs"]));
         assert_eq!(isolated.acp_mcp_servers().len(), 2, "isolated excludes user servers");
 
-        let user_mode = Agy::new("m1", "/r", &json!({"environment": "user", "permissions": "skip"})).with_environment(env).with_mcp(harness_mcp);
+        let ask_mode = Agy::new("m1", "/r", &json!({"permissions": "ask"})).args();
+        assert!(!ask_mode.contains(&"--dangerously-skip-permissions".to_string()), "explicit ask disables skip");
+        let slave_mode = Agy::new("m1", "/r", &json!({"slave": true, "permissions": "skip"})).args();
+        assert!(!slave_mode.contains(&"--dangerously-skip-permissions".to_string()), "slaves never skip permissions");
+
+        let user_mode = Agy::new("m1", "/r", &json!({"environment": "user"})).with_environment(env).with_mcp(harness_mcp);
         let user_args = user_mode.args();
         assert!(!user_args.contains(&"--include-default-customizations=false".to_string()));
         assert!(user_args.contains(&"--dangerously-skip-permissions".to_string()));
@@ -1158,7 +1240,7 @@ for line in sys.stdin:
             Ok(())
         });
 
-        let agy = Agy::new("gemini-4-hydrogen-low", &dir.path().to_string_lossy(), &json!({"binary": fake.to_string_lossy()})).with_permission_gate(Some(gate));
+        let agy = Agy::new("gemini-4-hydrogen-low", &dir.path().to_string_lossy(), &json!({"binary": fake.to_string_lossy(), "permissions": "ask"})).with_permission_gate(Some(gate));
         let (never, none) = (|| false, || None);
         let mut events = Vec::new();
         let req = BackendRequest { prompt: "hello", session: None, system: Some("sys"), plan_mode: false, protocol: None, fork: false, cost_total_micro_usd: 0, turn: 1, stopped: &never, next_message: &none, woken: false };
@@ -1181,5 +1263,50 @@ for line in sys.stdin:
         let end2 = pollster::block_on(agy.run(req2, &mut |_| true)).unwrap();
         assert_eq!(end2, BackendEnd::Stopped);
         assert!(began.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn prompt_too_long_chunk_and_model_context_windows_are_detected() {
+        assert_eq!(model_context_window("claude-opus-5-5-medium"), 1_000_000);
+        assert_eq!(model_context_window("claude-sonnet-4-6"), 1_000_000);
+        assert_eq!(model_context_window("gemini-4-carbon-medium"), 1_048_576);
+        assert_eq!(model_context_window("gpt-oss-120b-medium"), 128_000);
+
+        let mut mapper = Mapper::new(10, "claude-opus-5-5-medium");
+        let chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "\n⚠ request failed (code 400): prompt is too long: 1176509 tokens > 1000000 maximum\n"}
+                }
+            }
+        });
+        assert!(mapper.message(&chunk, Some(7)).is_empty(), "held until prompt response confirms overflow");
+        let done = json!({"jsonrpc": "2.0", "id": 7, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 0, "outputTokens": 0}}});
+        let mapped = mapper.message(&done, Some(7));
+        assert!(
+            !mapped.iter().any(|m| matches!(m, Mapped::Event(Event::TextDelta { .. } | Event::TurnFinished { .. }))),
+            "overflow error chunk does not pollute transcript: {mapped:?}"
+        );
+        assert!(
+            mapped.iter().any(|m| matches!(m, Mapped::End(Err(err)) if harness_api::is_prompt_too_long(err))),
+            "overflow surfaces as prompt_too_long error: {mapped:?}"
+        );
+
+        // Ordinary warning text that is NOT a context overflow flushes normally at turn end.
+        let mut mapper2 = Mapper::new(11, "claude-opus-5-5-medium");
+        let warn = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {"sessionId": "s1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "⚠ minor lint warning"}}}
+        });
+        let _ = mapper2.message(&warn, Some(8));
+        let mapped2 = mapper2.message(&json!({"jsonrpc": "2.0", "id": 8, "result": {"stopReason": "end_turn", "usage": {}}}), Some(8));
+        assert!(mapped2.contains(&Mapped::Event(Event::ContextWindow { tokens: 1_000_000 })));
+        assert!(mapped2.contains(&Mapped::Event(Event::TextDelta { text: "⚠ minor lint warning".into() })));
+        assert!(mapped2.contains(&Mapped::End(Ok(()))));
     }
 }

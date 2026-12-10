@@ -79,6 +79,22 @@ impl std::error::Error for PluginError {}
 
 pub type PluginResult<T> = Result<T, PluginError>;
 
+/// Prefix marking a backend error caused by exceeding the model's context window, so the engine
+/// can compact earlier history and retry automatically.
+pub const PROMPT_TOO_LONG_PREFIX: &str = "prompt_too_long:";
+
+/// Whether an error message from a model provider or delegate CLI indicates context window overflow.
+pub fn is_prompt_too_long(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.starts_with(PROMPT_TOO_LONG_PREFIX)
+        || lower.contains("prompt is too long")
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || (lower.contains("exceeds the maximum") && lower.contains("token"))
+        || (lower.contains("too many tokens")
+            && (lower.contains("prompt") || lower.contains("context") || lower.contains("input")))
+}
+
 /// What every plan's mind map is (CON-117), the one wording of it for prompts and refusals; rows
 /// W-33 and W-34 of the workflow file say the same to whoever reads that.
 #[macro_export]

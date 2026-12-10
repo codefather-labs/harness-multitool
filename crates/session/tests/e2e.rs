@@ -2831,7 +2831,7 @@ for line in sys.stdin:
         gate_seen.lock().unwrap().push(tool.to_string());
         Ok(())
     });
-    let agy = harness_backend_agy::Agy::new("m", &root, &json!({"kind": "agy", "binary": fake, "slave": true, "harness_plans": true}))
+    let agy = harness_backend_agy::Agy::new("m", &root, &json!({"kind": "agy", "binary": fake, "permissions": "skip", "slave": true, "harness_plans": true}))
         .with_permission_gate(Some(gate));
     let mut events = Vec::new();
     let end = pollster::block_on(harness_api::AgentBackend::run(
@@ -2860,4 +2860,182 @@ for line in sys.stdin:
     assert!(argv.contains("--include-default-customizations=false") && !argv.contains("--dangerously-skip-permissions"), "{argv}");
     assert_eq!(std::fs::read_to_string(&outcomes_log).unwrap(), "deny,deny,allow");
     assert_eq!(*gate_calls.lock().unwrap(), vec!["run_command".to_string()]);
+}
+
+/// Switching from `agy` (`gemini-4-carbon-medium`, 1,048,576 tokens) to `agy`
+/// (`claude-opus-5-5-medium`, 1,000,000 tokens) when the trajectory exceeds 1,000,000 tokens
+/// triggers `⚠ request failed (code 400): prompt is too long: ... > 1000000 maximum`. The engine
+/// intercepts it without polluting the transcript, compacts earlier history into a new `agy`
+/// trajectory with the compaction note, resets the live ACP process, and completes the turn.
+#[cfg(unix)]
+#[test]
+fn agy_auto_compacts_and_retries_when_switching_to_claude_opus_hits_prompt_too_long() {
+    use harness_api::ConversationFormat;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("agy-overflow-root");
+    let data = temp_dir("agy-overflow-data");
+    let home = temp_dir("agy-overflow-home");
+    let gemini_dir = format!("{home}/gemini");
+    let agy_dir = format!("{gemini_dir}/antigravity-cli");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+
+    let args_log = format!("{home}/agy-default-args.txt");
+    // Fake agy that records argv (verifying `--dangerously-skip-permissions` is on by default),
+    // rejects the first `claude-opus-5-5-medium` turn on an uncompacted (>= 6 steps) trajectory
+    // with the exact CCPA 400 chunk, and succeeds once compacted into a fresh session id.
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, os, sqlite3, sys, uuid
+
+args = sys.argv[1:]
+if args[:2] == ["login", "--status"]:
+    print("Signed in as dev@example.com (Google OAuth).")
+    sys.exit(0)
+open({args_log:?}, "w").write(" ".join(args))
+
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f; n >>= 7
+        if n: out.append(b | 0x80)
+        else: out.append(b); return bytes(out)
+def pb_u64(f, n): return b"" if n == 0 else varint((f << 3) | 0) + varint(n)
+def pb_u64_always(f, n): return varint((f << 3) | 0) + varint(n)
+def pb_bytes(f, b): return varint((f << 3) | 2) + varint(len(b)) + b
+def pb_str(f, s): return b"" if not s else pb_bytes(f, s.encode())
+def pb_ts(f, s=1796910000): return pb_bytes(f, pb_u64(1, s) + pb_u64(2, 0))
+
+agy_dir = os.environ["MULTITOOL_AGY_DIR"]
+os.makedirs(os.path.join(agy_dir, "conversations"), exist_ok=True)
+sid = None
+model = ""
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif method in ("session/new", "session/resume", "session/fork"):
+        sid = params.get("sessionId") or str(uuid.uuid4())
+        db = os.path.join(agy_dir, "conversations", f"{{sid}}.db")
+        if method == "session/resume" and not os.path.exists(db):
+            print(json.dumps({{"jsonrpc": "2.0", "id": rid, "error": {{"code": -32603, "message": "not found"}}}}), flush=True)
+            continue
+        conn = sqlite3.connect(db)
+        conn.executescript("""
+            PRAGMA user_version = 1;
+            CREATE TABLE IF NOT EXISTS trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+            CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id text DEFAULT 'main' PRIMARY KEY, data blob);
+        """)
+        if conn.execute("SELECT COUNT(*) FROM trajectory_meta").fetchone()[0] == 0:
+            conn.execute("INSERT INTO trajectory_meta VALUES (?, ?, 17, 1)", (str(uuid.uuid4()), sid))
+        conn.commit(); conn.close()
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": sid}}}}), flush=True)
+    elif method == "session/set_model":
+        model = params.get("modelId", "")
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
+    elif method in ("session/set_mode", "session/close"):
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        clean = text.rsplit("\n\n", 1)[-1] if "[from the harness] " in text else text
+        db = os.path.join(agy_dir, "conversations", f"{{sid}}.db")
+        conn = sqlite3.connect(db)
+        row = conn.execute("SELECT MAX(idx) FROM steps WHERE status = 3").fetchone()
+        idx = 0 if row[0] is None else row[0] + 1
+        if model.startswith("claude-") and idx >= 6:
+            conn.close()
+            err_text = "\n⚠ request failed (code 400): prompt is too long: 1176509 tokens > 1000000 maximum\n"
+            print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": err_text}}}}}}}}), flush=True)
+            print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 0, "outputTokens": 0}}}}}}), flush=True)
+            continue
+        tid = conn.execute("SELECT trajectory_id FROM trajectory_meta LIMIT 1").fetchone()[0]
+        reply = f"{{model}} answered {{clean}} at idx={{idx}}"
+        sref0 = pb_str(1, tid) + pb_u64(2, idx) + pb_u64(3, 1) + pb_str(4, sid)
+        m0 = pb_ts(1) + pb_u64(3, 1) + pb_str(12, str(uuid.uuid4())) + pb_bytes(20, sref0) + pb_str(35, "a"*32)
+        u0 = pb_bytes(20, pb_str(1, clean))
+        p0 = pb_u64_always(1, 14) + pb_u64_always(4, 3) + pb_bytes(5, m0) + pb_bytes(19, u0)
+        conn.execute("INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, 14, 3, 0, ?, ?, 0)", (idx, m0, p0))
+        idx += 1
+        sref1 = pb_str(1, tid) + pb_u64(2, idx) + pb_u64(3, 1) + pb_str(4, sid)
+        m1 = pb_ts(1) + pb_u64(3, 2) + pb_str(12, str(uuid.uuid4())) + pb_bytes(20, sref1) + pb_str(35, "b"*32)
+        rp = pb_str(1, reply) + pb_str(6, "b"*32) + pb_str(8, reply) + pb_u64(12, 2)
+        p1 = pb_u64_always(1, 15) + pb_u64_always(4, 3) + pb_bytes(5, m1) + pb_bytes(20, rp)
+        conn.execute("INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, 15, 3, 0, ?, ?, 0)", (idx, m1, p1))
+        idx += 1
+        conn.commit(); conn.close()
+        tr_dir = os.path.join(agy_dir, "brain", sid, ".system_generated", "logs")
+        os.makedirs(tr_dir, exist_ok=True)
+        with open(os.path.join(tr_dir, "transcript.jsonl"), "a") as tf:
+            tf.write(json.dumps({{"step_index": idx - 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-11T10:00:00.000Z", "content": "<USER_REQUEST>\n" + clean + "\n</USER_REQUEST>"}}) + "\n")
+            tf.write(json.dumps({{"step_index": idx - 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-11T10:00:00.000Z", "content": reply}}) + "\n")
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": reply}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 100, "outputTokens": 20}}}}}}), flush=True)
+"#
+    );
+    let fake_agy = format!("{home}/agy-overflow-fake");
+    std::fs::write(&fake_agy, script).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (url, _) = fake_endpoint(vec![]);
+    let factory = |model: &str| {
+        let mut s = settings(&url, "k");
+        s.provider = "agy".into();
+        s.model = model.into();
+        s.providers.insert("agy".into(), json!({"kind": "agy", "binary": fake_agy}));
+        assert_eq!(
+            s.context_window(),
+            if model.starts_with("claude-") { 1_000_000 } else { 1_048_576 }
+        );
+        let mut env = harness_session::this_environment();
+        env.insert(harness_backend_agy::GEMINI_DIR_VAR.into(), gemini_dir.clone());
+        env.insert(harness_backend_agy::conversations::AGY_DIR_VAR.into(), agy_dir.clone());
+        harness_session::with_host(s, root.clone(), data.clone().into(), harness_session::Host { environment: Some(Arc::new(env)), ..Default::default() })
+    };
+
+    // 1. Run 3 turns on gemini-4-carbon-medium (6 steps in old_id.db)
+    let mut sessions = Sessions::new(factory("gemini-4-carbon-medium"), root.clone());
+    let (before_entries, ends, _) = drive(&mut sessions, &["turn-1", "turn-2", "turn-3"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput", "AwaitingInput", "AwaitingInput"]);
+    let default_argv = std::fs::read_to_string(&args_log).unwrap();
+    assert!(default_argv.contains("--dangerously-skip-permissions"), "skip permissions is enabled by default: {default_argv}");
+    let old_id = before_entries
+        .iter()
+        .find_map(|e| if let Event::BackendSession { id } = &e.event { Some(id.clone()) } else { None })
+        .expect("initial agy session id");
+    let agy_form = harness_backend_agy::conversations::AgyConversations::new(&agy_dir);
+    assert!(agy_form.exists(&root, &old_id));
+
+    // 2. Switch model to claude-opus-5-5-medium: old_id has 6 steps -> hits 400 prompt is too long ->
+    // engine auto-compacts into a new agy conversation and retries seamlessly!
+    sessions.set_factory(factory("claude-opus-5-5-medium"));
+    assert!(sessions.rebind(1));
+    let (entries, ends, _) = drive(&mut sessions, &["turn-4-after-switch"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"], "{entries:?}");
+
+    assert!(
+        !entries.iter().any(|e| matches!(&e.event, Event::TextDelta { text } if text.contains("prompt is too long"))),
+        "400 overflow chunk was suppressed from transcript: {entries:?}"
+    );
+    assert!(entries.iter().any(|e| matches!(&e.event, Event::Compacted { .. })), "compaction recorded");
+    assert!(entries.iter().any(|e| matches!(&e.event, Event::BackendCompacted)), "COMPACTED banner emitted");
+    assert!(
+        entries.iter().any(|e| matches!(&e.event, Event::TextDelta { text } if text.contains("claude-opus-5-5-medium answered turn-4-after-switch"))),
+        "retried turn succeeded on claude-opus-5-5-medium: {entries:?}"
+    );
+
+    let after_convs = agy_form.list(&root).unwrap();
+    assert_eq!(after_convs.len(), 1, "new compacted trajectory synthesized into summaries index");
+    let new_id = &after_convs[0].id;
+    assert_ne!(new_id, &old_id);
+    assert!(agy_form.exists(&root, &old_id), "old trajectory file preserved untouched");
+    let compacted_read = agy_form.read(&root, new_id).unwrap();
+    assert!(
+        compacted_read.entries.iter().any(|e| matches!(&e.event, Event::UserMessage { text } if text.contains("The earlier part of this conversation was compacted"))),
+        "compacted trajectory starts with summary note"
+    );
 }

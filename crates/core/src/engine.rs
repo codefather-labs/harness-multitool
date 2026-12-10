@@ -287,7 +287,10 @@ impl Engine {
         let own = self.parts.backend.as_ref().and_then(|b| b.own_process());
         let held = self.form().is_some_and(|(format, link)| format.held_by(&link.id, own).is_some());
         if connecting && !held {
-            if let Err(message) = self.bring_in_line() {
+            let on_agy = self.parts.conversations.as_ref().is_some_and(|f| f.name() == "agy");
+            if on_agy && let Err(message) = self.compact_for_delegate(false, false).await {
+                failed = Some(message);
+            } else if let Err(message) = self.bring_in_line() {
                 failed = Some(message);
             } else if self.parts.backend.is_some() {
                 if let Err(message) = self.hand_over().await {
@@ -743,23 +746,171 @@ impl Engine {
     /// With `holding_prompt`, a last message of the user's own words stays out: it goes as the prompt.
     fn write_whole(&self, format: &Rc<dyn harness_api::ConversationFormat>, holding_prompt: bool) -> Result<Option<String>, String> {
         let state = self.state.borrow();
-        let messages = &state.messages[state.compacted_upto.min(state.messages.len())..];
+        let cut = state.compacted_upto.min(state.messages.len());
+        let messages = &state.messages[cut..];
         let prompt_pending = holding_prompt && messages.last().is_some_and(|m| m.role == harness_api::Role::User);
-        if !prompt_pending && harness_api::is_provider_ready(messages) {
+        if cut == 0 && !prompt_pending && harness_api::is_provider_ready(messages) {
             if messages.is_empty() {
                 return Ok(None);
             }
             return format.write(&self.root, &self.session, messages).map(Some).map_err(|e| e.to_string());
         }
         let mut history = harness_api::provider_ready(messages);
+        let note = (cut > 0 && !Self::starts_with_summary(&history)).then(|| Self::compaction_note(&state.messages[..cut]));
         drop(state);
         if holding_prompt {
             Self::without_prompt(&mut history);
+        }
+        if let Some(note) = note {
+            if history.is_empty() {
+                history.push(harness_api::Message::user(note));
+                history.push(harness_api::Message {
+                    role: harness_api::Role::Assistant,
+                    content: vec![Content::Text { text: "[compacted history acknowledged]".into() }],
+                });
+            } else {
+                match history.first_mut() {
+                    Some(first) if first.role == harness_api::Role::User => first.content.insert(0, Content::Text { text: note }),
+                    _ => history.insert(0, harness_api::Message::user(note)),
+                }
+            }
         }
         if history.is_empty() {
             return Ok(None);
         }
         format.write(&self.root, &self.session, &history).map(Some).map_err(|e| e.to_string())
+    }
+
+    fn starts_with_summary(messages: &[harness_api::Message]) -> bool {
+        messages.first().is_some_and(|m| {
+            m.content.first().is_some_and(|c| match c {
+                Content::Text { text } => {
+                    text.starts_with("[a summary of the conversation so far]")
+                        || text.starts_with("[The earlier part of this conversation was compacted")
+                }
+                _ => false,
+            })
+        })
+    }
+
+    fn compaction_note(left_out: &[harness_api::Message]) -> String {
+        let mut asks = Vec::new();
+        let mut tools = std::collections::BTreeMap::<&str, usize>::new();
+        for m in left_out {
+            for c in &m.content {
+                match c {
+                    Content::Text { text } if m.role == harness_api::Role::User => asks.push(text.as_str()),
+                    Content::ToolUse { name, .. } => *tools.entry(name).or_default() += 1,
+                    _ => {}
+                }
+            }
+        }
+        let tools: Vec<String> = tools.iter().map(|(name, n)| format!("{name} x{n}")).collect();
+        let start = asks.len().saturating_sub(20);
+        let asks = &asks[start..];
+        let last = asks.len().saturating_sub(1);
+        let asks: Vec<String> = asks
+            .iter()
+            .enumerate()
+            .map(|(i, ask)| {
+                if i == last {
+                    ask.chars().take(4000).collect()
+                } else {
+                    ask.lines().next().unwrap_or_default().chars().take(160).collect()
+                }
+            })
+            .collect();
+        format!(
+            "[The earlier part of this conversation was compacted and is no longer shown. Recent asks before compaction: {}. Tools used: {}. Decisions and findings are in the journal: use journal_search and journal_get.]",
+            if asks.is_empty() { "nothing".to_string() } else { asks.join(" | ") },
+            if tools.is_empty() { "none".to_string() } else { tools.join(", ") },
+        )
+    }
+
+    fn estimate_tokens(messages: &[harness_api::Message]) -> u64 {
+        let bytes: usize = messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .map(|c| match c {
+                Content::Text { text } => text.len(),
+                Content::ToolUse { input, name, .. } => input.to_string().len() + name.len(),
+                Content::ToolResult { output, .. } => output.len(),
+                Content::Opaque { block } => block.to_string().len(),
+            })
+            .sum();
+        bytes as u64 / 4
+    }
+
+    fn valid_cuts(messages: &[harness_api::Message], start: usize, end: usize) -> Vec<usize> {
+        let is_user_text = |m: &harness_api::Message| m.role == harness_api::Role::User && m.content.iter().any(|c| matches!(c, Content::Text { .. }));
+        (start.max(1)..end.min(messages.len()))
+            .filter(|&i| is_user_text(&messages[i]) || (messages[i].role == harness_api::Role::Assistant && messages[i - 1].role == harness_api::Role::User))
+            .collect()
+    }
+
+    /// Compacts active history when it exceeds the model's context budget (or unconditionally by half
+    /// when `force` is true after a `prompt is too long` provider rejection), writing a fresh
+    /// compacted form under a new id and resetting the live backend process.
+    async fn compact_for_delegate(&self, force: bool, holding_prompt: bool) -> Result<bool, String> {
+        let state = self.state.borrow().clone();
+        let from = state.compacted_upto.min(state.messages.len());
+        let pending_user = holding_prompt && state.messages.last().is_some_and(|m| m.role == harness_api::Role::User);
+        let max_cut = state.messages.len().saturating_sub(usize::from(pending_user));
+        if max_cut <= from && !force {
+            return Ok(false);
+        }
+        let built = self.parts.context.build(&state, self.parts.memory.as_ref(), 0).await.ok();
+        let chosen = if let Some(cut) = built.and_then(|c| c.compacted) {
+            let upto = if cut.upto <= max_cut {
+                cut.upto
+            } else {
+                Self::valid_cuts(&state.messages, from + 1, max_cut).last().copied().unwrap_or(max_cut)
+            };
+            (upto > from || force).then(|| (upto, cut.tokens_before, Self::estimate_tokens(&state.messages[upto..])))
+        } else if force {
+            let points = Self::valid_cuts(&state.messages, from + 1, max_cut);
+            let upto = if !points.is_empty() { points[points.len() / 2] } else { max_cut };
+            let before = Self::estimate_tokens(&state.messages[from..]);
+            let after = Self::estimate_tokens(&state.messages[upto..]);
+            Some((upto, before, after))
+        } else {
+            None
+        };
+        let Some((upto, tokens_before, tokens_after)) = chosen else { return Ok(false) };
+        if upto > from {
+            self.emit(Event::Compacted { upto, tokens_before, tokens_after });
+            self.hooks(HookPoint::PostCompact).await;
+        }
+        if let Some(format) = self.parts.conversations.clone() {
+            let holds = {
+                let s = self.state.borrow();
+                let pend = holding_prompt && s.messages.last().is_some_and(|m| m.role == harness_api::Role::User);
+                s.messages.len().saturating_sub(usize::from(pend))
+            };
+            match self.write_whole(&format, holding_prompt)? {
+                Some(new_id) => {
+                    let cursor = format.tip(&self.root, &new_id).map_err(|e| e.to_string())?;
+                    let source = format.name().to_string();
+                    self.synced(source.clone(), new_id.clone(), cursor, Some(holds));
+                    self.emit(Event::BackendCompacted);
+                    self.emit(Event::Notice {
+                        label: harness_api::HARNESS_LABEL.to_string(),
+                        text: format!("{source}: compacted earlier history ({tokens_before} -> {tokens_after} est. tokens); continuing in {new_id}"),
+                    });
+                }
+                None => {
+                    let source = format.name().to_string();
+                    self.state.borrow_mut().forms.remove(&source);
+                    self.emit(Event::BackendSessionLost);
+                }
+            }
+        } else {
+            self.emit(Event::BackendSessionLost);
+        }
+        if let Some(backend) = &self.parts.backend {
+            backend.reset();
+        }
+        Ok(true)
     }
 
     /// INV-20: what the form gained outside the harness goes into the log. A provider's own
@@ -864,12 +1015,20 @@ impl Engine {
         if self.form().is_some() {
             return self.push_form(true);
         }
+        let should_write = {
+            let state = self.state.borrow();
+            let own_session = |format: &Rc<dyn harness_api::ConversationFormat>| state.backend_session.as_ref().is_some_and(|id| !state.forms.iter().any(|(name, link)| name != format.name() && link.id == *id));
+            self.parts.conversations.as_ref().is_some_and(|format| !own_session(format) && state.messages.len() > 1)
+        };
+        if !should_write {
+            return Ok(());
+        }
+        if self.compact_for_delegate(false, true).await? {
+            return Ok(());
+        }
         let (format, holds) = {
             let state = self.state.borrow();
-            // A session id that is another provider's form is not this backend's own: Codex cannot
-            // resume Claude Code's, nor Claude Code Codex's (CON-134).
-            let own_session = |format: &Rc<dyn harness_api::ConversationFormat>| state.backend_session.as_ref().is_some_and(|id| !state.forms.iter().any(|(name, link)| name != format.name() && link.id == *id));
-            let Some(format) = self.parts.conversations.clone().filter(|format| !own_session(format) && state.messages.len() > 1) else { return Ok(()) };
+            let Some(format) = self.parts.conversations.clone() else { return Ok(()) };
             // The last message is left out only when it is the user's, whose words go as the
             // prompt; on a move there is none, and the form holds everything (journal#935).
             let prompt_pending = state.messages.last().is_some_and(|m| m.role == harness_api::Role::User);
@@ -903,9 +1062,15 @@ impl Engine {
         let source = backend.name().to_string();
         let mut woken = woken;
         let mut next_prompt = None;
+        let mut compact_retries = 0u8;
         loop {
             // A turn it began itself is in its form already, and its process is the one to read.
             if !woken {
+                if source == "agy"
+                    && let Err(message) = self.compact_for_delegate(false, true).await
+                {
+                    return self.fail(&source, message, protocol);
+                }
                 let before = self.form().map(|(_, link)| link.cursor);
                 if let Err(message) = self.hand_over().await {
                     return self.fail(&source, message, protocol);
@@ -985,6 +1150,22 @@ impl Engine {
             // A card and the history both need the end of what will now never end.
             for id in open_calls.take() {
                 self.emit(Event::ToolResult { id, output: harness_api::TOOL_STOPPED.to_string(), is_error: true });
+            }
+            if let Err(e) = &end
+                && compact_retries < 2
+                && !woken
+                && harness_api::is_prompt_too_long(&e.to_string())
+            {
+                compact_retries += 1;
+                match self.compact_for_delegate(true, true).await {
+                    Ok(true) => {
+                        backend.reset();
+                        let _ = self.flush().await;
+                        continue;
+                    }
+                    Ok(false) => {}
+                    Err(message) => return self.fail(&source, message, protocol),
+                }
             }
             woken = false;
             self.record_tip();

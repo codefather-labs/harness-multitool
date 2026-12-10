@@ -91,11 +91,14 @@ impl Settings {
     /// The context window to show for the chosen model.
     pub fn context_window(&self) -> u64 {
         let row = self.providers.get(&self.provider);
+        if row.is_some_and(|p| p["kind"] == harness_backend_agy::NAME && p["context_chosen"] != true) {
+            return harness_backend_agy::model_context_window(&self.model);
+        }
         // An Ollama row runs its model with the window it is sent (CON-190).
         let usual = if self.provider == "anthropic" {
             1_000_000
         } else if row.is_some_and(|p| p["kind"] == harness_backend_agy::NAME) {
-            1_048_576
+            harness_backend_agy::model_context_window(&self.model)
         } else if row.is_some_and(|p| p["kind"] == "ollama") {
             harness_provider_ollama::DEFAULT_CONTEXT
         } else {
@@ -583,7 +586,7 @@ fn isolate_slave(settings: &mut Settings) {
     if row["kind"] == harness_backend_agy::NAME {
         if let Some(row) = row.as_object_mut() {
             row.remove("environment");
-            row.remove("permissions");
+            row.insert("permissions".to_string(), json!("ask"));
             row.insert("harness_plans".to_string(), json!(true));
             row.insert("slave".to_string(), json!(true));
         }

@@ -3882,14 +3882,14 @@ mod tests {
             profile: "default".into(),
             agy_signed: Some(true),
             agy_account: Some("dev@example.com (Google OAuth)".into()),
-            agy_row: (true, false),
+            agy_row: (true, true),
             ..Default::default()
         });
         w.view_mut().status.fields = vec![("ADAPTER".into(), "agy".into()), ("MODEL".into(), "gemini-4-carbon-medium".into())];
         let s = settings_for(&w);
         assert_eq!(s.providers.last().map(|p| p.name.as_str()), Some(AGY_PROVIDER));
         assert_eq!(s.providers[s.provider].name, AGY_PROVIDER);
-        assert_eq!((s.delegate_own, s.delegate_skip), (true, false));
+        assert_eq!((s.delegate_own, s.delegate_skip), (true, true));
         let backend = ratatui::backend::TestBackend::new(100, 24);
         let mut terminal = ratatui::Terminal::new(backend).unwrap();
         let theme = Theme::builtin("dark").unwrap();

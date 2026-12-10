@@ -387,13 +387,13 @@ enum Command {
     /// to the unmodified `claude auth login` in the profile's own Claude Code directory (CON-123). The
     /// harness never sees a Claude token.
     Login {
-        /// `chatgpt`, `claude-code` or `codex`
+        /// `chatgpt`, `claude-code`, `codex` or `agy`
         provider: String,
     },
     /// Sign this profile out: `chatgpt` revokes and clears the token; `claude-code` runs
     /// `claude auth logout` in the profile's Claude Code directory.
     Logout {
-        /// `chatgpt`, `claude-code` or `codex`
+        /// `chatgpt`, `claude-code`, `codex` or `agy`
         provider: String,
     },
     /// The profiles: `list` them, or `add <name>` a new, clean one (CON-120, CON-125).
@@ -404,7 +404,7 @@ enum Command {
     /// Bring in a conversation another agent keeps for this directory; with no id, list them.
     /// The original is only read, and goes on in a fork (ADR 0022).
     Import {
-        /// `claude-code`
+        /// `claude-code`, `codex` or `agy`
         source: String,
         id: Option<String>,
     },
@@ -2358,7 +2358,12 @@ impl Live {
         // Codex in this profile's own folder (journal#913); none when it is not on this machine.
         page.codex_signed = config::load().ok().and_then(|c| config::codex_signed_in(&config::codex_binary(&c), &config::codex_dir(&config::current()).ok()?));
         // Antigravity (`agy`) CLI on this machine (ADR 0033); none when `agy` is not installed.
-        page.agy_row = session.providers.get("agy").map_or((true, false), |row| (row["environment"] == "user", row["permissions"] == "skip"));
+        // User sessions skip permission prompts by default unless explicitly set to `"ask"`.
+        page.agy_row = session.providers.get("agy").map_or((true, true), |row| {
+            let ask = matches!(row.get("permissions"), Some(serde_json::Value::String(s)) if matches!(s.as_str(), "ask" | "prompt"))
+                || row.get("permissions") == Some(&serde_json::Value::Bool(false));
+            (row["environment"] == "user", !ask)
+        });
         if let Some((signed, agy_acc)) = config::load().ok().and_then(|c| config::agy_account(&config::agy_binary(&c))) {
             page.agy_signed = Some(signed);
             page.agy_account = agy_acc;
@@ -2483,7 +2488,10 @@ impl Live {
                 if !parsed.is_empty() {
                     let agy_choices = parsed
                         .into_iter()
-                        .map(|(id, detail)| frontend_tui::model::ModelChoice { id, detail, context: Some(1_048_576) })
+                        .map(|(id, detail)| {
+                            let context = Some(harness_backend_agy::model_context_window(&id));
+                            frontend_tui::model::ModelChoice { id, detail, context }
+                        })
                         .collect();
                     let _ = sender.send((frontend_tui::model::AGY_PROVIDER.to_string(), Ok(agy_choices)));
                 }
@@ -2610,7 +2618,9 @@ impl Live {
             c.session.providers.entry("codex".to_string()).or_insert_with(|| serde_json::json!({"kind": "codex", "context_window": 272_000}));
         }
         if provider == "agy" {
-            c.session.providers.entry("agy".to_string()).or_insert_with(|| serde_json::json!({"kind": "agy", "context_window": 1_048_576}));
+            c.session.providers.entry("agy".to_string()).or_insert_with(|| {
+                serde_json::json!({"kind": "agy", "environment": "user", "permissions": "skip"})
+            });
         }
         if provider == "ollama" {
             c.session.providers.entry("ollama".to_string()).or_insert_with(|| serde_json::json!({"kind": "ollama", "base_url": harness_provider_ollama::DEFAULT_BASE_URL}));
@@ -2636,6 +2646,8 @@ impl Live {
             }
             if skip {
                 object.insert("permissions".to_string(), serde_json::json!("skip"));
+            } else if provider == "agy" {
+                object.insert("permissions".to_string(), serde_json::json!("ask"));
             } else {
                 object.remove("permissions");
             }
@@ -2755,7 +2767,7 @@ impl Live {
                         && !c.session.providers.contains_key(source_name)
                     {
                         let row = if source_name == "agy" {
-                            serde_json::json!({"kind": "agy", "environment": "user", "context_window": 1_048_576})
+                            serde_json::json!({"kind": "agy", "environment": "user", "permissions": "skip"})
                         } else {
                             serde_json::json!({"kind": "claude-code", "environment": "user"})
                         };
