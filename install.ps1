@@ -1,9 +1,9 @@
 ﻿# ============================================================================
 # harness-multitool installer (Windows)
 # ============================================================================
-# Installs the harness, puts it on your PATH, runs the daemon as a task at
-# your logon, and sets Claude Code up for the harness (CON-162), as install.sh
-# does on Linux and macOS.
+# Installs the harness, puts it on your PATH, runs the daemon as the Windows
+# Service multitool-daemon (or a fallback logon Scheduled Task if UAC is
+# declined), and sets Claude Code up for the harness (CON-162, CON-228).
 #
 #   irm https://harness-multitool.dev/install.ps1 | iex
 #   irm <raw url>/install.ps1 | iex   the prebuilt multitool of the latest
@@ -45,7 +45,9 @@ $Exe = Join-Path $BinDir 'multitool.exe'
 $Launcher = Join-Path $BinDir 'multitool-daemon.exe'
 # The harness's own data (sessions, journals, the daemon): the roaming AppData, as the dirs crate gives it.
 $AppData = Join-Path $RoamingHome 'harness-multitool'
+$ServiceName = 'multitool-daemon'
 $TaskName = 'multitool-daemon'
+$script:InstalledKind = 'none'
 $ClaudeDir = Join-Path $UserHome '.claude'
 $HookName = 'harness-selfcheck-reminder.ps1'
 $HookPath = Join-Path (Join-Path $ClaudeDir 'hooks') $HookName
@@ -72,15 +74,15 @@ OPTIONS:
   -NoBuild        With -Local: install target\release\multitool.exe beside
                   this script, as a release's zip has it, without building
   -NoClaudeCode   Without Claude Code as an adapter
-  -NoService      Do not run the daemon as a task at your logon
+  -NoService      Do not run the daemon as a Windows Service (or logon task)
   -NoAgentSetup   Do not install Claude Code's rules and hook
-  -Uninstall      Remove the binary, its PATH entry, the task and the agent
-                  setup; keep your data and the backups
+  -Uninstall      Remove the binary, its PATH entry, the service/task and the
+                  agent setup; keep your data and the backups
   -Help           Show this help
 
 WHAT GETS INSTALLED:
-  $Exe, with that folder on your user PATH
-  the daemon as the Scheduled Task $TaskName, run at your logon
+  $Exe and $Launcher, with that folder on your user PATH
+  the daemon as the Windows Service $ServiceName (or fallback Scheduled Task)
   $ClaudeDir\rules\project-journal.md and cognitive-self-check.md,
   the hook $HookPath, and its UserPromptSubmit entry in
   $ClaudeDir\settings.json; a file of yours that differs is kept beside it
@@ -113,31 +115,93 @@ function Invoke-Quiet([scriptblock]$Command) {
 function Test-DaemonRuns { (Test-Path $Exe) -and ((Invoke-Quiet { & $Exe daemon --status }) -eq 0) }
 
 # ---------------------------------------------------------------------------
-# The daemon as a task at the user's logon (CON-162)
+# The daemon as the Windows Service multitool-daemon (CON-228, fallback task)
 # ---------------------------------------------------------------------------
+function Test-IsElevated {
+    if (-not $OnWindows) { return $false }
+    $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object System.Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-CurrentUserSid {
+    if (-not $OnWindows) { return '' }
+    return [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+}
+
 function Stop-RunningDaemon {
+    if ($OnWindows) {
+        if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+            Log-Info "stopping the Windows Service $ServiceName before updating binaries"
+            $null = Invoke-Quiet { sc.exe stop $ServiceName }
+        }
+        if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        }
+    }
     if (Test-DaemonRuns) {
-        Log-Info 'stopping the daemon that runs now, so the task runs the only one'
+        Log-Info 'stopping the daemon that runs now, so the service runs the only one'
         $null = Invoke-Quiet { & $Exe daemon stop }
+    }
+    if ($OnWindows) {
+        foreach ($i in 1..40) {
+            $held = @(Get-Process -Name 'multitool', 'multitool-daemon' -ErrorAction SilentlyContinue)
+            if ($held.Count -eq 0) { break }
+            Start-Sleep -Milliseconds 250
+        }
     }
 }
 
-function Install-Service {
-    if (-not $OnWindows) { Log-Warn 'not Windows: no Scheduled Task here'; return }
-    Stop-RunningDaemon
-    # The launcher shows no window and starts the daemon with none (CON-228); a build without it
-    # (an older release zip) runs multitool.exe as before.
+function Register-FallbackTask {
     $action = if (Test-Path $Launcher) { New-ScheduledTaskAction -Execute $Launcher } else { New-ScheduledTaskAction -Execute $Exe -Argument 'daemon' }
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) -Hidden
     $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
     Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Settings $settings -Principal $principal -Description 'harness-multitool daemon' -Force | Out-Null
     Start-ScheduledTask -TaskName $TaskName
-    Log-Ok "the daemon runs as the Scheduled Task $TaskName, at your logon"
+    $script:InstalledKind = 'task'
+    Log-Ok "the daemon runs as the fallback Scheduled Task $TaskName, at your logon"
+}
+
+function Install-Service {
+    if (-not $OnWindows) { Log-Warn 'not Windows: no Windows Service here'; return }
+    Stop-RunningDaemon
+    if (-not (Test-Path $Launcher)) {
+        Log-Warn "no $Launcher in this bundle: falling back to the Scheduled Task $TaskName"
+        Register-FallbackTask
+        return
+    }
+    $sid = Get-CurrentUserSid
+    $registered = $false
+    if (Test-IsElevated) {
+        $code = Invoke-Quiet { & $Launcher --install-service --sid $sid }
+        $registered = ($code -eq 0)
+    } else {
+        Log-Info "requesting UAC elevation to register the Windows Service $ServiceName for your account ($sid)"
+        try {
+            $proc = Start-Process -FilePath $Launcher -ArgumentList @('--install-service', '--sid', $sid) -Verb RunAs -Wait -PassThru -ErrorAction Stop
+            $registered = ($proc.ExitCode -eq 0)
+        } catch {
+            $registered = $false
+        }
+    }
+    if ($registered) {
+        # Migrate off any legacy CON-228 Scheduled Task so two daemons never compete.
+        if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
+            Log-Info "migrated off the legacy Scheduled Task $TaskName"
+        }
+        $script:InstalledKind = 'service'
+        Log-Ok "the daemon runs as the Windows Service $ServiceName"
+        return
+    }
+    Log-Warn "could not register the Windows Service $ServiceName (UAC declined or no administrator rights): falling back to the windowless Scheduled Task $TaskName"
+    Register-FallbackTask
 }
 
 function Start-InBackground {
-    Log-Warn 'no task: the daemon is started in the background, and does not come back after you log out'
+    Log-Warn 'no service: the daemon is started in the background, and does not come back after you log out'
     if (-not (Test-DaemonRuns)) {
         if (Test-Path $Launcher) { Start-Process -FilePath $Launcher } else { Start-Process -FilePath $Exe -ArgumentList 'daemon' -WindowStyle Hidden }
     }
@@ -145,9 +209,25 @@ function Start-InBackground {
 
 function Uninstall-Service {
     if (-not $OnWindows) { return }
+    Stop-RunningDaemon
+    if (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue) {
+        $removed = $false
+        if (Test-Path $Launcher) {
+            if (Test-IsElevated) {
+                $removed = ((Invoke-Quiet { & $Launcher --uninstall-service }) -eq 0)
+            } else {
+                try {
+                    $proc = Start-Process -FilePath $Launcher -ArgumentList @('--uninstall-service') -Verb RunAs -Wait -PassThru -ErrorAction Stop
+                    $removed = ($proc.ExitCode -eq 0)
+                } catch { $removed = $false }
+            }
+        } elseif (Test-IsElevated) {
+            $removed = ((Invoke-Quiet { sc.exe delete $ServiceName }) -eq 0)
+        }
+        if ($removed) { Log-Ok "removed the Windows Service $ServiceName" } else { Log-Warn "could not remove the Windows Service $ServiceName (run in an elevated terminal to delete it)" }
+    }
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        if (Test-Path $Exe) { $null = Invoke-Quiet { & $Exe daemon stop } }
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
         Log-Ok "removed the Scheduled Task $TaskName"
     }
@@ -398,6 +478,9 @@ function Install-Release {
         if (-not (Test-Path $script) -or -not (Test-Path (Join-Path $bundle 'target\release\multitool.exe'))) { Log-Error 'the download is not a multitool bundle: nothing installed'; exit 1 }
         if ($NoClaudeCode) { Log-Warn '-NoClaudeCode only changes a build: the release has Claude Code in it (use -FromSource)' }
         $pass = @{ Local = $true; NoBuild = $true; Yes = $Yes; NoService = $NoService; NoAgentSetup = $NoAgentSetup }
+        # Clean Windows 11 defaults to Get-ExecutionPolicy = Restricted, which blocks loading the
+        # unpacked bundle\install.ps1 from disk even when the bootstrap ran via `irm ... | iex` (journal#2410).
+        try { Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass -Force -ErrorAction SilentlyContinue } catch { }
         & $script @pass
         $code = $LASTEXITCODE
     } finally {
@@ -489,7 +572,7 @@ try {
     if ($LASTEXITCODE -ne 0) { Log-Error 'the installed binary does not run'; exit 1 }
     Log-Ok "it runs: $version"
 
-    if ($NoService) { Start-InBackground } else { try { Install-Service } catch { Log-Error "the task was not registered: $_"; $status = 1; Start-InBackground } }
+    if ($NoService) { Start-InBackground } else { try { Install-Service } catch { Log-Error "the service was not registered: $_"; $status = 1; Start-InBackground } }
     if (-not $NoAgentSetup) { Install-AgentSetup $src }
 
     # What works, before saying it does (CON-162).
@@ -504,7 +587,13 @@ try {
     $answered = $false
     foreach ($i in 1..30) { if (Test-DaemonRuns) { $answered = $true; break }; Start-Sleep -Milliseconds 500 }
     Check 'the daemon answers' { $answered }
-    if (-not $NoService -and $OnWindows) { Check "the task $TaskName is registered" { [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) } }
+    if (-not $NoService -and $OnWindows) {
+        if ($script:InstalledKind -eq 'task') {
+            Check "the task $TaskName is registered" { [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) }
+        } else {
+            Check "the Windows Service $ServiceName is running" { (Get-Service -Name $ServiceName -ErrorAction SilentlyContinue).Status -eq 'Running' }
+        }
+    }
     if (-not $NoAgentSetup -and (Test-Path (Join-Path $src 'assets/claude'))) {
         Check "the rules are in $ClaudeDir\rules" { (Test-Path (Join-Path $ClaudeDir 'rules/project-journal.md')) -and (Test-Path (Join-Path $ClaudeDir 'rules/cognitive-self-check.md')) }
         Check 'the self-check hook runs' { (powershell -NoProfile -ExecutionPolicy Bypass -File $HookPath | ConvertFrom-Json).hookSpecificOutput.hookEventName -eq 'UserPromptSubmit' }

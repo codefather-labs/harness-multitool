@@ -1,8 +1,9 @@
 //! A new terminal window running multitool, opened by the daemon for Telegram's /open and /new
-//! (CON-167). The window runs in a systemd scope of its own, so the daemon's restarts leave it be.
+//! (CON-167). On Linux it runs in a systemd scope of its own, and on Windows it breaks away from
+//! the service supervisor's job object with a new console (`CON-228`), so daemon restarts leave it be.
 //!
 //! The terminal is the one the user names (`[telegram] terminal`, a command the multitool command
-//! line is put after), else the first found of the usual ones. Linux only for now.
+//! line is put after), else the first found of the usual ones.
 
 /// The terminals tried, in order, each with what goes before the command it runs.
 const KNOWN: [(&str, &[&str]); 4] = [("xdg-terminal-exec", &[]), ("ptyxis", &["--new-window", "--"]), ("gnome-terminal", &["--"]), ("x-terminal-emulator", &["-e"])];
@@ -60,21 +61,55 @@ fn on_path(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|dirs| std::env::split_paths(&dirs).any(|dir| dir.join(program).is_file()))
 }
 
+/// The command line that opens a window on Windows: the user's `[telegram] terminal` if named,
+/// else Windows Terminal (`wt.exe -d <root> <command...>`), else `multitool.exe` directly in its
+/// own console (`CREATE_NEW_CONSOLE`).
+pub fn windows_command_line(configured: Option<&str>, root: &str, on_path: impl Fn(&str) -> bool, command: &[String]) -> Vec<String> {
+    if let Some(named) = configured.map(str::trim).filter(|c| !c.is_empty()) {
+        let mut line: Vec<String> = named.split_whitespace().map(str::to_string).collect();
+        line.extend(command.iter().cloned());
+        return line;
+    }
+    if on_path("wt.exe") {
+        let mut line = vec!["wt.exe".to_string(), "-d".to_string(), root.to_string()];
+        line.extend(command.iter().cloned());
+        return line;
+    }
+    command.to_vec()
+}
+
 /// Opens a terminal window running multitool with `args` in `root`. Answers which terminal.
 pub fn open(configured: Option<&str>, root: &str, args: &[&str]) -> Result<String, String> {
-    if !cfg!(target_os = "linux") {
-        return Err("opening a terminal from Telegram works on Linux only for now".to_string());
+    if !cfg!(target_os = "linux") && !cfg!(windows) {
+        return Err("opening a terminal from Telegram works on Linux and Windows only for now".to_string());
     }
     if !std::path::Path::new(root).is_dir() {
         return Err(format!("{root} is not there any more"));
+    }
+    let program = crate::own_program().map_err(|e| e.to_string())?;
+    let mut command = vec![program.to_string_lossy().into_owned(), "--dir".to_string(), root.to_string()];
+    command.extend(args.iter().map(|a| a.to_string()));
+    if cfg!(windows) {
+        let line = windows_command_line(configured, root, on_path, &command);
+        let mut spawn = std::process::Command::new(&line[0]);
+        spawn.args(&line[1..]).current_dir(root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+            spawn.creation_flags(CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB);
+        }
+        let mut child = spawn.spawn().map_err(|e| format!("{}: {e}", line[0]))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok(line[0].clone());
     }
     let display = display_now();
     if !shows(&display) {
         return Err("no graphical session is open: log in to the desktop first".to_string());
     }
-    let program = crate::own_program().map_err(|e| e.to_string())?;
-    let mut command = vec![program.to_string_lossy().into_owned(), "--dir".to_string(), root.to_string()];
-    command.extend(args.iter().map(|a| a.to_string()));
     let line = command_line(configured, on_path, &command)?;
     let mut spawn = harness_platform_native::scope::window_command(&line[0]);
     spawn.args(&line[1..]).envs(display).current_dir(root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
@@ -112,5 +147,13 @@ mod tests {
         assert_eq!(command_line(None, |p| p == "x-terminal-emulator", &cmd()).unwrap()[..3], ["x-terminal-emulator", "-e", "/bin/multitool"]);
         assert!(command_line(None, |_| false, &cmd()).unwrap_err().contains("[telegram] terminal"));
         assert_eq!(command_line(Some("  "), |p| p == "ptyxis", &cmd()).unwrap()[0], "ptyxis", "a blank setting is no setting");
+    }
+
+    #[test]
+    fn windows_terminal_prefers_configured_then_wt_then_direct_console() {
+        let c = vec!["C:\\bin\\multitool.exe".to_string(), "--dir".to_string(), "C:\\proj".to_string(), "--new".to_string()];
+        assert_eq!(windows_command_line(Some("alacritty -e"), "C:\\proj", |_| true, &c)[..2], ["alacritty", "-e"]);
+        assert_eq!(windows_command_line(None, "C:\\proj", |p| p == "wt.exe", &c)[..3], ["wt.exe", "-d", "C:\\proj"]);
+        assert_eq!(windows_command_line(None, "C:\\proj", |_| false, &c), c);
     }
 }

@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 pub const UNIT: &str = "multitool-daemon";
 /// The macOS LaunchAgent's label.
 pub const LAUNCH_AGENT: &str = "dev.multitool.daemon";
-/// The Windows Scheduled Task's name, as install.ps1 registers it.
+/// The Windows Service's name, as `multitool-daemon.exe --install-service` registers it (CON-228).
+pub const WINDOWS_SERVICE: &str = "multitool-daemon";
+/// The fallback Windows Scheduled Task's name, as install.ps1 registers it when UAC is declined.
 pub const TASK: &str = "multitool-daemon";
 
 /// Which service manager runs the daemon.
@@ -22,7 +24,9 @@ pub const TASK: &str = "multitool-daemon";
 pub enum Kind {
     Systemd,
     Launchd,
-    /// A Scheduled Task run at the user's logon (Windows).
+    /// The Windows Service `multitool-daemon` (CON-228).
+    WindowsService,
+    /// A Scheduled Task run at the user's logon (Windows fallback).
     Task,
 }
 
@@ -41,13 +45,69 @@ fn plist(home: &Path) -> PathBuf {
     home.join("Library/LaunchAgents").join(format!("{LAUNCH_AGENT}.plist"))
 }
 
+/// Parses `sc.exe query multitool-daemon` output into its SCM state (`"STOPPED"`, `"START_PENDING"`,
+/// `"STOP_PENDING"`, `"RUNNING"`), or `None` when the service is absent (`1060`) or marked for deletion (`1072`).
+pub fn sc_state(query_stdout: &str) -> Option<&'static str> {
+    if query_stdout.contains("1060") || query_stdout.contains("1072") {
+        return None;
+    }
+    for line in query_stdout.lines() {
+        let trimmed = line.trim();
+        if let Some((_, rhs)) = trimmed.split_once(':') {
+            let code = rhs.split_whitespace().next().unwrap_or_default();
+            if trimmed.contains("RUNNING") || (trimmed.contains("STATE") && code == "4") {
+                return Some("RUNNING");
+            }
+            if trimmed.contains("STOPPED") || (trimmed.contains("STATE") && code == "1") {
+                return Some("STOPPED");
+            }
+            if trimmed.contains("STOP_PENDING") || (trimmed.contains("STATE") && code == "3") {
+                return Some("STOP_PENDING");
+            }
+            if trimmed.contains("START_PENDING") || (trimmed.contains("STATE") && code == "2") {
+                return Some("START_PENDING");
+            }
+        }
+    }
+    None
+}
+
+fn query_windows_service() -> Option<&'static str> {
+    let mut cmd = std::process::Command::new("sc.exe");
+    cmd.args(["query", WINDOWS_SERVICE]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok().filter(|o| o.status.success())?;
+    sc_state(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Diagnostic command a user can run to inspect the service's status.
+pub fn status_command(kind: Kind) -> String {
+    match kind {
+        Kind::Systemd => format!("systemctl --user status {UNIT}"),
+        Kind::Launchd => format!("launchctl list {LAUNCH_AGENT}"),
+        Kind::WindowsService => format!("sc.exe query {WINDOWS_SERVICE}"),
+        Kind::Task => format!("schtasks /Query /TN {TASK} /V /FO LIST"),
+    }
+}
+
 /// The service that runs `data_dir`'s daemon, if one is installed.
 pub fn installed_for(data_dir: &Path) -> Option<Kind> {
     // Windows: the data directory is the roaming AppData's, as the dirs crate gives it.
     if cfg!(windows) {
         let served = PathBuf::from(std::env::var_os("APPDATA")?).join("harness-multitool");
         let same = data_dir.canonicalize().ok().zip(served.canonicalize().ok()).is_some_and(|(a, b)| a == b);
-        return (same && run("schtasks", &["/Query", "/TN", TASK]).is_ok()).then_some(Kind::Task);
+        if !same {
+            return None;
+        }
+        if query_windows_service().is_some() {
+            return Some(Kind::WindowsService);
+        }
+        return run("schtasks", &["/Query", "/TN", TASK]).is_ok().then_some(Kind::Task);
     }
     let home = PathBuf::from(std::env::var_os("HOME")?);
     let ours = |a: &Path, b: &Path| a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a, b)| a == b);
@@ -64,7 +124,15 @@ pub fn installed_for(data_dir: &Path) -> Option<Kind> {
 }
 
 fn run(program: &str, args: &[&str]) -> Result<(), String> {
-    let status = std::process::Command::new(program).args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map_err(|e| format!("{program}: {e}"))?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd.status().map_err(|e| format!("{program}: {e}"))?;
     if status.success() { Ok(()) } else { Err(format!("`{program} {}` ended with {status}", args.join(" "))) }
 }
 
@@ -86,6 +154,12 @@ pub fn start(kind: Kind) -> Result<(), String> {
     match kind {
         Kind::Systemd => run("systemctl", &["--user", "start", UNIT]),
         Kind::Launchd => run("launchctl", &["kickstart", &gui_domain()?]),
+        Kind::WindowsService => {
+            if active(Kind::WindowsService) {
+                return Ok(());
+            }
+            run("sc.exe", &["start", WINDOWS_SERVICE])
+        }
         Kind::Task => run("schtasks", &["/Run", "/TN", TASK]),
     }
 }
@@ -96,6 +170,17 @@ pub fn restart(kind: Kind) -> Result<(), String> {
     match kind {
         Kind::Systemd => run("systemctl", &["--user", "restart", UNIT]),
         Kind::Launchd => run("launchctl", &["kickstart", "-k", &gui_domain()?]),
+        Kind::WindowsService => {
+            let _ = run("sc.exe", &["stop", WINDOWS_SERVICE]);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if query_windows_service() == Some("STOPPED") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(200));
+            }
+            run("sc.exe", &["start", WINDOWS_SERVICE])
+        }
         // The task's end stops its process; the daemon's own stop is not run there.
         Kind::Task => {
             let _ = run("schtasks", &["/End", "/TN", TASK]);
@@ -104,13 +189,31 @@ pub fn restart(kind: Kind) -> Result<(), String> {
     }
 }
 
-/// A restart asked of the daemon by itself (CON-167): systemd is told and the call returns at
-/// once, so the daemon can answer first and is then stopped by its own ExecStop.
+/// A restart asked of the daemon by itself (CON-167): systemd/SCM is told and the call returns at
+/// once, so the daemon can answer first and is then stopped by its service.
 pub fn restart_detached(kind: Kind) -> Result<(), String> {
     match kind {
         Kind::Systemd => run("systemctl", &["--user", "--no-block", "restart", UNIT]),
         Kind::Launchd => run("launchctl", &["kickstart", "-k", &gui_domain()?]),
-        Kind::Task => Err("a restart from Telegram is not done on Windows yet: run `multitool daemon restart`".to_string()),
+        Kind::WindowsService => {
+            let script = format!("Stop-Service -Name '{WINDOWS_SERVICE}' -Force -ErrorAction SilentlyContinue; Start-Service -Name '{WINDOWS_SERVICE}'");
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &script])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                // Break away from the service supervisor's kill-on-close Job so Stop-Service
+                // closing the job does not terminate this helper before Start-Service runs.
+                const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
+            }
+            cmd.spawn().map(|_| ()).map_err(|e| format!("powershell.exe: {e}"))
+        }
+        Kind::Task => Err("a restart from Telegram needs the Windows Service installed: run `multitool daemon restart`".to_string()),
     }
 }
 
@@ -119,6 +222,7 @@ pub fn active(kind: Kind) -> bool {
     match kind {
         Kind::Systemd => run("systemctl", &["--user", "is-active", "--quiet", UNIT]).is_ok(),
         Kind::Launchd => gui_domain().is_ok_and(|domain| run("launchctl", &["print", &domain]).is_ok()),
+        Kind::WindowsService => query_windows_service() == Some("RUNNING"),
         Kind::Task => std::process::Command::new("schtasks")
             .args(["/Query", "/TN", TASK, "/FO", "CSV", "/NH"])
             .stdin(std::process::Stdio::null())
@@ -138,5 +242,22 @@ mod tests {
         std::fs::create_dir_all(&temp).unwrap();
         assert_eq!(installed_for(&temp), None);
         let _ = std::fs::remove_dir_all(&temp);
+    }
+
+    #[test]
+    fn sc_state_parses_windows_scm_states_and_rejects_absent_or_deleting_services() {
+        let running = "SERVICE_NAME: multitool-daemon\n        TYPE               : 10  WIN32_OWN_PROCESS\n        STATE              : 4  RUNNING\n";
+        let stopped = "SERVICE_NAME: multitool-daemon\n        STATE              : 1  STOPPED\n";
+        let pending = "SERVICE_NAME: multitool-daemon\n        STATE              : 3  STOP_PENDING\n";
+        let localized = "SERVICE_NAME: multitool-daemon\n        STATE              : 4  \n";
+        let absent = "[SC] EnumQueryServicesStatus:OpenService FAILED 1060:\nThe specified service does not exist as an installed service.\n";
+        let deleting = "[SC] StartService FAILED 1072:\nThe specified service has been marked for deletion.\n";
+        assert_eq!(sc_state(running), Some("RUNNING"));
+        assert_eq!(sc_state(stopped), Some("STOPPED"));
+        assert_eq!(sc_state(pending), Some("STOP_PENDING"));
+        assert_eq!(sc_state(localized), Some("RUNNING"));
+        assert_eq!(sc_state(absent), None);
+        assert_eq!(sc_state(deleting), None);
+        assert_eq!(status_command(Kind::WindowsService), "sc.exe query multitool-daemon");
     }
 }

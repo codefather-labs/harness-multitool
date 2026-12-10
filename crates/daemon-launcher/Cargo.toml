@@ -1,6 +1,6 @@
 [package]
 name = "multitool-daemon"
-description = "Windows: starts the multitool daemon with no window, for the Scheduled Task (CON-228)."
+description = "Windows: runs the multitool daemon as the multitool-daemon Windows Service (or fallback windowless launcher) with no console window (CON-228)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,4 +11,14 @@ name = "multitool-daemon"
 path = "src/main.rs"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Environment",
+    "Win32_System_JobObjects",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_Services",
+    "Win32_System_SystemServices",
+    "Win32_System_Threading",
+] }

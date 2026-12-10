@@ -79,8 +79,12 @@ fn start_daemon(program: &Path, data_dir: &Path) -> std::io::Result<()> {
 }
 
 #[cfg(windows)]
-fn start_daemon(program: &Path, _data_dir: &Path) -> std::io::Result<()> {
+fn start_daemon(program: &Path, data_dir: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
+    // A daemon run by the Windows Service (or fallback Scheduled Task) is started through it, never beside it (CON-228, journal#1181).
+    if let Some(kind) = crate::service::installed_for(data_dir) {
+        return crate::service::start(kind).map_err(std::io::Error::other);
+    }
     // A console with no window (CON-228): the programs the daemon starts share it and show none.
     // DETACHED_PROCESS gave it no console at all, so each console child opened a window of its own.
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
