@@ -407,7 +407,7 @@ mod tests {
                 ("plugin_uv_browser-use", "plugin uv", "uvx"),
                 ("cx", "codex", "codex-srv"),
                 ("agy-srv", "agy", "agy-mcp"),
-                ("plug-srv", "agy plugin my-plug", &format!("{}/bin", agy.join("config/plugins/my-plug").display())),
+                ("plug-srv", "agy plugin my-plug", &format!("{}/bin", agy.join("config").join("plugins").join("my-plug").display())),
             ]
         );
         let get = |n: &str| found.iter().find(|s| s.name == n).unwrap().clone();
