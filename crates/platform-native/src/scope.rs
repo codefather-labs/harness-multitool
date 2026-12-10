@@ -119,7 +119,7 @@ pub fn agent_command(program: &str, adapter: &str) -> Command {
     // A program that is not there fails to start as it always did, saying so, not as a scope
     // whose program then cannot be run.
     if !available() || !found(program) {
-        return Command::new(program);
+        return Command::new(program_path(program));
     }
     let mut command = Command::new("systemd-run");
     command.args(wrapper_args(program, adapter));
@@ -148,6 +148,34 @@ pub fn kill_unit(unit: &str) {
 }
 
 /// Whether `program` can be run: a path that is a file, or a name found on PATH.
+/// Where a program named without a path is, as the shell finds it: on Windows a bare name is
+/// tried with each of PATHEXT's extensions in each PATH folder, so an npm shim such as `codex.cmd`
+/// is found as `codex` (std's Command looks for `.exe` only). Elsewhere, and when nothing is found,
+/// the name as given.
+pub fn program_path(program: &str) -> String {
+    if !cfg!(windows) {
+        return program.to_string();
+    }
+    windows_program_path(program, std::env::var_os("PATH").as_deref(), std::env::var("PATHEXT").ok().as_deref())
+}
+
+fn windows_program_path(program: &str, path: Option<&std::ffi::OsStr>, pathext: Option<&str>) -> String {
+    let named = std::path::Path::new(program);
+    if named.components().count() > 1 || named.extension().is_some() {
+        return program.to_string();
+    }
+    let exts: Vec<String> = pathext.unwrap_or(".COM;.EXE;.BAT;.CMD").split(';').filter(|e| !e.is_empty()).map(str::to_string).collect();
+    for dir in path.map(|p| std::env::split_paths(p).collect::<Vec<_>>()).unwrap_or_default() {
+        for ext in &exts {
+            let candidate = dir.join(format!("{program}{}", ext.to_ascii_lowercase()));
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    program.to_string()
+}
+
 fn found(program: &str) -> bool {
     let path = std::path::Path::new(program);
     if program.contains(std::path::MAIN_SEPARATOR) {
@@ -187,6 +215,18 @@ pub fn keep_bus(command: &mut Command, given: &std::collections::BTreeMap<String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// journal#2397: an npm shim is found as Windows' shell finds it, PATHEXT in order.
+    #[test]
+    fn a_bare_name_is_found_with_pathexts_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("codex.cmd"), "@echo off").unwrap();
+        let path = std::env::join_paths([dir.path()]).unwrap();
+        let found = windows_program_path("codex", Some(&path), Some(".COM;.EXE;.BAT;.CMD"));
+        assert_eq!(std::path::Path::new(&found), dir.path().join("codex.cmd"));
+        assert_eq!(windows_program_path("missing", Some(&path), None), "missing", "nothing found: the name as given");
+        assert_eq!(windows_program_path("codex.cmd", Some(&path), None), "codex.cmd", "an extension given is kept");
+    }
 
     /// CON-182: an agent's scope names the multitool that started it; only the scopes of one that
     /// is gone are orphans.

@@ -300,7 +300,7 @@ impl Codex {
         if self.signed_in.get() {
             return Ok(());
         }
-        let mut command = Command::new(&self.binary);
+        let mut command = Command::new(harness_platform_native::scope::program_path(&self.binary));
         command.args(["login", "status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(base) = &self.environment {
             command.env_clear();

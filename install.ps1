@@ -97,13 +97,26 @@ function Remove-FromPath {
 
 function Stamp { Get-Date -Format 'yyyyMMddHHmmss' }
 
+# A native command run quietly, its exit code answered. Windows PowerShell 5.1 turns each stderr line
+# of a native command whose output is redirected into an error, and with
+# $ErrorActionPreference = 'Stop' that error ends the script: `multitool daemon --status` says
+# "no daemon is running" on stderr when none runs, which stopped every first install there.
+function Invoke-Quiet([scriptblock]$Command) {
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { & $Command *> $null } catch { } finally { $ErrorActionPreference = $previous }
+    $global:LASTEXITCODE
+}
+
+function Test-DaemonRuns { (Test-Path $Exe) -and ((Invoke-Quiet { & $Exe daemon --status }) -eq 0) }
+
 # ---------------------------------------------------------------------------
 # The daemon as a task at the user's logon (CON-162)
 # ---------------------------------------------------------------------------
 function Stop-RunningDaemon {
-    if ((Test-Path $Exe) -and (& $Exe daemon --status 2>$null) -and $LASTEXITCODE -eq 0) {
+    if (Test-DaemonRuns) {
         Log-Info 'stopping the daemon that runs now, so the task runs the only one'
-        & $Exe daemon stop *> $null
+        $null = Invoke-Quiet { & $Exe daemon stop }
     }
 }
 
@@ -121,7 +134,7 @@ function Install-Service {
 
 function Start-InBackground {
     Log-Warn 'no task: the daemon is started in the background, and does not come back after you log out'
-    if (-not ((& $Exe daemon --status 2>$null) -and $LASTEXITCODE -eq 0)) {
+    if (-not (Test-DaemonRuns)) {
         Start-Process -FilePath $Exe -ArgumentList 'daemon' -WindowStyle Hidden
     }
 }
@@ -130,7 +143,7 @@ function Uninstall-Service {
     if (-not $OnWindows) { return }
     if (Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) {
         Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-        if (Test-Path $Exe) { & $Exe daemon stop *> $null }
+        if (Test-Path $Exe) { $null = Invoke-Quiet { & $Exe daemon stop } }
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false
         Log-Ok "removed the Scheduled Task $TaskName"
     }
@@ -316,7 +329,9 @@ function Get-Bundle([string]$Url, [string]$Name, [string]$Dest, [string]$What, [
     }
     $tls = if ($Url -like 'https:*') { @('--proto', '=https', '--tlsv1.2') } else { @() }
     $size = $null
-    $head = & $curl.Source @tls -sIL $Url 2>$null
+    $previous = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $head = & $curl.Source @tls -sIL $Url 2>$null } catch { $head = @() } finally { $ErrorActionPreference = $previous }
     foreach ($line in $head) { if ($line -match '^content-length:\s*(\d+)') { $size = [long]$Matches[1] } }
     if ($size -and (Test-Path $part) -and (Get-Item $part).Length -gt $size) { Remove-Item $part -Force }
     & $Say ("downloading $What" + $(if ($size) { ", $(& $mb $size)" }) + ", from $from")
@@ -478,9 +493,9 @@ try {
         try { $ok = [bool](& $test) } catch { $ok = $false }
         if ($ok) { Log-Ok $what } else { Log-Error "${what}: no"; $script:status = 1 }
     }
-    Check 'multitool runs' { & $Exe --version *> $null; $LASTEXITCODE -eq 0 }
+    Check 'multitool runs' { (Invoke-Quiet { & $Exe --version }) -eq 0 }
     $answered = $false
-    foreach ($i in 1..30) { & $Exe daemon --status *> $null; if ($LASTEXITCODE -eq 0) { $answered = $true; break }; Start-Sleep -Milliseconds 500 }
+    foreach ($i in 1..30) { if (Test-DaemonRuns) { $answered = $true; break }; Start-Sleep -Milliseconds 500 }
     Check 'the daemon answers' { $answered }
     if (-not $NoService -and $OnWindows) { Check "the task $TaskName is registered" { [bool](Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue) } }
     if (-not $NoAgentSetup -and (Test-Path (Join-Path $src 'assets/claude'))) {
