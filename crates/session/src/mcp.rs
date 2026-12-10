@@ -23,6 +23,8 @@ pub struct Serving {
     pub map_max_nodes: u64,
     /// The `search_max_linked` setting, the same way (CON-118).
     pub search_max_linked: u64,
+    /// Isolated delegate or orchestra slave (`CON-61`, `CON-108`): user-global skills stay out.
+    pub isolated: bool,
 }
 
 /// Asks the window to rebuild and swap the harness, through the daemon.
@@ -95,7 +97,10 @@ const MODE_INSTRUCTIONS: &str = "Modes of the harness, not utilities: entering o
 const INSTRUCTIONS: &str = "The harness you run under: its project journal, maps and flowcharts, Telegram, your name, other agents, and rebuilding it. These are utilities: each does one thing and answers. Read the journal's agenda on a fresh context. The harness's modes are on the server named mode. Its documentation, every tool and mode included, is at https://harness-multitool.dev/docs; for an agent, https://harness-multitool.dev/llms.txt indexes every page as Markdown (CON-208).";
 
 fn tools(serving: &Serving) -> Result<Vec<Rc<dyn Tool>>, String> {
-    let client = Client::find(&serving.data_dir);
+    tools_with_env(serving, Client::find(&serving.data_dir), &|name| std::env::var(name).ok())
+}
+
+fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&str) -> Option<String>) -> Result<Vec<Rc<dyn Tool>>, String> {
     let memory: Rc<dyn Memory> = match &client {
         Some(client) => {
             let memory = harness_daemon::memory::DaemonMemory::new(client.clone(), serving.data_dir.clone(), &serving.root, "multitool");
@@ -114,17 +119,24 @@ fn tools(serving: &Serving) -> Result<Vec<Rc<dyn Tool>>, String> {
         }
     }
     out.push(Rc::new(crate::host_tools::TelegramSend { data_dir: serving.data_dir.clone(), from: serving.window.clone() }));
-    // The harness's own skills, the same on every adapter (ADR 0030).
-    out.push(Rc::new(crate::skills::SkillList::default()));
-    out.push(Rc::new(crate::skills::SkillLoad::default()));
+    out.push(Rc::new(crate::host_tools::DebugContract));
+    out.push(Rc::new(crate::host_tools::DebugRuns { root: serving.root.clone() }));
+    // The harness's own skills on every adapter (ADR 0030), plus Claude Code's, Codex's and
+    // Antigravity's skills when not isolated (CON-201, CON-229).
+    let user_scope = !serving.isolated && crate::finds_users_servers_in(&serving.data_dir, read_env);
+    let agents = user_scope.then(|| {
+        std::sync::Arc::new(harness_tools_mcp::discovery::Places::from_env(read_env, &serving.root, std::collections::BTreeMap::new()))
+    });
+    out.push(Rc::new(crate::skills::SkillList { agents: agents.clone() }));
+    out.push(Rc::new(crate::skills::SkillLoad { agents }));
     // Skills made by agents, mirrored to the delegates natively (CON-204).
-    let sandboxed = (!crate::finds_users_servers(&serving.data_dir)).then(|| serving.data_dir.join("home"));
-    let places = std::sync::Arc::new(crate::skills::SkillPlaces::from_env(&|name| std::env::var(name).ok(), &serving.root, sandboxed.as_deref()));
+    let sandboxed = (!user_scope).then(|| serving.data_dir.join("home"));
+    let places = std::sync::Arc::new(crate::skills::SkillPlaces::from_env(read_env, &serving.root, sandboxed.as_deref()));
     for name in crate::skills::WRITE_TOOLS {
         out.push(Rc::new(crate::skills::SkillWrite { name, places: places.clone() }));
     }
     // Protocols (CON-223): the library's tools, as on the own loop.
-    let protocol_places = std::sync::Arc::new(crate::protocols::Places::from_env(&|name| std::env::var(name).ok(), &serving.root, sandboxed.as_deref()));
+    let protocol_places = std::sync::Arc::new(crate::protocols::Places::from_env(read_env, &serving.root, sandboxed.as_deref()));
     out.push(Rc::new(crate::protocols::ProtocolList { places: protocol_places.clone() }));
     out.push(Rc::new(crate::protocols::ProtocolShow { places: protocol_places.clone() }));
     for name in crate::protocols::WRITE_TOOLS {
@@ -140,6 +152,7 @@ fn tools(serving: &Serving) -> Result<Vec<Rc<dyn Tool>>, String> {
         out.push(Rc::new(crate::host_tools::AgentSend { client: client.clone(), window: window.clone(), tab: *tab }));
         out.push(Rc::new(crate::host_tools::CallbackUrl { client: client.clone(), window: window.clone(), tab: *tab }));
         out.push(Rc::new(crate::host_tools::CallbackCheck { client: client.clone(), window: window.clone(), tab: *tab }));
+        out.push(Rc::new(crate::host_tools::CallbackHandlers { client: client.clone(), window: window.clone(), tab: *tab }));
         out.push(Rc::new(SetNick { client: client.clone(), window: window.clone(), tab: *tab }));
         for name in crate::host_tools::GAME_TOOLS {
             out.push(Rc::new(crate::host_tools::GameTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
@@ -226,11 +239,14 @@ pub fn serve(serving: &Serving, input: impl BufRead, mut output: impl Write) -> 
     Ok(())
 }
 
-/// How Claude Code is told to start it for this tab.
-pub fn config(program: &std::path::Path, root: &str, window: Option<&str>, tab: u64) -> String {
+/// How a delegate backend is told to start the `harness` and `mode` MCP servers for this tab.
+pub fn config(program: &std::path::Path, root: &str, window: Option<&str>, tab: u64, isolated: bool) -> String {
     let mut args = vec![json!("mcp"), json!("--root"), json!(root)];
     if let Some(window) = window {
         args.extend([json!("--window"), json!(window), json!("--tab"), json!(tab.to_string())]);
+    }
+    if isolated {
+        args.push(json!("--isolated"));
     }
     let mut modes = args.clone();
     modes.extend([json!("--namespace"), json!("mode")]);
@@ -257,7 +273,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mt-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("root")).unwrap();
-        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 200, search_max_linked: 100 };
+        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 200, search_max_linked: 100, isolated: false };
         let messages = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -288,7 +304,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mt-mcp-limit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("root")).unwrap();
-        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 2, search_max_linked: 100 };
+        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 2, search_max_linked: 100, isolated: false };
         let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
         let messages = [
             call(1, "mindmap_new", json!({"title": "limited"})),
@@ -305,6 +321,102 @@ mod tests {
         assert_eq!(replies[2]["result"]["isError"], true, "{}", replies[2]);
         let text = replies[2]["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("holds 2 nodes") && text.contains("limit is 2"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CON-229 & journal#2100: every shared utility and mode tool offered on the own loop is also
+    /// served on the delegate `harness` + `mode` MCP servers (`callback_handlers`, `debug_contract`,
+    /// `debug_runs`, skills, protocols, rooms, pipelines, games, callbacks, modes).
+    #[test]
+    fn every_shared_own_loop_tool_is_served_to_delegates_over_mcp() {
+        let dir = std::env::temp_dir().join(format!("mt-mcp-parity-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("root")).unwrap();
+        let client = Client::new(&serde_json::from_value(json!({"port": 1, "admin": "x"})).unwrap());
+
+        let harness_serving = Serving {
+            data_dir: dir.clone(),
+            root: dir.join("root").to_string_lossy().into_owned(),
+            window: Some(("w1".into(), 1)),
+            namespace: None,
+            map_max_nodes: 200,
+            search_max_linked: 100,
+            isolated: false,
+        };
+        let mode_serving = Serving { namespace: Some("mode".into()), data_dir: dir.clone(), root: harness_serving.root.clone(), window: Some(("w1".into(), 1)), map_max_nodes: 200, search_max_linked: 100, isolated: false };
+        let no_env = |_: &str| None;
+        let mut offered: std::collections::HashSet<String> = tools_with_env(&harness_serving, Some(client.clone()), &no_env).unwrap().into_iter().map(|t| t.spec().name).collect();
+        offered.extend(tools_with_env(&mode_serving, Some(client), &no_env).unwrap().into_iter().map(|t| t.spec().name));
+
+        let expected = harness_tools_memory::NAMES
+            .into_iter()
+            .chain(harness_tools_memory::MORE)
+            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "mode__permission_ask", "mode__ask_user"])
+            .chain(crate::skills::WRITE_TOOLS)
+            .chain(crate::protocols::READ_TOOLS)
+            .chain(crate::protocols::WRITE_TOOLS)
+            .chain(crate::host_tools::GAME_TOOLS)
+            .chain(crate::host_tools::TUNNEL_TOOLS)
+            .chain(crate::host_tools::PASM_TOOLS)
+            .chain(crate::host_tools::PLAN_PIPELINE_TOOLS)
+            .chain(crate::host_tools::ROOM_TOOLS)
+            .chain(crate::host_tools::DELEGATE_MODE_TOOLS)
+            .chain(crate::host_tools::MODE_TOOLS)
+            .chain(crate::host_tools::PROTOCOL_MODE_TOOLS);
+        for name in expected {
+            assert!(offered.contains(name), "delegate MCP servers missing shared tool {name:?}");
+        }
+        let cfg = config(std::path::Path::new("/bin/mt"), "/r", Some("w"), 2, true);
+        assert!(cfg.contains("\"--isolated\""), "{cfg}");
+        let cfg_user = config(std::path::Path::new("/bin/mt"), "/r", Some("w"), 2, false);
+        assert!(!cfg_user.contains("\"--isolated\""), "{cfg_user}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// CON-229 (A2): `multitool mcp` exposes Claude Code's user and project skills on `skill_list`
+    /// and `skill_load` when `isolated: false`, and hides them when `isolated: true` (`CON-61`, `CON-108`).
+    #[test]
+    fn mcp_skill_list_and_load_bridge_user_claude_skills_unless_isolated() {
+        let dir = std::env::temp_dir().join(format!("mt-mcp-skills-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("proj");
+        let home = dir.join("home_user");
+        let claude = home.join(".claude");
+        std::fs::create_dir_all(root.join(".harness/skills/proj-only")).unwrap();
+        std::fs::write(root.join(".harness/skills/proj-only/SKILL.md"), "---\nname: proj-only\ndescription: Project skill\n---\nProject body.\n").unwrap();
+        std::fs::create_dir_all(claude.join("skills/rea-skill")).unwrap();
+        std::fs::write(claude.join("skills/rea-skill/SKILL.md"), "---\nname: rea-skill\ndescription: Claude user skill\n---\nREA skill body.\n").unwrap();
+
+        let env = |k: &str| match k {
+            "HOME" | "USERPROFILE" => Some(home.to_string_lossy().into_owned()),
+            "CLAUDE_CONFIG_DIR" => Some(claude.to_string_lossy().into_owned()),
+            "MULTITOOL_HOME" => Some(home.join(".harness").to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let cx = ToolContext { platform: harness_platform_native::platform(dir.join("data")), granted: vec![], root: root.to_string_lossy().into_owned() };
+
+        let user_serving = Serving {
+            data_dir: dir.join("data"),
+            root: root.to_string_lossy().into_owned(),
+            window: None,
+            namespace: None,
+            map_max_nodes: 200,
+            search_max_linked: 100,
+            isolated: false,
+        };
+        let user_tools = tools_with_env(&user_serving, None, &env).unwrap();
+        let list_tool = user_tools.iter().find(|t| t.spec().name == "skill_list").unwrap();
+        let load_tool = user_tools.iter().find(|t| t.spec().name == "skill_load").unwrap();
+        let listed = pollster::block_on(list_tool.execute(&json!({}), &cx)).text;
+        assert!(listed.contains("proj-only") && listed.contains("rea-skill"), "user env lists Claude skills: {listed}");
+        let loaded = pollster::block_on(load_tool.execute(&json!({"name": "rea-skill"}), &cx)).text;
+        assert!(loaded.contains("REA skill body."), "{loaded}");
+
+        let iso_serving = Serving { isolated: true, ..user_serving };
+        let iso_tools = tools_with_env(&iso_serving, None, &env).unwrap();
+        let iso_list = pollster::block_on(iso_tools.iter().find(|t| t.spec().name == "skill_list").unwrap().execute(&json!({}), &cx)).text;
+        assert!(iso_list.contains("proj-only") && !iso_list.contains("rea-skill"), "isolated hides Claude user skills: {iso_list}");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -445,6 +445,9 @@ enum Command {
         /// `mode`: serve the harness's modes alone.
         #[arg(long)]
         namespace: Option<String>,
+        /// Isolated delegate or orchestra slave (`CON-61`, `CON-108`).
+        #[arg(long)]
+        isolated: bool,
     },
     /// Create what is missing of docs/ and .harness/, overwriting nothing.
     Init,
@@ -838,13 +841,13 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Mcp { root, window, tab, namespace } => {
+        Command::Mcp { root, window, tab, namespace, isolated } => {
             // Each server reads the config file as it starts: the limit it holds is the one saved then (CON-114).
             let (map_max_nodes, broken) = config::map_limit();
             if let Some(broken) = broken {
                 eprintln!("{broken}");
             }
-            let serving = harness_session::mcp::Serving { data_dir: config::data_dir()?, root, window: window.zip(tab), namespace, map_max_nodes, search_max_linked: config::search_page() };
+            let serving = harness_session::mcp::Serving { data_dir: config::data_dir()?, root, window: window.zip(tab), namespace, map_max_nodes, search_max_linked: config::search_page(), isolated };
             harness_session::mcp::serve(&serving, std::io::stdin().lock(), std::io::stdout().lock()).map_err(|e| anyhow!(e))
         }
         Command::Init => {

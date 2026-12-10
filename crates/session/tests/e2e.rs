@@ -3196,3 +3196,141 @@ for line in sys.stdin:
         .collect();
     assert!(user_texts.contains(&"render-1") && user_texts.contains(&"render-2") && user_texts.contains(&"stop-blender"), "{user_texts:?}");
 }
+
+/// CON-229 parity (journal#2415, A1 journal#2416, A2 journal#2417):
+/// 1. In `environment = "user"`, `agy` receives discovered MCP servers (`rea` from `.claude.json`
+///    and `own-srv` from `[session.mcp_servers]`), progressive-disclosure skill catalog (including
+///    Claude user skills), and non-duplicate Claude rules (`CLAUDE.md`, `rules/*.md`) in `_meta.antigravity.systemPrompt.append`.
+/// 2. `settings.mcp_off` removes disabled servers (`rea`) before `session/new`.
+/// 3. An orchestra slave (`slave = true`) runs isolated: only `harness` and `mode` MCP servers,
+///    no user Claude skills, and no user `CLAUDE.md` rules (`CON-61`, `CON-108`).
+#[cfg(unix)]
+#[test]
+fn agy_bridges_claude_mcp_servers_skills_and_rules_respecting_mcp_off_and_slave_isolation() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("agy-parity-root");
+    let data = temp_dir("agy-parity-data");
+    let home = temp_dir("agy-parity-home");
+    let claude_dir = format!("{home}/.claude");
+    let claude_json = format!("{home}/.claude.json");
+    let gemini_dir = format!("{home}/.gemini");
+    let agy_dir = format!("{gemini_dir}/antigravity-cli");
+    std::fs::create_dir_all(format!("{claude_dir}/skills/reverse-engineer-anything")).unwrap();
+    std::fs::create_dir_all(format!("{claude_dir}/rules")).unwrap();
+    std::fs::create_dir_all(format!("{root}/.harness/skills/proj-probe")).unwrap();
+    std::fs::create_dir_all(&agy_dir).unwrap();
+
+    std::fs::write(
+        &claude_json,
+        serde_json::json!({
+            "mcpServers": {
+                "rea": {
+                    "type": "stdio",
+                    "command": "npx",
+                    "args": ["-y", "rea-agents@6.7.0", "mcp"],
+                    "env": {"GHIDRA_INSTALL_DIR": "/opt/ghidra"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{claude_dir}/skills/reverse-engineer-anything/SKILL.md"),
+        "---\nname: reverse-engineer-anything\ndescription: Binary analysis via REA\n---\nLoad REA.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{root}/.harness/skills/proj-probe/SKILL.md"),
+        "---\nname: proj-probe\ndescription: Project local probe\n---\nProbe.\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{claude_dir}/CLAUDE.md"), "# User Claude Rule\nTWO_GITHUB_ACCOUNTS_RULE\n").unwrap();
+    std::fs::write(format!("{claude_dir}/rules/cognitive-self-check.md"), "# Cognitive Check\nCOGNITIVE_PROTOCOL_ACTIVE\n").unwrap();
+
+    let inspect_log = format!("{home}/inspect.jsonl");
+    let script = format!(
+        r#"#!/usr/bin/env python3
+import json, sys, uuid
+
+args = sys.argv[1:]
+if args[:2] == ["login", "--status"]:
+    print("Signed in as dev@example.com (Google OAuth).")
+    sys.exit(0)
+
+log_path = {inspect_log:?}
+sid = None
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params", {{}})
+    if method == "initialize":
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
+    elif method in ("session/new", "session/resume", "session/fork"):
+        sid = params.get("sessionId") or str(uuid.uuid4())
+        servers = [s.get("name") for s in params.get("mcpServers", [])]
+        sys_append = params.get("_meta", {{}}).get("antigravity", {{}}).get("systemPrompt", {{}}).get("append", "")
+        with open(log_path, "a") as f:
+            f.write(json.dumps({{"argv": args, "servers": servers, "append": sys_append}}) + "\n")
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": sid}}}}), flush=True)
+    elif method in ("session/set_model", "session/set_mode", "session/close"):
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
+    elif method == "session/prompt":
+        print(json.dumps({{"jsonrpc": "2.0", "method": "session/update", "params": {{"sessionId": sid, "update": {{"sessionUpdate": "agent_message_chunk", "content": {{"type": "text", "text": "ok"}}}}}}}}), flush=True)
+        print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"stopReason": "end_turn", "usage": {{"inputTokens": 10, "outputTokens": 2}}}}}}), flush=True)
+"#
+    );
+    let fake_agy = format!("{home}/agy-parity-fake");
+    std::fs::write(&fake_agy, script).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (url, _) = fake_endpoint(vec![]);
+    let run_case = |env_mode: &str, slave: bool, mcp_off: Vec<String>| -> serde_json::Value {
+        let _ = std::fs::remove_file(&inspect_log);
+        let mut s = settings(&url, "k");
+        s.provider = "agy".into();
+        s.model = "claude-sonnet-5-5-medium".into();
+        s.mcp_off = mcp_off;
+        s.mcp_servers.insert("own-srv".into(), json!({"command": "echo", "args": ["mcp"]}));
+        s.providers.insert("agy".into(), json!({"kind": "agy", "binary": fake_agy, "environment": env_mode, "slave": slave}));
+        let mut env = harness_session::this_environment();
+        env.insert("HOME".into(), home.clone());
+        env.insert("MULTITOOL_HOME".into(), format!("{home}/.harness"));
+        env.insert("CLAUDE_CONFIG_DIR".into(), claude_dir.clone());
+        env.insert("MULTITOOL_USERS_CLAUDE_JSON".into(), claude_json.clone());
+        env.insert(harness_backend_agy::GEMINI_DIR_VAR.into(), gemini_dir.clone());
+        env.insert(harness_backend_agy::conversations::AGY_DIR_VAR.into(), agy_dir.clone());
+        let fac = harness_session::with_host(s, root.clone(), data.clone().into(), harness_session::Host { environment: Some(Arc::new(env)), ..Default::default() });
+        let mut sessions = Sessions::new(fac, root.clone());
+        let (_, ends, _) = drive(&mut sessions, &["ping"], Answer::AllowOnce);
+        assert_eq!(ends, vec!["AwaitingInput"]);
+        let line = std::fs::read_to_string(&inspect_log).unwrap();
+        serde_json::from_str(line.lines().next().unwrap()).unwrap()
+    };
+
+    // Case 1: environment = "user" -> harness, mode, own-srv, and rea; skills catalog + Claude rules appended.
+    let user_rec = run_case("user", false, vec![]);
+    let user_servers: Vec<&str> = user_rec["servers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(
+        user_servers.contains(&"harness") && user_servers.contains(&"mode") && user_servers.contains(&"rea") && user_servers.contains(&"own-srv"),
+        "expected discovered servers in user mode: {user_servers:?}"
+    );
+    let user_append = user_rec["append"].as_str().unwrap();
+    assert!(user_append.contains("reverse-engineer-anything (claude)") && user_append.contains("proj-probe (project)"), "{user_append}");
+    assert!(user_append.contains("TWO_GITHUB_ACCOUNTS_RULE") && user_append.contains("COGNITIVE_PROTOCOL_ACTIVE"), "{user_append}");
+
+    // Case 2: mcp_off = ["rea"] -> rea omitted, own-srv kept.
+    let off_rec = run_case("user", false, vec!["rea".into()]);
+    let off_servers: Vec<&str> = off_rec["servers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert!(!off_servers.contains(&"rea") && off_servers.contains(&"own-srv"), "{off_servers:?}");
+
+    // Case 3: orchestra slave (slave = true, even if environment = "user" in row) -> strictly isolated!
+    let slave_rec = run_case("user", true, vec![]);
+    let slave_servers: Vec<&str> = slave_rec["servers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+    assert_eq!(slave_servers, vec!["harness", "mode"], "slave receives only harness and mode: {slave_servers:?}");
+    let slave_append = slave_rec["append"].as_str().unwrap();
+    assert!(slave_append.contains("proj-probe (project)") && !slave_append.contains("reverse-engineer-anything"), "{slave_append}");
+    assert!(!slave_append.contains("TWO_GITHUB_ACCOUNTS_RULE") && !slave_append.contains("COGNITIVE_PROTOCOL_ACTIVE"), "{slave_append}");
+}

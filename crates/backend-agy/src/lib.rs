@@ -27,8 +27,26 @@ pub const NAME: &str = "agy";
 /// Optional environment variable pointing at a profile's isolated Gemini directory (must be absolute).
 pub const GEMINI_DIR_VAR: &str = "MULTITOOL_AGY_GEMINI_DIR";
 
-/// Variables passed down to the harness's stdio MCP servers so they locate the right daemon.
-const SERVER_VARS: [&str; 3] = ["XDG_DATA_HOME", "XDG_CONFIG_HOME", "MULTITOOL_HOME"];
+/// Variables passed down to the harness's stdio MCP servers so they locate the right daemon and profile setup.
+const SERVER_VARS: [&str; 7] = [
+    "XDG_DATA_HOME",
+    "XDG_CONFIG_HOME",
+    "MULTITOOL_HOME",
+    "MULTITOOL_USERS_CLAUDE_JSON",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    GEMINI_DIR_VAR,
+];
+
+/// One stdio MCP server discovered by `harness-tools-mcp` (Claude Code, Codex, Antigravity, or the
+/// harness's own `[session.mcp_servers]`, filtered by `Settings > Tools` `mcp_off`, CON-201, CON-229).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredMcp {
+    pub name: String,
+    pub command: String,
+    pub args: Vec<String>,
+    pub env: BTreeMap<String, String>,
+}
 
 /// Environment variables from an outer Antigravity session that must never leak into a child delegate.
 const OUTER_AGY_VARS: [&str; 4] = [
@@ -382,6 +400,7 @@ pub struct Agy {
     is_slave: bool,
     environment: Option<Arc<BTreeMap<String, String>>>,
     mcp: Option<String>,
+    discovered_mcp: Option<Vec<DiscoveredMcp>>,
     readable_dir: Option<String>,
     permission_gate: Option<PermissionGate>,
     signed_in: std::cell::Cell<bool>,
@@ -415,6 +434,7 @@ impl Agy {
             is_slave,
             environment: None,
             mcp: None,
+            discovered_mcp: None,
             readable_dir: None,
             permission_gate: None,
             signed_in: std::cell::Cell::new(false),
@@ -430,6 +450,15 @@ impl Agy {
 
     pub fn with_mcp(mut self, config: String) -> Self {
         self.mcp = Some(config);
+        self
+    }
+
+    /// Gives `agy` the enabled stdio MCP servers discovered across `[session.mcp_servers]`, Claude
+    /// Code (`.claude.json` user/local, approved `.mcp.json`, enabled plugins), Codex and Antigravity,
+    /// already filtered by `Settings > Tools` (`mcp_off`, CON-201, CON-229). Ignored on isolated runs
+    /// and orchestra slaves (CON-61, CON-108).
+    pub fn with_discovered_mcp(mut self, servers: Vec<DiscoveredMcp>) -> Self {
+        self.discovered_mcp = Some(servers);
         self
     }
 
@@ -506,16 +535,26 @@ impl Agy {
         if let Some(harness_mcp) = self.mcp.as_deref().and_then(|s| serde_json::from_str::<Value>(s).ok()).and_then(|v| v["mcpServers"].as_object().cloned()) {
             push_map(&harness_mcp, true);
         }
-        if self.own_environment {
-            let gemini_root = self
-                .var(GEMINI_DIR_VAR)
-                .map(PathBuf::from)
-                .or_else(|| self.var("HOME").or_else(|| self.var("USERPROFILE")).map(|h| Path::new(&h).join(".gemini")));
-            if let Some(cfg_path) = gemini_root.map(|g| g.join("config").join("mcp_config.json"))
-                && let Ok(text) = std::fs::read_to_string(cfg_path)
-            {
-                let user_servers = user_mcp_servers(&text);
-                push_map(&user_servers, false);
+        if self.own_environment && !self.is_slave {
+            if let Some(discovered) = &self.discovered_mcp {
+                for srv in discovered {
+                    if srv.name == "harness" || srv.name == "mode" || !seen.insert(srv.name.clone()) {
+                        continue;
+                    }
+                    let env_arr: Vec<Value> = srv.env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
+                    list.push(json!({"name": srv.name, "command": srv.command, "args": srv.args, "env": env_arr}));
+                }
+            } else {
+                let gemini_root = self
+                    .var(GEMINI_DIR_VAR)
+                    .map(PathBuf::from)
+                    .or_else(|| self.var("HOME").or_else(|| self.var("USERPROFILE")).map(|h| Path::new(&h).join(".gemini")));
+                if let Some(cfg_path) = gemini_root.map(|g| g.join("config").join("mcp_config.json"))
+                    && let Ok(text) = std::fs::read_to_string(cfg_path)
+                {
+                    let user_servers = user_mcp_servers(&text);
+                    push_map(&user_servers, false);
+                }
             }
         }
         list
@@ -1160,6 +1199,63 @@ mod tests {
         assert!(names.contains(&"harness") && names.contains(&"mode") && names.contains(&"custom"));
         let harness_srv = servers.iter().find(|s| s["name"] == "harness").unwrap();
         assert_eq!(harness_srv["command"], "/bin/mt", "harness's own server wins over user's");
+
+        // CON-229 parity: discovered MCP servers (e.g. Claude Code's `rea`, plugins, harness `[session.mcp_servers]`)
+        // replace raw `mcp_config.json`, honour `mcp_off` filtering, forward profile env vars to `harness`/`mode`,
+        // and never leak into isolated runs or orchestra slaves (CON-61, CON-108).
+        let env_with_profile: Arc<BTreeMap<String, String>> = Arc::new(
+            [
+                (GEMINI_DIR_VAR.to_string(), gemini.to_string_lossy().into_owned()),
+                ("XDG_DATA_HOME".to_string(), "/data".to_string()),
+                ("MULTITOOL_USERS_CLAUDE_JSON".to_string(), "/home/u/.claude.json".to_string()),
+                ("CLAUDE_CONFIG_DIR".to_string(), "/home/u/.harness/profiles/p/claude".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        );
+        let harness_mcp2 = json!({"mcpServers": {"harness": {"command": "/bin/mt", "args": ["mcp"]}, "mode": {"command": "/bin/mt", "args": ["mcp", "--namespace", "mode"]}}}).to_string();
+        let discovered = vec![
+            DiscoveredMcp {
+                name: "rea".into(),
+                command: "npx".into(),
+                args: vec!["-y".into(), "rea-agents@6.7.0".into(), "mcp".into()],
+                env: [("GHIDRA_INSTALL_DIR".into(), "/opt/ghidra".into())].into_iter().collect(),
+            },
+            DiscoveredMcp {
+                name: "plugin_chrome-devtools-mcp_chrome-devtools".into(),
+                command: "npx".into(),
+                args: vec!["chrome-devtools-mcp".into()],
+                env: BTreeMap::new(),
+            },
+            DiscoveredMcp { name: "harness".into(), command: "hijack".into(), args: vec![], env: BTreeMap::new() },
+        ];
+        let bridged = Agy::new("claude-sonnet-5-5-medium", "/r", &json!({"environment": "user"}))
+            .with_environment(env_with_profile.clone())
+            .with_mcp(harness_mcp2.clone())
+            .with_discovered_mcp(discovered.clone());
+        let bridged_servers = bridged.acp_mcp_servers();
+        let bridged_names: Vec<&str> = bridged_servers.iter().filter_map(|s| s["name"].as_str()).collect();
+        assert_eq!(bridged_names, vec!["harness", "mode", "rea", "plugin_chrome-devtools-mcp_chrome-devtools"]);
+        let rea_srv = bridged_servers.iter().find(|s| s["name"] == "rea").unwrap();
+        assert_eq!(rea_srv["command"], "npx");
+        assert_eq!(rea_srv["env"], json!([{"name": "GHIDRA_INSTALL_DIR", "value": "/opt/ghidra"}]));
+        let harness_env = bridged_servers[0]["env"].as_array().unwrap();
+        assert!(harness_env.iter().any(|e| e["name"] == "MULTITOOL_USERS_CLAUDE_JSON" && e["value"] == "/home/u/.claude.json"));
+        assert!(harness_env.iter().any(|e| e["name"] == "CLAUDE_CONFIG_DIR"));
+
+        // Turning off all external servers in Settings > Tools (`discovered = []`) omits `custom` from mcp_config.json too.
+        let all_off = Agy::new("gemini-4-neon-medium", "/r", &json!({"environment": "user"}))
+            .with_environment(env_with_profile.clone())
+            .with_mcp(harness_mcp2.clone())
+            .with_discovered_mcp(Vec::new());
+        assert_eq!(all_off.acp_mcp_servers().len(), 2);
+
+        // Orchestra slaves and isolated runs never receive discovered user servers even if passed.
+        let slave_bridged = Agy::new("claude-sonnet-5-5-medium", "/r", &json!({"environment": "user", "slave": true}))
+            .with_environment(env_with_profile)
+            .with_mcp(harness_mcp2)
+            .with_discovered_mcp(discovered);
+        assert_eq!(slave_bridged.acp_mcp_servers().len(), 2);
     }
 
     #[cfg(unix)]

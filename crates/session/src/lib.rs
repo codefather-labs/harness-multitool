@@ -211,10 +211,14 @@ pub(crate) fn finds_users_servers(data_dir: &std::path::Path) -> bool {
     harness_memory_journal::project::home_for(data_dir) != data_dir.join("home")
 }
 
+pub(crate) fn finds_users_servers_in(data_dir: &std::path::Path, env: &dyn Fn(&str) -> Option<String>) -> bool {
+    finds_users_servers(data_dir) || env("MULTITOOL_HOME").is_some_and(|d| !d.is_empty())
+}
+
 /// Every MCP server found for the project, on or off, as the user's Claude Code and Codex and this
 /// harness name them.
 pub fn mcp_found(settings: &Settings, root: &str, data_dir: &std::path::Path, env: &dyn Fn(&str) -> Option<String>) -> Vec<harness_tools_mcp::discovery::Server> {
-    let places = if finds_users_servers(data_dir) {
+    let places = if finds_users_servers_in(data_dir, env) {
         harness_tools_mcp::discovery::Places::from_env(env, root, settings.mcp_servers.clone())
     } else {
         harness_tools_mcp::discovery::Places { root: root.to_string(), own: settings.mcp_servers.clone(), ..Default::default() }
@@ -662,8 +666,32 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         selection.tools.extend(["plugins_list".to_string(), "plugins_reload".to_string(), "debug_contract".to_string(), "debug_runs".to_string()]);
         let root_debug = root.clone();
 
-        // Where callbacks reach it: the session's own URL (CON-164), or else its tab's.
-        let note = session_callback_note(&data_dir, session, &root).or_else(|| (host.note)(tab));
+        // Where callbacks reach it: the session's own URL (CON-164), or else its tab's; plus
+        // progressive-disclosure skills (W-16, CON-201, CON-229) and bridged Claude Code rules for
+        // `agy` in user environment (CON-229).
+        let active_kind = settings.providers.get(&settings.provider).and_then(|p| p["kind"].as_str());
+        let delegate_user_env = !settings.runs_delegate()
+            || settings.providers.get(&settings.provider).is_some_and(|r| r["environment"] == "user" && r["slave"] != true);
+        let user_scope = delegate_user_env && finds_users_servers_in(&data_dir, &|name| read(name));
+        let places = user_scope.then(|| {
+            Arc::new(harness_tools_mcp::discovery::Places::from_env(&|name| read(name), &root, BTreeMap::new()))
+        });
+        let mut note_parts: Vec<String> = session_callback_note(&data_dir, session, &root)
+            .or_else(|| (host.note)(tab))
+            .into_iter()
+            .collect();
+        if active_kind != Some("claude-code")
+            && let Some(catalog) = skills::prompt_catalog(&root, places.as_deref(), !user_scope, settings.runs_delegate())
+        {
+            note_parts.push(catalog);
+        }
+        if active_kind == Some(harness_backend_agy::NAME)
+            && let Some(p) = places.as_deref()
+            && let Some(rules) = skills::claude_rules_note(p)
+        {
+            note_parts.push(rules);
+        }
+        let note = (!note_parts.is_empty()).then(|| note_parts.join("\n\n"));
         let mut registry = registry(&settings, &root, &data, note, read.clone());
         let (plugins, reload) = (host.plugins.clone(), host.reload.clone());
         registry.tool("plugins_list", move |_| Ok(Rc::new(host_tools::PluginsList(plugins.clone()))));
@@ -744,13 +772,13 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         for name in ["skill_list", "skill_load"] {
             selection.tools.push(name.to_string());
         }
-        // On the own loop, Claude Code's and Codex's skills too (CON-201): a delegate has its own.
-        let agents = (!settings.runs_delegate() && finds_users_servers(&data_dir)).then(|| Arc::new(harness_tools_mcp::discovery::Places::from_env(&|name| read(name), &root, BTreeMap::new())));
+        // On the own loop, Claude Code's, Codex's and Antigravity's skills too (CON-201).
+        let agents = (!settings.runs_delegate()).then(|| places.clone()).flatten();
         let agents_load = agents.clone();
         registry.tool("skill_list", move |_| Ok(Rc::new(skills::SkillList { agents: agents.clone() })));
         registry.tool("skill_load", move |_| Ok(Rc::new(skills::SkillLoad { agents: agents_load.clone() })));
         // Skills made by agents, mirrored to the delegates natively (CON-204).
-        let sandboxed = (!finds_users_servers(&data_dir)).then(|| data_dir.join("home"));
+        let sandboxed = (!finds_users_servers_in(&data_dir, &|name| read(name))).then(|| data_dir.join("home"));
         let skill_places = Arc::new(skills::SkillPlaces::from_env(&|name| read(name), &root, sandboxed.as_deref()));
         for name in skills::WRITE_TOOLS {
             selection.tools.push(name.to_string());
@@ -776,7 +804,7 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         parts.background = background.map(|b| b as Rc<dyn harness_api::BackgroundWatch>);
         if settings.runs_delegate() {
             // The harness's own tools go with it, whichever way the row runs.
-            let mcp = harness_daemon::own_program().ok().map(|program| mcp::config(&program, &root, host.window.as_deref(), tab));
+            let mcp = harness_daemon::own_program().ok().map(|program| mcp::config(&program, &root, host.window.as_deref(), tab, !delegate_user_env));
             let spec_dir = std::path::Path::new(&agent_workflow_file(&data)).parent().map(|d| d.to_string_lossy().into_owned());
             // In a daemon's window its permission prompts come to the user in the tab, as the native
             // loop's do, rather than being refused with nobody asked (journal#814). A slave's go to its master.
@@ -794,7 +822,18 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                     host_tools::ask_daemon_permission(&client, &window, tab, tool, input, stopped)
                 }) as harness_backend_agy::PermissionGate)
             });
-            parts.backend = Some(delegate(&settings, &root, host.environment.clone(), mcp, spec_dir, permission_gate)?);
+            let discovered_mcp = (active_kind == Some(harness_backend_agy::NAME) && delegate_user_env).then(|| {
+                mcp_servers(&settings, &root, &data_dir, &|name| read(name))
+                    .into_iter()
+                    .map(|s| harness_backend_agy::DiscoveredMcp {
+                        name: s.name,
+                        command: s.command,
+                        args: s.args,
+                        env: s.env,
+                    })
+                    .collect::<Vec<_>>()
+            });
+            parts.backend = Some(delegate(&settings, &root, host.environment.clone(), mcp, spec_dir, permission_gate, discovered_mcp)?);
         }
         // A connected provider's form is kept in line whichever provider runs the session (INV-20).
         // A session on Codex or Antigravity keeps that delegate's form, which its program resumes from (journal#914).
@@ -860,6 +899,7 @@ fn delegate(
     mcp: Option<String>,
     readable_dir: Option<String>,
     permission_gate: Option<harness_backend_agy::PermissionGate>,
+    discovered_mcp: Option<Vec<harness_backend_agy::DiscoveredMcp>>,
 ) -> Result<Rc<dyn AgentBackend>, String> {
     let row = settings.providers.get(&settings.provider).cloned().unwrap_or_default();
     if row["kind"] == harness_backend_codex::NAME {
@@ -874,9 +914,12 @@ fn delegate(
         }));
     }
     if row["kind"] == harness_backend_agy::NAME {
-        let agy = harness_backend_agy::Agy::new(&settings.model, root, &row)
+        let mut agy = harness_backend_agy::Agy::new(&settings.model, root, &row)
             .with_readable_dir(readable_dir)
             .with_permission_gate(permission_gate);
+        if let Some(discovered) = discovered_mcp {
+            agy = agy.with_discovered_mcp(discovered);
+        }
         let agy = match mcp {
             Some(mcp) => agy.with_mcp(mcp),
             None => agy,

@@ -1102,7 +1102,7 @@ fn memory_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     }
 }
 
-/// The MCP servers of Claude Code, Codex and the harness on the own loop, each on or off (CON-201).
+/// The MCP servers of Claude Code, Codex, Antigravity and the harness on the own loop and `agy`, each on or off (CON-201, CON-229).
 fn tools_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     let p = &s.tools;
     let focus = s.focus == SettingsPane::Page;
@@ -1130,16 +1130,16 @@ fn tools_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
         text(f, r.x, r.y + 2 + (i - first) as u16, r.width, line, if under { t.surface_raised } else { bg });
     }
     if p.servers.is_empty() {
-        text(f, r.x, r.y + 2, r.width, vec![Span::styled(" None found: none in Claude Code's, its plugins', the project's .mcp.json or Codex's settings.", muted)], bg);
+        text(f, r.x, r.y + 2, r.width, vec![Span::styled(" None found: none in Claude Code's, its plugins', .mcp.json, Codex's or Antigravity's settings.", muted)], bg);
     }
     let shown = p.servers.len().clamp(1, room.max(1)) as u16;
     let notes = [
         p.status.as_str(),
         "",
-        "The MCP servers that Claude Code and Codex run here, for the harness's own loop",
-        "(Ollama, an API key, a ChatGPT plan). A delegate runs its own. A server off is neither",
-        "started nor offered. Its tools are offered by name and loaded with tool_search when needed.",
-        "Enter or Space turns one on or off and saves; a running session keeps its tools until it restarts.",
+        "The MCP servers that Claude Code, Codex and Antigravity run here, for the harness's own",
+        "loop (Ollama, an API key, a ChatGPT plan) and Antigravity (agy). Claude Code and Codex run",
+        "their own. A server off is neither started nor offered. On the own loop tools load via",
+        "tool_search; Enter or Space turns one on or off and saves (applies on session restart).",
     ];
     for (i, note) in notes.iter().enumerate() {
         text(f, r.x, r.y + 3 + shown + i as u16, r.width, vec![Span::styled(format!(" {note}"), muted)], bg);

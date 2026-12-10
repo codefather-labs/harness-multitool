@@ -274,5 +274,17 @@ mod tests {
         assert_eq!(to_claude_code("write_file", &json!({"Path": "a.rs", "Content": "hi"})), ("Write".to_string(), json!({"file_path": "a.rs", "content": "hi"})));
         assert_eq!(to_claude_code("run_command", &json!({"CommandLine": "ls"})), ("Bash".to_string(), json!({"command": "ls"})));
         assert_eq!(to_claude_code("call_mcp_tool", &mcp_call), ("mcp__harness__journal_add".to_string(), json!({"body": "note"})));
+
+        // External MCP tools (e.g. Claude Code's `rea` and enabled plugins) round-trip across agy, claude-code and the own loop.
+        for (canonical, server, tool, args) in [
+            ("mcp__rea__list_architectures", "rea", "list_architectures", json!({"filter": "x86"})),
+            ("mcp__plugin_chrome-devtools-mcp_chrome-devtools__list_pages", "plugin_chrome-devtools-mcp_chrome-devtools", "list_pages", json!({})),
+        ] {
+            let agy_form = json!({"ServerName": server, "ToolName": tool, "Arguments": args});
+            assert_eq!(normalize_agy_mcp("call_mcp_tool", &agy_form), (canonical.to_string(), args.clone()));
+            assert_eq!(to_agy(canonical, &args), ("call_mcp_tool".to_string(), agy_form.clone()));
+            assert_eq!(to_claude_code("call_mcp_tool", &agy_form), (canonical.to_string(), args.clone()));
+            assert_eq!(to_own_loop("call_mcp_tool", &agy_form), Some((canonical.to_string(), args.clone())));
+        }
     }
 }

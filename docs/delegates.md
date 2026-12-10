@@ -120,7 +120,7 @@ What is for the project's owner, not for the users:
 ## Specs and decisions
 
 - [ADR 0020](decisions/0020-claude-code-delegate.md): Claude Code as a delegate agent.
-- [ADR 0033](decisions/0033-agy-delegate.md): Google Antigravity CLI (`agy`) as a delegate agent.
+- [ADR 0033](decisions/0033-agy-delegate.md) and [spec/agy-adapter.md](spec/agy-adapter.md): Google Antigravity CLI (`agy`) delegate adapter specification.
 - [ADR 0019](decisions/0019-vendor-documented-sign-in.md): a subscription sign-in ships only where the vendor documents one.
 - [ADR 0023](decisions/0023-the-log-is-the-conversation.md) and [ADR 0025](decisions/0025-one-conversation-in-every-form.md): the log is the conversation, in every form.
 - IF-17, CON-57, CON-58, CON-61, CON-108, CON-133, CON-134, CON-136, CON-145, CON-229, Q-33, Q-34, Q-35.

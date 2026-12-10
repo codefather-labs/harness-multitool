@@ -151,7 +151,7 @@ impl Tool for SkillList {
         ToolSpec {
             name: "skill_list".into(),
             description: if self.agents.is_some() {
-                "The skills here, each by name and description: the harness's (the project's .harness/skills, the user's ~/.harness/skills), then Claude Code's and Codex's. When a task matches one's description, load it with skill_load before you start.".into()
+                "The skills here, each by name and description: the harness's (the project's .harness/skills, the user's ~/.harness/skills), then Claude Code's, Codex's and Antigravity's. When a task matches one's description, load it with skill_load before you start.".into()
             } else {
                 "The harness's skills here: the project's (.harness/skills) and the user's (~/.harness/skills), each by name and description. When a task matches one's description, load it with skill_load before you start.".into()
             },
@@ -254,7 +254,10 @@ impl SkillPlaces {
     /// Each delegate's native folder for the skill: (which program, the folder).
     fn mirrors(&self, scope: &str, name: &str) -> Vec<(&'static str, PathBuf)> {
         if scope == "project" {
-            return vec![("Claude Code", self.root.join(".claude").join("skills").join(name)), ("Codex", self.root.join(".agents").join("skills").join(name))];
+            return vec![
+                ("Claude Code", self.root.join(".claude").join("skills").join(name)),
+                ("Codex and Antigravity", self.root.join(".agents").join("skills").join(name)),
+            ];
         }
         let mut out = Vec::new();
         if let Some(dir) = &self.claude_dir {
@@ -528,6 +531,144 @@ impl Tool for SkillWrite {
     }
 }
 
+/// Maximum skills announced inline in a session's progressive-disclosure prompt catalog (`W-16`).
+const MAX_PROMPT_SKILLS: usize = 64;
+const MAX_SKILL_DESC_CHARS: usize = 220;
+/// Caps matching Antigravity's documented rule budget (`24,000` bytes/file, `64,000` bytes total).
+const MAX_RULE_FILE_BYTES: usize = 24_000;
+const MAX_RULES_TOTAL_BYTES: usize = 64_000;
+
+/// Progressive-disclosure catalog of available skills for a non-`claude-code` session's prompt
+/// (`W-16`, `CON-201`, `CON-229`): lists only `name`, `from` and a 1-line `description`, telling the
+/// model to load matching skills via `skill_load` / `mcp__harness__skill_load`. When `isolated` is
+/// true, only project `.harness/skills` are listed (CON-61, CON-108).
+pub fn prompt_catalog(
+    root: &str,
+    agents: Option<&harness_tools_mcp::discovery::Places>,
+    isolated: bool,
+    delegate_mcp: bool,
+) -> Option<String> {
+    let list = if isolated { skills(root, None) } else { all_skills(root, agents) };
+    if list.is_empty() {
+        return None;
+    }
+    let load_tool = if delegate_mcp { "mcp__harness__skill_load" } else { "skill_load" };
+    let list_tool = if delegate_mcp { "mcp__harness__skill_list" } else { "skill_list" };
+    let mut out = format!(
+        "Available skills (W-16 — when a task matches a skill's description, load its full instructions before acting with `{load_tool}`; `{list_tool}` lists all):"
+    );
+    for skill in list.iter().take(MAX_PROMPT_SKILLS) {
+        let flat = skill.description.split_whitespace().collect::<Vec<_>>().join(" ");
+        let cut: String = flat.chars().take(MAX_SKILL_DESC_CHARS).collect();
+        let desc = if cut.chars().count() < flat.chars().count() { format!("{cut}…") } else { cut };
+        if desc.is_empty() {
+            out.push_str(&format!("\n- {} ({})", skill.name, skill.from));
+        } else {
+            out.push_str(&format!("\n- {} ({}): {}", skill.name, skill.from, desc));
+        }
+    }
+    if list.len() > MAX_PROMPT_SKILLS {
+        out.push_str(&format!("\n- …and {} more (`{list_tool}` shows every skill)", list.len() - MAX_PROMPT_SKILLS));
+    }
+    Some(out)
+}
+
+fn truncate_utf8_lines(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    slice.rfind('\n').map_or(slice, |nl| &slice[..nl])
+}
+
+fn sorted_md_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md"))
+        .collect();
+    files.sort();
+    files
+}
+
+/// Non-duplicate Claude Code rules (`~/.claude/CLAUDE.md`, `~/.claude/rules/*.md` except
+/// `project-journal.md` whose workflow `agent-workflow.md` + `JournalAware` already bind,
+/// `<root>/CLAUDE.md`, `<root>/.claude/CLAUDE.md`, `<root>/.claude/rules/*.md`) bridged in memory
+/// into an `agy` session running in `environment = "user"` (`CON-229`). Never mutates `~/.gemini`.
+pub fn claude_rules_note(places: &harness_tools_mcp::discovery::Places) -> Option<String> {
+    let root = Path::new(&places.root);
+    let mut native_seen: Vec<String> = [root.join("AGENTS.md"), root.join("GEMINI.md")]
+        .into_iter()
+        .chain(
+            places
+                .agy_gemini_dir
+                .iter()
+                .flat_map(|g| [g.join("config").join("AGENTS.md"), g.join("config").join("GEMINI.md")]),
+        )
+        .filter_map(|p| std::fs::read_to_string(p).ok())
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let mut candidates: Vec<(String, PathBuf)> = Vec::new();
+    if let Some(claude_dir) = &places.claude_dir {
+        candidates.push(("user CLAUDE.md".to_string(), claude_dir.join("CLAUDE.md")));
+        for rule in sorted_md_files(&claude_dir.join("rules")) {
+            if rule.file_name().and_then(|n| n.to_str()) == Some("project-journal.md") {
+                continue;
+            }
+            let name = rule.file_name().unwrap_or_default().to_string_lossy();
+            candidates.push((format!("user rule {name}"), rule));
+        }
+    }
+    candidates.push(("project CLAUDE.md".to_string(), root.join("CLAUDE.md")));
+    candidates.push(("project .claude/CLAUDE.md".to_string(), root.join(".claude").join("CLAUDE.md")));
+    for rule in sorted_md_files(&root.join(".claude").join("rules")) {
+        if rule.file_name().and_then(|n| n.to_str()) == Some("project-journal.md") {
+            continue;
+        }
+        let name = rule.file_name().unwrap_or_default().to_string_lossy();
+        candidates.push((format!("project rule {name}"), rule));
+    }
+
+    let mut seen_paths = Vec::new();
+    let mut sections = Vec::new();
+    let mut total_bytes = 0usize;
+    for (label, path) in candidates {
+        let Ok(canon) = std::fs::canonicalize(&path) else { continue };
+        if seen_paths.contains(&canon) {
+            continue;
+        }
+        seen_paths.push(canon);
+        let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || native_seen.iter().any(|s| s == trimmed) {
+            continue;
+        }
+        native_seen.push(trimmed.to_string());
+        let budget_left = MAX_RULES_TOTAL_BYTES.saturating_sub(total_bytes);
+        if budget_left == 0 {
+            break;
+        }
+        let capped = truncate_utf8_lines(trimmed, MAX_RULE_FILE_BYTES.min(budget_left)).trim();
+        if capped.is_empty() {
+            continue;
+        }
+        total_bytes += capped.len();
+        sections.push(format!("--- {label} ---\n{capped}"));
+    }
+    if sections.is_empty() {
+        None
+    } else {
+        Some(format!("Claude Code rules active in this environment (CON-229):\n\n{}", sections.join("\n\n")))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -620,7 +761,7 @@ mod tests {
         assert!(!root.join(".harness/skills/deploy-app").join(MARKER).exists(), "the source is no copy");
         let marker: Value = serde_json::from_str(&std::fs::read_to_string(root.join(".claude/skills/deploy-app").join(MARKER)).unwrap()).unwrap();
         assert!(marker["source"].as_str().unwrap().replace('\\', "/").ends_with(".harness/skills/deploy-app") && marker["sha256"].as_str().unwrap().len() == 64);
-        assert!(said.contains("Claude Code:") && said.contains("Codex:"), "{said}");
+        assert!(said.contains("Claude Code:") && said.contains("Codex and Antigravity:"), "{said}");
         let found = skills(&root.to_string_lossy(), None);
         assert_eq!(found.iter().map(|s| (s.name.as_str(), s.from.as_str())).collect::<Vec<_>>(), [("deploy-app", "project")], "skill_list reads it");
         // An edit reaches the source and every copy; a file set to null goes.
@@ -677,6 +818,43 @@ mod tests {
         assert_eq!(paths.len(), 4, "{paths:?}");
         assert!(paths[0].ends_with(".harness/skills/x/SKILL.md") && paths[1].ends_with(".harness/skills/x/a/b.txt") && paths[2].ends_with(".claude/skills/x") && paths[3].ends_with(".agents/skills/x"), "{paths:?}");
         assert!(SkillWrite { name: "skill_create", places: p }.capabilities(&json!({"name": "x", "scope": "project", "files": {"../out": "1"}})).is_err(), "no path outside its folder");
+        let _ = std::fs::remove_dir_all(&t);
+    }
+
+    /// CON-229 parity: progressive-disclosure skill catalog and Claude Code rules bridge for `agy`,
+    /// respecting isolation (CON-61, CON-108), deduplication against `AGENTS.md`, and size caps.
+    #[test]
+    fn prompt_catalog_and_claude_rules_bridge_user_setup_and_respect_isolation() {
+        let t = temp("agy-parity");
+        let (root, claude) = (t.join("proj"), t.join("claude"));
+        write(&root.join(".harness/skills"), "local-check", "---\nname: local-check\ndescription: Project smoke check\n---\nRun smoke.\n");
+        write(&claude.join("skills"), "rea", "---\nname: reverse-engineer-anything\ndescription: Decompile and inspect binaries with REA\n---\nUse rea.\n");
+        std::fs::create_dir_all(claude.join("rules")).unwrap();
+        std::fs::write(claude.join("CLAUDE.md"), "# User Global Rule\nKeep two GitHub accounts separate.\n").unwrap();
+        std::fs::write(claude.join("rules/cognitive-self-check.md"), "# Self-Check\nVerify facts first.\n").unwrap();
+        std::fs::write(claude.join("rules/project-journal.md"), "# Redundant journal doc\n").unwrap();
+        std::fs::write(root.join("AGENTS.md"), "# Same as AGENTS\n").unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "# Same as AGENTS\n").unwrap();
+        std::fs::create_dir_all(root.join(".claude/rules")).unwrap();
+        std::fs::write(root.join(".claude/rules/style.md"), "No unwrap in prod.\n").unwrap();
+
+        let places = harness_tools_mcp::discovery::Places {
+            root: root.to_string_lossy().into_owned(),
+            claude_dir: Some(claude),
+            ..Default::default()
+        };
+
+        let user_cat = prompt_catalog(&places.root, Some(&places), false, true).unwrap();
+        assert!(user_cat.contains("mcp__harness__skill_load") && user_cat.contains("local-check (project)") && user_cat.contains("reverse-engineer-anything (claude)"), "{user_cat}");
+
+        let iso_cat = prompt_catalog(&places.root, Some(&places), true, true).unwrap();
+        assert!(iso_cat.contains("local-check (project)") && !iso_cat.contains("reverse-engineer-anything"), "isolated excludes user claude skills: {iso_cat}");
+
+        let rules = claude_rules_note(&places).unwrap();
+        assert!(rules.contains("Keep two GitHub accounts separate.") && rules.contains("Verify facts first.") && rules.contains("No unwrap in prod."), "{rules}");
+        assert!(!rules.contains("Redundant journal doc"), "project-journal.md is skipped: {rules}");
+        assert!(!rules.contains("Same as AGENTS"), "CLAUDE.md identical to AGENTS.md is not duplicated: {rules}");
+
         let _ = std::fs::remove_dir_all(&t);
     }
 }
