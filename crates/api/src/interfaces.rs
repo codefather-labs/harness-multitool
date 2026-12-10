@@ -610,4 +610,10 @@ pub trait ConversationFormat {
     /// Whether the form of conversation `id` is there at all: a position does not tell, since a
     /// form not written yet stands at its start (CON-138).
     fn exists(&self, root: &str, id: &str) -> bool;
+    /// Whether the provider's stored trajectory for `id` has grown so large on disk (e.g. from
+    /// embedded raw image/binary blobs) that sending it risks exceeding API message-size limits
+    /// and should be re-synthesized from the harness's text log before the next turn.
+    fn oversized(&self, _root: &str, _id: &str) -> bool {
+        false
+    }
 }

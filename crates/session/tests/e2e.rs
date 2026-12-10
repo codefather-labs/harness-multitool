@@ -3039,3 +3039,160 @@ for line in sys.stdin:
         "compacted trajectory starts with summary note"
     );
 }
+
+/// When Gemini on `agy` reads PNG renders (`read_file`), `agy`'s SQLite `.db` embeds the raw binary
+/// bytes while the harness log stores `"Showing binary file of type image/png"`. Switching to
+/// `claude-opus-5-5-medium` can hit `⚠ FAILED_PRECONDITION (code 400): The message size (...)
+/// exceeds 31.457MB limit.`. The engine strips the oversized binary blobs into a fresh `agy`
+/// trajectory while keeping all recent text turns intact and retries seamlessly.
+#[cfg(unix)]
+#[test]
+fn agy_strips_binary_blobs_without_losing_text_turns_on_31mb_message_size_error() {
+    use harness_api::ConversationFormat;
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("agy-blob-root");
+    let data = temp_dir("agy-blob-data");
+    let home = temp_dir("agy-blob-home");
+    let gemini_dir = format!("{home}/gemini");
+    let agy_dir = format!("{gemini_dir}/antigravity-cli");
+    std::fs::create_dir_all(&agy_dir).unwrap();
+
+    // Fake agy that records a marker row (`BLOB_HEAVY`) in the initial Gemini session's DB and
+    // rejects `claude-*` turns on any DB that still carries `BLOB_HEAVY` with the exact 31.457MB error.
+    let script = r#"#!/usr/bin/env python3
+import json, os, sqlite3, sys, uuid
+
+args = sys.argv[1:]
+if args[:2] == ["login", "--status"]:
+    print("Signed in as dev@example.com (Google OAuth).")
+    sys.exit(0)
+
+def varint(n):
+    out = bytearray()
+    while True:
+        b = n & 0x7f; n >>= 7
+        if n: out.append(b | 0x80)
+        else: out.append(b); return bytes(out)
+def pb_u64(f, n): return b"" if n == 0 else varint((f << 3) | 0) + varint(n)
+def pb_u64_always(f, n): return varint((f << 3) | 0) + varint(n)
+def pb_bytes(f, b): return varint((f << 3) | 2) + varint(len(b)) + b
+def pb_str(f, s): return b"" if not s else pb_bytes(f, s.encode())
+def pb_ts(f, s=1796910000): return pb_bytes(f, pb_u64(1, s) + pb_u64(2, 0))
+
+agy_dir = os.environ["MULTITOOL_AGY_DIR"]
+os.makedirs(os.path.join(agy_dir, "conversations"), exist_ok=True)
+sid = None
+model = ""
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    rid = msg.get("id")
+    method = msg.get("method", "")
+    params = msg.get("params", {})
+    if method == "initialize":
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}}), flush=True)
+    elif method in ("session/new", "session/resume", "session/fork"):
+        sid = params.get("sessionId") or str(uuid.uuid4())
+        db = os.path.join(agy_dir, "conversations", f"{sid}.db")
+        conn = sqlite3.connect(db)
+        conn.executescript("""
+            PRAGMA user_version = 1;
+            CREATE TABLE IF NOT EXISTS trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer);
+            CREATE TABLE IF NOT EXISTS steps (idx integer PRIMARY KEY, step_type integer NOT NULL DEFAULT 0, status integer NOT NULL DEFAULT 0, has_subtrajectory numeric NOT NULL DEFAULT false, metadata blob, error_details blob, permissions blob, task_details blob, render_info blob, step_payload blob, step_format integer NOT NULL DEFAULT 0);
+            CREATE TABLE IF NOT EXISTS trajectory_metadata_blob (id text DEFAULT 'main' PRIMARY KEY, data blob);
+        """)
+        if conn.execute("SELECT COUNT(*) FROM trajectory_meta").fetchone()[0] == 0:
+            conn.execute("INSERT INTO trajectory_meta VALUES (?, ?, 17, 1)", (str(uuid.uuid4()), sid))
+        conn.commit(); conn.close()
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"sessionId": sid}}), flush=True)
+    elif method == "session/set_model":
+        model = params.get("modelId", "")
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method in ("session/set_mode", "session/close"):
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {}}), flush=True)
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        clean = text.rsplit("\n\n", 1)[-1] if "[from the harness] " in text else text
+        db = os.path.join(agy_dir, "conversations", f"{sid}.db")
+        conn = sqlite3.connect(db)
+        has_blob = conn.execute("SELECT COUNT(*) FROM steps WHERE error_details = X'DEADBEEF'").fetchone()[0] > 0
+        if model.startswith("claude-") and has_blob:
+            conn.close()
+            err_text = "\n⚠ FAILED_PRECONDITION (code 400): The message size (32390511 bytes) exceeds 31.457MB limit.\n"
+            print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": err_text}}}}), flush=True)
+            print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {}}}), flush=True)
+            continue
+        row = conn.execute("SELECT MAX(idx) FROM steps WHERE status = 3").fetchone()
+        idx = 0 if row[0] is None else row[0] + 1
+        tid = conn.execute("SELECT trajectory_id FROM trajectory_meta LIMIT 1").fetchone()[0]
+        reply = f"{model} answered {clean}"
+        sref0 = pb_str(1, tid) + pb_u64(2, idx) + pb_u64(3, 1) + pb_str(4, sid)
+        m0 = pb_ts(1) + pb_u64(3, 1) + pb_str(12, str(uuid.uuid4())) + pb_bytes(20, sref0) + pb_str(35, "a"*32)
+        p0 = pb_u64_always(1, 14) + pb_u64_always(4, 3) + pb_bytes(5, m0) + pb_bytes(19, pb_str(2, clean) + pb_bytes(3, pb_str(1, clean)))
+        blob_mark = b"\xde\xad\xbe\xef" if model.startswith("gemini-") else None
+        conn.execute("INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, error_details, step_payload, step_format) VALUES (?, 14, 3, 0, ?, ?, ?, 0)", (idx, m0, blob_mark, p0))
+        idx += 1
+        sref1 = pb_str(1, tid) + pb_u64(2, idx) + pb_u64(3, 1) + pb_str(4, sid)
+        m1 = pb_ts(1) + pb_u64(3, 2) + pb_str(12, str(uuid.uuid4())) + pb_bytes(20, sref1) + pb_str(35, "b"*32)
+        rp = pb_str(1, reply) + pb_str(6, "b"*32) + pb_str(8, reply) + pb_u64(12, 2)
+        p1 = pb_u64_always(1, 15) + pb_u64_always(4, 3) + pb_bytes(5, m1) + pb_bytes(20, rp)
+        conn.execute("INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (?, 15, 3, 0, ?, ?, 0)", (idx, m1, p1))
+        idx += 1
+        conn.commit(); conn.close()
+        tr_dir = os.path.join(agy_dir, "brain", sid, ".system_generated", "logs")
+        os.makedirs(tr_dir, exist_ok=True)
+        with open(os.path.join(tr_dir, "transcript.jsonl"), "a") as tf:
+            tf.write(json.dumps({"step_index": idx - 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "status": "DONE", "created_at": "2026-11-11T10:00:00.000Z", "content": "<USER_REQUEST>\n" + clean + "\n</USER_REQUEST>"}) + "\n")
+            tf.write(json.dumps({"step_index": idx - 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": "2026-11-11T10:00:00.000Z", "content": reply}) + "\n")
+        print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": reply}}}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 100, "outputTokens": 20}}}), flush=True)
+"#;
+    let fake_agy = format!("{home}/agy-blob-fake");
+    std::fs::write(&fake_agy, script).unwrap();
+    std::fs::set_permissions(&fake_agy, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (url, _) = fake_endpoint(vec![]);
+    let factory = |model: &str| {
+        let mut s = settings(&url, "k");
+        s.provider = "agy".into();
+        s.model = model.into();
+        s.providers.insert("agy".into(), json!({"kind": "agy", "binary": fake_agy}));
+        let mut env = harness_session::this_environment();
+        env.insert(harness_backend_agy::GEMINI_DIR_VAR.into(), gemini_dir.clone());
+        env.insert(harness_backend_agy::conversations::AGY_DIR_VAR.into(), agy_dir.clone());
+        harness_session::with_host(s, root.clone(), data.clone().into(), harness_session::Host { environment: Some(Arc::new(env)), ..Default::default() })
+    };
+
+    let mut sessions = Sessions::new(factory("gemini-4-neon-high"), root.clone());
+    let (_, ends, _) = drive(&mut sessions, &["render-1", "render-2"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput", "AwaitingInput"]);
+
+    sessions.set_factory(factory("claude-opus-5-5-medium"));
+    assert!(sessions.rebind(1));
+    let (entries, ends, _) = drive(&mut sessions, &["stop-blender"], Answer::AllowOnce);
+    assert_eq!(ends, vec!["AwaitingInput"], "{entries:?}");
+    assert!(
+        !entries.iter().any(|e| matches!(&e.event, Event::TextDelta { text } if text.contains("31.457MB"))),
+        "31.457MB error was suppressed: {entries:?}"
+    );
+    assert!(
+        !entries.iter().any(|e| matches!(&e.event, Event::Compacted { .. })),
+        "no text turns were dropped when stripping binary blobs alone sufficed"
+    );
+    assert!(
+        entries.iter().any(|e| matches!(&e.event, Event::TextDelta { text } if text.contains("claude-opus-5-5-medium answered stop-blender"))),
+        "retried turn succeeded on claude-opus-5-5-medium: {entries:?}"
+    );
+
+    let agy_form = harness_backend_agy::conversations::AgyConversations::new(&agy_dir);
+    let listed = agy_form.list(&root).unwrap();
+    assert_eq!(listed.len(), 1);
+    let stripped = agy_form.read(&root, &listed[0].id).unwrap();
+    let user_texts: Vec<&str> = stripped
+        .entries
+        .iter()
+        .filter_map(|e| if let Event::UserMessage { text } = &e.event { Some(text.as_str()) } else { None })
+        .collect();
+    assert!(user_texts.contains(&"render-1") && user_texts.contains(&"render-2") && user_texts.contains(&"stop-blender"), "{user_texts:?}");
+}

@@ -200,8 +200,10 @@ impl Mapper {
                         let might_be_error = trimmed.is_empty()
                             || trimmed.starts_with('⚠')
                             || trimmed.starts_with("request failed")
+                            || trimmed.starts_with("FAILED_PRECONDITION")
                             || "⚠".starts_with(trimmed)
-                            || "request failed".starts_with(trimmed);
+                            || "request failed".starts_with(trimmed)
+                            || "FAILED_PRECONDITION".starts_with(trimmed);
                         if !might_be_error || self.error_probe.len() > 1024 {
                             self.flush_probe(out);
                         }
@@ -1294,6 +1296,26 @@ for line in sys.stdin:
         assert!(
             mapped.iter().any(|m| matches!(m, Mapped::End(Err(err)) if harness_api::is_prompt_too_long(err))),
             "overflow surfaces as prompt_too_long error: {mapped:?}"
+        );
+
+        // CCPA 31.457MB gRPC payload overflow (e.g. from embedded PNG blobs when switching to Claude Opus)
+        let mut size_mapper = Mapper::new(11, "claude-opus-5-5-medium");
+        let size_chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "\n⚠ FAILED_PRECONDITION (code 400): The message size (32390511 bytes) exceeds 31.457MB limit.\n"}
+                }
+            }
+        });
+        assert!(size_mapper.message(&size_chunk, Some(9)).is_empty());
+        let size_mapped = size_mapper.message(&json!({"jsonrpc": "2.0", "id": 9, "result": {"stopReason": "end_turn", "usage": {}}}), Some(9));
+        assert!(
+            size_mapped.iter().any(|m| matches!(m, Mapped::End(Err(err)) if harness_api::is_message_size_exceeded(err) && harness_api::is_prompt_too_long(err))),
+            "31.457MB gRPC overflow surfaces for automatic blob stripping: {size_mapped:?}"
         );
 
         // Ordinary warning text that is NOT a context overflow flushes normally at turn end.

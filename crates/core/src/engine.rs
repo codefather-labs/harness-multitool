@@ -288,7 +288,7 @@ impl Engine {
         let held = self.form().is_some_and(|(format, link)| format.held_by(&link.id, own).is_some());
         if connecting && !held {
             let on_agy = self.parts.conversations.as_ref().is_some_and(|f| f.name() == "agy");
-            if on_agy && let Err(message) = self.compact_for_delegate(false, false).await {
+            if on_agy && let Err(message) = self.compact_for_delegate(false, false, false).await {
                 failed = Some(message);
             } else if let Err(message) = self.bring_in_line() {
                 failed = Some(message);
@@ -848,15 +848,17 @@ impl Engine {
             .collect()
     }
 
-    /// Compacts active history when it exceeds the model's context budget (or unconditionally by half
-    /// when `force` is true after a `prompt is too long` provider rejection), writing a fresh
-    /// compacted form under a new id and resetting the live backend process.
-    async fn compact_for_delegate(&self, force: bool, holding_prompt: bool) -> Result<bool, String> {
+    /// Compacts active history when it exceeds the model's context budget (or by half when
+    /// `force_cut` is true after a token-limit rejection), or re-synthesizes the active form
+    /// without dropping recent text turns when `strip_blobs` or `format.oversized()` indicates raw
+    /// binary payloads bloated the external trajectory file past API byte-size limits.
+    async fn compact_for_delegate(&self, force_cut: bool, strip_blobs: bool, holding_prompt: bool) -> Result<bool, String> {
         let state = self.state.borrow().clone();
         let from = state.compacted_upto.min(state.messages.len());
         let pending_user = holding_prompt && state.messages.last().is_some_and(|m| m.role == harness_api::Role::User);
         let max_cut = state.messages.len().saturating_sub(usize::from(pending_user));
-        if max_cut <= from && !force {
+        let disk_oversized = self.form().is_some_and(|(format, link)| format.oversized(&self.root, &link.id));
+        if max_cut <= from && !force_cut && !strip_blobs && !disk_oversized {
             return Ok(false);
         }
         let built = self.parts.context.build(&state, self.parts.memory.as_ref(), 0).await.ok();
@@ -866,18 +868,23 @@ impl Engine {
             } else {
                 Self::valid_cuts(&state.messages, from + 1, max_cut).last().copied().unwrap_or(max_cut)
             };
-            (upto > from || force).then(|| (upto, cut.tokens_before, Self::estimate_tokens(&state.messages[upto..])))
-        } else if force {
+            (upto > from || force_cut || strip_blobs || disk_oversized)
+                .then(|| (upto, cut.tokens_before, Self::estimate_tokens(&state.messages[upto..])))
+        } else if force_cut {
             let points = Self::valid_cuts(&state.messages, from + 1, max_cut);
             let upto = if !points.is_empty() { points[points.len() / 2] } else { max_cut };
             let before = Self::estimate_tokens(&state.messages[from..]);
             let after = Self::estimate_tokens(&state.messages[upto..]);
             Some((upto, before, after))
+        } else if strip_blobs || disk_oversized {
+            let est = Self::estimate_tokens(&state.messages[from..]);
+            Some((from, est, est))
         } else {
             None
         };
         let Some((upto, tokens_before, tokens_after)) = chosen else { return Ok(false) };
-        if upto > from {
+        let cut_history = upto > from;
+        if cut_history {
             self.emit(Event::Compacted { upto, tokens_before, tokens_after });
             self.hooks(HookPoint::PostCompact).await;
         }
@@ -892,11 +899,18 @@ impl Engine {
                     let cursor = format.tip(&self.root, &new_id).map_err(|e| e.to_string())?;
                     let source = format.name().to_string();
                     self.synced(source.clone(), new_id.clone(), cursor, Some(holds));
-                    self.emit(Event::BackendCompacted);
-                    self.emit(Event::Notice {
-                        label: harness_api::HARNESS_LABEL.to_string(),
-                        text: format!("{source}: compacted earlier history ({tokens_before} -> {tokens_after} est. tokens); continuing in {new_id}"),
-                    });
+                    if cut_history {
+                        self.emit(Event::BackendCompacted);
+                        self.emit(Event::Notice {
+                            label: harness_api::HARNESS_LABEL.to_string(),
+                            text: format!("{source}: compacted earlier history ({tokens_before} -> {tokens_after} est. tokens); continuing in {new_id}"),
+                        });
+                    } else {
+                        self.emit(Event::Notice {
+                            label: harness_api::HARNESS_LABEL.to_string(),
+                            text: format!("{source}: stripped oversized binary payloads into {new_id} so the request fits the API size limit"),
+                        });
+                    }
                 }
                 None => {
                     let source = format.name().to_string();
@@ -1023,7 +1037,7 @@ impl Engine {
         if !should_write {
             return Ok(());
         }
-        if self.compact_for_delegate(false, true).await? {
+        if self.compact_for_delegate(false, false, true).await? {
             return Ok(());
         }
         let (format, holds) = {
@@ -1067,7 +1081,7 @@ impl Engine {
             // A turn it began itself is in its form already, and its process is the one to read.
             if !woken {
                 if source == "agy"
-                    && let Err(message) = self.compact_for_delegate(false, true).await
+                    && let Err(message) = self.compact_for_delegate(false, false, true).await
                 {
                     return self.fail(&source, message, protocol);
                 }
@@ -1156,8 +1170,10 @@ impl Engine {
                 && !woken
                 && harness_api::is_prompt_too_long(&e.to_string())
             {
+                let err_str = e.to_string();
+                let strip_only = compact_retries == 0 && harness_api::is_message_size_exceeded(&err_str);
                 compact_retries += 1;
-                match self.compact_for_delegate(true, true).await {
+                match self.compact_for_delegate(!strip_only, strip_only, true).await {
                     Ok(true) => {
                         backend.reset();
                         let _ = self.flush().await;

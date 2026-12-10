@@ -27,6 +27,10 @@ pub const AGY_DIR_VAR: &str = "MULTITOOL_AGY_DIR";
 /// Maximum bytes of a single tool output kept in the harness's log on import (CON-72).
 const OUTPUT_CAP: usize = 4096;
 
+/// Above 18 MiB on disk, base64-encoded binary tool results (such as PNG renders read with
+/// `read_file`) risk exceeding CCPA's 30 MiB (`31.457 MB`) gRPC message limit when switching models.
+const MAX_TRAJECTORY_DB_BYTES: u64 = 18 * 1024 * 1024;
+
 pub struct AgyConversations {
     dir: PathBuf,
 }
@@ -389,6 +393,13 @@ impl ConversationFormat for AgyConversations {
 
     fn exists(&self, _root: &str, id: &str) -> bool {
         self.db_path(id).is_ok_and(|p| p.is_file() || self.transcript_path(id).is_file())
+    }
+
+    fn oversized(&self, _root: &str, id: &str) -> bool {
+        self.db_path(id)
+            .ok()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .is_some_and(|m| m.len() > MAX_TRAJECTORY_DB_BYTES)
     }
 
     fn held_by(&self, id: &str, except: Option<u32>) -> Option<String> {

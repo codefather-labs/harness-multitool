@@ -83,8 +83,24 @@ pub type PluginResult<T> = Result<T, PluginError>;
 /// can compact earlier history and retry automatically.
 pub const PROMPT_TOO_LONG_PREFIX: &str = "prompt_too_long:";
 
-/// Whether an error message from a model provider or delegate CLI indicates context window overflow.
+/// Whether an error message indicates the request payload byte size exceeded a transport or API limit
+/// (e.g. `FAILED_PRECONDITION (code 400): The message size (32390511 bytes) exceeds 31.457MB limit.`).
+pub fn is_message_size_exceeded(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("the message size")
+        || lower.contains("message size (")
+        || lower.contains("payload size exceeds")
+        || lower.contains("request size exceeds")
+        || (lower.contains("bytes) exceeds") && lower.contains("limit"))
+        || (lower.contains("failed_precondition") && lower.contains("exceeds") && lower.contains("limit"))
+}
+
+/// Whether an error message from a model provider or delegate CLI indicates context window or
+/// request payload overflow.
 pub fn is_prompt_too_long(message: &str) -> bool {
+    if is_message_size_exceeded(message) {
+        return true;
+    }
     let lower = message.to_ascii_lowercase();
     lower.starts_with(PROMPT_TOO_LONG_PREFIX)
         || lower.contains("prompt is too long")
