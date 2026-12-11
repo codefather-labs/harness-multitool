@@ -1,1 +1,1 @@
-Harness modes (`plan_enter`/`plan_exit`, `debug`, `orchestrate`, `ask_user`, `protocol`). Maps `mode__x` -> `mcp__mode__x` / `mcp_mode_x` / `mode__x`.
+Harness pipeline modes (not utilities): `plan_enter`/`plan_exit` (Planning Pipeline), `debug` (Debug Pipeline), `orchestrate` (master + `agent_*`). Prefix: `mcp__mode__x` (Claude), `mcp_mode_x` (Antigravity), `mode__x` (Codex).

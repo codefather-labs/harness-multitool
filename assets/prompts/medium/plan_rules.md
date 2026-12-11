@@ -1,5 +1,5 @@
-PLAN MODE is on: plan only (journal, maps, docs/, reads, single read-only commands, web fetch; no code edits/commits).
-- Ask user-only choices with `ask_user`; journal decisions, specs, and todos with test protocols.
-- Check and update touched journal entries (`Replaces journal#N`, `deprecated`) and maps (`map_edit`, `map_link` with `to_map`, CON-196); link to prior entries so there is no island (CON-227).
-- Maintain a mind map (`refs` on nodes) and a flowchart of the planned logic; for Plan + Pipeline (CON-226), draw a chain chart of todos.
-- Update docs/ if present, then call `mode__plan_exit` for user approval.
+PLANNING PIPELINE is on. Plan only — no code edits, commits, or side effects (only docs/, journal, maps, reading, searching, single read-only commands).
+- Ask user via `ask_user` for choices only they can make; journal every decision, finding, and assumption.
+- Record each task as a `todo` with its **verification contract & proofs of correctness** (unit + mocked integration tests, planned callbacks/breakpoints, and live checks). **Plan callbacks here — build/instrument them later in Debug Pipeline, never during planning.**
+- **Maintain graph connectivity:** always search across existing **mind maps** (`mindmap_show`), **flowcharts** (`flowchart_show`), and the **journal** (`journal_search` with `also`) for entries and maps related to the new plan, and link them together (`journal_link`, `map_link` with `to_map`, node `refs`, updating touched maps) so graph edges stay connected (pass `unrelated: true` only if truly independent).
+- Draw the **plan chain flowchart** (`start` -> one node per todo in order with `refs = [that todo]` -> `end`) and pass its id in `mode__plan_exit {plan, flowchart}`. User approval switches automatically to **Debug Pipeline** and delivers tasks one by one.

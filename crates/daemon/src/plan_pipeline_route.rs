@@ -53,12 +53,12 @@ impl Daemon {
         let total = p.tasks.len();
         match p.tasks.iter().position(|t| !t.done) {
             Some(k) => format!(
-                "Plan pipeline (CON-226), flowchart #{}: task {} of {total} is journal#{}. Read it with journal_get and work it as its test protocol says: implement it (Implements journal#T, unverified), verify it, and record a Verifies entry flagged verified with its proof. That entry closes the todo: the harness closes it and sends you the next task; do not close it yourself. Work this task only. If it cannot be done, journal why and call plan_pipeline_stop with the reason. Never approve anything for the user.",
+                "Debug Pipeline (CON-226), flowchart #{}: task {} of {total} is journal#{}. Read it with journal_get and work it by its verification contract: implement it (Implements journal#T, unverified), build/instrument any planned callbacks & env-gated debug router (/debug/approve) in Debug Pipeline, verify every planned callback in sequence via unit + mocked integration tests or live runs using your session callback_url, and record a Verifies entry flagged verified with its proof. That entry closes the todo: the harness closes it and sends you the next task; do not close it yourself. Work this task only. If it cannot be done, journal why and call plan_pipeline_stop with the reason. Never approve anything for the user.",
                 p.map,
                 k + 1,
                 p.tasks[k].todo
             ),
-            None => format!("Every task of the plan pipeline (flowchart #{}) is closed.", p.map),
+            None => format!("Every task of the Debug Pipeline (flowchart #{}) is closed.", p.map),
         }
     }
 

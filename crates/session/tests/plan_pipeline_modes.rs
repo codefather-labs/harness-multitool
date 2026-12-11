@@ -87,7 +87,7 @@ fn plan_and_pipeline_then_debug_and_pipeline_then_normal() {
     node(&client, &root, bad, "process", "b", bs, &[todos[1]]);
 
     let mut turns = vec![
-        anthropic_turn(Some(("p1", "mode__plan_enter", json!({"pipeline": true}))), ""),
+        anthropic_turn(Some(("p1", "mode__plan_enter", json!({}))), ""),
         anthropic_turn(Some(("p1j", "journal_add", json!({"body": "Decision: the plan runs as a pipeline.", "category": "decision", "tags": ["plan"]}))), ""),
         anthropic_turn(Some(("p2", "mindmap_add", json!({"map": mind, "text": "the work", "refs": [todos[0]]}))), ""),
         anthropic_turn(Some(("p3", "flowchart_add", json!({"map": logic, "text": "a branch", "kind": "process"}))), ""),
@@ -125,12 +125,12 @@ fn plan_and_pipeline_then_debug_and_pipeline_then_normal() {
         result_of(&lines, "p7").is_some()
     }), "{}", lines.join("\n"));
     let all = lines.join("\n");
-    assert!(all.contains(r#""pipeline_mode""#) && all.contains(r#""by":"agent""#), "plan + pipeline entered: {all}");
-    assert!(result_of(&lines, "p4").unwrap().contains("name the plan's chart in flowchart"), "no chart named");
+    assert!(all.contains(r#""pipeline_mode""#) && all.contains(r#""by":"agent""#), "planning pipeline entered: {all}");
+    assert!(result_of(&lines, "p4").unwrap().contains("flowchart"), "no chart named");
     assert!(result_of(&lines, "p5").unwrap().contains("not a chain"), "a branching chart: {:?}", result_of(&lines, "p5"));
-    assert!(result_of(&lines, "p6").unwrap().contains("debug and pipeline mode are on"), "approved: {:?}", result_of(&lines, "p6"));
-    assert!(all.contains(r#""by":"approved""#) && all.contains(&format!(r#""flowchart":{chart}"#)), "debug + pipeline names the chart");
-    assert!(result_of(&lines, "p7").unwrap().contains("debug stays on"), "debug cannot be switched off while the pipeline runs");
+    assert!(result_of(&lines, "p6").unwrap().contains("Debug Pipeline is on"), "approved: {:?}", result_of(&lines, "p6"));
+    assert!(all.contains(r#""by":"approved""#) && all.contains(&format!(r#""flowchart":{chart}"#)), "debug pipeline names the chart");
+    assert!(result_of(&lines, "p7").unwrap().contains("Debug Pipeline stays on"), "debug cannot be switched off while the pipeline runs");
 
     // The harness started the pipeline and gave the agent task 1.
     assert!(wait_for("task 1 given", 20, || seen.lock().unwrap().iter().any(|r| r.contains("[callback:pipeline:plan]") && r.contains(&format!("journal#{}", todos[0])))));
@@ -213,8 +213,8 @@ fn a_delegates_pipeline_plan_approved_in_words_or_on_telegram_starts_the_pipelin
         op(json!({"op": "prompt", "tab": 1, "text": "hi"})).unwrap();
         assert!(wait_for("the first turn", 15, || seen.lock().unwrap().len() == 1));
         at(format!("telegram {telegram}: plan_enter"));
-        let entered = op(json!({"op": "mode__plan_enter", "tab": 1, "pipeline": true})).unwrap();
-        assert!(entered.to_string().contains("Plan + Pipeline"), "{entered}");
+        let entered = op(json!({"op": "mode__plan_enter", "tab": 1})).unwrap();
+        assert!(entered.to_string().contains("Planning Pipeline"), "{entered}");
         at(format!("telegram {telegram}: the plan prompt"));
         op(json!({"op": "prompt", "tab": 1, "text": "plan it as a pipeline, go ahead"})).unwrap();
         assert!(wait_for("the plan's calls", 20, || seen.lock().unwrap().len() >= 6));
@@ -231,7 +231,7 @@ fn a_delegates_pipeline_plan_approved_in_words_or_on_telegram_starts_the_pipelin
             harness_daemon::ConversationHost::approve_plan(&*host, &session, true).unwrap();
         } else {
             let approved = op(json!({"op": "mode__plan_exit", "tab": 1, "plan": "one task", "flowchart": chart, "user_said": "go ahead"})).unwrap();
-            assert!(approved.to_string().contains("debug and pipeline mode are on"), "{approved}");
+            assert!(approved.to_string().contains("Debug Pipeline is on"), "{approved}");
         }
         at(format!("telegram {telegram}: the pipeline start"));
         assert!(
@@ -242,7 +242,7 @@ fn a_delegates_pipeline_plan_approved_in_words_or_on_telegram_starts_the_pipelin
         // Debug stays on while it runs.
         at(format!("telegram {telegram}: debug off"));
         let kept_on = op(json!({"op": "mode__debug", "tab": 1, "on": false})).unwrap_err();
-        assert!(kept_on.contains("debug stays on"), "{kept_on}");
+        assert!(kept_on.contains("Debug Pipeline stays on"), "{kept_on}");
         at(format!("telegram {telegram}: shut_down"));
         daemon.shut_down();
     }

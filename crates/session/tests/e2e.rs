@@ -448,7 +448,7 @@ fn context_comes_from_memory_and_survives_compaction() {
     assert!(cuts.windows(2).all(|w| w[0] < w[1]), "cuts only move forward: {cuts:?}");
     assert!(entries.iter().any(|e| matches!(&e.event, Event::HookRan { point: event_kinds::HookPointKind::PostCompact, .. })));
     assert!(system.contains("Re-read the specifications."), "the hook's context reaches the model");
-    let named = requests.iter().filter(|r| r["system"].as_str().unwrap().contains("agent-workflow.md")).count();
+    let named = requests.iter().filter(|r| r["system"].as_str().unwrap().contains("agent_workflow.md") || r["system"].as_str().unwrap().contains("agent-workflow.md")).count();
     assert!(named >= 2, "the workflow specification is named at the start and after a compaction: {named}");
     assert!(named < requests.len(), "and only then");
 
@@ -611,10 +611,27 @@ fn a_projects_checks_run_only_as_approved() {
 }
 
 /// ADR 0016: in plan mode nothing changes whatever is answered, and only the user ends it.
+/// Seeds one open todo and a valid plan chain flowchart (start -> process[refs=[todo]] -> end)
+/// in the project's journal, returning the flowchart id (CON-226 amended: Planning Pipeline by design).
+fn seed_plan_chain(data: &str, root: &str) -> u64 {
+    use harness_api::{JournalEntry, MapKind, Memory, NewMapNode};
+    let place = journal_place(data, root);
+    let mem = harness_memory_journal::plugin::JournalMemory::open_at(&place.file, &place.key, "test").unwrap();
+    let todo = pollster::block_on(mem.journal_add(JournalEntry { body: "Todo: planned task.".into(), category: "todo".into(), tags: vec!["plan".into()], flags: vec!["todo".into()], salience: None, feature: None, blocked_by: None, proofs: vec![] })).unwrap().id;
+    let _ = pollster::block_on(mem.map_new(MapKind::MindMap, "strategy", Some("right"))).unwrap();
+    let _ = pollster::block_on(mem.map_new(MapKind::Flowchart, "logic", Some("down"))).unwrap();
+    let map = pollster::block_on(mem.map_new(MapKind::Flowchart, "plan chain", Some("right"))).unwrap();
+    let start = pollster::block_on(mem.map_add(map.id, NewMapNode { text: "start".into(), kind: "start".into(), parent: None, after: Some(map.root), label: String::new(), refs: vec![] })).unwrap().nodes.into_iter().map(|n| n.id).max().unwrap();
+    let task = pollster::block_on(mem.map_add(map.id, NewMapNode { text: "task".into(), kind: "process".into(), parent: None, after: Some(start), label: String::new(), refs: vec![todo] })).unwrap().nodes.into_iter().map(|n| n.id).max().unwrap();
+    pollster::block_on(mem.map_add(map.id, NewMapNode { text: "end".into(), kind: "end".into(), parent: None, after: Some(task), label: String::new(), refs: vec![] })).unwrap();
+    map.id
+}
+
 #[test]
 fn plan_mode_refuses_changes_and_only_the_user_ends_it() {
     let root = temp_dir("plan");
     let data = temp_dir("plan-data");
+    let chart = seed_plan_chain(&data, &root);
     std::fs::write(format!("{root}/a.txt"), "before").unwrap();
     let (url, seen) = fake_endpoint(vec![
         anthropic_turn(Some(("p1", "mode__plan_enter", json!({}))), "Planning."),
@@ -624,7 +641,7 @@ fn plan_mode_refuses_changes_and_only_the_user_ends_it() {
         anthropic_turn(Some(("p5", "journal_add", json!({"body": "Change a.txt.", "category": "decision", "tags": ["plan"]}))), "Noting."),
         anthropic_turn(Some(("p6m", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [1]}))), ""),
         anthropic_turn(Some(("p6c", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
-        anthropic_turn(Some(("p6", "mode__plan_exit", json!({"plan": "Change a.txt."}))), "Asking."),
+        anthropic_turn(Some(("p6", "mode__plan_exit", json!({"plan": "Change a.txt.", "flowchart": chart}))), "Asking."),
         anthropic_turn(None, "Waiting for you."),
     ]);
     let mut s = settings(&url, "k");
@@ -646,9 +663,9 @@ fn plan_mode_refuses_changes_and_only_the_user_ends_it() {
     assert!(entries.iter().any(|e| matches!(&e.event, Event::HookRan { point: event_kinds::HookPointKind::PlanEnter, .. })));
 
     let requests: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
-    assert!(!requests[0]["system"].as_str().unwrap().contains("PLAN MODE"));
-    assert!(requests[1]["system"].as_str().unwrap().contains("PLAN MODE"));
-    assert!(!requests.last().unwrap()["system"].as_str().unwrap().contains("PLAN MODE"), "gone once off");
+    assert!(!requests[0]["system"].as_str().unwrap().contains("PLANNING PIPELINE is on"));
+    assert!(requests[1]["system"].as_str().unwrap().contains("PLANNING PIPELINE is on"));
+    assert!(!requests.last().unwrap()["system"].as_str().unwrap().contains("PLANNING PIPELINE is on"), "gone once off");
     assert!(requests[0]["tools"].to_string().contains("mode__plan_exit"));
 }
 
@@ -661,12 +678,16 @@ fn an_island_plan_goes_back_until_it_points_at_what_came_before() {
     let (url, _) = fake_endpoint(vec![
         anthropic_turn(Some(("o1", "journal_add", json!({"body": "The parser reads TOML.", "category": "decision", "tags": ["parser"]}))), "Noted."),
         anthropic_turn(Some(("i1", "mode__plan_enter", json!({}))), "Planning."),
-        anthropic_turn(Some(("i2", "journal_add", json!({"body": "Todo: the parser reads YAML too.", "category": "todo", "tags": ["parser"]}))), ""),
+        anthropic_turn(Some(("i2", "journal_add", json!({"body": "Todo: the parser reads YAML too.", "category": "todo", "flags": ["todo"], "tags": ["parser"]}))), ""),
+        anthropic_turn(Some(("i3a", "mindmap_new", json!({"title": "strategy"}))), ""),
         anthropic_turn(Some(("i3", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [2]}))), ""),
-        anthropic_turn(Some(("i4", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
-        anthropic_turn(Some(("i5", "mode__plan_exit", json!({"plan": "YAML too."}))), "Asking."),
+        anthropic_turn(Some(("i4a", "flowchart_new", json!({"title": "plan chain"}))), ""),
+        anthropic_turn(Some(("i4s", "flowchart_add", json!({"map": 2, "text": "start", "kind": "start"}))), ""),
+        anthropic_turn(Some(("i4", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process", "after": 4, "refs": [2]}))), ""),
+        anthropic_turn(Some(("i4e", "flowchart_add", json!({"map": 2, "text": "done", "kind": "end", "after": 5}))), ""),
+        anthropic_turn(Some(("i5", "mode__plan_exit", json!({"plan": "YAML too.", "flowchart": 2}))), "Asking."),
         anthropic_turn(Some(("i6", "mindmap_add", json!({"map": 1, "text": "the parser as it is", "refs": [1]}))), ""),
-        anthropic_turn(Some(("i7", "mode__plan_exit", json!({"plan": "YAML too."}))), "Asking."),
+        anthropic_turn(Some(("i7", "mode__plan_exit", json!({"plan": "YAML too.", "flowchart": 2}))), "Asking."),
         anthropic_turn(None, "Waiting for you."),
     ]);
     let mut s = settings(&url, "k");
@@ -685,12 +706,13 @@ fn an_island_plan_goes_back_until_it_points_at_what_came_before() {
 fn a_refused_plan_stays_on_and_a_resume_restores_the_mode() {
     let root = temp_dir("plan2");
     let data = temp_dir("plan2-data");
+    let chart = seed_plan_chain(&data, &root);
     let (url, _) = fake_endpoint(vec![
-        anthropic_turn(Some(("q1", "mode__plan_exit", json!({"plan": "too early"}))), "Leaving."),
+        anthropic_turn(Some(("q1", "mode__plan_exit", json!({"plan": "too early", "flowchart": chart}))), "Leaving."),
         anthropic_turn(Some(("q2", "mode__plan_enter", json!({}))), "Entering."),
         anthropic_turn(Some(("q3m", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [1]}))), ""),
         anthropic_turn(Some(("q3c", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
-        anthropic_turn(Some(("q3", "mode__plan_exit", json!({"plan": "my plan"}))), "Asking."),
+        anthropic_turn(Some(("q3", "mode__plan_exit", json!({"plan": "my plan", "flowchart": chart}))), "Asking."),
         anthropic_turn(Some(("q4", "mode__plan_exit", json!({}))), "Empty."),
         anthropic_turn(None, "Asking what to change."),
     ]);
@@ -802,9 +824,9 @@ fn step_debug_is_switched_logged_and_replayed() {
     let (entries, _, _) = drive(&mut sessions, &["finish"], Answer::AllowOnce);
     assert!(entries.iter().any(|e| matches!(&e.event, Event::StepDebug { on: false, by } if by == "agent")));
     let requests: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
-    assert!(!requests[0]["system"].as_str().unwrap().contains("STEP-DEBUG"));
-    assert!(requests[1]["system"].as_str().unwrap().contains("STEP-DEBUG"));
-    assert!(!requests.last().unwrap()["system"].as_str().unwrap().contains("STEP-DEBUG"));
+    assert!(!requests[0]["system"].as_str().unwrap().contains("DEBUG PIPELINE"));
+    assert!(requests[1]["system"].as_str().unwrap().contains("DEBUG PIPELINE"));
+    assert!(!requests.last().unwrap()["system"].as_str().unwrap().contains("DEBUG PIPELINE"));
 }
 
 /// CON-55: a provider on a plan takes its token from the sign-in, and nothing writes it down.
@@ -935,7 +957,7 @@ fn the_rules_are_in_the_prompt_and_a_write_with_no_plan_is_noticed() {
     let mut sessions = Sessions::new(hermetic_factory(settings(&url, "k"), root.clone(), data.clone().into()), root.clone());
     let (entries, _, _) = drive(&mut sessions, &["make it"], Answer::AllowOnce);
     let requests: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
-    assert!(requests[0]["system"].as_str().unwrap().contains("call mode__plan_enter first"));
+    assert!(requests[0]["system"].as_str().unwrap().contains("mode__plan_enter"));
     assert!(!requests[0]["system"].as_str().unwrap().contains("no plan has been made"));
     assert!(requests[1]["system"].as_str().unwrap().contains("no plan has been made"), "the reminder reaches the next turn");
     assert_eq!(std::fs::read_to_string(format!("{root}/a.txt")).unwrap(), "b", "a reminder blocks nothing");
@@ -944,15 +966,16 @@ fn the_rules_are_in_the_prompt_and_a_write_with_no_plan_is_noticed() {
 
     let root = temp_dir("rules2");
     let data = temp_dir("rules2-data");
+    let chart = seed_plan_chain(&data, &root);
     std::fs::write(format!("{root}/a.txt"), "a").unwrap();
-    let (url, _) = fake_endpoint(vec![edit("e1"), anthropic_turn(Some(("e2", "mode__plan_enter", json!({}))), "Planning."), anthropic_turn(Some(("j", "journal_add", json!({"body": "Change a.", "category": "decision", "tags": ["a"]}))), "J."), anthropic_turn(Some(("m", "mindmap_new", json!({"title": "a"}))), "M."), anthropic_turn(Some(("f", "flowchart_new", json!({"title": "a"}))), "F."), anthropic_turn(Some(("e2m", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [1]}))), ""), anthropic_turn(Some(("e2c", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""), anthropic_turn(Some(("e3", "mode__plan_exit", json!({"plan": "edit a.txt"}))), "Asking."), edit("e4"), anthropic_turn(None, "Done.")]);
+    let (url, _) = fake_endpoint(vec![edit("e1"), anthropic_turn(Some(("e2", "mode__plan_enter", json!({}))), "Planning."), anthropic_turn(Some(("j", "journal_add", json!({"body": "Change a.", "category": "decision", "tags": ["a"]}))), "J."), anthropic_turn(Some(("m", "mindmap_new", json!({"title": "a"}))), "M."), anthropic_turn(Some(("f", "flowchart_new", json!({"title": "a"}))), "F."), anthropic_turn(Some(("e2m", "mindmap_add", json!({"map": 4, "text": "the work", "refs": [1]}))), ""), anthropic_turn(Some(("e2c", "flowchart_add", json!({"map": 5, "text": "a branch", "kind": "process"}))), ""), anthropic_turn(Some(("e3", "mode__plan_exit", json!({"plan": "edit a.txt", "flowchart": chart}))), "Asking."), edit("e4"), anthropic_turn(None, "Done.")]);
     let mut s = settings(&url, "k");
     s.plan_first = Some("enforce".into());
     let mut sessions = Sessions::new(hermetic_factory(s, root.clone(), data.clone().into()), root.clone());
     let (entries, _, _) = drive(&mut sessions, &["make it"], Answer::AllowOnce);
     let result = |id: &str| entries.iter().find_map(|e| if let Event::ToolResult { id: i, output, is_error } = &e.event { (i == id).then(|| (output.clone(), *is_error)) } else { None }).unwrap();
     assert!(result("e1").1 && result("e1").0.contains("mode__plan_enter"), "{:?}", result("e1"));
-    assert!(result("e3").0.contains("mode__debug"), "{:?}", result("e3"));
+    assert!(result("e3").0.contains("Debug Pipeline"), "{:?}", result("e3"));
     assert!(!result("e4").1, "{:?}", result("e4"));
     assert_eq!(std::fs::read_to_string(format!("{root}/a.txt")).unwrap(), "b");
 }
@@ -1070,8 +1093,8 @@ fn plan_mode_switched_during_a_run_goes_ahead_of_the_message_after_it() {
     assert_eq!(order, ["first", "plan true", "now plan it"]);
     let requests: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
     assert_eq!(requests.len(), 2, "one run, no extra one");
-    assert!(!requests[0]["system"].as_str().unwrap().contains("PLAN MODE"));
-    assert!(requests[1]["system"].as_str().unwrap().contains("PLAN MODE"), "the turn after the message is in plan mode");
+    assert!(!requests[0]["system"].as_str().unwrap().contains("PLANNING PIPELINE is on"));
+    assert!(requests[1]["system"].as_str().unwrap().contains("PLANNING PIPELINE is on"), "the turn after the message is in plan mode");
 }
 
 /// journal#816 (journal#1131): a nick set during a run, as an agent's set_nick does through its
@@ -1192,12 +1215,13 @@ fn two_tabs_have_their_own_queues() {
 fn the_guide_sends_an_empty_plan_back_and_keeps_an_approved_one_going() {
     let root = temp_dir("guide");
     let data = temp_dir("guide-data");
+    let chart = seed_plan_chain(&data, &root);
     let (url, seen) = fake_endpoint(vec![
         anthropic_turn(Some(("g1", "mode__plan_enter", json!({}))), ""),
-        anthropic_turn(Some(("g2", "mode__plan_exit", json!({"plan": "do it"}))), ""),
+        anthropic_turn(Some(("g2", "mode__plan_exit", json!({"plan": "do it", "flowchart": chart}))), ""),
         anthropic_turn(Some(("g3m", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [1]}))), ""),
         anthropic_turn(Some(("g3c", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
-        anthropic_turn(Some(("g3", "mode__plan_exit", json!({"plan": "do it"}))), ""),
+        anthropic_turn(Some(("g3", "mode__plan_exit", json!({"plan": "do it", "flowchart": chart}))), ""),
         anthropic_turn(None, "Built."),
         anthropic_turn(None, "Now I would debug."),
     ]);
@@ -1327,13 +1351,14 @@ fn a_slave_needs_no_word_for_its_basics_and_asks_for_the_rest() {
 fn a_slaves_plan_goes_to_its_orchestrator_and_its_words_approve_it() {
     let root = temp_dir("slave-plan");
     let data = temp_dir("slave-plan-data");
+    let chart = seed_plan_chain(&data, &root);
     let (url, _) = fake_endpoint(vec![
         anthropic_turn(Some(("p1", "mode__plan_enter", json!({}))), "Planning."),
         anthropic_turn(Some(("p2m", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [1]}))), ""),
         anthropic_turn(Some(("p2c", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
-        anthropic_turn(Some(("p2", "mode__plan_exit", json!({"plan": "the plan"}))), "Asking."),
+        anthropic_turn(Some(("p2", "mode__plan_exit", json!({"plan": "the plan", "flowchart": chart}))), "Asking."),
         anthropic_turn(None, "I sent it the plan."),
-        anthropic_turn(Some(("p3", "mode__plan_exit", json!({"plan": "the plan", "user_said": "go ahead"}))), "Going."),
+        anthropic_turn(Some(("p3", "mode__plan_exit", json!({"plan": "the plan", "flowchart": chart, "user_said": "go ahead"}))), "Going."),
         anthropic_turn(None, "Building."),
     ]);
     let mut quiet = settings(&url, "k");
@@ -1405,12 +1430,13 @@ fn a_plan_card_answered_on_telegram_is_withdrawn_and_approves() {
     use harness_session::remote::{DaemonHost, MakeHost, RemoteSessions, SessionLink};
     let root = temp_dir("plan-card");
     let data = temp_dir("plan-card-data");
+    let chart = seed_plan_chain(&data, &root);
     let (url, _) = fake_endpoint(vec![
         anthropic_turn(Some(("c1", "mode__plan_enter", json!({}))), "Planning."),
         anthropic_turn(Some(("c2", "journal_add", json!({"body": "Change a.txt.", "category": "decision", "tags": ["plan"]}))), "Noting."),
         anthropic_turn(Some(("c3", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [1]}))), ""),
         anthropic_turn(Some(("c4", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
-        anthropic_turn(Some(("c5", "mode__plan_exit", json!({"plan": "Change a.txt."}))), "Asking."),
+        anthropic_turn(Some(("c5", "mode__plan_exit", json!({"plan": "Change a.txt.", "flowchart": chart}))), "Asking."),
         anthropic_turn(None, "Building now."),
     ]);
     let daemon = harness_daemon::Daemon::start(std::path::Path::new(&data), 0).unwrap();
@@ -3335,8 +3361,8 @@ for line in sys.stdin:
         user_servers.contains(&"harness") && user_servers.contains(&"mode") && user_servers.contains(&"rea") && user_servers.contains(&"own-srv"),
         "expected discovered servers in user mode: {user_servers:?}"
     );
-    assert_eq!(user_rec["eager_meta"], json!(["harness", "mode"]), "only harness and mode in eagerMcpServers");
-    assert_eq!(user_rec["eager_marked"], json!(["harness", "mode"]), "external servers rea and own-srv stay lazy");
+    assert_eq!(user_rec["eager_meta"], json!(["mode"]), "only mode in eagerMcpServers (harness uses per-tool alwaysLoad, journal#2571)");
+    assert_eq!(user_rec["eager_marked"], json!(["mode"]), "external servers rea and own-srv stay lazy");
     let user_append = user_rec["append"].as_str().unwrap();
     assert!(user_append.contains("mcp_harness_skill_load") && user_append.contains("reverse-engineer-anything (claude)") && user_append.contains("proj-probe (project)"), "{user_append}");
     assert!(user_append.contains("TWO_GITHUB_ACCOUNTS_RULE") && user_append.contains("COGNITIVE_PROTOCOL_ACTIVE"), "{user_append}");
@@ -3350,7 +3376,7 @@ for line in sys.stdin:
     let slave_rec = run_case("user", true, vec![]);
     let slave_servers: Vec<&str> = slave_rec["servers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(slave_servers, vec!["harness", "mode"], "slave receives only harness and mode: {slave_servers:?}");
-    assert_eq!(slave_rec["eager_meta"], json!(["harness", "mode"]));
+    assert_eq!(slave_rec["eager_meta"], json!(["mode"]));
     let slave_append = slave_rec["append"].as_str().unwrap();
     assert!(slave_append.contains("mcp_harness_skill_load") && slave_append.contains("proj-probe (project)") && !slave_append.contains("reverse-engineer-anything"), "{slave_append}");
     assert!(!slave_append.contains("TWO_GITHUB_ACCOUNTS_RULE") && !slave_append.contains("COGNITIVE_PROTOCOL_ACTIVE"), "{slave_append}");

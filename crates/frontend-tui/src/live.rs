@@ -844,12 +844,12 @@ pub fn show_mode(v: &mut SessionView) {
         _ => {}
     }
     if v.plan_on {
-        modes.push("plan");
+        modes.push("planning pipeline");
     }
     if v.debug_on {
-        modes.push("debug");
+        modes.push("debug pipeline");
     }
-    if v.pipeline_on {
+    if v.pipeline_on && !v.plan_on && !v.debug_on {
         modes.push("pipeline");
     }
     if v.protocol.is_some() {
@@ -1060,7 +1060,8 @@ mod activity_tests {
         assert_eq!(tab.title, "multitool-arch");
     }
 
-    /// CON-226 as amended: the status line names the pairs, and the end is normal mode.
+    /// CON-226 amended (journal#2581): Planning Pipeline and Debug Pipeline are pipelines by design;
+    /// the status line shows `planning pipeline` and `debug pipeline`, and normal when all are off.
     #[test]
     fn the_mode_shows_plan_or_debug_with_pipeline() {
         let mut f = Feed::new(|_| String::new(), 1000);
@@ -1069,11 +1070,11 @@ mod activity_tests {
         let pipeline = |on: bool, by: &str, flowchart: Option<u64>| LogEntry { seq: 1, at_ms: 0, event: Event::PipelineMode { on, by: by.into(), flowchart, exit_at_end: false } };
         f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::PlanMode { on: true, by: "agent".into() } });
         f.apply(&mut v, &pipeline(true, "agent", None));
-        assert_eq!(mode(&v), "plan + pipeline");
+        assert_eq!(mode(&v), "planning pipeline");
         f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::PlanMode { on: false, by: "user".into() } });
         f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::StepDebug { on: true, by: "pipeline".into() } });
         f.apply(&mut v, &pipeline(true, "approved", Some(9)));
-        assert_eq!(mode(&v), "debug + pipeline");
+        assert_eq!(mode(&v), "debug pipeline");
         f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::StepDebug { on: false, by: "user".into() } });
         f.apply(&mut v, &pipeline(false, "done", None));
         assert_eq!(mode(&v), "normal");

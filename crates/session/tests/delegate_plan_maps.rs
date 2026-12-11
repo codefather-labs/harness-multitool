@@ -41,13 +41,19 @@ fn a_delegates_plan_may_update_existing_maps_instead_of_making_new_ones() {
     // What the project knew before: an entry, a mind map and a flowchart.
     let old = memory(json!({"op": "journal_add", "entry": {"body": "Decision: the parser reads TOML.", "category": "decision", "tags": ["parser"], "flags": [], "salience": null, "feature": null}}))["id"].as_u64().unwrap();
     let mind = memory(json!({"op": "map_new", "kind": "mindmap", "title": "the parser", "direction": "right"}))["id"].as_u64().unwrap();
-    let chart = memory(json!({"op": "map_new", "kind": "flowchart", "title": "a parse", "direction": "down"}))["id"].as_u64().unwrap();
+    let chart = memory(json!({"op": "map_new", "kind": "flowchart", "title": "a parse", "direction": "down"}));
+    let (chart, chart_root) = (chart["id"].as_u64().unwrap(), chart["root"].as_u64().unwrap());
+    let plan_todo = memory(json!({"op": "journal_add", "entry": {"body": "Todo: YAML support.", "category": "todo", "tags": ["parser"], "flags": ["todo"], "salience": null, "feature": null}}))["id"].as_u64().unwrap();
+    let s = memory(json!({"op": "map_add", "map": chart, "node": {"text": "approved", "kind": "start", "parent": null, "after": chart_root, "label": "", "refs": []}}))["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_u64()).max().unwrap();
+    let n1 = memory(json!({"op": "map_add", "map": chart, "node": {"text": "yaml", "kind": "process", "parent": null, "after": s, "label": "", "refs": [plan_todo]}}))["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_u64()).max().unwrap();
+    memory(json!({"op": "map_add", "map": chart, "node": {"text": "done", "kind": "end", "parent": null, "after": n1, "label": "", "refs": []}}));
+    let logic = memory(json!({"op": "map_new", "kind": "flowchart", "title": "logic", "direction": "down"}))["id"].as_u64().unwrap();
 
     let mut turns = vec![
         anthropic_turn(None, "Hello."),
         anthropic_turn(Some(("u1", "journal_add", json!({"body": "Todo: the parser reads YAML too.", "category": "todo", "tags": ["parser"], "flags": ["todo"]}))), ""),
         anthropic_turn(Some(("u2", "mindmap_add", json!({"map": mind, "text": "YAML as well", "refs": [old]}))), ""),
-        anthropic_turn(Some(("u3", "flowchart_add", json!({"map": chart, "text": "a YAML file", "kind": "process"}))), "Planned."),
+        anthropic_turn(Some(("u3", "flowchart_add", json!({"map": logic, "text": "a YAML file", "kind": "process"}))), "Planned."),
     ];
     turns.extend((0..4).map(|i| anthropic_turn(None, &format!("Work {i}."))));
     let (url, seen) = fake_endpoint(turns);
@@ -67,7 +73,7 @@ fn a_delegates_plan_may_update_existing_maps_instead_of_making_new_ones() {
     op(json!({"op": "prompt", "tab": 1, "text": "plan YAML, go ahead"})).unwrap();
     assert!(wait_for(20, || seen.lock().unwrap().len() >= 4));
     std::thread::sleep(Duration::from_millis(500));
-    let approved = op(json!({"op": "mode__plan_exit", "tab": 1, "plan": "YAML too", "user_said": "go ahead"}));
+    let approved = op(json!({"op": "mode__plan_exit", "tab": 1, "plan": "YAML too", "flowchart": chart, "user_said": "go ahead"}));
     assert!(approved.as_ref().is_ok_and(|a| a.to_string().contains("approved the plan")), "the existing maps brought up to date count: {approved:?}");
     daemon.shut_down();
 }

@@ -3,10 +3,14 @@ info:
   title: Step-debug router
   version: "1"
   description: >
-    The one contract of a debug router in a target app (ADR 0013, CON-27). The router exists only
-    when the app runs with MULTITOOL_DEBUG_MODE=1 (CON-25). A step waits for approve with no
-    timeout and no default action (CON-29). A product route added next to these imports and calls
-    what the real code calls, and holds no logic of its own (CON-28).
+    The one unified API contract of a debug router in a target app (ADR 0013, CON-27, CON-226).
+    The router and step-debug callbacks exist ONLY in debug mode — strictly gated off in production
+    by environment variable (`MULTITOOL_DEBUG_MODE=1` / `MULTITOOL_STEP_DEBUG=0` default-off, CON-25).
+    Use this router with your session `callback_url` in both mocked integration tests and live
+    local/dev runs with complex branching to simulate event-driven breakpoints without flooding the
+    agent's context. A step waits for `/debug/approve` with no timeout and no default action (CON-29).
+    The router may be implemented in any language or framework, but MUST NOT duplicate business
+    logic: product routes only import and invoke real application code (CON-28).
 security:
   - bearer: []
 components:

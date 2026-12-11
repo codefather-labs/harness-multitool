@@ -576,35 +576,14 @@ impl DaemonHost {
                     let mut orchestra = self.orchestra.lock().expect("orchestra");
                     let slave = orchestra.slaves.contains_key(&session);
                     orchestra.planning.insert(session.clone());
-                    if op["pipeline"] == true {
-                        orchestra.pipeline.insert(session.clone(), PipelinePlan::default());
-                    }
+                    orchestra.pipeline.insert(session.clone(), PipelinePlan::default());
                     self.save_orchestra(&orchestra);
-                    if slave { "Plan mode is on." } else { "Plan mode is on, and takes hold in your process from the next message." }
+                    if slave { "Planning Pipeline is on." } else { "Planning Pipeline is on, and takes hold in your process from the next message." }
                 };
                 window.sessions.plan(tab, true);
-                let pipeline = op["pipeline"] == true;
-                if pipeline {
-                    window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "agent".into(), ..Default::default() });
-                }
+                window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "agent".into(), ..Default::default() });
                 let rules = harness_context_default::tiered_rules(Some(&self.data_dir), window.settings.prompt_load, "plan_rules");
-                Ok(json!({"text": format!("{when}{} Until the plan is approved, write nothing but the journal, maps and docs.{rules}", if pipeline { format!(" {}", harness_core::engine::PLAN_AND_PIPELINE_ON) } else { String::new() })}))
-            }
-            "mode__pipeline" => {
-                let on = op["on"].as_bool().ok_or("on is required: true or false")?;
-                let mut orchestra = self.orchestra.lock().expect("orchestra");
-                if !orchestra.planning.contains(&session) {
-                    return Err(harness_core::engine::PIPELINE_ONLY_IN_PLAN.to_string());
-                }
-                if on {
-                    orchestra.pipeline.entry(session.clone()).or_default();
-                } else {
-                    orchestra.pipeline.remove(&session);
-                }
-                self.save_orchestra(&orchestra);
-                drop(orchestra);
-                window.sessions.pipeline(tab, harness_core::PipelineChange { on, by: "agent".into(), ..Default::default() });
-                Ok(json!({"text": if on { harness_core::engine::PLAN_AND_PIPELINE_ON } else { "Pipeline mode is off: the plan will not run as a pipeline." }}))
+                Ok(json!({"text": format!("{when} {} Until the plan is approved, write nothing but the journal, maps and docs.{rules}", harness_core::engine::PLAN_AND_PIPELINE_ON)}))
             }
             "mode__plan_exit" => {
                 if !self.orchestra.lock().expect("orchestra").planning.contains(&session) {
@@ -655,9 +634,9 @@ impl DaemonHost {
                 if let Some(island) = harness_core::plan::plan_unlinked(calls, op) {
                     return Err(island);
                 }
-                // A pipeline plan's chart is a chain of its open todos (CON-226 as amended), checked
-                // by the daemon that will run it; the chart it names is kept for the approval.
-                if self.orchestra.lock().expect("orchestra").pipeline.contains_key(&session) {
+                // Every Planning Pipeline plan's chart is a chain of its open todos (CON-226 amended),
+                // checked by the daemon that will run it; the chart it names is kept for the approval.
+                {
                     let flowchart = op["flowchart"].as_u64().ok_or(harness_core::engine::PIPELINE_CHART_NEEDED)?;
                     // Checked by the daemon before this op came (journal#2390): asking it now, with
                     // the windows held, could wait on itself.
@@ -705,19 +684,19 @@ impl DaemonHost {
                 if self.pipeline_approved(window, tab, &session) {
                     return Ok(json!({"text": harness_core::engine::APPROVED_PIPELINE}));
                 }
-                Ok(json!({"text": "The user approved the plan. Plan mode is off. A fix: call debug with on true now, reproduce it before changing anything, verify after. A feature: build it, run it, then debug it the same way."}))
+                Ok(json!({"text": harness_core::engine::APPROVED_PIPELINE}))
             }
             _ => {
                 let on = op["on"] != false;
                 if on && self.orchestra.lock().expect("orchestra").planning.contains(&session) {
-                    return Err("You are in plan mode: debugging comes after the user approves the plan.".to_string());
+                    return Err("You are in Planning Pipeline: Debug Pipeline comes after the user approves the plan.".to_string());
                 }
                 if !on && self.orchestra.lock().expect("orchestra").pipeline.contains_key(&session) {
                     return Err(harness_core::engine::PIPELINE_KEEPS_DEBUG.to_string());
                 }
                 window.sessions.step_debug(tab, on);
                 let rules = harness_context_default::tiered_rules(Some(&self.data_dir), window.settings.prompt_load, "debug_rules");
-                Ok(if on { json!({"text": format!("Debug mode is on.{rules}")}) } else { json!({"text": "Debug mode is off."}) })
+                Ok(if on { json!({"text": format!("Debug Pipeline is on.{rules}")}) } else { json!({"text": "Debug Pipeline is off."}) })
             }
         }
     }
@@ -2221,7 +2200,7 @@ impl ConversationHost for DaemonHost {
             self.wake.notify_all();
             return reply;
         }
-        if matches!(name, "mode__plan_enter" | "mode__plan_exit" | "mode__debug" | "mode__pipeline") {
+        if matches!(name, "mode__plan_enter" | "mode__plan_exit" | "mode__debug") {
             let reply = self.delegate_mode_op(window, tab, name, op);
             self.wake.notify_all();
             return reply;

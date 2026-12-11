@@ -75,12 +75,25 @@ fn colleagues_on_their_own_machines_hear_each_others_plans_and_specs() {
         let (status, reg) = client.request("POST", "/register", "", &json!({"root": root, "shared": {"url": url, "token": token}}).to_string()).unwrap();
         assert_eq!((status, reg["shared"]["remote"].as_str()), (200, Some("example.com/team/app")), "{reg}");
     }
+    let mem = |call: serde_json::Value| -> serde_json::Value {
+        let (status, reply) = a.request("POST", "/memory", "", &json!({"root": alice_root, "owner": "alice", "call": call}).to_string()).unwrap();
+        assert_eq!(status, 200, "{reply}");
+        reply["result"].clone()
+    };
+    let todo = mem(json!({"op": "journal_add", "entry": {"body": "Todo: ship the parser.", "category": "todo", "tags": ["parser"], "flags": ["todo"], "salience": null, "feature": null}}))["id"].as_u64().unwrap();
+    let _ = mem(json!({"op": "map_new", "kind": "mindmap", "title": "strategy", "direction": "right"}));
+    let _ = mem(json!({"op": "map_new", "kind": "flowchart", "title": "logic", "direction": "down"}));
+    let chart = mem(json!({"op": "map_new", "kind": "flowchart", "title": "plan chain", "direction": "right"}));
+    let (chart_id, chart_root) = (chart["id"].as_u64().unwrap(), chart["root"].as_u64().unwrap());
+    let s = mem(json!({"op": "map_add", "map": chart_id, "node": {"text": "start", "kind": "start", "parent": null, "after": chart_root, "label": "", "refs": []}}))["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_u64()).max().unwrap();
+    let n1 = mem(json!({"op": "map_add", "map": chart_id, "node": {"text": "task", "kind": "process", "parent": null, "after": s, "label": "", "refs": [todo]}}))["nodes"].as_array().unwrap().iter().filter_map(|n| n["id"].as_u64()).max().unwrap();
+    mem(json!({"op": "map_add", "map": chart_id, "node": {"text": "end", "kind": "end", "parent": null, "after": n1, "label": "", "refs": []}}));
     let (alice_url, alice_seen) = fake_endpoint(vec![
         anthropic_turn(Some(("g1", "mode__plan_enter", json!({}))), ""),
-        anthropic_turn(Some(("g2", "mode__plan_exit", json!({"plan": "ship the parser"}))), ""),
-        anthropic_turn(Some(("g3m", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [1]}))), ""),
+        anthropic_turn(Some(("g2", "mode__plan_exit", json!({"plan": "ship the parser", "flowchart": chart_id}))), ""),
+        anthropic_turn(Some(("g3m", "mindmap_add", json!({"map": 1, "text": "the work", "refs": [todo]}))), ""),
         anthropic_turn(Some(("g3c", "flowchart_add", json!({"map": 2, "text": "a branch", "kind": "process"}))), ""),
-        anthropic_turn(Some(("g3", "mode__plan_exit", json!({"plan": "ship the parser"}))), "Asking."),
+        anthropic_turn(Some(("g3", "mode__plan_exit", json!({"plan": "ship the parser", "flowchart": chart_id}))), "Asking."),
         anthropic_turn(None, "Building."),
         anthropic_turn(None, "Built."),
         anthropic_turn(None, "More."),

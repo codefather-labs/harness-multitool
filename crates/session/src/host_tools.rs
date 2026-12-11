@@ -571,7 +571,7 @@ mod plan_pipeline_tool_tests {
         for name in PLAN_PIPELINE_TOOLS {
             let spec = PlanPipelineTool { name, client: client.clone(), window: "w".into(), tab: 1, data_dir: None, prompt_load: PromptLoad::Weak }.spec();
             assert_eq!(spec.name, name);
-            for word in ["chain", "refs = [that todo]", "Verifies", "Debug + Pipeline", "[callback:pipeline:plan]", "plan_pipeline_stop", "exit_at_end"] {
+            for word in ["chain", "refs = [that todo]", "Verifies", "Debug Pipeline", "[callback:pipeline:plan]", "plan_pipeline_stop", "exit_at_end"] {
                 assert!(spec.description.contains(word), "{name}: {word}");
             }
         }
@@ -727,8 +727,8 @@ impl Tool for AskUser {
 /// approves it in the window or on Telegram; the result is shown the same way.
 pub const PROTOCOL_MODE_TOOLS: [&str; 2] = ["mode__protocol", "mode__protocol_done"];
 
-/// The plan and debug modes over MCP: on a native loop the engine answers them itself.
-pub const DELEGATE_MODE_TOOLS: [&str; 4] = ["mode__plan_enter", "mode__plan_exit", "mode__debug", "mode__pipeline"];
+/// The Planning Pipeline and Debug Pipeline modes over MCP: on a native loop the engine answers them itself.
+pub const DELEGATE_MODE_TOOLS: [&str; 3] = ["mode__plan_enter", "mode__plan_exit", "mode__debug"];
 
 /// How the program of a slave is told to reach [`PermissionAsk`], over the `mode` server.
 pub const PROMPT_TOOL: &str = "mcp__mode__permission_ask";

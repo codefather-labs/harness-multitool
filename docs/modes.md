@@ -81,14 +81,14 @@ A small program is checked by running it and by tests; a small bug is reproduced
 
 In plan mode, debugging is refused: it comes after the user approves the plan (W-5).
 
-### Pipeline mode
+### Pipelines by Design (Planning Pipeline & Debug Pipeline)
 
-Pipeline mode runs an approved plan task by task with no person in the loop (CON-226, [Pipelines](pipelines.md#plan-pipeline)). It comes in two pairs, and the status line shows them:
+Every harness mode is a pipeline by design (CON-226 amended, journal#2581, journal#2586, [Pipelines](pipelines.md#plan-pipeline)). There is no separate opt-in `pipeline` toggle:
 
-- **Plan + Pipeline.** On the person's words ("plan it as a pipeline", "plan + pipeline"), the agent enters both at once with `mode__plan_enter {pipeline: true}`, or adds it in plan mode with `mode__pipeline {on: true}`. Besides the plan, it draws the plan's chart, a chain of its todos, and names it in `mode__plan_exit`'s `flowchart`, which refuses a chart that is not a chain of open todos.
-- **Debug + Pipeline.** The approval, however given, switches plan off and debug on, and the harness starts the pipeline and gives the agent its tasks one by one. Each task's `Verifies` entry, verified with its proof, closes its todo and brings the next. Debug cannot be switched off meanwhile.
+- **Planning Pipeline (`mode__plan_enter`).** Always runs as a pipeline (status line: `planning pipeline`). The agent searches mind maps, flowcharts, and the journal for related records and links them (`journal_link`, `map_link` with `to_map`, `refs`), records each task as a journal `todo` with its verification contract (proofs of correctness + planned callbacks — without building callbacks yet), and draws the plan's chain flowchart (`start` → one node per todo in order with `refs = [that todo]` → `end`). `mode__plan_exit {plan, flowchart}` always validates that chain of open todos.
+- **Debug Pipeline (auto-entered on approval, or `mode__debug`).** Plan approval switches automatically to **Debug Pipeline** (status line: `debug pipeline`), starts the pipeline, draws the plan chart card with task 1 lit, and delivers task 1 via `[callback:pipeline:plan]`. The agent implements each task, builds/instruments its planned callbacks and an env-gated debug router (`/debug/approve`, `MULTITOOL_DEBUG_MODE=1` / `MULTITOOL_STEP_DEBUG=0` default-off, zero duplicated business logic), verifies every planned callback in sequence using unit + mocked integration tests or live local/dev runs via its `callback_url`, and records `Verifies` (`verified` + proof). The harness closes the todo and sends the next task; Debug Pipeline stays on until the last task is verified.
 
-After the last task's verification both go off: normal mode. The window closes only if the person asked beforehand (`exit_at_end`).
+After the last task's verification Debug Pipeline ends and the session returns to `normal` mode. The window closes only if the person asked beforehand (`exit_at_end`).
 
 ### Step-debug
 
@@ -119,21 +119,20 @@ The status line shows the mode first, as the field MODE:
 | MODE | When |
 |---|---|
 | `normal` | no mode is on |
-| `plan` | plan mode |
-| `debug` | debug mode |
+| `planning pipeline` | Planning Pipeline (`mode__plan_enter`) |
+| `debug pipeline` | Debug Pipeline (plan approved or `mode__debug`) |
 | `orchestrate` | the conversation is an orchestrator |
 | `slave` | the conversation is an agent of an orchestrator |
 
-Several at once are joined with ` + `, as in `orchestrate + plan`. A new tab resets MODE (CON-105).
+Several at once are joined with ` + `, as in `orchestrate + planning pipeline`. A new tab resets MODE (CON-105).
 
 ## Using it
 
 | Tool | For |
 |---|---|
-| `mode__plan_enter` | enter plan mode; answers with its rules |
-| `mode__plan_exit` | show the plan and ask to leave: `plan`, `user_said` when the user has just said to go, and `unrelated: true` only when the agent found nothing the project knows to be related; in pipeline mode `flowchart` (the plan's chain) and `exit_at_end` |
-| `mode__pipeline` | pipeline mode on or off, in plan mode only (`on`); `mode__plan_enter` takes `pipeline: true` for both at once |
-| `mode__debug` | debug mode on or off (`on`) |
+| `mode__plan_enter` | enter Planning Pipeline; answers with its rules |
+| `mode__plan_exit` | show the plan and ask to leave Planning Pipeline for Debug Pipeline: `plan`, required `flowchart` (the plan's chain of open todos), `user_said` when the user has just said to go, optional `exit_at_end`, and `unrelated: true` only when nothing in the graph relates |
+| `mode__debug` | toggle standalone Debug Pipeline on or off (`on`) |
 | `debug_contract` | the step-debug router's contract, as an OpenAPI document (a utility) |
 | `debug_runs` | saved step-debug runs, to compare (a utility) |
 
