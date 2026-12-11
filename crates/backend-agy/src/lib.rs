@@ -1511,6 +1511,7 @@ for line in sys.stdin:
     /// journal#2562: when `agy acp` keeps `session/prompt` #1 open waiting on background tasks,
     /// a newly typed user message from `next_message` is sent immediately as concurrent
     /// `session/prompt` #2 so the model answers without waiting for the background task to finish.
+    #[cfg(unix)]
     #[test]
     fn mid_run_user_message_reaches_agy_while_background_task_holds_prompt_open() {
         use std::os::unix::fs::PermissionsExt;
