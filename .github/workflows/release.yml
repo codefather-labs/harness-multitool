@@ -160,7 +160,10 @@ jobs:
       - name: Package Chrome extension
         run: |
           ext_zip="multitool-$VERSION-chrome-extension.zip"
-          (cd assets/chrome-extension && zip -r "../../bundles/$ext_zip" .)
+          stage="$(mktemp -d)"
+          cp -R assets/chrome-extension "$stage/multitool-chrome-extension"
+          (cd "$stage" && zip -r "$GITHUB_WORKSPACE/bundles/$ext_zip" multitool-chrome-extension)
+          rm -rf "$stage"
           (cd bundles && sha256sum "$ext_zip" > "$ext_zip.sha256" && sha256sum -c "$ext_zip.sha256")
       - name: GitHub Release
         env:
@@ -183,7 +186,7 @@ jobs:
             echo '.\install.ps1 -Local -NoBuild'
             echo '```'
             echo
-            echo "Chrome extension (CON-233): run \`multitool chrome install\` (or unpack \`multitool-$VERSION-chrome-extension.zip\` and load it in \`chrome://extensions\` with Developer mode enabled)."
+            echo "Chrome extension (CON-233): run \`multitool chrome install\` to register the Native Messaging host, then unpack \`multitool-$VERSION-chrome-extension.zip\` and select the extracted \`multitool-chrome-extension/\` folder via \`chrome://extensions\` -> Load unpacked (Developer mode)."
             echo
             if [ -n "$previous" ]; then echo "Changes since $previous:"; else echo "Changes:"; fi
             echo

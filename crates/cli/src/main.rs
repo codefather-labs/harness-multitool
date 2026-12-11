@@ -335,7 +335,11 @@ enum ChatAction {
 #[derive(Subcommand)]
 enum ChromeAction {
     /// Run the Chrome Native Messaging stdio host (invoked automatically by Chrome).
-    NativeHost,
+    NativeHost {
+        /// Extra arguments passed by Chrome (caller origin `chrome-extension://<id>/` and on Windows `--parent-window=<hwnd>`).
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, hide = true)]
+        _args: Vec<String>,
+    },
     /// Unpack the MV3 extension into `<data_dir>/chrome-extension/` and register the Native Messaging Host manifest.
     Install {
         /// Extra Chrome extension ID(s) to allow in addition to the deterministic built-in ID.
@@ -946,7 +950,7 @@ fn main() -> Result<()> {
         Command::Chrome { action } => {
             let data_path = config::data_dir()?;
             match action {
-                ChromeAction::NativeHost => chrome::run_native_host(&data_path).map_err(|e| anyhow!(e)),
+                ChromeAction::NativeHost { .. } => chrome::run_native_host(&data_path).map_err(|e| anyhow!(e)),
                 ChromeAction::Install { extension_id } => chrome::run_install(&data_path, &extension_id).map_err(|e| anyhow!(e)),
                 ChromeAction::Status => chrome::run_status(&data_path).map_err(|e| anyhow!(e)),
             }
@@ -5792,5 +5796,19 @@ mod withdraw_tests {
         assert_eq!(withdrawn_toast("mode__plan_exit", false), Some("✏️ План не одобрен в Telegram"));
         assert_eq!(withdrawn_toast("mode__protocol", true), Some("✅ Протокол взят в работу в Telegram"));
         assert_eq!(withdrawn_toast("mode__protocol_done", true), Some("✅ Результат протокола принят в Telegram"));
+    }
+
+    /// journal#2590: Chrome passes the caller origin (and --parent-window on Windows) to native-host.
+    #[test]
+    fn chrome_native_host_accepts_browser_trailing_args() {
+        let parsed = Cli::try_parse_from([
+            "multitool",
+            "chrome",
+            "native-host",
+            "chrome-extension://pabakhomgkfabbgchmpkgjcheeaenjak/",
+            "--parent-window=12345",
+        ])
+        .expect("chrome native-host accepts Chrome's caller origin and --parent-window");
+        assert!(matches!(parsed.command, Some(Command::Chrome { action: ChromeAction::NativeHost { .. } })));
     }
 }
