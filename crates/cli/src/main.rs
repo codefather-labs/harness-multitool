@@ -9,6 +9,7 @@ use frontend_tui::{Theme, fixtures};
 use tui_snapshot::{Raster, side_by_side};
 
 mod callback_cmd;
+mod chrome;
 mod clipboard;
 mod config;
 mod file_picker;
@@ -332,6 +333,20 @@ enum ChatAction {
 }
 
 #[derive(Subcommand)]
+enum ChromeAction {
+    /// Run the Chrome Native Messaging stdio host (invoked automatically by Chrome).
+    NativeHost,
+    /// Unpack the MV3 extension into `<data_dir>/chrome-extension/` and register the Native Messaging Host manifest.
+    Install {
+        /// Extra Chrome extension ID(s) to allow in addition to the deterministic built-in ID.
+        #[arg(long)]
+        extension_id: Vec<String>,
+    },
+    /// Show extension installation and live daemon bridge status.
+    Status,
+}
+
+#[derive(Subcommand)]
 enum JournalAction {
     /// Bring in a journal and maps from a stream of JSON documents, keeping their ids. Run again it
     /// updates what changed.
@@ -474,6 +489,11 @@ enum Command {
     Journal {
         #[command(subcommand)]
         action: JournalAction,
+    },
+    /// Native Chrome extension bridge (`install`, `status`, and Chrome Native Messaging `native-host`, CON-233).
+    Chrome {
+        #[command(subcommand)]
+        action: ChromeAction,
     },
     /// The harness's tools over MCP, on standard input and output: an agent backend starts this.
     #[command(hide = true)]
@@ -918,6 +938,14 @@ fn main() -> Result<()> {
             }
             let serving = harness_session::mcp::Serving { data_dir: config::data_dir()?, root, window: window.zip(tab), namespace, map_max_nodes, search_max_linked: config::search_page(), isolated };
             harness_session::mcp::serve(&serving, std::io::stdin().lock(), std::io::stdout().lock()).map_err(|e| anyhow!(e))
+        }
+        Command::Chrome { action } => {
+            let data_path = config::data_dir()?;
+            match action {
+                ChromeAction::NativeHost => chrome::run_native_host(&data_path).map_err(|e| anyhow!(e)),
+                ChromeAction::Install { extension_id } => chrome::run_install(&data_path, &extension_id).map_err(|e| anyhow!(e)),
+                ChromeAction::Status => chrome::run_status(&data_path).map_err(|e| anyhow!(e)),
+            }
         }
         Command::Init => {
             let root = std::env::current_dir()?.to_string_lossy().into_owned();
@@ -1565,6 +1593,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.profiles = Some(self.profiles_page(String::new()));
+        self.fetch_models();
         state
     }
 
@@ -2150,8 +2179,18 @@ impl Live {
 
     /// The settings pages read again from this window's profile; an open settings window is drawn
     /// again from them, on the section it was on.
-    fn refresh_pages(&self, w: &mut frontend_tui::model::Workspace) {
-        w.auth = Some(self.auth_page(None));
+    fn refresh_pages(&mut self, w: &mut frontend_tui::model::Workspace) {
+        // Keep shared OS-keyring `agy` model choices visible until the fresh `fetch_models()` pass returns.
+        let kept_agy = w
+            .auth
+            .as_ref()
+            .and_then(|a| a.provider_models.iter().find(|(p, _)| p == frontend_tui::model::AGY_PROVIDER).cloned());
+        let mut auth = self.auth_page(None);
+        if let Some(agy_entry) = kept_agy {
+            auth.provider_models.push(agy_entry);
+        }
+        w.auth = Some(auth);
+        self.fetch_models();
         w.memory = Some(self.memory_page());
             w.tools = Some(self.tools_page(String::new()));
             w.journal_issues = Some(self.journal_issues_page(String::new()));
@@ -2449,9 +2488,14 @@ impl Live {
 
     /// Saves the choice and makes it the base of new sessions. A running session keeps its model.
     /// The sign-in state as things stand, keeping what the user is doing on it.
+    /// External CLI account probes (`claude`, `codex`, `agy` — ~1.8s total) run only when `keep`
+    /// is `None` (fresh start, profile switch, or CLI login/logout), never on routine in-window
+    /// model-list arrivals or setting saves (`CON-132`, journal#2539).
     fn auth_page(&self, keep: Option<frontend_tui::model::AuthPage>) -> frontend_tui::model::AuthPage {
+        let probe_clis = keep.is_none();
         let mut page = keep.unwrap_or_default();
-        let session = config::load().map(|c| c.session).unwrap_or_default();
+        let loaded = config::load().ok();
+        let session = loaded.as_ref().map(|c| c.session.clone()).unwrap_or_default();
         let keys = harness_auth_apikey::ApiKeyAuth::new(|name| std::env::var(name).ok(), &serde_json::json!(session.auth));
         page.keys = ["Anthropic API", "OpenAI-compatible", "Ollama", "Local"].iter().map(|row| (row.to_string(), keys.source(&provider_id(row)))).collect();
         page.delegate = cfg!(feature = "claude-code");
@@ -2465,22 +2509,23 @@ impl Live {
         page.pending = self.login_cancel.is_some();
         // This window's profile and its own Claude Code sign-in (journal#791).
         page.profile = config::current();
-        page.claude_note = config::claude_note();
-        let account = config::load().ok().and_then(|c| config::claude_account(&config::claude_binary(&c), &config::claude_dir(&config::current()).ok()?));
-        page.claude_signed = account.as_ref().map(|a| a.signed_in);
-        page.claude_account = account.as_ref().and_then(config::claude_account_words);
-        // Codex in this profile's own folder (journal#913); none when it is not on this machine.
-        page.codex_signed = config::load().ok().and_then(|c| config::codex_signed_in(&config::codex_binary(&c), &config::codex_dir(&config::current()).ok()?));
-        // Antigravity (`agy`) CLI on this machine (ADR 0033); none when `agy` is not installed.
-        // User sessions skip permission prompts by default unless explicitly set to `"ask"`.
+        // Antigravity (`agy`) CLI row toggles from config; User sessions skip permission prompts by default unless `"ask"`.
         page.agy_row = session.providers.get("agy").map_or((true, true), |row| {
             let ask = matches!(row.get("permissions"), Some(serde_json::Value::String(s)) if matches!(s.as_str(), "ask" | "prompt"))
                 || row.get("permissions") == Some(&serde_json::Value::Bool(false));
             (row["environment"] == "user", !ask)
         });
-        if let Some((signed, agy_acc)) = config::load().ok().and_then(|c| config::agy_account(&config::agy_binary(&c))) {
-            page.agy_signed = Some(signed);
-            page.agy_account = agy_acc;
+        if probe_clis {
+            page.claude_note = config::claude_note();
+            let account = loaded.as_ref().and_then(|c| config::claude_account(&config::claude_binary(c), &config::claude_dir(&page.profile).ok()?));
+            page.claude_signed = account.as_ref().map(|a| a.signed_in);
+            page.claude_account = account.as_ref().and_then(config::claude_account_words);
+            // Codex in this profile's own folder (journal#913); none when it is not on this machine.
+            page.codex_signed = loaded.as_ref().and_then(|c| config::codex_signed_in(&config::codex_binary(c), &config::codex_dir(&page.profile).ok()?));
+            if let Some((signed, agy_acc)) = loaded.as_ref().and_then(|c| config::agy_account(&config::agy_binary(c))) {
+                page.agy_signed = Some(signed);
+                page.agy_account = agy_acc;
+            }
         }
         page
     }
@@ -2568,7 +2613,32 @@ impl Live {
     /// or a key that is missing costs its list, and the page says so only for the chosen one.
     fn fetch_models(&mut self) {
         let Ok(dir) = config::data_dir() else { return };
-        let session = config::load().map(|c| c.session).unwrap_or_default();
+        let loaded = config::load().ok();
+        let agy_bin = loaded.as_ref().map_or_else(|| "agy".to_string(), config::agy_binary);
+        let session = loaded.map(|c| c.session).unwrap_or_default();
+        // Spawn `agy models` on its own thread so slow or unreachable HTTP endpoints never delay
+        // the Antigravity / Google Gemini model dropdown (journal#2539).
+        let agy_sender = self.plan_models.0.clone();
+        std::thread::spawn(move || {
+            if let Ok(out) = std::process::Command::new(harness_platform_native::scope::program_path(&agy_bin))
+                .arg("models")
+                .stdin(std::process::Stdio::null())
+                .output()
+                && out.status.success()
+            {
+                let parsed = harness_backend_agy::parse_models_output(&String::from_utf8_lossy(&out.stdout));
+                if !parsed.is_empty() {
+                    let agy_choices = parsed
+                        .into_iter()
+                        .map(|(id, detail)| {
+                            let context = Some(harness_backend_agy::model_context_window(&id));
+                            frontend_tui::model::ModelChoice { id, detail, context }
+                        })
+                        .collect();
+                    let _ = agy_sender.send((frontend_tui::model::AGY_PROVIDER.to_string(), Ok(agy_choices)));
+                }
+            }
+        });
         let sender = self.plan_models.0.clone();
         std::thread::spawn(move || {
             let plan = harness_auth_chatgpt::ChatGptAuth::with_store(harness_session_store(&dir));
@@ -2594,23 +2664,18 @@ impl Live {
                 let answer = harness_auth_chatgpt::list_models(&provider_base_url(&session, &id), &token);
                 let _ = sender.send((row.to_string(), answer.map(|m| choices(row, m))));
             }
-            let agy_bin = session.providers.values().find(|r| r["kind"] == "agy").and_then(|r| r["binary"].as_str()).unwrap_or("agy").to_string();
-            if let Ok(out) = std::process::Command::new(harness_platform_native::scope::program_path(&agy_bin)).arg("models").stdin(std::process::Stdio::null()).output()
-                && out.status.success()
-            {
-                let parsed = harness_backend_agy::parse_models_output(&String::from_utf8_lossy(&out.stdout));
-                if !parsed.is_empty() {
-                    let agy_choices = parsed
-                        .into_iter()
-                        .map(|(id, detail)| {
-                            let context = Some(harness_backend_agy::model_context_window(&id));
-                            frontend_tui::model::ModelChoice { id, detail, context }
-                        })
-                        .collect();
-                    let _ = sender.send((frontend_tui::model::AGY_PROVIDER.to_string(), Ok(agy_choices)));
-                }
-            }
         });
+    }
+
+    /// Triggers a background model fetch when Settings opens and installed `agy` has no live list yet.
+    fn ensure_agy_models(&mut self, w: &frontend_tui::model::Workspace) {
+        let missing_agy = w.auth.as_ref().is_some_and(|a| {
+            a.agy_signed.is_some()
+                && !a.provider_models.iter().any(|(p, m)| p == frontend_tui::model::AGY_PROVIDER && !m.is_empty())
+        });
+        if missing_agy {
+            self.fetch_models();
+        }
     }
 
     /// A sign-in that ended. True if something changed.
@@ -5329,6 +5394,22 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                 // A failure here is the debug call's to report, by its timeout: the window goes on.
                 let _ = draw_to_file(&state, &current, size.width, size.height, std::path::Path::new(&path));
             }
+            for sw in live.sessions.take_model_switched() {
+                if let frontend_tui::model::Mode::Session(w) = &mut state.mode {
+                    let tab_name = w.tabs.iter().find(|t| t.id == sw.tab).map(|t| t.title.clone()).unwrap_or_default();
+                    if let Some(t) = w.tabs.iter_mut().find(|t| t.id == sw.tab) {
+                        frontend_tui::live::set_status(&mut t.view, "ADAPTER", &sw.provider);
+                        frontend_tui::live::set_status(&mut t.view, "MODEL", &sw.model);
+                    }
+                    if sw.error.is_none() {
+                        live.syncing.insert(sw.tab);
+                        start_moving(w, sw.tab, &tab_name, "Switching model", &provider_label(&sw.provider));
+                    } else if let Some(err) = sw.error {
+                        w.toast = Some(frontend_tui::overlay::system_toast(&format!("Model switch failed ({err}); stayed on {}/{}", sw.provider, sw.model)));
+                    }
+                    dirty = true;
+                }
+            }
             if let frontend_tui::model::Mode::Session(w) = &mut state.mode {
                 // CON-79, CON-94: a conversation's adapter stays as it is while that conversation runs.
                 let run_on = w.tabs[w.active].view.generating || matches!(w.overlay, Some(frontend_tui::model::Overlay::Permission(_))) || !live.asks.is_empty();
@@ -5401,6 +5482,7 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                         s.chats = page.clone();
                     }
                     w.chats = Some(page);
+                    live.ensure_agy_models(w);
                     dirty = true;
                 }
                 settings_were_open = settings_open;
@@ -5616,6 +5698,7 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
                             };
                             if let Mode::Session(w) = &mut state.mode {
                                 frontend_tui::overlay::open_settings(w);
+                                live.ensure_agy_models(w);
                             }
                         }
                         // Settings, tour and help screens come in later stages.

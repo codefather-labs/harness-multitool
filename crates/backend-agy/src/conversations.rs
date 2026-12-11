@@ -1003,9 +1003,9 @@ fn read_transcript_range(path: &Path, from_bytes: u64) -> PluginResult<(Vec<LogE
                 }
                 steps.push(DecodedStep::Planner { at_ms, text, calls });
             }
-            "GENERIC" => {
-                let cid = pending_queue.pop_front();
-                let raw = v["content"].as_str().unwrap_or_default();
+            "GENERIC" | "MCP_TOOL" => {
+                let cid = v["tool_call_id"].as_str().map(str::to_string).or_else(|| pending_queue.pop_front());
+                let raw = v["content"].as_str().or_else(|| v["result"].as_str()).unwrap_or_default();
                 steps.push(DecodedStep::ToolResult { at_ms, call_id: cid, output: strip_generic_timestamps(raw) });
             }
             _ => {}
@@ -1276,6 +1276,7 @@ mod tests {
                     Content::Opaque { block: json!({"type": "thinking", "signature": "foreign"}) },
                     Content::ToolUse { id: "t1".into(), name: "Read".into(), input: json!({"file_path": "src/lib.rs"}) },
                     Content::ToolUse { id: "t2".into(), name: "journal_add".into(), input: json!({"body": "note"}) },
+                    Content::ToolUse { id: "t3".into(), name: "mcp__rea__list_architectures".into(), input: json!({"filter": "x86"}) },
                 ],
             },
             Message {
@@ -1283,6 +1284,7 @@ mod tests {
                 content: vec![
                     Content::ToolResult { id: "t1".into(), output: "fn main() {}".into(), is_error: false },
                     Content::ToolResult { id: "t2".into(), output: "disk full".into(), is_error: true },
+                    Content::ToolResult { id: "t3".into(), output: "x86_64".into(), is_error: false },
                 ],
             },
             Message { role: Role::Assistant, content: vec![text("all done")] },
@@ -1298,17 +1300,18 @@ mod tests {
         assert_eq!((listed[0].id.as_str(), listed[0].title.as_str()), (id.as_str(), "My Agy Talk"));
         assert!(form.list("/work/other").unwrap().is_empty(), "filtered by workspace URI");
 
-        // Verify the transcript holds agy's native tool names (`read_file` and `call_mcp_tool`).
+        // Verify the transcript holds agy's native tool names (`read_file`, eager `mcp_harness_journal_add`, and lazy `call_mcp_tool` for external `rea`).
         let tr = std::fs::read_to_string(form.transcript_path(&id)).unwrap();
-        assert!(tr.contains("read_file") && tr.contains("call_mcp_tool"), "{tr}");
+        assert!(tr.contains("read_file") && tr.contains("mcp_harness_journal_add") && tr.contains("call_mcp_tool"), "{tr}");
         assert!(!tr.contains("foreign"));
 
-        // Reading back normalizes `call_mcp_tool` to `mcp__harness__journal_add` and preserves error status.
+        // Reading back normalizes both eager `mcp_harness_journal_add` and lazy `call_mcp_tool` to `mcp__<server>__<tool>` and preserves error status.
         let imported = form.read("/work/app", &id).unwrap();
         assert_eq!(imported.info.title, "My Agy Talk");
         assert_eq!(said(&imported.entries), ["first question", "checking", "all done"]);
         assert!(imported.entries.iter().any(|e| matches!(&e.event, Event::ModelToolCall { call } if call.name == "read_file" && call.input == json!({"Path": "src/lib.rs"}))));
         assert!(imported.entries.iter().any(|e| matches!(&e.event, Event::ModelToolCall { call } if call.name == "mcp__harness__journal_add" && call.input == json!({"body": "note"}))));
+        assert!(imported.entries.iter().any(|e| matches!(&e.event, Event::ModelToolCall { call } if call.name == "mcp__rea__list_architectures" && call.input == json!({"filter": "x86"}))));
         assert!(imported.entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, output, is_error: true } if id == "t2" && output == "disk full")));
 
         let state = SessionState::fold(imported.entries.iter().map(|e| &e.event));
@@ -1408,6 +1411,62 @@ mod tests {
     }
 
     #[test]
+    fn cortex_step_mcp_tool_field_47_and_transcript_mcp_tool_decode_losslessly() {
+        // 1. SQLite trajectory containing `CORTEX_STEP_TYPE_MCP_TOOL` (`step_type = 38`, field `47` `CortexStepMcpTool`).
+        let dir = tempfile::tempdir().unwrap();
+        let form = AgyConversations::new(dir.path());
+        let id = form.write("/work/p", "Eager MCP Talk", &[Message::user("check journal 1")]).unwrap();
+        let db = form.db_path(&id).unwrap();
+        let conn = Connection::open(&db).unwrap();
+
+        let call = EncodedCall { id: "eager_call_1", name: "default_api:mcp_harness_journal_get", args_json: r#"{"id":1}"# };
+        let (p_meta, p_payload) = proto::encode_planner_step(&id, &id, 1, "turn-1", "abcd", 1_700_000_001_000, "", &[call]);
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (1, 15, 3, 0, ?1, ?2, 0)",
+            params![p_meta, p_payload],
+        )
+        .unwrap();
+
+        // Build `CortexStepMcpTool` (`{1: "harness", 2: ToolCall, 3: "{\"id\":1,\"body\":\"eager\"}"}`) at `CortexStep` field `47`.
+        let tc = proto::encode_tool_call("eager_call_1", "default_api:mcp_harness_journal_get", r#"{"id":1}"#);
+        let mut inner_meta = Vec::new();
+        proto::put_timestamp(&mut inner_meta, 1, 1_700_000_002_000);
+        let mut mcp_tool = Vec::new();
+        proto::put_str(&mut mcp_tool, 1, "harness");
+        proto::put_bytes(&mut mcp_tool, 2, &tc);
+        proto::put_str_always(&mut mcp_tool, 3, r#"{"id":1,"body":"eager"}"#);
+        let mut mcp_payload = Vec::new();
+        proto::put_uint64_always(&mut mcp_payload, 1, 38);
+        proto::put_uint64_always(&mut mcp_payload, 4, 3);
+        proto::put_bytes(&mut mcp_payload, 5, &inner_meta);
+        proto::put_bytes(&mut mcp_payload, 47, &mcp_tool);
+        conn.execute(
+            "INSERT INTO steps (idx, step_type, status, has_subtrajectory, metadata, step_payload, step_format) VALUES (2, 38, 3, 0, ?1, ?2, 0)",
+            params![inner_meta, mcp_payload],
+        )
+        .unwrap();
+        drop(conn);
+
+        let imported = form.read("/work/p", &id).unwrap();
+        assert!(imported.entries.iter().any(|e| matches!(&e.event, Event::ModelToolCall { call } if call.id == "eager_call_1" && call.name == "mcp__harness__journal_get" && call.input == json!({"id": 1}))));
+        assert!(imported.entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, output, is_error: false } if id == "eager_call_1" && output == r#"{"id":1,"body":"eager"}"#)));
+
+        // 2. Fallback `transcript.jsonl` containing `"type": "MCP_TOOL"`.
+        let fb_id = "fallback-mcp-tool";
+        let tr = form.transcript_path(fb_id);
+        std::fs::create_dir_all(tr.parent().unwrap()).unwrap();
+        let lines = [
+            json!({"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "created_at": "2026-12-11T15:00:00Z", "content": "<USER_REQUEST>\ngo\n</USER_REQUEST>"}).to_string(),
+            json!({"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "created_at": "2026-12-11T15:00:01Z", "content": "", "tool_calls": [{"id": "mc1", "name": "mcp_mode_plan_enter", "args": {}}]}).to_string(),
+            json!({"step_index": 2, "source": "MODEL", "type": "MCP_TOOL", "created_at": "2026-12-11T15:00:02Z", "content": "Plan mode is on."}).to_string(),
+        ];
+        std::fs::write(&tr, lines.join("\n") + "\n").unwrap();
+        let fb = form.read("/work/p", fb_id).unwrap();
+        assert!(fb.entries.iter().any(|e| matches!(&e.event, Event::ModelToolCall { call } if call.name == "mcp__mode__plan_enter")));
+        assert!(fb.entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, output, is_error: false } if id == "mc1" && output == "Plan mode is on.")));
+    }
+
+    #[test]
     fn transcript_fallback_strips_user_request_wrappers_and_caps_large_outputs() {
         let dir = tempfile::tempdir().unwrap();
         let form = AgyConversations::new(dir.path());
@@ -1480,11 +1539,15 @@ mod tests {
                 content: vec![
                     Content::Text { text: "Reading Cargo.toml.".into() },
                     Content::ToolUse { id: "call_1".into(), name: "Read".into(), input: json!({"file_path": "/tmp/Cargo.toml"}) },
+                    Content::ToolUse { id: "call_2".into(), name: "journal_get".into(), input: json!({"id": 1}) },
                 ],
             },
             Message {
                 role: Role::User,
-                content: vec![Content::ToolResult { id: "call_1".into(), output: "[package]\nname = \"demo\"\n".into(), is_error: false }],
+                content: vec![
+                    Content::ToolResult { id: "call_1".into(), output: "[package]\nname = \"demo\"\n".into(), is_error: false },
+                    Content::ToolResult { id: "call_2".into(), output: "{\"id\":1,\"body\":\"ok\"}".into(), is_error: false },
+                ],
             },
             Message {
                 role: Role::Assistant,

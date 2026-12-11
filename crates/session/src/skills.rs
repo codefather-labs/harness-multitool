@@ -540,20 +540,25 @@ const MAX_RULES_TOTAL_BYTES: usize = 64_000;
 
 /// Progressive-disclosure catalog of available skills for a non-`claude-code` session's prompt
 /// (`W-16`, `CON-201`, `CON-229`): lists only `name`, `from` and a 1-line `description`, telling the
-/// model to load matching skills via `skill_load` / `mcp__harness__skill_load`. When `isolated` is
-/// true, only project `.harness/skills` are listed (CON-61, CON-108).
+/// model to load matching skills via the adapter's exact skill tool (`mcp_harness_skill_load` on
+/// `agy`, `harness__skill_load` on `codex`, `mcp__harness__skill_load` on `claude-code`, `skill_load`
+/// on the own loop). When `isolated` is true, only project `.harness/skills` are listed (CON-61, CON-108).
 pub fn prompt_catalog(
     root: &str,
     agents: Option<&harness_tools_mcp::discovery::Places>,
     isolated: bool,
-    delegate_mcp: bool,
+    adapter_kind: Option<&str>,
 ) -> Option<String> {
     let list = if isolated { skills(root, None) } else { all_skills(root, agents) };
     if list.is_empty() {
         return None;
     }
-    let load_tool = if delegate_mcp { "mcp__harness__skill_load" } else { "skill_load" };
-    let list_tool = if delegate_mcp { "mcp__harness__skill_list" } else { "skill_list" };
+    let (load_tool, list_tool) = match adapter_kind {
+        Some("agy") => ("mcp_harness_skill_load", "mcp_harness_skill_list"),
+        Some("codex") => ("harness__skill_load", "harness__skill_list"),
+        Some("claude-code") => ("mcp__harness__skill_load", "mcp__harness__skill_list"),
+        _ => ("skill_load", "skill_list"),
+    };
     let mut out = format!(
         "Available skills (W-16 — when a task matches a skill's description, load its full instructions before acting with `{load_tool}`; `{list_tool}` lists all):"
     );
@@ -844,11 +849,14 @@ mod tests {
             ..Default::default()
         };
 
-        let user_cat = prompt_catalog(&places.root, Some(&places), false, true).unwrap();
-        assert!(user_cat.contains("mcp__harness__skill_load") && user_cat.contains("local-check (project)") && user_cat.contains("reverse-engineer-anything (claude)"), "{user_cat}");
+        let user_cat = prompt_catalog(&places.root, Some(&places), false, Some("agy")).unwrap();
+        assert!(user_cat.contains("mcp_harness_skill_load") && user_cat.contains("mcp_harness_skill_list") && user_cat.contains("local-check (project)") && user_cat.contains("reverse-engineer-anything (claude)"), "{user_cat}");
 
-        let iso_cat = prompt_catalog(&places.root, Some(&places), true, true).unwrap();
+        let iso_cat = prompt_catalog(&places.root, Some(&places), true, Some("agy")).unwrap();
         assert!(iso_cat.contains("local-check (project)") && !iso_cat.contains("reverse-engineer-anything"), "isolated excludes user claude skills: {iso_cat}");
+
+        let own_cat = prompt_catalog(&places.root, Some(&places), false, None).unwrap();
+        assert!(own_cat.contains("`skill_load`") && own_cat.contains("`skill_list`"), "{own_cat}");
 
         let rules = claude_rules_note(&places).unwrap();
         assert!(rules.contains("Keep two GitHub accounts separate.") && rules.contains("Verify facts first.") && rules.contains("No unwrap in prod."), "{rules}");

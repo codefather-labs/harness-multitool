@@ -428,6 +428,41 @@ impl Client {
         self.ok("POST", "/conversations", &op.to_string())
     }
 
+    /// Status of the native Chrome extension bridge (CON-233, IF-29).
+    pub fn chrome_status(&self) -> Result<Value, String> {
+        self.ok("GET", "/chrome/status", "")
+    }
+
+    /// Sends one RPC command through the daemon to the connected Chrome extension (CON-233, IF-29).
+    pub fn chrome_call(&self, op: &str, params: &Value, timeout_ms: Option<u64>) -> Result<Value, String> {
+        let mut body = json!({"op": op, "params": params});
+        if let Some(ms) = timeout_ms {
+            body["timeout_ms"] = json!(ms);
+        }
+        let reply = self.ok("POST", "/chrome/call", &body.to_string())?;
+        Ok(reply["result"].clone())
+    }
+
+    /// Registers an active `multitool chrome native-host` bridge with the daemon (IF-29).
+    pub fn chrome_hello(&self, host_id: &str, extension_version: Option<&str>, browser: Option<&str>, tabs_count: Option<u64>) -> Result<Value, String> {
+        self.ok("POST", "/chrome/hello", &json!({"host_id": host_id, "extension_version": extension_version, "browser": browser, "tabs_count": tabs_count}).to_string())
+    }
+
+    /// Long-polls the daemon for the next batch of Chrome extension commands (IF-29).
+    pub fn chrome_next(&self, host_id: &str, wait_ms: u64, tabs_count: Option<u64>) -> Result<Value, String> {
+        self.ok("POST", "/chrome/next", &json!({"host_id": host_id, "wait_ms": wait_ms, "tabs_count": tabs_count}).to_string())
+    }
+
+    /// Sends the Chrome extension's reply for one RPC command back to the daemon (IF-29).
+    pub fn chrome_reply(&self, id: &str, ok: bool, result: &Value, error: Option<&str>, tabs_count: Option<u64>) -> Result<Value, String> {
+        self.ok("POST", "/chrome/reply", &json!({"id": id, "ok": ok, "result": result, "error": error, "tabs_count": tabs_count}).to_string())
+    }
+
+    /// Unregisters a disconnecting `multitool chrome native-host` (IF-29).
+    pub fn chrome_bye(&self, host_id: &str) -> Result<Value, String> {
+        self.ok("POST", "/chrome/bye", &json!({"host_id": host_id}).to_string())
+    }
+
     /// The build of the daemon that answers.
     pub fn build(&self) -> Option<String> {
         self.wait_ready(Duration::from_secs(2)).then(|| self.inner.link.lock().expect("link").build.clone())

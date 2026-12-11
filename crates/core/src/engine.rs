@@ -200,7 +200,7 @@ pub const TASK_IS_THE_MASTERS: &str = "This entry is your task, and only your or
 
 /// Whether a call would close the entry that is this agent's task.
 pub fn closes_task(tool: &str, input: &serde_json::Value, task: Option<u64>) -> bool {
-    let tool = tool.rsplit("__").next().unwrap_or(tool);
+    let tool = crate::plan::bare_tool_name(tool);
     matches!(tool, "journal_close" | "journal_abandon") && task.is_some() && input["id"].as_u64() == task
 }
 

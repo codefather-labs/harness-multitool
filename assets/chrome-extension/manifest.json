@@ -1,0 +1,27 @@
+{
+  "manifest_version": 3,
+  "name": "Multitool Harness Browser",
+  "version": "0.1.0",
+  "description": "Native browser control for every model and adapter in Multitool (Claude Code, Codex, Antigravity, Ollama, own loop).",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAtIIF6FKpVvYRp/IGqCuL3oUus2EgFw5xl5O0HuDN8CYcKUbmL463U7SfR/PHsM8HXFDAqDTQGv+WYGzKHAzTfrVcpta2fWdgQDldXut4ari7Cg5rB9EA0EC+SfnlH+4QScUW/Zg5rqdZr56SjUJ1322pk9rEfkbqZjhoBtW/8hgCZX9PdkfMdCdjKY9KrpX73xDXEOkUMSolqcpKckkx78ilVMh7H7avHZ0d8IGGbzY/Sla3P6AdVmNR5Zm9NAOWprUWE/XrUlqiDCFGZyb1A073XtwzHWrk7IVfxQNSO0NuuZ8F7bwfEJU0iy3Y4b9OwK1w+6VELAL+gtfmW2TM3wIDAQAB",
+  "permissions": [
+    "nativeMessaging",
+    "tabs",
+    "activeTab",
+    "scripting",
+    "debugger",
+    "cookies",
+    "alarms",
+    "storage"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "Multitool Harness Browser",
+    "default_popup": "popup.html"
+  }
+}

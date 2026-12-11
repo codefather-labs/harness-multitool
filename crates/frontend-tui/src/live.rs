@@ -960,8 +960,12 @@ fn edit_diff(input: &Value) -> Option<(Diff, u32, u32)> {
 /// A tool's name as it is drawn: an MCP tool's own name, and the server it is on. The log keeps
 /// the real one.
 pub fn tool_title(name: &str) -> (&str, Option<&str>) {
-    if let Some(tool) = name.strip_prefix("mode__") {
+    let name = name.strip_prefix("default_api:").unwrap_or(name);
+    if let Some(tool) = name.strip_prefix("mode__").or_else(|| name.strip_prefix("mcp_mode_")) {
         return (tool, Some("mode"));
+    }
+    if let Some(tool) = name.strip_prefix("harness__").or_else(|| name.strip_prefix("mcp_harness_")) {
+        return (tool, Some("harness"));
     }
     name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).map_or((name, None), |(server, tool)| (tool, Some(server)))
 }
@@ -1560,14 +1564,41 @@ mod slave_questions {
         assert!(slave.question.is_none(), "its orchestrator's to answer");
     }
 
-    /// CON-200: a delegate's ask_user, by Claude Code's or Codex's name, opens the same panel.
+    /// CON-200 / CON-229: a delegate's ask_user, by Claude Code's, Codex's, or Antigravity's name, opens the same panel.
     #[test]
     fn a_delegates_question_opens_the_panel() {
-        for name in ["mcp__mode__ask_user", "mode__ask_user"] {
+        for name in ["mcp__mode__ask_user", "mode__ask_user", "mcp_mode_ask_user", "default_api:mcp_mode_ask_user"] {
             let ask = LogEntry { seq: 1, at_ms: 0, event: Event::ToolRequested { call: harness_api::ToolCall { id: "q".into(), name: name.into(), input: serde_json::json!({"question": "Which?", "options": [{"label": "A"}]}) }, capabilities: vec![] } };
             let mut v = SessionView::default();
             Feed::new(|_| String::new(), 1000).apply(&mut v, &ask);
             assert_eq!(v.question.as_ref().map(|(q, _)| q.text.as_str()), Some("Which?"), "{name}");
         }
+    }
+
+    /// CON-229 / journal#2559: Antigravity native eager MCP names (`mcp_harness_*`, `mcp_mode_*`)
+    /// render rich MINDMAP / FLOWCHART / JOURNAL cards just like `mcp__harness__*`.
+    #[test]
+    fn agy_eager_mcp_names_render_memory_cards() {
+        assert_eq!(tool_title("mcp_harness_mindmap_add"), ("mindmap_add", Some("harness")));
+        assert_eq!(tool_title("default_api:mcp_harness_flowchart_add"), ("flowchart_add", Some("harness")));
+        assert_eq!(tool_title("mcp_mode_plan_exit"), ("plan_exit", Some("mode")));
+        assert_eq!(tool_title("harness__journal_add"), ("journal_add", Some("harness")));
+
+        let map_json = serde_json::json!({
+            "id": 274, "kind": "mindmap", "title": "CON-232", "direction": "right", "root": 1,
+            "nodes": [{"id": 1, "kind": "topic", "text": "CON-232", "parent": null, "state": "open", "refs": []}],
+            "edges": []
+        }).to_string();
+        assert!(matches!(memory_card(harness_tool("mcp_harness_mindmap_add"), &map_json, "12:00"), Some(Item::MindMap(m)) if m.id == 274));
+        let mut v = SessionView::default();
+        let mut feed = Feed::new(|_| "12:00".into(), 1000);
+        feed.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::ToolRequested { call: harness_api::ToolCall { id: "m1".into(), name: "mcp_harness_mindmap_add".into(), input: serde_json::json!({"map": 274, "text": "n"}) }, capabilities: vec![] } });
+        feed.apply(&mut v, &LogEntry { seq: 2, at_ms: 10, event: Event::ToolResult { id: "m1".into(), output: map_json, is_error: false } });
+        let has_map = v.transcript.iter().any(|item| match item {
+            Item::MindMap(m) => m.id == 274,
+            Item::Turn { attached, .. } => attached.iter().any(|a| matches!(a, Item::MindMap(m) if m.id == 274)),
+            _ => false,
+        });
+        assert!(has_map, "expected MindMap card for mcp_harness_mindmap_add: {:?}", v.transcript);
     }
 }

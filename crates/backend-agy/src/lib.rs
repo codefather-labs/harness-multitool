@@ -506,6 +506,9 @@ impl Agy {
     }
 
     /// Builds the ACP `mcpServers` array for `session/new`, `session/resume` and `session/fork`.
+    /// The harness's own `"harness"` and `"mode"` servers carry `"_meta": {"forceAllToolsEager": true}`
+    /// so Antigravity loads them as first-class native tools (`mcp_harness_*`, `mcp_mode_*`), while
+    /// external discovered user servers remain lazy-loaded within Antigravity's 20k customization budget (`CON-229`).
     pub fn acp_mcp_servers(&self) -> Vec<Value> {
         let mut list = Vec::new();
         let mut seen = HashSet::new();
@@ -528,7 +531,11 @@ impl Agy {
                     }
                 }
                 let env_arr: Vec<Value> = env_map.into_iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
-                list.push(json!({"name": name, "command": command, "args": args, "env": env_arr}));
+                let mut entry = json!({"name": name, "command": command, "args": args, "env": env_arr});
+                if matches!(name.as_str(), "harness" | "mode") {
+                    entry["_meta"] = json!({"forceAllToolsEager": true});
+                }
+                list.push(entry);
             }
         };
 
@@ -674,9 +681,12 @@ impl Agy {
         if let Some(dir) = &self.readable_dir {
             params["additionalDirectories"] = json!([dir]);
         }
+        let mut antigravity_meta = serde_json::Map::new();
+        antigravity_meta.insert("eagerMcpServers".to_string(), json!(["harness", "mode"]));
         if let Some(system) = request.system.filter(|s| !s.is_empty()) {
-            params["_meta"] = json!({"antigravity": {"systemPrompt": {"append": system}}});
+            antigravity_meta.insert("systemPrompt".to_string(), json!({"append": system}));
         }
+        params["_meta"] = json!({"antigravity": antigravity_meta});
 
         let (method, is_existing) = match (request.session, request.fork) {
             (Some(sid), true) => {
@@ -823,21 +833,47 @@ impl Agy {
         if !request.woken {
             unechoed.push_back(request.prompt.to_string());
         }
+        // In-flight `session/prompt` RPCs: `agy acp` keeps a prompt RPC open while non-daemon
+        // background tasks or subagents run, and natively accepts a concurrent `session/prompt`
+        // to deliver new user input immediately while background tasks stay alive (journal#2562).
+        let mut in_flight: VecDeque<(u64, String)> = VecDeque::new();
 
-        while let Some(raw_prompt) = unechoed.pop_front() {
-            let prompt_text = self.compose_prompt(&session_id, was_resumed_at_spawn, request, &raw_prompt);
-            let prompt_rpc_id = live.send_rpc(
-                "session/prompt",
-                json!({
-                    "sessionId": session_id,
-                    "prompt": [{"type": "text", "text": prompt_text}],
-                }),
-            ).map_err(|e| PluginError::new(format!("sending prompt to {}: {e}", self.binary)))?;
+        while !unechoed.is_empty() || !in_flight.is_empty() {
+            while let Some(raw_prompt) = unechoed.pop_front() {
+                let prompt_text = self.compose_prompt(&session_id, was_resumed_at_spawn, request, &raw_prompt);
+                let prompt_rpc_id = live
+                    .send_rpc(
+                        "session/prompt",
+                        json!({
+                            "sessionId": session_id,
+                            "prompt": [{"type": "text", "text": prompt_text}],
+                        }),
+                    )
+                    .map_err(|e| PluginError::new(format!("sending prompt to {}: {e}", self.binary)))?;
+                in_flight.push_back((prompt_rpc_id, raw_prompt));
+            }
 
             let mut cancel_deadline: Option<Instant> = None;
-            loop {
+            while !in_flight.is_empty() {
+                // Forward any newly typed user message to `agy acp` right away instead of holding
+                // it until background tasks finish (journal#2562).
                 while let Some(queued) = (request.next_message)() {
-                    unechoed.push_back(queued);
+                    if cancel_deadline.is_none() {
+                        let prompt_text = self.compose_prompt(&session_id, was_resumed_at_spawn, request, &queued);
+                        if let Ok(new_rpc_id) = live.send_rpc(
+                            "session/prompt",
+                            json!({
+                                "sessionId": session_id,
+                                "prompt": [{"type": "text", "text": prompt_text}],
+                            }),
+                        ) {
+                            in_flight.push_back((new_rpc_id, queued));
+                        } else {
+                            unechoed.push_back(queued);
+                        }
+                    } else {
+                        unechoed.push_back(queued);
+                    }
                 }
                 if (request.stopped)() && cancel_deadline.is_none() {
                     let _ = live.send_notification("session/cancel", json!({"sessionId": session_id}));
@@ -846,6 +882,9 @@ impl Agy {
                 }
                 if cancel_deadline.is_some_and(|by| Instant::now() >= by) {
                     *slot = None;
+                    for (_, p) in in_flight.drain(..).skip(1) {
+                        unechoed.push_front(p);
+                    }
                     return Ok(stopped_end(&unechoed));
                 }
 
@@ -868,30 +907,62 @@ impl Agy {
                             continue;
                         }
 
-                        let mut turn_done = None;
-                        for mapped in mapper.message(&msg, Some(prompt_rpc_id)) {
-                            match mapped {
-                                Mapped::Event(ev) => {
-                                    if !sink(ev) {
-                                        let _ = live.send_notification("session/cancel", json!({"sessionId": session_id}));
-                                        *slot = None;
-                                        return Ok(stopped_end(&unechoed));
-                                    }
-                                }
-                                Mapped::End(res) => turn_done = Some(res),
+                        // Match response against any in-flight `session/prompt` RPC.
+                        let matched_pos = msg["id"].as_u64().and_then(|id| in_flight.iter().position(|(pid, _)| *pid == id));
+                        if let Some(pos) = matched_pos {
+                            let (pid, raw_prompt) = in_flight.remove(pos).expect("matched_pos");
+                            // Transient rejection if `agy acp` was awaiting a permission/question
+                            // or cancelling: re-queue to send once the active prompt settles.
+                            if let Some(err_msg) = msg["error"]["message"].as_str()
+                                && !mapper.interrupted
+                                && (err_msg.contains("waiting for a permission or question") || err_msg.contains("the running prompt is being cancelled"))
+                            {
+                                unechoed.push_back(raw_prompt);
+                                continue;
                             }
+                            let mut turn_done = None;
+                            for mapped in mapper.message(&msg, Some(pid)) {
+                                match mapped {
+                                    Mapped::Event(ev) => {
+                                        if !sink(ev) {
+                                            let _ = live.send_notification("session/cancel", json!({"sessionId": session_id}));
+                                            *slot = None;
+                                            return Ok(stopped_end(&unechoed));
+                                        }
+                                    }
+                                    Mapped::End(res) => turn_done = Some(res),
+                                }
+                            }
+                            if let Some(res) = turn_done {
+                                if mapper.interrupted {
+                                    for (_, p) in in_flight.drain(..) {
+                                        unechoed.push_front(p);
+                                    }
+                                    return Ok(stopped_end(&unechoed));
+                                }
+                                if let Err(err) = res {
+                                    if harness_api::is_prompt_too_long(&err) {
+                                        *slot = None;
+                                    }
+                                    return Err(PluginError::new(err));
+                                }
+                                // Keep looping if another concurrent `session/prompt` is still in flight.
+                                if in_flight.is_empty() {
+                                    break;
+                                }
+                            }
+                            continue;
                         }
-                        if let Some(res) = turn_done {
-                            if mapper.interrupted {
+
+                        // `session/update` notification (no matching prompt response id).
+                        for mapped in mapper.message(&msg, None) {
+                            if let Mapped::Event(ev) = mapped
+                                && !sink(ev)
+                            {
+                                let _ = live.send_notification("session/cancel", json!({"sessionId": session_id}));
+                                *slot = None;
                                 return Ok(stopped_end(&unechoed));
                             }
-                            if let Err(err) = res {
-                                if harness_api::is_prompt_too_long(&err) {
-                                    *slot = None;
-                                }
-                                return Err(PluginError::new(err));
-                            }
-                            break;
                         }
                     }
                     Err(RecvTimeoutError::Timeout) => {}
@@ -1109,8 +1180,8 @@ mod tests {
         let messages = [
             json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "usage_update", "used": 0, "size": 1_048_576}}}),
             json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "Planning..."}}}}),
-            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "call_mcp_tool", "args": {"ServerName": "harness", "ToolName": "journal_add", "Arguments": {"body": "found"}}, "status": "in_progress"}}}),
-            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "name": "call_mcp_tool", "args": {"ServerName": "harness", "ToolName": "journal_add", "Arguments": {"body": "found"}}, "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "{\"id\":1}"}}]}}}),
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "mcp_harness_journal_add", "args": {"body": "found"}, "status": "in_progress"}}}),
+            json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "tool_call_update", "toolCallId": "c1", "name": "mcp_harness_journal_add", "args": {"body": "found"}, "status": "completed", "content": [{"type": "content", "content": {"type": "text", "text": "{\"id\":1}"}}]}}}),
             json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Recorded."}}}}),
             json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "usage_update", "used": 12_500, "size": 1_048_576}}}),
             json!({"jsonrpc": "2.0", "id": 4, "result": {"stopReason": "end_turn", "usage": {"inputTokens": 15_000, "cachedReadTokens": 10_000, "cachedWriteTokens": 0, "outputTokens": 300, "thoughtTokens": 200}}}),
@@ -1200,6 +1271,11 @@ mod tests {
         assert!(names.contains(&"harness") && names.contains(&"mode") && names.contains(&"custom"));
         let harness_srv = servers.iter().find(|s| s["name"] == "harness").unwrap();
         assert_eq!(harness_srv["command"], "/bin/mt", "harness's own server wins over user's");
+        assert_eq!(harness_srv["_meta"]["forceAllToolsEager"], json!(true), "harness is marked eager");
+        let mode_srv = servers.iter().find(|s| s["name"] == "mode").unwrap();
+        assert_eq!(mode_srv["_meta"]["forceAllToolsEager"], json!(true), "mode is marked eager");
+        let custom_srv = servers.iter().find(|s| s["name"] == "custom").unwrap();
+        assert!(custom_srv.get("_meta").is_none(), "external user servers stay lazy: {custom_srv}");
 
         // CON-229 parity: discovered MCP servers (e.g. Claude Code's `rea`, plugins, harness `[session.mcp_servers]`)
         // replace raw `mcp_config.json`, honour `mcp_off` filtering, forward profile env vars to `harness`/`mode`,
@@ -1240,6 +1316,7 @@ mod tests {
         let rea_srv = bridged_servers.iter().find(|s| s["name"] == "rea").unwrap();
         assert_eq!(rea_srv["command"], "npx");
         assert_eq!(rea_srv["env"], json!([{"name": "GHIDRA_INSTALL_DIR", "value": "/opt/ghidra"}]));
+        assert!(rea_srv.get("_meta").is_none(), "discovered external servers remain lazy: {rea_srv}");
         let harness_env = bridged_servers[0]["env"].as_array().unwrap();
         assert!(harness_env.iter().any(|e| e["name"] == "MULTITOOL_USERS_CLAUDE_JSON" && e["value"] == "/home/u/.claude.json"));
         assert!(harness_env.iter().any(|e| e["name"] == "CLAUDE_CONFIG_DIR"));
@@ -1303,6 +1380,8 @@ for line in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
     elif method in ("session/new", "session/resume", "session/fork"):
+        eager = m["params"].get("_meta", {}).get("antigravity", {}).get("eagerMcpServers")
+        assert eager == ["harness", "mode"], f"expected eagerMcpServers, got {eager}"
         sid = m["params"].get("sessionId") or sid
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
     elif method in ("session/set_model", "session/set_mode", "session/close"):
@@ -1427,5 +1506,90 @@ for line in sys.stdin:
         assert!(mapped2.contains(&Mapped::Event(Event::ContextWindow { tokens: 1_000_000 })));
         assert!(mapped2.contains(&Mapped::Event(Event::TextDelta { text: "⚠ minor lint warning".into() })));
         assert!(mapped2.contains(&Mapped::End(Ok(()))));
+    }
+
+    /// journal#2562: when `agy acp` keeps `session/prompt` #1 open waiting on background tasks,
+    /// a newly typed user message from `next_message` is sent immediately as concurrent
+    /// `session/prompt` #2 so the model answers without waiting for the background task to finish.
+    #[test]
+    fn mid_run_user_message_reaches_agy_while_background_task_holds_prompt_open() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("agy");
+        let script = r#"#!/usr/bin/env python3
+import json, sys, time
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+first_prompt_id = None
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif m == "session/new":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-bg-1"}})
+    elif m == "session/set_model":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        if first_prompt_id is None:
+            first_prompt_id = mid
+            # Simulate background task holding prompt #1 open (do NOT answer mid yet!).
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-bg-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "bg started"}}}})
+        else:
+            # Concurrent prompt #2 arrived while #1 was held open: finish #1, answer #2 immediately.
+            emit({"jsonrpc": "2.0", "id": first_prompt_id, "result": {"stopReason": "end_turn", "usage": {}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-bg-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "MID_BG_REPLY:" + text}}}})
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+"#;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let agy = Agy::new("gemini-4-neon-medium", &dir.path().to_string_lossy(), &json!({"binary": fake.to_string_lossy()}));
+        let sent_followup = Arc::new(AtomicBool::new(false));
+        let start = Instant::now();
+        let flag = sent_followup.clone();
+        let next_msg = move || {
+            if start.elapsed() >= Duration::from_millis(150) && !flag.swap(true, Ordering::SeqCst) {
+                Some("are tests ok?".to_string())
+            } else {
+                None
+            }
+        };
+        let never = || false;
+        let mut events = Vec::new();
+        let req = BackendRequest {
+            prompt: "start bg tests",
+            session: None,
+            system: None,
+            plan_mode: false,
+            protocol: None,
+            fork: false,
+            cost_total_micro_usd: 0,
+            turn: 1,
+            stopped: &never,
+            next_message: &next_msg,
+            woken: false,
+        };
+        let end = pollster::block_on(agy.run(req, &mut |e| {
+            events.push(e);
+            true
+        }))
+        .unwrap();
+        assert_eq!(end, BackendEnd::Done);
+        assert!(start.elapsed() < Duration::from_secs(3), "followup must not block on background task");
+        assert!(
+            events.iter().any(|e| matches!(e, Event::TextDelta { text } if text.contains("MID_BG_REPLY:are tests ok?"))),
+            "expected concurrent prompt #2 reply: {events:?}"
+        );
     }
 }

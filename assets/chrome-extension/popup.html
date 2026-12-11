@@ -1,0 +1,27 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Multitool Harness Browser</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; width: 260px; margin: 0; padding: 14px; background: #14161a; color: #e6edf3; }
+    h1 { font-size: 14px; margin: 0 0 10px; font-weight: 600; }
+    .row { display: flex; justify-content: space-between; align-items: center; margin: 6px 0; font-size: 12px; color: #9aa4b2; }
+    .badge { padding: 2px 8px; border-radius: 999px; font-weight: 600; font-size: 11px; }
+    .ok { background: #163b25; color: #56d364; }
+    .off { background: #3d1d20; color: #f85149; }
+    .err { font-size: 11px; color: #f85149; margin-top: 8px; word-break: break-word; }
+    button { width: 100%; margin-top: 10px; padding: 7px; border: 1px solid #30363d; border-radius: 6px; background: #21262d; color: #e6edf3; cursor: pointer; font-size: 12px; }
+    button:hover { background: #30363d; }
+  </style>
+</head>
+<body>
+  <h1>Multitool Harness Browser</h1>
+  <div class="row"><span>Daemon bridge</span><span id="status" class="badge off">checking...</span></div>
+  <div class="row"><span>Open tabs</span><span id="tabs">-</span></div>
+  <div class="row"><span>Extension ID</span><span id="ext-id" style="font-family:monospace;font-size:10px;">-</span></div>
+  <div id="err" class="err"></div>
+  <button id="reconnect">Reconnect</button>
+  <script src="popup.js"></script>
+</body>
+</html>

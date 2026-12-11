@@ -46,7 +46,7 @@ sequenceDiagram
   - Outer Antigravity session variables (`ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_LS_ADDRESS`, `ANTIGRAVITY_CSRF_TOKEN`, `ANTIGRAVITY_PROJECT_ID`) are scrubbed from the child environment so running `multitool` inside an Antigravity terminal never collides with the host session.
 - **Handshake and replay suppression**:
   1. `initialize` (`protocolVersion: 1`, `clientCapabilities: {fs: false, terminal: false}`).
-  2. `session/new`, `session/resume` (when `request.session` is present and `fork == false`), or `session/fork` (falling back to `session/new` only when forking an unknown ID; surfacing an explicit error if `session/resume` fails). `params` carry `cwd`, `mcpServers`, `additionalDirectories`, and `_meta.antigravity.systemPrompt.append`.
+  2. `session/new`, `session/resume` (when `request.session` is present and `fork == false`), or `session/fork` (falling back to `session/new` only when forking an unknown ID; surfacing an explicit error if `session/resume` fails). `params` carry `cwd`, `mcpServers`, `additionalDirectories`, and `_meta.antigravity` (`eagerMcpServers: ["harness", "mode"]`, plus `systemPrompt.append` when non-empty).
   3. `session/set_model` when a model ID is configured, and `session/set_mode` when native mode switching is requested.
   4. Historical `session/update` notifications replayed by `agy acp` during `session/resume` or `session/fork` are discarded during `Live::rpc_call` (only server-initiated requests with non-null `id` are buffered) so resumed sessions never duplicate prior turn output onto the screen.
 - **Streaming mapping (`Mapper`)**:
@@ -59,7 +59,7 @@ sequenceDiagram
 ## 3. Authentication and profiles
 
 - **Vendor-owned sign-in (INV-6, CON-57)**: `multitool login agy`, `multitool logout agy`, and the `Sign in` / `Sign out` action in `Settings > Provider` hand the terminal directly to the unmodified `agy login` and `agy logout`.
-- **Zero credential handling**: `agy` stores Google OAuth credentials in the operating system's keyring. The harness never reads, copies, intermediates or stores `jetski_state.pbtxt`, `plugin-secrets.json` or keyring secrets; sign-in status and account email are read exclusively from `agy login --status`, and the model catalog from `agy models`.
+- **Zero credential handling**: `agy` stores Google OAuth credentials in the operating system's keyring. The harness never reads, copies, intermediates or stores `jetski_state.pbtxt`, `plugin-secrets.json` or keyring secrets; sign-in status and account email are read exclusively from `agy login --status`, and the model catalog from `agy models` (fetched asynchronously on startup, hot-reload handoff, profile switches, sign-in and opening `Settings`, with a built-in Antigravity model catalog fallback so the `Default model` dropdown unfolds immediately on mouse click or `Enter` and scrolls by mouse wheel or arrow keys).
 - **Profile sharing (CON-126)**: Because `agy` authenticates through the OS keyring rather than per-directory credential files, profiles share `~/.gemini/antigravity-cli` by default unless isolated via `MULTITOOL_AGY_GEMINI_DIR` / `MULTITOOL_AGY_DIR`, while keeping each profile's provider row (`environment`, `permissions`, `model`) independent in `profile.toml`.
 
 ## 4. Permissions, modes and orchestration slaves
@@ -70,15 +70,17 @@ sequenceDiagram
 | Interactive user session (prompts enabled) | `"user"` or `"isolated"` | `"ask"` (`[ ] No permission prompts`) | Routes non-read-only `session/request_permission` calls through the daemon's `PermissionGate` to the TUI card or Telegram. |
 | Orchestra slave (`CON-108`) | Forced `"isolated"` | Forced `"ask"` (never `"skip"`) | Passes `--include-default-customizations=false`, passes `--isolated` to `multitool mcp`, denies `mcp__harness__telegram_send`, and routes non-basic permissions to the orchestrating master (`slave_ask`). |
 
-- **Question routing (`CON-200`)**: `agy`'s native `ask_question` tool cannot render in the harness TUI or Telegram, so `handle_permission_request` always denies `ask_question`, prompting the model to call `ask_user` on the `mode` MCP server (`mcp__mode__ask_user`).
+- **Question routing (`CON-200`)**: `agy`'s native `ask_question` tool cannot render in the harness TUI or Telegram, so `handle_permission_request` always denies `ask_question`, prompting the model to call `ask_user` on the `mode` MCP server (`mcp_mode_ask_user`, normalized to `mcp__mode__ask_user`).
 - **Plan mode (`CON-117`)**: `harness_plans` defaults to `true`. Instead of switching `agy` into its native Markdown artifact `plan` mode, the harness enforces read-only + `mcp__harness__*` / `mcp__mode__*` permissions (`read_file`, `grep_search`, `find_by_name`, `list_dir`, `update_steps`, journal, mind maps, flowcharts) and prepends `[from the harness] Plan mode is on/off` state transitions when resuming or toggling modes.
 
 ## 5. Parity with `claude-code`: MCP servers, skills, rules and tool names
 
 In `environment = "user"` (CON-145, CON-201, CON-204, CON-229):
 
-- **Cross-ecosystem MCP server forwarding**: `agy acp` receives `harness` and `mode` (from `multitool mcp`) plus every enabled stdio MCP server discovered by `harness-tools-mcp` across `[session.mcp_servers]`, Claude Code's local and user `.claude.json` (e.g. `rea`), the project's approved `.mcp.json`, enabled Claude Code plugins, Codex's `config.toml`, and Antigravity's `config/mcp_config.json` and enabled plugins, filtered by `Settings > Tools` (`mcp_off`).
-- **MCP call normalization**: `agy` invokes MCP tools via `call_mcp_tool {ServerName, ToolName, Arguments}`. `harness_api::tool_names::normalize_agy_mcp` unwraps these into `mcp__<server>__<tool>` with parsed JSON arguments so plan verification, journal hooks, mind maps, flowcharts and `ask_user` behave identically to `claude-code`.
+- **Native eager `harness` & `mode` tools + lazy external MCP forwarding**:
+  - `multitool mcp` (`harness` and `mode`) is always registered eagerly in `agy` as first-class native tool declarations (`mcp_harness_<tool>` and `mcp_mode_<tool>`) via `_meta.antigravity.eagerMcpServers: ["harness", "mode"]` on ACP `session/new`, `session/resume`, and `session/fork`, `"_meta": {"forceAllToolsEager": true}` on `"harness"` and `"mode"` in `acp_mcp_servers`, and `"_meta": {"antigravity/alwaysLoad": true}` on each tool in `multitool mcp`'s `tools/list` response. The model calls `mcp_harness_*` and `mcp_mode_*` directly in one step without reading `~/.gemini/antigravity-cli/mcp/*.json` files or calling `call_mcp_tool`.
+  - In `environment = "user"`, `agy acp` also receives every enabled external stdio MCP server discovered by `harness-tools-mcp` across `[session.mcp_servers]`, Claude Code's local and user `.claude.json` (e.g. `rea`), the project's approved `.mcp.json`, enabled Claude Code plugins, Codex's `config.toml`, and Antigravity's `config/mcp_config.json` and enabled plugins, filtered by `Settings > Tools` (`mcp_off`). Those external servers remain lazy-loaded (`Lazy: <toolName>` via `call_mcp_tool`) so large third-party servers stay within Antigravity's 20,000-token customization budget.
+- **MCP call normalization**: `harness_api::tool_names::normalize_agy_mcp` normalizes both native eager calls (`mcp_harness_<tool>` → `mcp__harness__<tool>`, `mcp_mode_<tool>` → `mcp__mode__<tool>`) and lazy `call_mcp_tool {ServerName, ToolName, Arguments}` → `mcp__<ServerName>__<ToolName>` so TUI cards, plan verification, journal hooks, mind maps, flowcharts and `ask_user` behave identically to `claude-code`.
 - **Skills and rules**:
   - `multitool mcp` exposes `skill_list` and `skill_load` over all harness, Claude Code, Codex and Antigravity skill directories (`.harness/skills`, `~/.harness/skills`, `.claude/skills`, `.agents/skills`, `<claude>/skills`, enabled plugins, `$CODEX_HOME/skills`, `<gemini>/config/skills`, enabled Antigravity plugins), and injects a progressive-disclosure skill catalog into non-`claude-code` system prompts.
   - `skill_create`, `skill_edit` and `skill_delete` mirror `.multitool-skill`-marked copies into `.agents/skills` (project scope) and `<gemini_dir>/config/skills` (user scope) alongside Claude Code and Codex folders (CON-204).
@@ -96,7 +98,9 @@ In `environment = "user"` (CON-145, CON-201, CON-204, CON-229):
 | `list_dir {DirectoryPath}` | `LS {path}` | `read {path}` |
 | `view_url_content {Url}` | `WebFetch {url}` | `fetch {url}` |
 | `search_web {query}` | `WebSearch {query}` | `web_search` |
-| `call_mcp_tool {ServerName, ToolName, Arguments}` | `mcp__<ServerName>__<ToolName>` | `<ToolName>` (for `harness`) / `mode__<ToolName>` (for `mode`) / `mcp__<ServerName>__<ToolName>` |
+| `mcp_harness_<name>` | `mcp__harness__<name>` | `<name>` |
+| `mcp_mode_<name>` | `mcp__mode__<name>` | `mode__<name>` (`ask_user` for `mcp_mode_ask_user`) |
+| `call_mcp_tool {ServerName, ToolName, Arguments}` (external lazy MCPs) | `mcp__<ServerName>__<ToolName>` | `mcp__<ServerName>__<ToolName>` |
 
 ## 6. SQLite + Protobuf conversation storage and native import
 
@@ -115,7 +119,7 @@ In `environment = "user"` (CON-145, CON-201, CON-204, CON-229):
 - Zero-dependency Protobuf wire encoder/decoder handling:
   - `step_type = 14` (`USER_INPUT`, payload field `19`): unwraps `<USER_REQUEST>…</USER_REQUEST>` envelopes and strips synthetic `<ADDITIONAL_METADATA>` / `<SYSTEM_MESSAGE>` blocks on import.
   - `step_type = 15` (`PLANNER_RESPONSE`, payload field `20`): assistant text and encoded `ToolCall` records (`{1: id, 2: agy_name, 3: args_json}`).
-  - `step_type = 132` (`GENERIC`, payload field `140`): tool execution key-value arguments and output (`[error] …` mapped to `is_error = true`; outputs capped at 4 KiB in the harness log on import while the full payload remains in `.db`, CON-72).
+  - `step_type = 132` (`GENERIC`, payload field `140`) and `CORTEX_STEP_TYPE_MCP_TOOL` (`CortexStep` payload field `47` `CortexStepMcpTool` in `.db`, `"type": "MCP_TOOL"` in `transcript.jsonl`): tool execution arguments and output (`[error] …` mapped to `is_error = true`; outputs capped at 4 KiB in the harness log on import while the full payload remains in `.db`, CON-72).
 - **Cursor (`bytes:next_idx`)**: `next_idx` (`SELECT COALESCE(MAX(idx) + 1, 0) FROM steps WHERE status = 3`) is authoritative whenever `<id>.db` exists. Asynchronous background flushes of `transcript.jsonl` without new SQLite steps keep the cursor stable and never block `append()`.
 
 ### Native `agy` discovery and resume entry points (INV-19, INV-21)

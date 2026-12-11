@@ -19,6 +19,28 @@ use crate::view::{Drawn, Hit, Target};
 
 const CHOICES: [&str; 3] = ["Allow once", "Always allow", "Deny"];
 const MODELS: [&str; 3] = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"];
+const AGY_MODELS: [(&str, &str, u64); 20] = [
+    ("gemini-4-neon-high", "Gemini 4 Neon (High)", 1_048_576),
+    ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", 1_048_576),
+    ("gemini-4-neon-medium", "Gemini 4 Neon (Medium)", 1_048_576),
+    ("gemini-4-neon-low", "Gemini 4 Neon (Low)", 1_048_576),
+    ("gemini-4-carbon-medium", "Gemini 4 Carbon (Medium)", 1_048_576),
+    ("gemini-4-carbon-high", "Gemini 4 Carbon (High)", 1_048_576),
+    ("gemini-4-carbon-low", "Gemini 4 Carbon (Low)", 1_048_576),
+    ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen (High)", 1_048_576),
+    ("gemini-4-hydrogen-xhigh", "Gemini 4 Hydrogen (XHigh)", 1_048_576),
+    ("gemini-4-hydrogen-medium", "Gemini 4 Hydrogen (Medium)", 1_048_576),
+    ("gemini-4-hydrogen-low", "Gemini 4 Hydrogen (Low)", 1_048_576),
+    ("gemini-pro-orchestrator-neon", "Orchestrator (Neon)", 1_048_576),
+    ("gemini-pro-orchestrator", "Orchestrator (Carbon)", 1_048_576),
+    ("gemini-pro-orchestrator-argon", "Orchestrator (Argon)", 1_048_576),
+    ("claude-opus-5-5-low", "Claude Opus 5.5 (Low)", 1_000_000),
+    ("claude-opus-5-5-medium", "Claude Opus 5.5 (Medium)", 1_000_000),
+    ("claude-opus-5-5-high", "Claude Opus 5.5 (High)", 1_000_000),
+    ("claude-sonnet-5-5-low", "Claude Sonnet 5.5 (Low)", 1_000_000),
+    ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", 1_000_000),
+    ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", 1_000_000),
+];
 const TIMEOUTS: [u32; 4] = [30, 60, 120, 300];
 
 pub fn sample_permission() -> PermissionView {
@@ -1988,9 +2010,11 @@ fn model_value(s: &SettingsView, t: &Theme) -> Vec<Span<'static>> {
         let hint = if on_plan(s) { "sign in to see this plan's models" } else { "Enter types a model's name" };
         return vec![Span::styled(format!("[ {hint} ]"), muted)];
     }
-    let detail = models_for(s).into_iter().find(|m| m.id == s.model).map_or(String::new(), |m| m.detail);
+    let list = models_for(s);
+    let arrow = if list.is_empty() { " ]" } else { " ▾ ]" };
+    let detail = list.into_iter().find(|m| m.id == s.model).map_or(String::new(), |m| m.detail);
     let more = if detail.is_empty() { String::new() } else { format!("  {detail}") };
-    vec![Span::styled("[ ", muted), Span::styled(s.model.clone(), strong), Span::styled(" ▾ ]", muted), Span::styled(more, muted)]
+    vec![Span::styled("[ ", muted), Span::styled(s.model.clone(), strong), Span::styled(arrow, muted), Span::styled(more, muted)]
 }
 
 /// The models the chosen provider offers, as far as is known.
@@ -2004,6 +2028,14 @@ fn models_for(s: &SettingsView) -> Vec<ModelChoice> {
     if listed.is_empty() && (row == "Anthropic API" || row == DELEGATE_PROVIDER) {
         return MODELS.iter().map(|m| ModelChoice { id: m.to_string(), detail: String::new(), context: None }).collect();
     }
+    // Until `agy models` answers in the background (or after `--handoff` / offline), the built-in
+    // Antigravity catalog lets the dropdown unfold immediately on click or Enter (journal#2539).
+    if listed.is_empty() && row == AGY_PROVIDER {
+        return AGY_MODELS
+            .iter()
+            .map(|(id, detail, ctx)| ModelChoice { id: (*id).to_string(), detail: (*detail).to_string(), context: Some(*ctx) })
+            .collect();
+    }
     listed
 }
 
@@ -2015,7 +2047,10 @@ pub fn fit_model(s: &mut SettingsView) {
         return;
     }
     let has = |known: &[ModelChoice]| known.iter().any(|m| m.id == s.model);
-    let elsewhere = MODELS.iter().any(|m| *m == s.model) || has(&s.auth.models) || s.auth.provider_models.iter().any(|(_, m)| has(m));
+    let elsewhere = MODELS.iter().any(|m| *m == s.model)
+        || AGY_MODELS.iter().any(|(m, _, _)| *m == s.model)
+        || has(&s.auth.models)
+        || s.auth.provider_models.iter().any(|(_, m)| has(m));
     match list.first() {
         Some(first) => s.model = first.id.clone(),
         None if elsewhere || on_plan(s) => s.model.clear(),
@@ -2178,9 +2213,6 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
     }
     if let Some(at) = s.model_menu {
         model_dropdown(f, r, model_y, at, s, t, out);
-    }
-    if let Some(at) = s.context_menu {
-        context_dropdown(f, r, model_y + 1, at, s, t, out);
     }
 }
 
@@ -2827,12 +2859,18 @@ fn activate(w: &mut Workspace) {
         i if i < n => choose_provider(w, i),
         i if i == n => press_sign_in(w),
         i if i == n + 1 => {
+            s.context_menu = None;
             let list = models_for(s);
             if !list.is_empty() {
                 s.model_menu = Some(list.iter().position(|m| m.id == s.model).unwrap_or(0));
+            } else if !on_plan(s) && !on_codex(s) {
+                s.editing_model = true;
             }
         }
-        i if i == n + 2 => s.context_menu = Some(CONTEXT_WINDOWS.iter().position(|w| *w == s.context).unwrap_or(0)),
+        i if i == n + 2 => {
+            s.model_menu = None;
+            s.context_menu = Some(CONTEXT_WINDOWS.iter().position(|w| *w == s.context).unwrap_or(0));
+        }
         i if i == n + 3 => {
             let at = TIMEOUTS.iter().position(|v| *v == s.timeout_s).unwrap_or(0);
             s.timeout_s = TIMEOUTS[(at + 1) % TIMEOUTS.len()];
@@ -2972,7 +3010,11 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
         (Some(Overlay::Settings(s)), Target::ContextRow) => {
             s.cursor = s.providers.len() + 2;
             s.focus = SettingsPane::Page;
-            activate(w);
+            if s.context_menu.is_some() {
+                s.context_menu = None;
+            } else {
+                activate(w);
+            }
         }
         (Some(Overlay::Settings(s)), Target::ContextChoice(i)) => {
             s.context = CONTEXT_WINDOWS[i];
@@ -2982,7 +3024,11 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
         (Some(Overlay::Settings(s)), Target::ModelRow) => {
             s.cursor = s.providers.len() + 1;
             s.focus = SettingsPane::Page;
-            activate(w);
+            if s.model_menu.is_some() {
+                s.model_menu = None;
+            } else {
+                activate(w);
+            }
         }
         (Some(Overlay::Settings(s)), Target::ModelChoice(i)) => {
             if let Some(choice) = models_for(s).get(i) {
@@ -3000,6 +3046,22 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
         _ => {}
     }
     Outcome::Stay
+}
+
+/// Scrolls an open Provider dropdown (`model_menu` or `context_menu`) with the mouse wheel
+/// (`rows > 0` is wheel up, `rows < 0` is wheel down). Returns true when an open menu consumed it.
+pub fn dropdown_wheel(s: &mut SettingsView, rows: i32) -> bool {
+    if let Some(at) = s.model_menu {
+        let max = models_for(s).len().saturating_sub(1) as i32;
+        s.model_menu = Some((at as i32 - rows).clamp(0, max) as usize);
+        return true;
+    }
+    if let Some(at) = s.context_menu {
+        let max = CONTEXT_WINDOWS.len().saturating_sub(1) as i32;
+        s.context_menu = Some((at as i32 - rows).clamp(0, max) as usize);
+        return true;
+    }
+    false
 }
 
 /// User ids from what was typed: separated by commas or spaces. The first that is no number, if any.
@@ -4049,6 +4111,81 @@ mod tests {
         w.overlay = Some(Overlay::Settings(s));
         press_sign_in(&mut w);
         assert!(matches!(w.outbox.pop(), Some(Outgoing::ProfileAgy { name, login: true }) if name == "default"));
+    }
+
+    /// journal#2539: clicking the Default model row on Antigravity (`agy`) unfolds the Google /
+    /// Antigravity model dropdown even when `provider_models` has not arrived yet (e.g. right after
+    /// `--handoff` or `Use` on a profile), scrolls through all 20 models with the mouse wheel,
+    /// picks a model on click, and toggles closed on a second click of the Default model row.
+    #[test]
+    fn agy_model_dropdown_unfolds_on_click_scrolls_by_wheel_and_toggles_closed() {
+        let mut w = on_provider_page();
+        w.live = true;
+        w.overlay = None;
+        w.auth = Some(AuthPage {
+            profile: "claude-personal".into(),
+            agy_signed: Some(true),
+            agy_account: Some("dev@example.com (Google OAuth)".into()),
+            agy_row: (true, true),
+            provider_models: Vec::new(),
+            ..Default::default()
+        });
+        w.view_mut().status.fields = vec![
+            ("ADAPTER".into(), "agy".into()),
+            ("MODEL".into(), "gemini-4-carbon-medium".into()),
+        ];
+        w.overlay = Some(Overlay::Settings(settings_for(&w)));
+
+        // First click on Default model row unfolds the dropdown on the active Gemini model.
+        click(&mut w, Target::ModelRow);
+        assert!(
+            page(&w).model_menu.is_some(),
+            "clicking Default model on agy must unfold model_menu even before provider_models arrives"
+        );
+        let backend = ratatui::backend::TestBackend::new(110, 28);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::builtin("dark").unwrap();
+        let mut drawn = Drawn::default();
+        terminal
+            .draw(|f| {
+                let Some(Overlay::Settings(s)) = &w.overlay else { unreachable!() };
+                provider_page(f, f.area(), s, &theme, Color::Reset, &mut drawn);
+            })
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..28)
+            .map(|y| (0..110).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("gemini-4-neon-high") && screen.contains("Gemini 4 Carbon (Medium)"),
+            "unfolded dropdown must render Google Gemini models:\n{screen}"
+        );
+
+        // Mouse wheel down moves selection inside the open model_menu rather than scrolling the transcript.
+        let before_scroll = w.view().scroll;
+        let before_at = page(&w).model_menu.unwrap();
+        let mut app = crate::fixtures::welcome();
+        app.mode = crate::model::Mode::Session(w);
+        crate::input::scroll(&mut app, -3);
+        let crate::model::Mode::Session(mut w) = app.mode else { unreachable!() };
+        assert_eq!(w.view().scroll, before_scroll, "background transcript must not scroll while model_menu is open");
+        assert_eq!(page(&w).model_menu, Some(before_at + 3), "mouse wheel down advances model_menu cursor");
+
+        // Second click on Default model row toggles the dropdown closed.
+        click(&mut w, Target::ModelRow);
+        assert_eq!(page(&w).model_menu, None, "second click on Default model toggles model_menu closed");
+
+        // Open again and click a Google Gemini model choice: saves at once.
+        click(&mut w, Target::ModelRow);
+        w.outbox.clear();
+        click(&mut w, Target::ModelChoice(0));
+        assert_eq!(page(&w).model_menu, None);
+        assert_eq!(page(&w).model, "gemini-4-neon-high");
+        assert!(matches!(
+            w.outbox.pop(),
+            Some(Outgoing::SaveSettings { provider, model, .. }) if provider == AGY_PROVIDER && model == "gemini-4-neon-high"
+        ));
     }
 
     /// journal#806: choosing an adapter on the Provider page saves it to the window's profile at once,

@@ -107,7 +107,7 @@ What a provider receives is always valid for it: two user messages in a row beco
 
 #### Tool names across adapters (CON-191)
 
-Each program names its tools its own way: Claude Code's `Read {file_path}`, `Bash`, `mcp__harness__journal_add` are Antigravity's `read_file {Path}`, `run_command {CommandLine}`, `call_mcp_tool {ServerName: "harness", ToolName: "journal_add", Arguments}` and the own loop's `read {path}`, `shell`, `journal_add`. A model imitates the history it is given, so a moved conversation is given in the names of the program it is now in. One table maps a past call and its arguments:
+Each program names its tools its own way: Claude Code's `Read {file_path}`, `Bash`, `mcp__harness__journal_add` are Antigravity's `read_file {Path}`, `run_command {CommandLine}`, `mcp_harness_journal_add` (and `call_mcp_tool {ServerName, ToolName, Arguments}` for lazy external MCP servers) and the own loop's `read {path}`, `shell`, `journal_add`. A model imitates the history it is given, so a moved conversation is given in the names of the program it is now in. One table maps a past call and its arguments:
 
 | Claude Code | Google Antigravity (`agy`) | the own loop |
 |---|---|---|
@@ -117,8 +117,8 @@ Each program names its tools its own way: Claude Code's `Read {file_path}`, `Bas
 | `Bash {command}` | `run_command {CommandLine}` | `shell {command}` |
 | `Grep {pattern, path}` | `grep_search {Query, SearchPath}` | `search {text, path}` |
 | `WebFetch {url}` | `view_url_content {Url}` | `fetch {url}` |
-| `mcp__harness__<name>` | `call_mcp_tool {ServerName: "harness", ToolName: "<name>", Arguments}` | `<name>` |
-| `mcp__mode__<name>` | `call_mcp_tool {ServerName: "mode", ToolName: "<name>", Arguments}` | `mode__<name>` |
+| `mcp__harness__<name>` | `mcp_harness_<name>` | `<name>` |
+| `mcp__mode__<name>` | `mcp_mode_<name>` | `mode__<name>` (`ask_user` for `mcp__mode__ask_user`) |
 | `ToolSearch {query, max_results}` | — | `tool_search {query, max_results}` |
 | `mcp__<server>__<tool>` of another server | `call_mcp_tool {ServerName: "<server>", ToolName: "<tool>", Arguments}` | the same name (CON-201) |
 
@@ -166,7 +166,9 @@ While the daemon writes a conversation's form for another adapter or profile, th
 
 - **Ollama is a provider of the harness's own loop, not a delegate.** Ollama has no agent program of its own. The owner chose the own loop on Ollama's native API for now (CON-190, journal#1533). Codex or Claude Code run against a local Ollama server stays open (journal#1222).
 
-- The adapter, model and context window cannot be changed while a run of the window is on: the controls are disabled, and the daemon refuses (CON-79).
+- The adapter, model and context window cannot be changed mid-turn: the controls are disabled, and the daemon refuses (CON-79). When the user asks an agent to switch models, `model_switch` schedules the switch to run automatically once the current turn finishes, transfers the conversation, updates the status line, and wakes the newly connected model via `[callback:model_switch]` (CON-232).
+
+- Native Chrome browser control (`chrome_tabs`, `chrome_navigate`, `chrome_read`, `chrome_act`, `chrome_eval`, `chrome_screenshot`, `chrome_observe`) is available on every adapter via `multitool chrome install` and the bundled MV3 extension (CON-233, IF-29).
 
 - Two programs cannot write one conversation at once. A resume started in Claude Code during a harness run makes a branch; the file keeps both ([ADR 0025](decisions/0025-one-conversation-in-every-form.md)).
 
@@ -186,6 +188,6 @@ While the daemon writes a conversation's form for another adapter or profile, th
 
 - [Conversations](spec/conversations.md): INV-15 to INV-21.
 
-- [Constraints](spec/constraints.md): CON-56, CON-57, CON-58, CON-73, CON-78, CON-79, CON-120, CON-123, CON-126, CON-133, CON-134, CON-136, CON-137, CON-138, CON-144, CON-145, CON-166, CON-191, CON-201, CON-204, CON-229.
+- [Constraints](spec/constraints.md): CON-56, CON-57, CON-58, CON-73, CON-78, CON-79, CON-120, CON-123, CON-126, CON-133, CON-134, CON-136, CON-137, CON-138, CON-144, CON-145, CON-166, CON-191, CON-201, CON-204, CON-229, CON-232, CON-233.
 
 - [Terminal UI](tui.md): [Profiles](tui.md#profiles), [Provider, model and keys](tui.md#provider-model-and-keys), [Claude Code, Codex and Antigravity as delegates](tui.md#claude-code-codex-and-antigravity-as-delegates).

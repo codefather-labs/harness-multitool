@@ -377,6 +377,12 @@ fn scroll_view(w: &mut Workspace, rows: i32) {
         crate::chat_edit::wheel(e, rows);
         return;
     }
+    // An open Provider dropdown (`Default model` or `Context window`) scrolls its own choices.
+    if let Some(crate::model::Overlay::Settings(s)) = &mut w.overlay
+        && crate::overlay::dropdown_wheel(s, rows)
+    {
+        return;
+    }
     let v = w.view_mut();
     v.scroll = (v.scroll as i64 + rows as i64).clamp(0, 100_000) as usize;
 }

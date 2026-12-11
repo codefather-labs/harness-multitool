@@ -4,7 +4,8 @@
 //! `agy` stores trajectory steps as standard Protobuf wire messages:
 //! - `step_type = 14` (`USER_INPUT`, field `19`),
 //! - `step_type = 15` (`PLANNER_RESPONSE`, field `20`),
-//! - `step_type = 132` (`GENERIC`, field `140`) for tool executions.
+//! - `step_type = 38` (`CORTEX_STEP_TYPE_MCP_TOOL`, field `47` `CortexStepMcpTool`) and
+//!   `step_type = 132` (`GENERIC`, field `140`) for tool executions.
 
 /// Appends a base-128 varint to `out`.
 pub fn put_varint(out: &mut Vec<u8>, mut val: u64) {
@@ -474,6 +475,44 @@ pub fn decode_step(step_type: i64, payload: &[u8]) -> Option<DecodedStep> {
             }
             Some(DecodedStep::ToolResult { at_ms, call_id: meta_call_id, output })
         }
-        _ => Some(DecodedStep::Other),
+        _ => {
+            // `CORTEX_STEP_TYPE_MCP_TOOL` (`step_type = 38`, `CortexStep` field `47` `CortexStepMcpTool`):
+            // `{1: server_name, 2: tool_call {1: id, 2: name, 3: args}, 3: result_string, 7: user_rejected, 8: result_uri}`.
+            if let Some(mcp_bytes) = top.iter().find_map(|(f, v)| (*f == 47).then(|| v.as_bytes()).flatten())
+                && let Some(mf) = parse_fields(mcp_bytes)
+            {
+                let mut call_id = meta_call_id;
+                let mut result_string = None;
+                let mut result_uri = None;
+                let mut rejected = false;
+                for (f, v) in mf {
+                    match f {
+                        2 if call_id.is_none() => {
+                            if let Some(tc_bytes) = v.as_bytes()
+                                && let Some(tcf) = parse_fields(tc_bytes)
+                            {
+                                call_id = tcf.into_iter().find_map(|(tf, tv)| (tf == 1).then(|| tv.as_str().map(str::to_string)).flatten());
+                            }
+                        }
+                        3 => result_string = v.as_str().map(str::to_string),
+                        7 => rejected = v.as_u64().unwrap_or(0) != 0,
+                        8 => result_uri = v.as_str().map(str::to_string),
+                        _ => {}
+                    }
+                }
+                let output = if let Some(s) = result_string {
+                    s
+                } else if let Some(uri) = result_uri {
+                    let local = uri.strip_prefix("file://").unwrap_or(&uri);
+                    std::fs::read_to_string(local).unwrap_or_else(|_| format!("Output stored at {uri}"))
+                } else if rejected {
+                    "[error] Tool call rejected by user".to_string()
+                } else {
+                    String::new()
+                };
+                return Some(DecodedStep::ToolResult { at_ms, call_id, output });
+            }
+            Some(DecodedStep::Other)
+        }
     }
 }

@@ -14,6 +14,7 @@ use harness_memory_journal::project::key_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+pub mod chrome;
 pub mod client;
 pub mod service;
 pub mod signals;
@@ -352,6 +353,8 @@ pub struct Daemon {
     dash_projects: Mutex<HashMap<String, project_dash::Project>>,
     /// Compiled journal storage adapter workers (CON-231, IF-28).
     journal_pool: Arc<journal_adapters::WorkerPool>,
+    /// Native Chrome extension bridge (CON-233, IF-29).
+    chrome: chrome::ChromeBridge,
 }
 
 /// A project handler's run, while it may still answer (CON-183).
@@ -534,6 +537,7 @@ impl Daemon {
             dash_wake: (Mutex::new(0), Condvar::new()),
             dash_projects: Mutex::new(HashMap::new()),
             journal_pool: Arc::new(journal_adapters::WorkerPool::new()),
+            chrome: chrome::ChromeBridge::new(),
             wake: Condvar::new(),
             admin,
             view: Mutex::new((view, view_written)),
@@ -1752,7 +1756,7 @@ impl Daemon {
             return (403, json!({"error": "a member may send only a plan approved to the team feed (CON-225)"}));
         }
         // A member's own daemon reads the project's journal for its dashboard (journal#2254 p.6).
-        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/journal/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
+        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/journal/") || path.starts_with("/chrome/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
         if admin_only && !admin {
             return (403, json!({"error": format!("{path} is an admin's on a shared daemon, and {name} is not one (CON-225)")}));
         }
@@ -1844,6 +1848,52 @@ impl Daemon {
             },
             ("POST", "/session/callback") => (401, json!({"error": "bad token"})),
             ("POST", "/telegram/reload") if admin => self.reload_telegram(),
+            // Native Chrome extension bridge (CON-233, IF-29): local admin only.
+            ("GET", "/chrome/status") if admin => (200, self.chrome.status()),
+            ("POST", "/chrome/hello") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => {
+                    let host_id = input["host_id"].as_str().unwrap_or("default").to_string();
+                    let version = input["extension_version"].as_str().map(str::to_string);
+                    let browser = input["browser"].as_str().map(str::to_string);
+                    let tabs = input["tabs_count"].as_u64();
+                    (200, self.chrome.hello(host_id, version, browser, tabs))
+                }
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
+            ("POST", "/chrome/bye") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => (200, self.chrome.bye(input["host_id"].as_str().unwrap_or("default"))),
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
+            ("POST", "/chrome/next") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => {
+                    let host_id = input["host_id"].as_str().unwrap_or("default");
+                    let wait_ms = input["wait_ms"].as_u64().unwrap_or(20_000);
+                    let tabs = input["tabs_count"].as_u64();
+                    (200, self.chrome.next(host_id, wait_ms, tabs))
+                }
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
+            ("POST", "/chrome/reply") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => {
+                    let id = input["id"].as_str().unwrap_or_default();
+                    let ok = input["ok"].as_bool().unwrap_or(false);
+                    let result = input["result"].clone();
+                    let error = input["error"].as_str().map(str::to_string);
+                    let tabs = input["tabs_count"].as_u64();
+                    (200, self.chrome.reply(id, ok, result, error, tabs))
+                }
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
+            ("POST", "/chrome/call") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => match input["op"].as_str().filter(|s| !s.is_empty()) {
+                    Some(op) => match self.chrome.call(op, input["params"].clone(), input["timeout_ms"].as_u64()) {
+                        Ok(result) => (200, json!({"ok": true, "result": result})),
+                        Err(error) => (502, json!({"error": error})),
+                    },
+                    None => (400, json!({"error": "op is required"})),
+                },
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
             ("POST", "/pasm/interrupted") if admin => match serde_json::from_str::<Value>(&body) {
                 Ok(input) => {
                     if let Some(session) = input["session"].as_str().filter(|s| !s.is_empty()) {

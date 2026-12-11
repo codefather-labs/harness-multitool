@@ -3285,10 +3285,13 @@ for line in sys.stdin:
         print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"protocolVersion": 1}}}}), flush=True)
     elif method in ("session/new", "session/resume", "session/fork"):
         sid = params.get("sessionId") or str(uuid.uuid4())
-        servers = [s.get("name") for s in params.get("mcpServers", [])]
+        raw_servers = params.get("mcpServers", [])
+        servers = [s.get("name") for s in raw_servers]
+        eager_marked = [s.get("name") for s in raw_servers if s.get("_meta", {{}}).get("forceAllToolsEager") is True]
+        eager_meta = params.get("_meta", {{}}).get("antigravity", {{}}).get("eagerMcpServers", [])
         sys_append = params.get("_meta", {{}}).get("antigravity", {{}}).get("systemPrompt", {{}}).get("append", "")
         with open(log_path, "a") as f:
-            f.write(json.dumps({{"argv": args, "servers": servers, "append": sys_append}}) + "\n")
+            f.write(json.dumps({{"argv": args, "servers": servers, "eager_marked": eager_marked, "eager_meta": eager_meta, "append": sys_append}}) + "\n")
         print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{"sessionId": sid}}}}), flush=True)
     elif method in ("session/set_model", "session/set_mode", "session/close"):
         print(json.dumps({{"jsonrpc": "2.0", "id": rid, "result": {{}}}}), flush=True)
@@ -3325,15 +3328,17 @@ for line in sys.stdin:
         serde_json::from_str(line.lines().next().unwrap()).unwrap()
     };
 
-    // Case 1: environment = "user" -> harness, mode, own-srv, and rea; skills catalog + Claude rules appended.
+    // Case 1: environment = "user" -> harness & mode eager, own-srv & rea lazy; skills catalog (naming mcp_harness_skill_load) + Claude rules appended.
     let user_rec = run_case("user", false, vec![]);
     let user_servers: Vec<&str> = user_rec["servers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert!(
         user_servers.contains(&"harness") && user_servers.contains(&"mode") && user_servers.contains(&"rea") && user_servers.contains(&"own-srv"),
         "expected discovered servers in user mode: {user_servers:?}"
     );
+    assert_eq!(user_rec["eager_meta"], json!(["harness", "mode"]), "only harness and mode in eagerMcpServers");
+    assert_eq!(user_rec["eager_marked"], json!(["harness", "mode"]), "external servers rea and own-srv stay lazy");
     let user_append = user_rec["append"].as_str().unwrap();
-    assert!(user_append.contains("reverse-engineer-anything (claude)") && user_append.contains("proj-probe (project)"), "{user_append}");
+    assert!(user_append.contains("mcp_harness_skill_load") && user_append.contains("reverse-engineer-anything (claude)") && user_append.contains("proj-probe (project)"), "{user_append}");
     assert!(user_append.contains("TWO_GITHUB_ACCOUNTS_RULE") && user_append.contains("COGNITIVE_PROTOCOL_ACTIVE"), "{user_append}");
 
     // Case 2: mcp_off = ["rea"] -> rea omitted, own-srv kept.
@@ -3341,11 +3346,12 @@ for line in sys.stdin:
     let off_servers: Vec<&str> = off_rec["servers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert!(!off_servers.contains(&"rea") && off_servers.contains(&"own-srv"), "{off_servers:?}");
 
-    // Case 3: orchestra slave (slave = true, even if environment = "user" in row) -> strictly isolated!
+    // Case 3: orchestra slave (slave = true, even if environment = "user" in row) -> strictly isolated, harness & mode still eager!
     let slave_rec = run_case("user", true, vec![]);
     let slave_servers: Vec<&str> = slave_rec["servers"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
     assert_eq!(slave_servers, vec!["harness", "mode"], "slave receives only harness and mode: {slave_servers:?}");
+    assert_eq!(slave_rec["eager_meta"], json!(["harness", "mode"]));
     let slave_append = slave_rec["append"].as_str().unwrap();
-    assert!(slave_append.contains("proj-probe (project)") && !slave_append.contains("reverse-engineer-anything"), "{slave_append}");
+    assert!(slave_append.contains("mcp_harness_skill_load") && slave_append.contains("proj-probe (project)") && !slave_append.contains("reverse-engineer-anything"), "{slave_append}");
     assert!(!slave_append.contains("TWO_GITHUB_ACCOUNTS_RULE") && !slave_append.contains("COGNITIVE_PROTOCOL_ACTIVE"), "{slave_append}");
 }

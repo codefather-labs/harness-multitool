@@ -49,6 +49,9 @@ const AGY_BUILTINS: &[&str] = &[
 /// The prefixes the harness's MCP servers give its tools in Claude Code.
 const HARNESS_PREFIX: &str = "mcp__harness__";
 const MODE_PREFIX: &str = "mcp__mode__";
+/// The prefixes Antigravity (`agy`) gives eagerly loaded `harness` and `mode` MCP tools (`mcp_<server>_<tool>`, CON-229).
+const AGY_HARNESS_PREFIX: &str = "mcp_harness_";
+const AGY_MODE_PREFIX: &str = "mcp_mode_";
 /// The prefix Codex gives the harness's tools (CON-191).
 const CODEX_HARNESS_PREFIX: &str = "harness__";
 
@@ -65,25 +68,50 @@ fn renamed(input: &Value, args: &[(&str, &str)], forward: bool) -> Value {
     Value::Object(out)
 }
 
-/// Unwraps `agy`'s `call_mcp_tool` meta-call (`{ServerName, ToolName, Arguments}`) into the
-/// canonical `mcp__<server>__<tool>` name and inner arguments object; returns any other call as-is.
-pub fn normalize_agy_mcp(name: &str, input: &Value) -> (String, Value) {
+fn strip_agy_tool_summary(input: &Value) -> Value {
+    let Some(obj) = input.as_object() else { return json!({}) };
+    let mut clean = obj.clone();
+    clean.remove("toolSummary");
+    Value::Object(clean)
+}
+
+/// Normalizes Antigravity (`agy`) MCP tool invocations — both native eager tool declarations
+/// (`mcp_harness_<tool>`, `mcp_mode_<tool>`) and lazy `call_mcp_tool` meta-calls
+/// (`{ServerName, ToolName, Arguments}`) — into the canonical `mcp__<server>__<tool>` name and
+/// inner arguments object (stripping an optional `default_api:` namespace prefix and Antigravity's
+/// synthetic `toolSummary` wrapper field on `harness`/`mode` calls); returns any other call with
+/// `default_api:` stripped.
+pub fn normalize_agy_mcp(raw_name: &str, input: &Value) -> (String, Value) {
+    let name = raw_name.strip_prefix("default_api:").unwrap_or(raw_name);
     if name == "call_mcp_tool"
         && let (Some(server), Some(tool)) = (input["ServerName"].as_str(), input["ToolName"].as_str())
         && !server.is_empty()
         && !tool.is_empty()
     {
-        let args = if input["Arguments"].is_object() { input["Arguments"].clone() } else { json!({}) };
+        let args = if matches!(server, "harness" | "mode") {
+            strip_agy_tool_summary(&input["Arguments"])
+        } else if input["Arguments"].is_object() {
+            input["Arguments"].clone()
+        } else {
+            json!({})
+        };
         return (format!("mcp__{server}__{tool}"), args);
+    }
+    if let Some(tool) = name.strip_prefix(AGY_HARNESS_PREFIX).filter(|t| !t.is_empty()) {
+        return (format!("{HARNESS_PREFIX}{tool}"), strip_agy_tool_summary(input));
+    }
+    if let Some(tool) = name.strip_prefix(AGY_MODE_PREFIX).filter(|t| !t.is_empty()) {
+        return (format!("{MODE_PREFIX}{tool}"), strip_agy_tool_summary(input));
     }
     (name.to_string(), input.clone())
 }
 
 /// A delegate call (Claude Code, Codex, or `agy`) as the own loop names it, when there is an equivalent.
-pub fn to_own_loop(name: &str, input: &Value) -> Option<(String, Value)> {
-    if name == "call_mcp_tool" {
+pub fn to_own_loop(raw_name: &str, input: &Value) -> Option<(String, Value)> {
+    let name = raw_name.strip_prefix("default_api:").unwrap_or(raw_name);
+    if name == "call_mcp_tool" || name.starts_with(AGY_HARNESS_PREFIX) || name.starts_with(AGY_MODE_PREFIX) {
         let (unwrapped, args) = normalize_agy_mcp(name, input);
-        if unwrapped != "call_mcp_tool" {
+        if unwrapped != name {
             return to_own_loop(&unwrapped, &args).or(Some((unwrapped, args)));
         }
     }
@@ -114,13 +142,22 @@ pub fn to_own_loop(name: &str, input: &Value) -> Option<(String, Value)> {
     if let Some(rest) = name.strip_prefix(CODEX_HARNESS_PREFIX) {
         return Some((rest.to_string(), input.clone()));
     }
+    if raw_name != name {
+        return Some((name.to_string(), input.clone()));
+    }
     None
 }
 
 /// An own-loop (or other delegate's) call as Claude Code names it. A name already Claude Code's stays.
-pub fn to_claude_code(name: &str, input: &Value) -> (String, Value) {
+pub fn to_claude_code(raw_name: &str, input: &Value) -> (String, Value) {
+    let name = raw_name.strip_prefix("default_api:").unwrap_or(raw_name);
     // Normalize `agy` or Codex calls through the own loop first so cross-delegate moves speak native names.
-    if (name == "call_mcp_tool" || name == "write_file" || name.starts_with(CODEX_HARNESS_PREFIX) || AGY_PAIRS.iter().any(|(agy, _, _)| *agy == name))
+    if (name == "call_mcp_tool"
+        || name == "write_file"
+        || name.starts_with(AGY_HARNESS_PREFIX)
+        || name.starts_with(AGY_MODE_PREFIX)
+        || name.starts_with(CODEX_HARNESS_PREFIX)
+        || AGY_PAIRS.iter().any(|(agy, _, _)| *agy == name))
         && let Some((own, own_in)) = to_own_loop(name, input)
     {
         if name == "write_file" {
@@ -145,10 +182,19 @@ pub fn to_claude_code(name: &str, input: &Value) -> (String, Value) {
 }
 
 /// A history call (from the own loop, Claude Code, Codex, or `agy`) as `agy` names and shapes it:
-/// built-in file/command tools use `agy`'s PascalCase argument schemas, and MCP tools use `call_mcp_tool`.
-pub fn to_agy(name: &str, input: &Value) -> (String, Value) {
+/// built-in file/command tools use `agy`'s PascalCase argument schemas, eagerly loaded `harness`
+/// and `mode` tools use `mcp_harness_<tool>` and `mcp_mode_<tool>` (`CON-229`), and external lazy
+/// MCP tools use `call_mcp_tool`.
+pub fn to_agy(raw_name: &str, input: &Value) -> (String, Value) {
+    let name = raw_name.strip_prefix("default_api:").unwrap_or(raw_name);
     if AGY_BUILTINS.contains(&name) {
         return (name.to_string(), input.clone());
+    }
+    if (name.starts_with(AGY_HARNESS_PREFIX) && name.len() > AGY_HARNESS_PREFIX.len())
+        || (name.starts_with(AGY_MODE_PREFIX) && name.len() > AGY_MODE_PREFIX.len())
+    {
+        let args = if input.is_object() { input.clone() } else { json!({}) };
+        return (name.to_string(), args);
     }
     if name == "Write" {
         return ("write_file".to_string(), json!({"Path": input["file_path"], "Content": input["content"], "Overwrite": true}));
@@ -162,23 +208,28 @@ pub fn to_agy(name: &str, input: &Value) -> (String, Value) {
     }
     let args = if own_input.is_object() { own_input } else { json!({}) };
     if own_name == "ask_user" {
-        return ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": "ask_user", "Arguments": args}));
+        return (format!("{AGY_MODE_PREFIX}ask_user"), args);
     }
     if let Some(rest) = own_name.strip_prefix("mode__") {
-        return ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": rest, "Arguments": args}));
+        return (format!("{AGY_MODE_PREFIX}{rest}"), args);
     }
     if let Some(rest) = own_name.strip_prefix("mcp__")
         && let Some((server, tool)) = rest.split_once("__")
     {
-        return ("call_mcp_tool".to_string(), json!({"ServerName": server, "ToolName": tool, "Arguments": args}));
+        return match server {
+            "harness" => (format!("{AGY_HARNESS_PREFIX}{tool}"), args),
+            "mode" => (format!("{AGY_MODE_PREFIX}{tool}"), args),
+            _ => ("call_mcp_tool".to_string(), json!({"ServerName": server, "ToolName": tool, "Arguments": args})),
+        };
     }
-    ("call_mcp_tool".to_string(), json!({"ServerName": "harness", "ToolName": own_name, "Arguments": args}))
+    (format!("{AGY_HARNESS_PREFIX}{own_name}"), args)
 }
 
 /// Whether a call is ask_user under any adapter's name for it: the own loop's `ask_user`, Claude
-/// Code's `mcp__mode__ask_user`, Codex's `mode__ask_user` (CON-200).
+/// Code's `mcp__mode__ask_user`, Antigravity's `mcp_mode_ask_user`, Codex's `mode__ask_user` (CON-200).
 pub fn is_ask_user(name: &str) -> bool {
-    matches!(name, "ask_user" | "mode__ask_user" | "mcp__mode__ask_user")
+    let clean = name.strip_prefix("default_api:").unwrap_or(name);
+    matches!(clean, "ask_user" | "mode__ask_user" | "mcp__mode__ask_user" | "mcp_mode_ask_user")
 }
 
 /// For an unknown tool's answer: the tool this session has for it, with its arguments.
@@ -230,13 +281,15 @@ mod tests {
 
     #[test]
     fn ask_user_is_known_by_every_adapters_name() {
-        for name in ["ask_user", "mode__ask_user", "mcp__mode__ask_user"] {
+        for name in ["ask_user", "mode__ask_user", "mcp__mode__ask_user", "mcp_mode_ask_user", "default_api:mcp_mode_ask_user"] {
             assert!(is_ask_user(name), "{name}");
         }
-        assert!(!is_ask_user("mcp__harness__ask_user") && !is_ask_user("AskUserQuestion"));
+        assert!(!is_ask_user("mcp__harness__ask_user") && !is_ask_user("mcp_harness_ask_user") && !is_ask_user("AskUserQuestion"));
         assert_eq!(to_own_loop("mcp__mode__ask_user", &json!({"question": "q"})), Some(("ask_user".to_string(), json!({"question": "q"}))));
+        assert_eq!(to_own_loop("mcp_mode_ask_user", &json!({"question": "q"})), Some(("ask_user".to_string(), json!({"question": "q"}))));
         assert_eq!(to_own_loop("mode__ask_user", &json!({})).unwrap().0, "ask_user", "Codex's name");
         assert_eq!(to_claude_code("ask_user", &json!({})).0, "mcp__mode__ask_user");
+        assert_eq!(to_claude_code("mcp_mode_ask_user", &json!({"question": "q"})), ("mcp__mode__ask_user".to_string(), json!({"question": "q"})));
     }
 
     #[test]
@@ -255,6 +308,20 @@ mod tests {
         assert_eq!(to_own_loop("edit_file", &json!({"Path": "a.rs", "Target": "old", "Replacement": "new"})), Some(("edit".to_string(), json!({"path": "a.rs", "old_text": "old", "new_text": "new"}))));
         assert_eq!(to_own_loop("write_file", &json!({"Path": "b.rs", "Content": "fn main() {}"})), Some(("edit".to_string(), json!({"path": "b.rs", "old_text": "", "new_text": "fn main() {}"}))));
         assert_eq!(to_own_loop("run_command", &json!({"CommandLine": "cargo test", "IsDaemon": false, "WaitMsBeforeAsync": 5000})), Some(("shell".to_string(), json!({"command": "cargo test", "run_in_background": false}))));
+        // Native eager `mcp_harness_*` and `mcp_mode_*` calls unwrap, strip Antigravity's synthetic `toolSummary`, and map cleanly across adapters.
+        assert_eq!(
+            normalize_agy_mcp("mcp_harness_journal_get", &json!({"id": 1, "toolSummary": "Get journal entry 1"})),
+            ("mcp__harness__journal_get".to_string(), json!({"id": 1}))
+        );
+        assert_eq!(normalize_agy_mcp("mcp_harness_journal_add", &json!({"body": "note"})), ("mcp__harness__journal_add".to_string(), json!({"body": "note"})));
+        assert_eq!(normalize_agy_mcp("default_api:mcp_harness_journal_get", &json!({"id": 7})), ("mcp__harness__journal_get".to_string(), json!({"id": 7})));
+        assert_eq!(normalize_agy_mcp("mcp_mode_plan_enter", &json!({"toolSummary": "Enter plan mode"})), ("mcp__mode__plan_enter".to_string(), json!({})));
+        assert_eq!(to_own_loop("mcp_harness_journal_add", &json!({"body": "note", "toolSummary": "Add note"})), Some(("journal_add".to_string(), json!({"body": "note"}))));
+        assert_eq!(to_own_loop("mcp_mode_plan_enter", &json!({"toolSummary": "Plan"})), Some(("mode__plan_enter".to_string(), json!({}))));
+        assert_eq!(to_claude_code("mcp_harness_journal_add", &json!({"body": "note", "toolSummary": "Add note"})), ("mcp__harness__journal_add".to_string(), json!({"body": "note"})));
+        assert_eq!(to_claude_code("mcp_mode_plan_enter", &json!({})), ("mcp__mode__plan_enter".to_string(), json!({})));
+
+        // Legacy / lazy `call_mcp_tool` invocations continue to unwrap identically.
         let mcp_call = json!({"ServerName": "harness", "ToolName": "journal_add", "Arguments": {"body": "note"}});
         assert_eq!(normalize_agy_mcp("call_mcp_tool", &mcp_call), ("mcp__harness__journal_add".to_string(), json!({"body": "note"})));
         assert_eq!(to_own_loop("call_mcp_tool", &mcp_call), Some(("journal_add".to_string(), json!({"body": "note"}))));
@@ -266,9 +333,11 @@ mod tests {
         assert_eq!(to_agy("edit", &json!({"path": "b.rs", "old_text": "", "new_text": "hi"})), ("write_file".to_string(), json!({"Path": "b.rs", "Content": "hi", "Overwrite": true})));
         assert_eq!(to_agy("edit", &json!({"path": "b.rs", "old_text": "a", "new_text": "b"})), ("edit_file".to_string(), json!({"Path": "b.rs", "Target": "a", "Replacement": "b"})));
         assert_eq!(to_agy("Bash", &json!({"command": "ls"})), ("run_command".to_string(), json!({"CommandLine": "ls"})));
-        assert_eq!(to_agy("journal_add", &json!({"body": "x"})), ("call_mcp_tool".to_string(), json!({"ServerName": "harness", "ToolName": "journal_add", "Arguments": {"body": "x"}})));
-        assert_eq!(to_agy("mode__plan_enter", &json!({})), ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": "plan_enter", "Arguments": {}})));
-        assert_eq!(to_agy("ask_user", &json!({"question": "q"})), ("call_mcp_tool".to_string(), json!({"ServerName": "mode", "ToolName": "ask_user", "Arguments": {"question": "q"}})));
+        assert_eq!(to_agy("journal_add", &json!({"body": "x"})), ("mcp_harness_journal_add".to_string(), json!({"body": "x"})));
+        assert_eq!(to_agy("mcp__harness__journal_get", &json!({"id": 1})), ("mcp_harness_journal_get".to_string(), json!({"id": 1})));
+        assert_eq!(to_agy("mode__plan_enter", &json!({})), ("mcp_mode_plan_enter".to_string(), json!({})));
+        assert_eq!(to_agy("mcp__mode__plan_exit", &json!({"plan": "p"})), ("mcp_mode_plan_exit".to_string(), json!({"plan": "p"})));
+        assert_eq!(to_agy("ask_user", &json!({"question": "q"})), ("mcp_mode_ask_user".to_string(), json!({"question": "q"})));
 
         assert_eq!(to_claude_code("read_file", &json!({"Path": "a.rs"})), ("Read".to_string(), json!({"file_path": "a.rs"})));
         assert_eq!(to_claude_code("write_file", &json!({"Path": "a.rs", "Content": "hi"})), ("Write".to_string(), json!({"file_path": "a.rs", "content": "hi"})));

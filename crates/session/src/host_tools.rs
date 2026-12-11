@@ -102,6 +102,83 @@ impl Tool for SessionExit {
     }
 }
 
+/// Lists authorized adapters/providers and models available for `model_switch` (CON-232).
+pub struct ModelList {
+    pub client: harness_daemon::client::Client,
+    pub window: String,
+    pub tab: u64,
+}
+
+impl Tool for ModelList {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "model_list".into(),
+            description: "List the session's current adapter/model and all authorized adapters and models available to switch to with model_switch (CON-232).".into(),
+            schema: json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn capabilities(&self, _input: &Value) -> Result<Vec<Capability>, String> {
+        Ok(vec![])
+    }
+
+    fn execute<'a>(&'a self, _input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let output = match self.client.conversation_op(&json!({"window": self.window, "op": "model_list", "tab": self.tab})) {
+            Ok(reply) => ToolOutput::ok(reply.to_string()),
+            Err(error) => ToolOutput::error(error),
+        };
+        Box::pin(std::future::ready(output))
+    }
+}
+
+/// Switches this session to another authorized adapter and model once the current turn ends,
+/// transferring history and waking the new model with `[callback:model_switch]` (CON-232).
+pub struct ModelSwitch {
+    pub client: harness_daemon::client::Client,
+    pub window: String,
+    pub tab: u64,
+}
+
+impl Tool for ModelSwitch {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "model_switch".into(),
+            description: "Switch this session to another authorized provider/adapter and model on the user's request (CON-232). Call model_list first if you need exact provider and model names. The switch runs automatically as soon as your current turn ends, transfers the conversation, and wakes the new model via [callback:model_switch] so it confirms reconnection, introduces itself, and reports context visibility. End your turn right after calling this.".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "provider": {"type": "string", "description": "Authorized provider/adapter name from model_list (e.g. claude-code, codex, agy, ollama, chatgpt, anthropic, openai)."},
+                    "model": {"type": "string", "description": "Model id accepted by that provider."},
+                    "reason": {"type": "string", "description": "Optional brief note handed to the newly connected model in its wakeup callback."}
+                },
+                "required": ["provider", "model"]
+            }),
+        }
+    }
+
+    fn capabilities(&self, _input: &Value) -> Result<Vec<Capability>, String> {
+        Ok(vec![])
+    }
+
+    fn execute<'a>(&'a self, input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let provider = input["provider"].as_str().map(str::trim).unwrap_or_default();
+        let model = input["model"].as_str().map(str::trim).unwrap_or_default();
+        let output = if provider.is_empty() || model.is_empty() {
+            ToolOutput::error("provider and model are required")
+        } else {
+            let mut req = json!({"window": self.window, "op": "model_switch", "tab": self.tab, "provider": provider, "model": model});
+            if let Some(reason) = input["reason"].as_str().map(str::trim).filter(|r| !r.is_empty()) {
+                req["reason"] = json!(reason);
+            }
+            match self.client.conversation_op(&req) {
+                Ok(reply) => ToolOutput::ok(reply.to_string()),
+                Err(error) => ToolOutput::error(error),
+            }
+        };
+        Box::pin(std::future::ready(output))
+    }
+}
+
 /// The agent's reply through the Telegram channel, which the daemon holds. It leaves this
 /// machine, so it asks permission like any outward action.
 pub struct TelegramSend {

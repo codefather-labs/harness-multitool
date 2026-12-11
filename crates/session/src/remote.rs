@@ -326,7 +326,11 @@ struct ProgramAsk {
 /// basics (CON-103); while planning, reading, and writing only docs and debug notes (CON-108).
 fn program_may(tool: &str, input: &Value, root: &str, planning: bool) -> bool {
     use harness_api::Capability;
-    if tool.starts_with("mcp__harness__") || tool.starts_with("mcp__mode__") {
+    if tool.starts_with("mcp__harness__")
+        || tool.starts_with("mcp__mode__")
+        || tool.starts_with("mcp_harness_")
+        || tool.starts_with("mcp_mode_")
+    {
         return true;
     }
     if tool == "call_mcp_tool" && matches!(input["ServerName"].as_str(), Some("harness" | "mode")) {
@@ -400,9 +404,44 @@ pub struct DaemonHost {
     orchestra: Mutex<Orchestra>,
     /// Group chats of agents (CON-203).
     rooms: Mutex<crate::rooms::Rooms>,
+    /// Agent-initiated model switches scheduled to run once the current turn ends (CON-232).
+    pending_switches: Mutex<HashMap<(String, u64), PendingModelSwitch>>,
+    /// Model switches currently rebinding, awaiting `FromSession::Synced` for wakeup or rollback (CON-232).
+    active_switches: Mutex<HashMap<(String, u64), ActiveModelSwitch>>,
     wake: Condvar,
     data_dir: PathBuf,
     make_host: MakeHost,
+}
+
+#[derive(Clone)]
+struct PendingModelSwitch {
+    from_provider: String,
+    from_model: String,
+    to_provider: String,
+    to_model: String,
+    reason: Option<String>,
+    slave: bool,
+}
+
+#[derive(Clone)]
+struct ActiveModelSwitch {
+    from_provider: String,
+    from_model: String,
+    to_provider: String,
+    to_model: String,
+    reason: Option<String>,
+    slave: bool,
+    rolling_back: bool,
+    rollback_error: Option<String>,
+}
+
+/// Notification pushed to the TUI window when a tab's model/adapter switches via `model_switch` (CON-232).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelSwitched {
+    pub tab: u64,
+    pub provider: String,
+    pub model: String,
+    pub error: Option<String>,
 }
 
 fn nicks_path(data_dir: &Path) -> PathBuf {
@@ -1362,7 +1401,7 @@ impl DaemonHost {
     }
 
     pub fn new(data_dir: &Path, make_host: MakeHost) -> Arc<DaemonHost> {
-        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host });
+        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), pending_switches: Mutex::new(HashMap::new()), active_switches: Mutex::new(HashMap::new()), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host });
         let pump = host.clone();
         std::thread::spawn(move || {
             loop {
@@ -1523,9 +1562,90 @@ impl DaemonHost {
                                 interrupted_pasm.insert(session.to_string());
                             }
                         }
+                        // CON-232: execute a scheduled post-turn model switch once the turn ends.
+                        if let Some(sw) = self.pending_switches.lock().expect("pending_switches").remove(&(id.clone(), *tab))
+                            && !matches!(end, harness_core::RunEnd::Abandoned)
+                        {
+                            let choice = crate::Choice { provider: sw.to_provider.clone(), model: sw.to_model.clone(), slave: sw.slave };
+                            window.choices.lock().expect("choices").insert(*tab, choice.clone());
+                            if let Some(session) = window.sessions.session_of(*tab) {
+                                let mut stored = self.conversations.lock().expect("conversations");
+                                stored.insert(session.to_string(), choice);
+                                self.save_conversations(&stored);
+                            }
+                            window.say(json!({
+                                "kind": "model_switched",
+                                "tab": *tab,
+                                "provider": sw.to_provider,
+                                "model": sw.to_model,
+                                "from_provider": sw.from_provider,
+                                "from_model": sw.from_model,
+                            }));
+                            self.active_switches.lock().expect("active_switches").insert(
+                                (id.clone(), *tab),
+                                ActiveModelSwitch {
+                                    from_provider: sw.from_provider,
+                                    from_model: sw.from_model,
+                                    to_provider: sw.to_provider,
+                                    to_model: sw.to_model,
+                                    reason: sw.reason,
+                                    slave: sw.slave,
+                                    rolling_back: false,
+                                    rollback_error: None,
+                                },
+                            );
+                            let _ = window.sessions.rebind(*tab);
+                        }
+                    }
+                    FromSession::Synced { tab, error } => {
+                        // CON-232: wake the newly connected model once transfer succeeds, or roll back on error (CON-81).
+                        if let Some(sw) = self.active_switches.lock().expect("active_switches").remove(&(id.clone(), *tab)) {
+                            if !sw.rolling_back {
+                                match error {
+                                    None => {
+                                        let reason_note = sw.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()).map(|r| format!(" Reason: {r}.")).unwrap_or_default();
+                                        let text = format!(
+                                            "Session model switch completed: switched from {}/{} to {}/{}.{} \
+                                             You are now the active model in this session. Reply to the user now to confirm that reconnection succeeded, \
+                                             introduce yourself (which model and adapter are currently running), and state clearly whether you see the project context and prior conversation history.",
+                                            sw.from_provider, sw.from_model, sw.to_provider, sw.to_model, reason_note
+                                        );
+                                        window.sessions.inbound(*tab, "model_switch".to_string(), text);
+                                    }
+                                    Some(err) => {
+                                        let prev = crate::Choice { provider: sw.from_provider.clone(), model: sw.from_model.clone(), slave: sw.slave };
+                                        window.choices.lock().expect("choices").insert(*tab, prev.clone());
+                                        if let Some(session) = window.sessions.session_of(*tab) {
+                                            let mut stored = self.conversations.lock().expect("conversations");
+                                            stored.insert(session.to_string(), prev);
+                                            self.save_conversations(&stored);
+                                        }
+                                        window.say(json!({
+                                            "kind": "model_switched",
+                                            "tab": *tab,
+                                            "provider": sw.from_provider,
+                                            "model": sw.from_model,
+                                            "error": err,
+                                        }));
+                                        self.active_switches.lock().expect("active_switches").insert(
+                                            (id.clone(), *tab),
+                                            ActiveModelSwitch { rolling_back: true, rollback_error: Some(err.clone()), ..sw },
+                                        );
+                                        let _ = window.sessions.rebind(*tab);
+                                    }
+                                }
+                            } else {
+                                let err = sw.rollback_error.as_deref().unwrap_or("sync failed");
+                                let text = format!(
+                                    "Model switch to {}/{} failed ({err}) and the session was rolled back to {}/{}. Inform the user what happened.",
+                                    sw.to_provider, sw.to_model, sw.from_provider, sw.from_model
+                                );
+                                window.sessions.inbound(*tab, "model_switch".to_string(), text);
+                            }
+                        }
                     }
                     FromSession::Queued { .. } => {},
-                    FromSession::Unavailable { .. } | FromSession::Synced { .. } | FromSession::Progress { .. } | FromSession::Spawn { .. } | FromSession::CloseTab { .. } | FromSession::Room { .. } | FromSession::AskWithdrawn { .. } => {}
+                    FromSession::Unavailable { .. } | FromSession::Progress { .. } | FromSession::Spawn { .. } | FromSession::CloseTab { .. } | FromSession::Room { .. } | FromSession::AskWithdrawn { .. } => {}
                 }
             }
             if window.closed {
@@ -2039,6 +2159,55 @@ impl ConversationHost for DaemonHost {
             let choice = crate::Choice { provider: op["provider"].as_str().ok_or("provider is required")?.to_string(), model: op["model"].as_str().ok_or("model is required")?.to_string(), slave };
             return self.choose(window, tab, choice);
         }
+        // CON-232: list authorized adapters/models for this window/profile.
+        if name == "model_list" {
+            let (cur_provider, cur_model) = window.choices.lock().expect("choices").get(&tab).map_or_else(
+                || (window.settings.provider.clone(), window.settings.model.clone()),
+                |c| (c.provider.clone(), c.model.clone()),
+            );
+            let adapters = authorized_adapters(&window.settings, &self.data_dir, window.environment.clone());
+            return Ok(json!({
+                "current": {"provider": cur_provider, "model": cur_model},
+                "adapters": adapters,
+            }));
+        }
+        // CON-232: schedule a post-turn model/adapter switch on the user's request.
+        if name == "model_switch" {
+            let slave = window.choices.lock().expect("choices").get(&tab).is_some_and(|choice| choice.slave)
+                || window.sessions.session_of(tab).is_some_and(|s| self.orchestra.lock().expect("orchestra").slaves.contains_key(s));
+            if slave {
+                return Err("orchestra slaves cannot switch their own model: ask your orchestrator with agent_send".to_string());
+            }
+            let provider = op["provider"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("provider is required")?.to_string();
+            let model = op["model"].as_str().map(str::trim).filter(|s| !s.is_empty()).ok_or("model is required")?.to_string();
+            let reason = op["reason"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            let adapters = authorized_adapters(&window.settings, &self.data_dir, window.environment.clone());
+            if !adapters.iter().any(|row| row["adapter"].as_str() == Some(provider.as_str())) {
+                let known: Vec<&str> = adapters.iter().filter_map(|row| row["adapter"].as_str()).collect();
+                return Err(format!("provider `{provider}` is not authorized in this profile (available: {}); call model_list to inspect", known.join(", ")));
+            }
+            let (from_provider, from_model) = window.choices.lock().expect("choices").get(&tab).map_or_else(
+                || (window.settings.provider.clone(), window.settings.model.clone()),
+                |c| (c.provider.clone(), c.model.clone()),
+            );
+            self.pending_switches.lock().expect("pending_switches").insert(
+                (op["window"].as_str().unwrap_or_default().to_string(), tab),
+                PendingModelSwitch {
+                    from_provider: from_provider.clone(),
+                    from_model: from_model.clone(),
+                    to_provider: provider.clone(),
+                    to_model: model.clone(),
+                    reason,
+                    slave: false,
+                },
+            );
+            return Ok(json!({
+                "scheduled": true,
+                "from": {"provider": from_provider, "model": from_model},
+                "to": {"provider": provider, "model": model},
+                "message": format!("Model switch to {provider}/{model} is scheduled. Write a brief handoff note and end your turn now; once this turn ends, the session will reconnect to {provider}/{model} and wake it with a callback."),
+            }));
+        }
         if name == "choice_of" {
             return Ok(json!({"choice": window.choices.lock().expect("choices").get(&tab)}));
         }
@@ -2258,6 +2427,8 @@ pub struct RemoteSessions {
     shot: Arc<Mutex<Option<String>>>,
     /// How Telegram's Exit asked this window to leave (CON-192).
     exit: Arc<Mutex<Option<String>>>,
+    /// Tabs whose model/adapter switched via `model_switch` (CON-232).
+    model_switched: Arc<Mutex<Vec<ModelSwitched>>>,
 }
 
 /// The daemon a window speaks to, and what it takes to open the window again in another one: a
@@ -2336,8 +2507,9 @@ impl RemoteSessions {
         let asked_by: Arc<std::sync::atomic::AtomicU64> = Arc::default();
         let shot: Arc<Mutex<Option<String>>> = Arc::default();
         let exit: Arc<Mutex<Option<String>>> = Arc::default();
-        listen(link.clone(), window.clone(), sender.clone(), tabs.clone(), stopped.clone(), Asks { reload, asked_by: asked_by.clone(), shot: shot.clone(), exit: exit.clone() });
-        Ok(RemoteSessions { link, window, incoming, tabs, stopped, say: sender, asked_by, shot, exit })
+        let model_switched: Arc<Mutex<Vec<ModelSwitched>>> = Arc::default();
+        listen(link.clone(), window.clone(), sender.clone(), tabs.clone(), stopped.clone(), Asks { reload, asked_by: asked_by.clone(), shot: shot.clone(), exit: exit.clone(), model_switched: model_switched.clone() });
+        Ok(RemoteSessions { link, window, incoming, tabs, stopped, say: sender, asked_by, shot, exit, model_switched })
     }
 
     /// One operation of this window, through whichever daemon now answers.
@@ -2422,13 +2594,14 @@ struct Asks {
     asked_by: Arc<std::sync::atomic::AtomicU64>,
     shot: Arc<Mutex<Option<String>>>,
     exit: Arc<Mutex<Option<String>>>,
+    model_switched: Arc<Mutex<Vec<ModelSwitched>>>,
 }
 
 /// Hears the window's conversation events, pushed by the daemon on the window's connection
 /// (CON-130). The client subscribes again by itself after a loss, from where it was, or from the
 /// start in a new daemon, which numbers them afresh.
 fn listen(link: Arc<Mutex<Link>>, window: String, sender: Sender<FromSession>, _tabs: Arc<Mutex<HashSet<u64>>>, stopped: Arc<AtomicBool>, asks: Asks) {
-    let Asks { reload, asked_by, shot, exit } = asks;
+    let Asks { reload, asked_by, shot, exit, model_switched } = asks;
     std::thread::spawn(move || {
         let client = link.lock().expect("link").client.clone();
         let batches = client.subscribe("conversations", &window, 0);
@@ -2448,6 +2621,19 @@ fn listen(link: Arc<Mutex<Link>>, window: String, sender: Sender<FromSession>, _
                         asked_by.store(tab, Ordering::SeqCst);
                     }
                     reload.store(true, Ordering::SeqCst);
+                } else if event["event"]["kind"] == "model_switched" {
+                    if let (Some(tab), Some(provider), Some(model)) = (
+                        event["event"]["tab"].as_u64(),
+                        event["event"]["provider"].as_str(),
+                        event["event"]["model"].as_str(),
+                    ) {
+                        model_switched.lock().expect("model_switched").push(ModelSwitched {
+                            tab,
+                            provider: provider.to_string(),
+                            model: model.to_string(),
+                            error: event["event"]["error"].as_str().map(str::to_string),
+                        });
+                    }
                 } else if let Some(message) = from_wire(&event["event"]) {
                     // The conversation a tab holds, kept so another daemon can resume it.
                     let tab = tab_of(&message);
@@ -2613,6 +2799,14 @@ impl SessionLink {
         match self {
             SessionLink::Local(_) => None,
             SessionLink::Remote(r) => Some(r.asked_by.swap(0, Ordering::SeqCst)).filter(|tab| *tab != 0),
+        }
+    }
+
+    /// Tabs whose model/adapter was switched by an agent via `model_switch` (CON-232).
+    pub fn take_model_switched(&self) -> Vec<ModelSwitched> {
+        match self {
+            SessionLink::Local(_) => Vec::new(),
+            SessionLink::Remote(r) => std::mem::take(&mut *r.model_switched.lock().expect("model_switched")),
         }
     }
 
@@ -2832,8 +3026,9 @@ fn authorized_adapters(settings: &Settings, data_dir: &Path, environment: Option
         seen.push(name);
         let row = settings.providers.get(name);
         let is_delegate = row.is_some_and(crate::is_delegate_row);
+        let is_ollama = row.and_then(|r| r["kind"].as_str()) == Some("ollama");
         let on_plan = name == "chatgpt" || settings.auth.get(name).is_some_and(|a| a["oauth"] == "chatgpt");
-        let authorized = if is_delegate {
+        let authorized = if is_delegate || is_ollama {
             true
         } else if on_plan {
             harness_auth_chatgpt::status(&crate::chatgpt_store(&|name: &str| read(name), data_dir)).0
@@ -2992,9 +3187,12 @@ mod read_agent_tests {
         assert!(!may("Bash", json!({"command": "cargo test | tail"}), true));
         assert!(!may("Bash", json!({"command": "cargo test > f"}), false));
         assert!(!may("WebFetch", json!({"url": "https://x"}), false));
-        // Antigravity (`agy`) built-in and MCP tools follow the same slave boundaries.
+        // Antigravity (`agy`) built-in, native eager MCP, and lazy MCP tools follow the same slave boundaries.
+        assert!(may("mcp_harness_journal_add", json!({}), true));
+        assert!(may("mcp_mode_plan_exit", json!({}), true));
         assert!(may("call_mcp_tool", json!({"ServerName": "harness", "ToolName": "journal_add", "Arguments": {}}), true));
         assert!(may("call_mcp_tool", json!({"ServerName": "mode", "ToolName": "plan_exit", "Arguments": {}}), true));
+        assert!(!may("call_mcp_tool", json!({"ServerName": "rea", "ToolName": "open_binary", "Arguments": {}}), true));
         assert!(may("edit_file", json!({"Path": "/p/src/a.rs", "Target": "a", "Replacement": "b"}), false));
         assert!(!may("edit_file", json!({"Path": "/p/src/a.rs", "Target": "a", "Replacement": "b"}), true));
         assert!(may("write_file", json!({"Path": "/p/docs/a.md", "Content": "ok"}), true));
@@ -3027,6 +3225,28 @@ mod wire_tests {
         }
         let old = json!({"kind": "ask_withdrawn", "tab": 3, "call_id": "plan-ask-1"});
         assert!(matches!(from_wire(&old), Some(FromSession::AskWithdrawn { approved: true, .. })));
+    }
+
+    /// CON-232: `authorized_adapters` includes delegates, local/remote `ollama`, and API-key providers.
+    #[test]
+    fn authorized_adapters_includes_ollama_and_delegates() {
+        let mut settings = Settings {
+            provider: "claude-code".into(),
+            model: "claude-sonnet-4-6".into(),
+            ..Default::default()
+        };
+        settings.providers.insert("claude-code".into(), json!({"kind": "claude-code", "models": ["claude-sonnet-4-6"]}));
+        settings.providers.insert("agy".into(), json!({"kind": "agy", "models": ["gemini-4-neon-medium"]}));
+        settings.providers.insert("ollama".into(), json!({"kind": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen2.5-coder:14b"]}));
+        settings.providers.insert("anthropic".into(), json!({"kind": "anthropic", "models": ["claude-opus-4-6"]}));
+        let dir = std::env::temp_dir().join(format!("mt-con232-{}", std::process::id()));
+        let env: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+        let rows = authorized_adapters(&settings, &dir, Some(Arc::new(env)));
+        let names: Vec<&str> = rows.iter().filter_map(|r| r["adapter"].as_str()).collect();
+        assert!(names.contains(&"claude-code"), "{names:?}");
+        assert!(names.contains(&"agy"), "{names:?}");
+        assert!(names.contains(&"ollama"), "local ollama must appear in model_list: {names:?}");
+        assert!(!names.contains(&"anthropic"), "unauthenticated API provider must be omitted: {names:?}");
     }
 }
 

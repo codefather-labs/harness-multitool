@@ -156,5 +156,14 @@ The daemon holds the tables (ADR 0029). An agent is told what concerns it as an 
 | `plugins_list` | What is connected in this build. | Plugins and handlers. |
 | `plugins_reload` | Rebuilding the harness and swapping it, with the conversation. Swaps when the turn ends. | That it began; a message after the swap. |
 | `session_exit` | Closing this session and its window once the current turn finishes, as `/exit` with 'finish the work' does (CON-230), when the user asked for it (so an unattended session does not stand open all night). Refused on orchestra slaves and in plan mode; asks no interactive permission card. | That the window will leave once the turn ends. |
+| `model_list` | Listing the session's current adapter/model and all authorized providers and models in this profile (delegates, ChatGPT subscription, local/remote Ollama, API keys; CON-232). | `{current, adapters}`. |
+| `model_switch` | Switching this session to another authorized `(provider, model)` on the user's request once the current turn ends (CON-232). Transfers conversation history, updates the TUI status line, and wakes the new model via `[callback:model_switch]` so it confirms reconnection, introduces itself, and reports context visibility (rolling back on sync error, CON-81). Refused on orchestra slaves (CON-108). | `{scheduled, from, to, message}`. |
+| `chrome_tabs` | Listing, opening, closing, or activating tabs in the user's live Chrome browser via Multitool's native extension on every adapter (CON-233, IF-29). | Tab list or affected tab info. |
+| `chrome_navigate` | Navigating a live Chrome tab (`goto`, `back`, `forward`, `reload`) and waiting for page load (CON-233). | Final tab `{id, title, url, status}`. |
+| `chrome_read` | Reading a live Chrome tab as a compact interactive DOM tree with stable element refs `[e1]`..`[eN]`, plain text, or HTML (CON-233). | Page metadata and tree/text/HTML snapshot. |
+| `chrome_act` | Acting on a live Chrome tab (`click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `press_key`, `scroll`, `select`, `wait`) by `ref`, CSS `selector`, or `(x, y)` (CON-233). | Action confirmation. |
+| `chrome_eval` | Evaluating JavaScript in a live Chrome tab's MAIN world (CON-233). | `{value}` JSON result. |
+| `chrome_screenshot` | Capturing a PNG screenshot of a live Chrome tab (visible viewport or `full_page`) and saving it to `<data_dir>/chrome-screenshots/` or a project path (CON-233). | `{path, bytes, tab_id, url, full_page}`. |
+| `chrome_observe` | Reading captured `console` logs, `network` requests, or `cookies` for a live Chrome tab (CON-233). | Captured items or cookie metadata. |
 | `debug_contract` | The contract a step-debug router is built by. A utility to read; the mode is `mode__debug`. | The OpenAPI document. |
 | `debug_runs` | Saved step-debug runs, to compare. A utility to read. | Runs with their steps. |

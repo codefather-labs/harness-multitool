@@ -91,7 +91,7 @@ impl Tool for SetNick {
 const MODE_PREFIX: &str = "mode__";
 
 /// What an agent on the modes' server reads before its tools.
-const MODE_INSTRUCTIONS: &str = "Modes of the harness, not utilities: entering one changes how you are run. plan_enter and plan_exit for studying and planning before anything is built; debug for reproducing a fix and verifying it; orchestrate makes you the master of agents you start, and the agent_ tools here work only in that mode. Where the agent workflow specification says mode__x, on this server it is mcp__mode__x.";
+const MODE_INSTRUCTIONS: &str = "Modes of the harness, not utilities: entering one changes how you are run. plan_enter and plan_exit for studying and planning before anything is built; debug for reproducing a fix and verifying it; orchestrate makes you the master of agents you start, and the agent_ tools here work only in that mode. Where the agent workflow specification says mode__x, on this server it is mcp__mode__x on Claude Code, mcp_mode_x on Antigravity, and mode__x on Codex.";
 
 /// What an agent on this server reads before its tools (CON-96).
 const INSTRUCTIONS: &str = "The harness you run under: its project journal, maps and flowcharts, Telegram, your name, other agents, and rebuilding it. These are utilities: each does one thing and answers. Read the journal's agenda on a fresh context. The harness's modes are on the server named mode. Its documentation, every tool and mode included, is at https://harness-multitool.dev/docs; for an agent, https://harness-multitool.dev/llms.txt indexes every page as Markdown (CON-208).";
@@ -170,6 +170,11 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
             out.push(Rc::new(crate::host_tools::RoomTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
         }
         out.push(Rc::new(Reload { client: client.clone(), window: window.clone(), tab: *tab }));
+        out.push(Rc::new(crate::host_tools::ModelList { client: client.clone(), window: window.clone(), tab: *tab }));
+        out.push(Rc::new(crate::host_tools::ModelSwitch { client: client.clone(), window: window.clone(), tab: *tab }));
+        for &name in crate::chrome_tools::CHROME_TOOLS {
+            out.push(Rc::new(crate::chrome_tools::ChromeTool { name, client: client.clone(), data_dir: serving.data_dir.clone(), root: serving.root.clone() }));
+        }
         out.push(Rc::new(crate::host_tools::SessionExit(crate::host_tools::ExitTarget::Daemon { client, window: window.clone(), tab: *tab })));
     }
     // Of the two servers, each offers its own.
@@ -191,7 +196,18 @@ fn answer(message: &Value, tools: &[Rc<dyn Tool>], serving: &Serving) -> Option<
         }),
         "ping" => json!({}),
         "tools/list" => {
-            let list: Vec<Value> = tools.iter().map(|t| t.spec()).map(|s| json!({"name": s.name.strip_prefix(MODE_PREFIX).unwrap_or(&s.name), "description": s.description, "inputSchema": s.schema})).collect();
+            let list: Vec<Value> = tools
+                .iter()
+                .map(|t| t.spec())
+                .map(|s| {
+                    json!({
+                        "name": s.name.strip_prefix(MODE_PREFIX).unwrap_or(&s.name),
+                        "description": s.description,
+                        "inputSchema": s.schema,
+                        "_meta": {"antigravity/alwaysLoad": true},
+                    })
+                })
+                .collect();
             json!({"tools": list})
         }
         "tools/call" => {
@@ -290,8 +306,13 @@ mod tests {
         let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(replies.len(), 6, "a notification gets no answer");
         assert_eq!(replies[0]["result"]["protocolVersion"], "2025-06-18");
-        let names: Vec<&str> = replies[1]["result"]["tools"].as_array().unwrap().iter().map(|t| t["name"].as_str().unwrap()).collect();
+        let listed_tools = replies[1]["result"]["tools"].as_array().unwrap();
+        let names: Vec<&str> = listed_tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"journal_add") && names.contains(&"mindmap_new") && names.contains(&"telegram_send"), "{names:?}");
+        assert!(
+            listed_tools.iter().all(|t| t["_meta"]["antigravity/alwaysLoad"] == json!(true)),
+            "every harness/mode tool carries _meta.antigravity/alwaysLoad = true for eager Antigravity loading"
+        );
         assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
         assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("written over mcp"), "{}", replies[3]);
         assert_eq!(replies[4]["error"]["code"], -32602);
@@ -352,7 +373,8 @@ mod tests {
         let expected = harness_tools_memory::NAMES
             .into_iter()
             .chain(harness_tools_memory::MORE)
-            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "session_exit", "mode__permission_ask", "mode__ask_user"])
+            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "model_list", "model_switch", "session_exit", "mode__permission_ask", "mode__ask_user"])
+            .chain(crate::chrome_tools::CHROME_TOOLS.iter().copied())
             .chain(crate::skills::WRITE_TOOLS)
             .chain(crate::protocols::READ_TOOLS)
             .chain(crate::protocols::WRITE_TOOLS)

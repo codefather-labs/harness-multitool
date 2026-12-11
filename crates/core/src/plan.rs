@@ -158,13 +158,23 @@ fn in_project(path: &str, root: &str) -> bool {
     inside && !path.split(['/', '\\']).any(|part| part == "..")
 }
 
+/// Strips any adapter's MCP prefix (`default_api:`, `mcp__<srv>__`, `mcp_harness_`, `mcp_mode_`,
+/// `<srv>__`) down to the bare tool name (CON-191, CON-229).
+pub fn bare_tool_name(name: &str) -> &str {
+    let name = name.strip_prefix("default_api:").unwrap_or(name);
+    if let Some(tool) = name.strip_prefix("mcp_harness_").or_else(|| name.strip_prefix("mcp_mode_")) {
+        return tool;
+    }
+    name.rsplit("__").next().unwrap_or(name)
+}
+
 /// What a plan still lacks of what every plan holds (CON-117): a mind map pointing at a journal
 /// entry, at its task for a slave (CON-111), and a flowchart with something in it. Only that they
 /// exist: whether they are true is for whoever reads them.
 pub fn plan_lacks<'a>(calls: impl Iterator<Item = (&'a str, &'a serde_json::Value)>, task: Option<u64>) -> Option<String> {
     let (mut map, mut chart) = (false, false);
     for (name, input) in calls {
-        match name.rsplit("__").next().unwrap_or(name) {
+        match bare_tool_name(name) {
             "mindmap_add" => {
                 map |= input["refs"].as_array().is_some_and(|refs| match task {
                     Some(task) => refs.iter().any(|r| r.as_u64() == Some(task)),
@@ -205,7 +215,7 @@ pub fn plan_unlinked<'a>(calls: impl Iterator<Item = (&'a str, &'a serde_json::V
     let mut made: Vec<u64> = Vec::new();
     let mut pointed: Vec<u64> = Vec::new();
     for (name, input, output) in calls {
-        match name.rsplit("__").next().unwrap_or(name) {
+        match bare_tool_name(name) {
             // A link between two maps; a link of entries or a map link's refs count by what they point at.
             "map_link" if input["to_map"].as_u64().is_some_and(|to| Some(to) != input["map"].as_u64()) => return None,
             "map_link" => pointed.extend(input["refs"].as_array().into_iter().flatten().filter_map(|r| r.as_u64())),
@@ -707,5 +717,29 @@ mod tests {
         assert!(!ok(Capability::Host("example.com".into())), "the network asks");
         assert!(slave_basics(&[Capability::Memory], root));
         assert!(!slave_basics(&[Capability::Memory, Capability::Command("rm a".into())], root), "all of them, or ask");
+    }
+
+    /// CON-229 / journal#2557: Antigravity native eager MCP tool names (`mcp_harness_*`,
+    /// `default_api:mcp_harness_*`) satisfy `plan_lacks`, `plan_unlinked`, and `closes_task`.
+    #[test]
+    fn agy_eager_names_pass_plan_lacks_and_plan_unlinked() {
+        assert_eq!(bare_tool_name("mcp_harness_mindmap_add"), "mindmap_add");
+        assert_eq!(bare_tool_name("default_api:mcp_harness_flowchart_add"), "flowchart_add");
+        assert_eq!(bare_tool_name("mcp_mode_plan_exit"), "plan_exit");
+        assert_eq!(bare_tool_name("mcp__harness__journal_add"), "journal_add");
+
+        let map_in = serde_json::json!({"map": 274, "text": "goal", "refs": [2537]});
+        let chart_in = serde_json::json!({"map": 275, "text": "start", "kind": "start"});
+        let calls = vec![
+            ("mcp_harness_mindmap_add", &map_in),
+            ("default_api:mcp_harness_flowchart_add", &chart_in),
+        ];
+        assert_eq!(plan_lacks(calls.into_iter(), None), None);
+
+        let link_in = serde_json::json!({"map": 274, "from": 1, "to": 2, "to_map": 269});
+        let unlinked_calls = vec![("mcp_harness_map_link", &link_in, None)];
+        assert_eq!(plan_unlinked(unlinked_calls.into_iter(), &serde_json::json!({})), None);
+
+        assert!(crate::engine::closes_task("mcp_harness_journal_close", &serde_json::json!({"id": 42}), Some(42)));
     }
 }

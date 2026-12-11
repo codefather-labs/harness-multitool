@@ -24,6 +24,7 @@ pub mod remote;
 pub mod rooms;
 pub mod chat_archive;
 pub mod chat_edit;
+pub mod chrome_tools;
 
 /// One `[[session.hooks]]`: a command run on a loop event (every event when it names none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -686,7 +687,7 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             .into_iter()
             .collect();
         if active_kind != Some("claude-code")
-            && let Some(catalog) = skills::prompt_catalog(&root, places.as_deref(), !user_scope, settings.runs_delegate())
+            && let Some(catalog) = skills::prompt_catalog(&root, places.as_deref(), !user_scope, settings.runs_delegate().then_some(active_kind).flatten())
         {
             note_parts.push(catalog);
         }
@@ -713,13 +714,23 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         registry.tool("debug_runs", move |_| Ok(Rc::new(host_tools::DebugRuns { root: root_debug.clone() })));
         // Other agents are reached through a daemon: with none, there is nobody to reach.
         if let (Some(client), Some(window)) = (harness_daemon::client::Client::find(&data_dir), host.window.clone()) {
-            selection.tools.extend(["agent_list".to_string(), "agent_send".to_string(), "callback_url".to_string(), "callback_check".to_string(), "callback_handlers".to_string()]);
+            selection.tools.extend(["agent_list".to_string(), "agent_send".to_string(), "callback_url".to_string(), "callback_check".to_string(), "callback_handlers".to_string(), "model_list".to_string(), "model_switch".to_string()]);
             let (url_client, url_window) = (client.clone(), window.clone());
             registry.tool("callback_url", move |_| Ok(Rc::new(host_tools::CallbackUrl { client: url_client.clone(), window: url_window.clone(), tab })));
             let (check_client, check_window) = (client.clone(), window.clone());
             registry.tool("callback_check", move |_| Ok(Rc::new(host_tools::CallbackCheck { client: check_client.clone(), window: check_window.clone(), tab })));
             let (list_client, list_window) = (client.clone(), window.clone());
             registry.tool("callback_handlers", move |_| Ok(Rc::new(host_tools::CallbackHandlers { client: list_client.clone(), window: list_window.clone(), tab })));
+            let (ml_client, ml_window) = (client.clone(), window.clone());
+            registry.tool("model_list", move |_| Ok(Rc::new(host_tools::ModelList { client: ml_client.clone(), window: ml_window.clone(), tab })));
+            let (ms_client, ms_window) = (client.clone(), window.clone());
+            registry.tool("model_switch", move |_| Ok(Rc::new(host_tools::ModelSwitch { client: ms_client.clone(), window: ms_window.clone(), tab })));
+            // Native Chrome extension tools (CON-233, IF-29).
+            selection.tools.extend(chrome_tools::CHROME_TOOLS.iter().map(|name| name.to_string()));
+            for &name in chrome_tools::CHROME_TOOLS {
+                let (c, d, r) = (client.clone(), data_dir.clone(), root.clone());
+                registry.tool(name, move |_| Ok(Rc::new(chrome_tools::ChromeTool { name, client: c.clone(), data_dir: d.clone(), root: r.clone() })));
+            }
             selection.tools.extend(host_tools::MODE_TOOLS.iter().map(|name| name.to_string()));
             // Games between agents (ADR 0029): the daemon holds the tables.
             selection.tools.extend(host_tools::GAME_TOOLS.iter().map(|name| name.to_string()));

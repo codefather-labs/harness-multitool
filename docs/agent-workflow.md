@@ -6,7 +6,7 @@ Read this file before acting, and again after a compaction or a resume: the harn
 
 The harness's site is https://harness-multitool.dev, with its whole documentation at https://harness-multitool.dev/docs. For an agent it has https://harness-multitool.dev/llms.txt: an index of every page, each also served as Markdown at its address with `.md` (CON-208). Read the index, then the pages you need.
 
-Where a tool is named `mode__x`, on a program running as an agent backend it is `mcp__mode__x`, and `ask_user` is `mcp__mode__ask_user` there (CON-200); `journal_x`, `mindmap_x`, `flowchart_x`, `map_x` and `agent_x` are `mcp__harness__x` there, such as `mcp__harness__journal_agenda`. These tools are this project's only journal and maps: a command-line journal or other instructions that name one reach a different store, and do not count.
+Where a tool is named `mode__x`, on a program running as an agent backend it is `mcp__mode__x` on Claude Code, `mcp_mode_x` on Google Antigravity (`agy`), and `mode__x` on Codex, and `ask_user` is `mcp__mode__ask_user` / `mcp_mode_ask_user` / `mode__ask_user` there (CON-200); `journal_x`, `mindmap_x`, `flowchart_x`, `map_x` and `agent_x` are `mcp__harness__x` on Claude Code (`mcp__harness__journal_agenda`), `mcp_harness_x` on Antigravity (`mcp_harness_journal_agenda`), and `harness__x` on Codex. These tools are this project's only journal and maps: a command-line journal or other instructions that name one reach a different store, and do not count.
 
 ## 1. What the user says
 
