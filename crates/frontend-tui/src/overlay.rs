@@ -156,6 +156,8 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     let delegate_flags = if on_agy(&s) { s.auth.agy_row } else { s.auth.delegate_row };
     (s.delegate_own, s.delegate_skip) = delegate_flags;
     s.saved_delegate = delegate_flags;
+    s.prompt_load = s.auth.prompt_load;
+    s.saved_prompt_load = s.prompt_load;
     s
 }
 
@@ -225,6 +227,9 @@ pub fn sample_settings() -> SettingsView {
         delegate_own: true,
         delegate_skip: false,
         saved_delegate: (true, false),
+        prompt_load: harness_api::PromptLoad::default(),
+        prompt_load_menu: None,
+        saved_prompt_load: harness_api::PromptLoad::default(),
     }
 }
 
@@ -2093,7 +2098,8 @@ fn save_now(w: &mut Workspace) {
     s.saved = (s.provider, s.model.clone());
     s.saved_context = s.context;
     s.saved_delegate = (s.delegate_own, s.delegate_skip);
-    w.outbox.push(Outgoing::SaveSettings { provider: s.providers[s.provider].name.clone(), model: s.model.clone(), context: s.context, delegate: (s.delegate_own, s.delegate_skip) });
+    s.saved_prompt_load = s.prompt_load;
+    w.outbox.push(Outgoing::SaveSettings { provider: s.providers[s.provider].name.clone(), model: s.model.clone(), context: s.context, delegate: (s.delegate_own, s.delegate_skip), prompt_load: s.prompt_load });
 }
 
 fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color, out: &mut Drawn) {
@@ -2173,20 +2179,33 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
     } else {
         vec![Span::styled("[ ]  Disabled", Style::default().fg(t.text_muted))]
     };
-    for (spans, row_bg) in [
+    let prompt_load_y = model_y + 1;
+    let context_y = model_y + 3;
+    for (row_idx, (spans, row_bg)) in [
         field("Default model", model_value(s, t), 0),
-        field("Context window", bracket(context_label(s.context), true), 1),
-        field("Timeout", bracket(format!("{}s", s.timeout_s), false), 2),
-        field("Fallback on error", check, 3),
-    ] {
+        field("Prompt load", bracket(s.prompt_load.label().to_string(), true), 1),
+        field("Context window", bracket(context_label(s.context), true), 2),
+        field("Timeout", bracket(format!("{}s", s.timeout_s), false), 3),
+        field("Fallback on error", check, 4),
+    ]
+    .into_iter()
+    .enumerate()
+    {
         if y >= r.y + r.height {
             break;
         }
         text(f, r.x, y, r.width, spans, row_bg);
         y += 1;
+        if row_idx == 1 && y < r.y + r.height {
+            let full = s.prompt_load.help();
+            let hint = if r.width as usize >= 2 + full.chars().count() { full } else { s.prompt_load.short_help() };
+            text(f, r.x, y, r.width, vec![Span::styled(format!("  {hint}"), Style::default().fg(t.text_muted))], bg);
+            y += 1;
+        }
     }
     out.hits.push(Hit { rect: Rect::new(r.x, model_y, r.width, 1), target: Target::ModelRow });
-    out.hits.push(Hit { rect: Rect::new(r.x, model_y + 1, r.width, 1), target: Target::ContextRow });
+    out.hits.push(Hit { rect: Rect::new(r.x, prompt_load_y, r.width, 1), target: Target::PromptLoadRow });
+    out.hits.push(Hit { rect: Rect::new(r.x, context_y, r.width, 1), target: Target::ContextRow });
     if on_delegate(s) || on_agy(s) {
         let n = s.providers.len() + 1;
         let tick = |on: bool, words: &str| -> Vec<Span<'static>> {
@@ -2199,7 +2218,7 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
             if y >= r.y + r.height {
                 break;
             }
-            let under = page_focus && s.cursor == n + 4 + i;
+            let under = page_focus && s.cursor == n + 5 + i;
             let mut row = vec![Span::styled(format!("{label:<22}"), Style::default().fg(t.text))];
             row.extend(spans);
             text(f, r.x, y, r.width, row, if under { t.surface_raised } else { bg });
@@ -2209,10 +2228,46 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
     }
     sign_in_message(f, r, y + 1, s, t, bg);
     if let Some(at) = s.context_menu {
-        context_dropdown(f, r, model_y + 1, at, s, t, out);
+        context_dropdown(f, r, context_y, at, s, t, out);
+    }
+    if let Some(at) = s.prompt_load_menu {
+        prompt_load_dropdown(f, r, prompt_load_y, at, s, t, out);
     }
     if let Some(at) = s.model_menu {
         model_dropdown(f, r, model_y, at, s, t, out);
+    }
+}
+
+/// The open list of harness prompt load tiers, under its row (CON-234).
+fn prompt_load_dropdown(f: &mut Frame, r: Rect, row_y: u16, at: usize, s: &SettingsView, t: &Theme, out: &mut Drawn) {
+    let items = harness_api::PromptLoad::ALL;
+    // 3 option rows + 1 help row for the highlighted tier inside the modal.
+    let inner_h = (items.len() as u16 + 1).min(r.height.saturating_sub(2).max(1));
+    let h = inner_h + 2;
+    let top = (row_y + 1).min((r.y + r.height).saturating_sub(h));
+    let inner = modal(f, Rect::new(r.x, top, r.width, h), t.accent_line, t.surface);
+    let label_w = items.iter().map(|tier| tier.label().chars().count()).max().unwrap_or(0) + 2;
+    for (i, tier) in items.iter().enumerate() {
+        let y = inner.y + i as u16;
+        if y >= inner.y + inner.height {
+            break;
+        }
+        let under = i == at;
+        let row_bg = if under { t.surface_raised } else { t.surface };
+        let current = if *tier == s.prompt_load { "● " } else { "  " };
+        let spans = vec![
+            Span::styled(format!(" {current}"), Style::default().fg(t.success)),
+            Span::styled(format!("{:<label_w$}", tier.label()), Style::default().fg(t.text).add_modifier(if under { Modifier::BOLD } else { Modifier::empty() })),
+            Span::styled(tier.short_help(), Style::default().fg(t.text_muted)),
+        ];
+        let rect = Rect::new(inner.x, y, inner.width, 1);
+        text(f, rect.x, rect.y, rect.width, spans, row_bg);
+        out.hits.push(Hit { rect, target: Target::PromptLoadChoice(i) });
+    }
+    let help_y = inner.y + items.len() as u16;
+    if help_y < inner.y + inner.height {
+        let hovered = harness_api::PromptLoad::from_index(at);
+        text(f, inner.x, help_y, inner.width, vec![Span::styled(format!(" {}", hovered.help()), Style::default().fg(t.text_muted))], t.surface);
     }
 }
 
@@ -2309,6 +2364,20 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     save_now(w);
                 }
                 Key::Esc => s.model_menu = None,
+                _ => {}
+            }
+            return Some(Outcome::Stay);
+        }
+        if let Some(at) = s.prompt_load_menu {
+            match k {
+                Key::Up => s.prompt_load_menu = Some(at.saturating_sub(1)),
+                Key::Down => s.prompt_load_menu = Some((at + 1).min(harness_api::PromptLoad::ALL.len() - 1)),
+                Key::Enter | Key::Char(' ') => {
+                    s.prompt_load = harness_api::PromptLoad::from_index(at);
+                    s.prompt_load_menu = None;
+                    save_now(w);
+                }
+                Key::Esc => s.prompt_load_menu = None,
                 _ => {}
             }
             return Some(Outcome::Stay);
@@ -2776,7 +2845,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
         Overlay::Settings(s) => match k {
             Key::Esc => {
                 // Closing is not saving, and the choice should not go quietly.
-                let lost = (s.provider, s.model.clone()) != s.saved || s.context != s.saved_context || (s.delegate_own, s.delegate_skip) != s.saved_delegate;
+                let lost = (s.provider, s.model.clone()) != s.saved || s.context != s.saved_context || (s.delegate_own, s.delegate_skip) != s.saved_delegate || s.prompt_load != s.saved_prompt_load;
                 w.overlay = None;
                 if lost {
                     w.toast = Some(system_toast("Not saved: Ctrl+S saves the provider and model."));
@@ -2797,8 +2866,9 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     let provider = s.providers[s.provider].name.clone();
                     let context = s.context;
                     let delegate = (s.delegate_own, s.delegate_skip);
+                    let prompt_load = s.prompt_load;
                     w.overlay = None;
-                    w.outbox.push(Outgoing::SaveSettings { provider, model, context, delegate });
+                    w.outbox.push(Outgoing::SaveSettings { provider, model, context, delegate, prompt_load });
                     return Some(Outcome::Stay);
                 }
                 w.overlay = None;
@@ -2813,7 +2883,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             // Left always goes back to the sections, Right to the page, Tab between them (journal#796).
             Key::Left => {
                 s.focus = SettingsPane::Sections;
-                (s.model_menu, s.context_menu, s.editing_model) = (None, None, false);
+                (s.model_menu, s.prompt_load_menu, s.context_menu, s.editing_model) = (None, None, None, false);
             }
             Key::Right => s.focus = SettingsPane::Page,
             Key::Tab => {
@@ -2825,7 +2895,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             },
             Key::Down => match s.focus {
                 SettingsPane::Sections => s.section = (s.section + 1).min(s.sections.len() - 1),
-                SettingsPane::Page => s.cursor = (s.cursor + 1).min(s.providers.len() + if on_delegate(s) || on_agy(s) { 6 } else { 4 }),
+                SettingsPane::Page => s.cursor = (s.cursor + 1).min(s.providers.len() + if on_delegate(s) || on_agy(s) { 7 } else { 5 }),
             },
             // Enter types a model's name; the list only knows a few.
             Key::Enter if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() + 1 && !on_plan(s) && models_for(s).is_empty() => s.editing_model = true,
@@ -2859,6 +2929,7 @@ fn activate(w: &mut Workspace) {
         i if i < n => choose_provider(w, i),
         i if i == n => press_sign_in(w),
         i if i == n + 1 => {
+            s.prompt_load_menu = None;
             s.context_menu = None;
             let list = models_for(s);
             if !list.is_empty() {
@@ -2869,18 +2940,24 @@ fn activate(w: &mut Workspace) {
         }
         i if i == n + 2 => {
             s.model_menu = None;
-            s.context_menu = Some(CONTEXT_WINDOWS.iter().position(|w| *w == s.context).unwrap_or(0));
+            s.context_menu = None;
+            s.prompt_load_menu = Some(s.prompt_load.index());
         }
         i if i == n + 3 => {
+            s.model_menu = None;
+            s.prompt_load_menu = None;
+            s.context_menu = Some(CONTEXT_WINDOWS.iter().position(|w| *w == s.context).unwrap_or(0));
+        }
+        i if i == n + 4 => {
             let at = TIMEOUTS.iter().position(|v| *v == s.timeout_s).unwrap_or(0);
             s.timeout_s = TIMEOUTS[(at + 1) % TIMEOUTS.len()];
         }
-        i if i == n + 4 => s.fallback = !s.fallback,
-        i if i == n + 5 && (on_delegate(s) || on_agy(s)) => {
+        i if i == n + 5 => s.fallback = !s.fallback,
+        i if i == n + 6 && (on_delegate(s) || on_agy(s)) => {
             s.delegate_own = !s.delegate_own;
             save_now(w);
         }
-        i if i == n + 6 && (on_delegate(s) || on_agy(s)) => {
+        i if i == n + 7 && (on_delegate(s) || on_agy(s)) => {
             s.delegate_skip = !s.delegate_skip;
             save_now(w);
         }
@@ -2949,7 +3026,7 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
             s.focus = SettingsPane::Page;
             choose_provider(w, i);
         }
-        (Some(Overlay::Settings(s)), Target::ModelRow | Target::ModelChoice(_) | Target::AuthButton | Target::ContextRow | Target::ContextChoice(_) | Target::DelegateOwn | Target::DelegateSkip) if s.run_on => w.toast = Some(system_toast(RUN_ON)),
+        (Some(Overlay::Settings(s)), Target::ModelRow | Target::ModelChoice(_) | Target::PromptLoadRow | Target::PromptLoadChoice(_) | Target::AuthButton | Target::ContextRow | Target::ContextChoice(_) | Target::DelegateOwn | Target::DelegateSkip) if s.run_on => w.toast = Some(system_toast(RUN_ON)),
         (Some(Overlay::Settings(s)), Target::VoiceRow(row)) if s.voice.menu.is_none() && !matches!(s.voice.test, crate::model::VoiceTest::Listening { .. }) => {
             s.voice.cursor = row;
             s.focus = SettingsPane::Page;
@@ -3007,8 +3084,22 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
             s.delegate_skip = !s.delegate_skip;
             save_now(w);
         }
-        (Some(Overlay::Settings(s)), Target::ContextRow) => {
+        (Some(Overlay::Settings(s)), Target::PromptLoadRow) => {
             s.cursor = s.providers.len() + 2;
+            s.focus = SettingsPane::Page;
+            if s.prompt_load_menu.is_some() {
+                s.prompt_load_menu = None;
+            } else {
+                activate(w);
+            }
+        }
+        (Some(Overlay::Settings(s)), Target::PromptLoadChoice(i)) => {
+            s.prompt_load = harness_api::PromptLoad::from_index(i);
+            s.prompt_load_menu = None;
+            save_now(w);
+        }
+        (Some(Overlay::Settings(s)), Target::ContextRow) => {
+            s.cursor = s.providers.len() + 3;
             s.focus = SettingsPane::Page;
             if s.context_menu.is_some() {
                 s.context_menu = None;
@@ -3054,6 +3145,11 @@ pub fn dropdown_wheel(s: &mut SettingsView, rows: i32) -> bool {
     if let Some(at) = s.model_menu {
         let max = models_for(s).len().saturating_sub(1) as i32;
         s.model_menu = Some((at as i32 - rows).clamp(0, max) as usize);
+        return true;
+    }
+    if let Some(at) = s.prompt_load_menu {
+        let max = harness_api::PromptLoad::ALL.len().saturating_sub(1) as i32;
+        s.prompt_load_menu = Some((at as i32 - rows).clamp(0, max) as usize);
         return true;
     }
     if let Some(at) = s.context_menu {
@@ -4615,5 +4711,59 @@ mod tests {
         let mut w = Workspace::one(Default::default(), "t");
         w.memory = Some(crate::model::MemoryPage { map_max_nodes: 7, ..Default::default() });
         assert_eq!(settings_for(&w).memory.map_max_nodes, 7);
+    }
+
+    /// CON-234: Settings > Provider shows the 3-tier Prompt load dropdown with help text, supports
+    /// keyboard + click + wheel selection, and emits `Outgoing::SaveSettings { prompt_load, .. }`.
+    #[test]
+    fn prompt_load_dropdown_renders_help_and_saves_all_three_tiers() {
+        use harness_api::PromptLoad;
+        let mut w = Workspace::one(Default::default(), "t");
+        w.live = true;
+        w.auth = Some(AuthPage { prompt_load: PromptLoad::Medium, ..sample_auth() });
+        w.overlay = Some(Overlay::Settings(settings_for(&w)));
+        assert_eq!(page(&w).prompt_load, PromptLoad::Medium);
+
+        // Render closed Provider page and verify label + help text + PromptLoadRow hit target.
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 36)).unwrap();
+        let theme = crate::theme::Theme::builtin("dark").unwrap();
+        let mut drawn = Drawn::default();
+        terminal.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
+        let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Prompt load"), "row label rendered");
+        assert!(screen.contains("This is medium model"), "default tier label rendered");
+        assert!(screen.contains(PromptLoad::Medium.help()) || screen.contains(PromptLoad::Medium.short_help()), "help text rendered");
+        assert!(drawn.hits.iter().any(|h| h.target == Target::PromptLoadRow), "PromptLoadRow hit target");
+
+        // Click PromptLoadRow -> opens dropdown at Medium (index 1).
+        click(&mut w, Target::PromptLoadRow);
+        assert_eq!(page(&w).prompt_load_menu, Some(1));
+        let mut drawn = Drawn::default();
+        terminal.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
+        let open_screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        for tier in PromptLoad::ALL {
+            assert!(open_screen.contains(tier.label()), "dropdown lists {}", tier.label());
+            assert!(open_screen.contains(tier.short_help()), "dropdown lists short help for {}", tier.as_str());
+        }
+        assert_eq!(drawn.hits.iter().filter(|h| matches!(h.target, Target::PromptLoadChoice(_))).count(), 3);
+
+        // Up + Enter selects Strong and saves.
+        key(&mut w, Key::Up);
+        assert_eq!(page(&w).prompt_load_menu, Some(0));
+        key(&mut w, Key::Enter);
+        assert_eq!(page(&w).prompt_load, PromptLoad::Strong);
+        assert_eq!(page(&w).prompt_load_menu, None);
+        assert!(matches!(w.outbox.last(), Some(Outgoing::SaveSettings { prompt_load: PromptLoad::Strong, .. })));
+
+        // Click row again -> wheel down 2 steps -> Weak -> click choice 2 saves Weak.
+        click(&mut w, Target::PromptLoadRow);
+        assert_eq!(page(&w).prompt_load_menu, Some(0));
+        let Some(Overlay::Settings(s)) = &mut w.overlay else { panic!() };
+        assert!(dropdown_wheel(s, -2));
+        assert_eq!(page(&w).prompt_load_menu, Some(2));
+        click(&mut w, Target::PromptLoadChoice(2));
+        assert_eq!(page(&w).prompt_load, PromptLoad::Weak);
+        assert_eq!(page(&w).prompt_load_menu, None);
+        assert!(matches!(w.outbox.last(), Some(Outgoing::SaveSettings { prompt_load: PromptLoad::Weak, .. })));
     }
 }

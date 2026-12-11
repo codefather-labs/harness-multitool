@@ -311,13 +311,13 @@ pub fn queue(f: &mut Frame, area: Rect, t: &Theme, queued: &[harness_api::Pendin
     f.render_widget(Paragraph::new(lines).style(Style::default().bg(t.background)), area);
 }
 
-/// The rows above the composer: what runs in the background, then an open question, once the run
-/// has ended, or the queue.
+/// The rows above the composer: what runs in the background, then an open question (even while a
+/// background task keeps `v.generating == true`, journal#2571), or the queue.
 pub fn panel_height(v: &crate::model::SessionView, width: u16) -> u16 {
     background_height(&v.background)
         + match &v.question {
-            Some((question, _)) if !v.generating => (question_lines(&question.text, width).len() + question.options.len() + 1) as u16,
-            _ => queue_height(&v.queued),
+            Some((question, _)) => (question_lines(&question.text, width).len() + question.options.len() + 1) as u16,
+            None => queue_height(&v.queued),
         }
 }
 

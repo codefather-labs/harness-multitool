@@ -96,7 +96,7 @@ A sign-in is never copied: each profile signs in for itself.
 
 - **Settings > Profiles**: the list, with Add, Edit, Delete and Use. Enter on a line is Use: the window and the next start run on it. The card under the cursor shows its folder and accounts (CON-125).
 
-- **Settings > Provider**: signs the current profile in or out. Claude Code is signed in only by the unmodified `claude auth login` in the profile's own folder; the harness never reads, stores or passes on a Claude.ai token (CON-123, CON-56). The line shows the account's email and plan.
+- **Settings > Provider**: signs the current profile in or out, picks the default model, and sets **Prompt load** (`[session] prompt_load` in the profile's config, CON-234) directly below `Default model`: `This is strong model` (`strong`, minimal prompt tokens for frontier models like Carbon/Fable), `This is medium model` (`medium`, balanced guidance for Opus/Neon, default), or `This is weak model` (`weak`, full harness instructions for Sonnet/smaller models), with help text explaining each tier. Claude Code is signed in only by the unmodified `claude auth login` in the profile's own folder; the harness never reads, stores or passes on a Claude.ai token (CON-123, CON-56). The line shows the account's email and plan.
 
 - From the command line: `multitool profile list`, `multitool profile add <name>` (a clean profile: defaults, no key, no sign-in), `multitool login claude-code|codex|agy|chatgpt` and `multitool logout ...` for the current profile, and `--profile <name>` for one run only, as autostart wants it.
 

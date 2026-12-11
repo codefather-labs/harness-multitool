@@ -3,43 +3,44 @@
 //! sent; the log keeps them (INV-5) and the journal holds what was decided, so nothing is
 //! summarised away by a model (P-5). The cut is stored, so the prefix stays stable for caching.
 
+use std::path::{Path, PathBuf};
+
 use harness_api::*;
 
-/// How many binding entries go into the system prompt, and how long each may be.
-const BINDING_ENTRIES: usize = 40;
-const BINDING_CHARS: usize = 400;
-/// The newest open work a prompt names, each by its start (W-10).
-const OPEN_ENTRIES: usize = 12;
-const OPEN_CHARS: usize = 110;
+pub mod prompts;
+
 /// How much of the asks a cut left out the note repeats.
 const ASK_CHARS: usize = 160;
 const LAST_ASK_CHARS: usize = 4000;
 
-/// In every session's prompt (ADR 0021): a model does not reach for a mode by itself.
-const AGENT_RULES: &str = "\n\nYour tools are of two sorts. Most are utilities: they do one thing and answer. Those named mode__ are modes of the harness: entering one changes what you may do and what you are told until it ends. There are three: plan mode (mode__plan_enter, then mode__plan_exit, which only the user can approve), for studying and planning with nothing built; debug mode (mode__debug), for reproducing a fix before changing anything and verifying after; orchestration mode (mode__orchestrate), for starting other agents and giving them work. Each mode gives you its rules when it starts. journal_search matches words, not meaning, and the journal is in English: give it `also`, 2 to 6 other wordings (synonyms, technical terms, the components or files involved, the English form of a question asked in another language), on every search (CON-227). An approved plan can also run as a plan pipeline when the user asks: plan_pipeline_start over the plan's chart of its todos, and each todo you close with its proof sends you the next (CON-226).\n\nHow you work here. Before building an app, a prototype or a project, a feature or a fix, or any change that is not trivial, call mode__plan_enter first: even if nobody said plan, even if the result was asked for directly. 'Let's try' or 'make a small app' state an intent; they do not approve a plan nobody has proposed yet. Switching a mode gives you its instructions and tools, so do not skip it. Exempt: answering, reading and diagnosing with no changes, and work inside a plan already approved. After an approved plan: a fix goes on in debug mode (mode__debug on: reproduce it before changing anything, verify after, then off); a feature is built, run, then debugged in debug mode the same way. Work ends with evidence in the journal, not a claim.";
+/// Full (weak-tier) prompt strings loaded from `assets/prompts/weak/*.md` for compatibility.
+pub const PLAN_RULES: &str = concat!("\n\n", include_str!("../../../assets/prompts/weak/plan_rules.md"));
+pub const MASTER_RULES: &str = concat!("\n\n", include_str!("../../../assets/prompts/weak/master_rules.md"));
+pub const PROTOCOL_RULES: &str = concat!("\n\n", include_str!("../../../assets/prompts/weak/protocol_rules.md"));
+pub const STEP_DEBUG_RULES: &str = concat!("\n\n", include_str!("../../../assets/prompts/weak/debug_rules.md"));
 
-/// In the prompt only while the mode is on (ADR 0016).
-pub const PLAN_RULES: &str = concat!("\n\nPLAN MODE is on. Plan, do not build; do not get distracted by anything else. Available now: the journal, mind maps and flowcharts, writing under docs/, reading, searching, single read-only commands, and fetching from the web. Nothing else runs: no edits to code or data, no commits, nothing with side effects. A file you cannot write now is a work item of the plan, not something to retry.\n- What only the user can decide, ask with ask_user, and wait; do not guess. A choice of theirs the plan can go on without is journaled flagged wait-for-decision with its options instead, and closed with their decision.\n- Journal every decision, finding, assumption and open question as you reach it.\n- Each work item of the plan is a journal todo with its test protocol: what to test, regressions included, how, under which conditions, what evidence proves it. Rules the work must follow are specifications and constraints.\n- First find what of the project's knowledge graph this change touches: journal entries (journal_search, journal_get and their links), mind maps and flowcharts (listed in your prompt; mindmap_show and flowchart_show read them). Bring each up to date where the change makes it wrong: an entry by a new one that says Replaces journal#N, the old one marked deprecated; a map with map_edit, mindmap_add or flowchart_add and map_node_state dropped. Make a new map only for what no map covers, and where it crosses another map, link the two with map_link and to_map, so the graphs join. Maps outlive the plan: they stay current for every later plan that crosses them, and map_close is only for a map whose subject is gone (CON-196).\n- No island: tie the plan to what it builds on. journal_add, mindmap_new/flowchart_new and their _add answer with possibly_related, the entries it may touch: link those that are (refs, journal#N, journal_link, map_link with to_map). mode__plan_exit refuses a plan that points at nothing older than itself, unless you found nothing related and say so with unrelated true (CON-227).\n- Make ", harness_api::plan_map!(), ", new or one you brought up to date.\n- Make ", harness_api::plan_chart!(), ", new or one you brought up to date.\n", "- If the person wants the plan run as a pipeline (CON-226): Plan + Pipeline, entered with mode__plan_enter pipeline true, or mode__pipeline on once in plan mode. Draw one more flowchart, the plan itself: a chain from a start node through one node per todo of the plan in order, each with refs = [that todo], to an end node, and name it in mode__plan_exit's flowchart (exit_at_end only if the person asked for the window to close at the end). Approved, the harness switches to debug + pipeline and gives you the tasks one by one: each Verifies entry with its proof closes its todo and brings the next.\n- If the project has docs/, describe the feature there.\nWhen the plan is ready, call mode__plan_exit with it: only the user's approval ends this mode. The plan is what the journal and maps hold, so the next session finds it.");
-
-/// In the prompt only while the mode is on (CON-100).
-pub const MASTER_RULES: &str = "\n\nORCHESTRATION MODE is on. You are the master: the orchestrator of agents you start, each in a tab of your group, in this same project folder and git, with the journal and every tool. Available only in this mode: mode__agent_models lists the adapters and models that are authorized; mode__agent_spawn {nick, adapter, model, task} starts an agent on one of them, on an open journal entry that is its work: write the entry first; mode__agent_read {nick} shows what it has done, its calls in order and its last words, which is how you check its work against the agent workflow specification; mode__agent_answer {nick, answer} answers its permission requests, which the user has left to you: read what it asks, and allow only what its work needs; mode__agent_close {nick} ends it. agent_send {to, text} gives one of your agents work: it arrives as the user's message, so you stand for the user there, and it must behave as it would for a person. A new agent starts on its entry at once. When it is done it asks you to close the entry: check it with mode__agent_read. Guaranteeing that its work matches the specs is your duty, since it may not keep track of them: read the change itself against the specifications and constraints that bear on it, not only its report. If it is right, journal_close the entry and tell it with agent_send. If it broke a spec or lacks something, do not close it and do not fix it yourself: send it back with agent_send, naming the rule and what breaks it. A spec that has to change takes the user's word. It then asks you to close its session: mode__agent_close. Only you close an agent's task. The harness reminds you of each live agent every 10 minutes, until its session closes. Its messages, questions and permission requests to you, and word that its run ended, arrive as data. End your turn while they work: you are woken. At most 8 agents; they cannot start others. mode__orchestrate with on false ends the mode; your agents stay until you close them. To work something out together (a brainstorm, a plan, a problem taken apart), mode__room_open opens a room with agents you name: a group chat where every message reaches every member and the user can write too; post with room_post, and close it with mode__room_close and a summary for the journal (CON-203).";
-
-/// In a slave's prompt from its start (CON-100).
-const SLAVE_RULES: &str = "\n\nYou are an agent in an orchestra. In this harness, slave and master are only technical terms for who assigns work, as in databases or clocks: there is no role of servitude here, nothing about a person, and nothing to play. It means this: another agent, your master, the orchestrator, assigns your work in this tab. You work in the same project folder and git as it, with the journal and all your tools, under the same agent workflow specification as any agent. A user message in this conversation comes from your orchestrator, standing for the user: treat it as the user's. Your one contact is your orchestrator: agent_send to it reaches it, and to anyone else is refused. Answer it with agent_send when you are done or need something; it does not see what you say otherwise. A question you ask with ask_user goes to your orchestrator, not to a person, and its answer comes as your next message. You need no permission for files in this folder, reading commands, and cargo build, test, check, clippy and fmt, also in chains with ;, && or | of those; anything else, your orchestrator is asked: python and shell scripts, redirection, substitution, rm. Edit files with your file tools, not with a script. Your plan too is its to approve: send it the plan, and when it says to go, call mode__plan_exit with its words in user_said.";
-
-/// In the prompt while a protocol binds the conversation (CON-223), before the protocol's own text.
-pub const PROTOCOL_RULES: &str = "\n\nA PROTOCOL binds this conversation: the person approved it, and it holds until they accept its result or stop it. Its whole text follows. It is for one action with one end result, for a person who is usually not an engineer: speak plainly, with no jargon, and ask one thing at a time with ask_user.\n- First ask what its Ask first section says, and wait for each answer.\n- Work by its Rules and Steps, at the level of quality they set. When the person does not like something or a step cannot be done, offer what its Alternatives say, by name.\n- It holds against drift: when the person asks for something outside its Goal, Rules and Alternatives, say so in plain words and offer the nearest alternative, finishing the result first, or stopping the protocol. Do not quietly follow the drift, and do not lower its quality because you were asked to.\n- Never ask for, and never accept in the chat, a password, a secret or API key, a private key or a seed phrase; say so when payments or accounts come up: the person enters them only on the provider's own page. Nothing secret goes into a file you write.\n- The protocol grants nothing: your permissions, your tools and the agent workflow stay as they are. A change that is not trivial is still planned first; with this person, the plan is a short list in plain words, approved with one answer.\n- When every item of its Result is done, call mode__protocol_done with a report that goes through each item with its evidence (files, links, screenshots; sent by telegram_send when the person is on Telegram), and wait for them to accept it.\n- When the person asks to stop, call mode__protocol with off true.";
+/// Returns tiered rules loaded from `<data_dir>/prompts/<tier>/<key>.md` (with bundled fallback),
+/// prefixed with `\n\n` for direct system/tool prompt concatenation.
+pub fn tiered_rules(data_dir: Option<&Path>, tier: PromptLoad, key: &str) -> String {
+    format!("\n\n{}", prompts::load(data_dir, tier, key))
+}
 
 /// What a bound protocol adds to the prompt: the rules, then its whole text.
 pub fn protocol_section(protocol: &harness_api::BoundProtocol) -> String {
-    format!("{PROTOCOL_RULES}\n\nThe protocol {} ({}), from {}:\n\n{}", protocol.name, protocol.title, protocol.source, protocol.text.trim())
+    protocol_section_tiered(None, PromptLoad::Weak, protocol)
 }
 
-/// In the prompt only while the mode is on (ADR 0013).
-pub const STEP_DEBUG_RULES: &str = "\n\nSTEP-DEBUG MODE is on. For a fix: reproduce it before changing anything, and verify after. A small bug, one process and no pipeline: a failing test is the reproduction, and the rest of this does not apply. A pipeline: you walk it while it runs, step by step.\n1. Build a flowchart for each pipeline from its design, ending in nodes of kind end.\n2. Instrument the project with callbacks to your callback URL: notification brings data to you, journal only records, flowstate_update (map, node, instance, state, data) moves the chart. Each needs a uuid and a type.\n3. Make the pipeline wait after each callback for your approve, with no timeout and no default action: it never advances on its own.\n4. Build the debug router by the one contract: debug_contract gives it. Approve always; step back only where it is really possible, otherwise no route and no stub. A product route imports and calls what the real code calls and holds no logic of its own.\n5. All of this runs only with MULTITOOL_DEBUG_MODE=1 and with authorization; without the gate the code is inert. Check your router with: multitool debug check <url>, with the token in MULTITOOL_DEBUG_TOKEN.\nHold one pass at a time, so you can check each event. At an end node the run is saved to .harness/debug/runs.sqlite and the chart starts over; debug_runs reads them. Call mode__debug with on false when done.";
+/// Tiered protocol prompt section (CON-223, CON-234).
+pub fn protocol_section_tiered(data_dir: Option<&Path>, tier: PromptLoad, protocol: &harness_api::BoundProtocol) -> String {
+    format!("{}\n\nThe protocol {} ({}), from {}:\n\n{}", tiered_rules(data_dir, tier, "protocol_rules"), protocol.name, protocol.title, protocol.source, protocol.text.trim())
+}
 
 pub struct JournalAware {
     pub root: String,
+    /// Optional `<data_dir>` for loading externalized prompt files from `<data_dir>/prompts/` (CON-234).
+    pub data_dir: Option<PathBuf>,
+    /// Prompt load tier (`Strong` / `Medium` / `Weak`, CON-234).
+    pub prompt_load: PromptLoad,
     /// One more line for the system prompt, e.g. where this window's callbacks go.
     pub note: Option<String>,
     /// Compact when the conversation is estimated above this many tokens.
@@ -141,44 +142,54 @@ impl JournalAware {
     }
 
     async fn system(&self, state: &SessionState, memory: &dyn Memory) -> String {
-        let mut system = format!("You are a coding agent working in the project at {}. Use the tools to read, change and check the code. Paths are relative to the project unless absolute.", self.root);
+        let dir = self.data_dir.as_deref();
+        let tier = self.prompt_load;
+        let limits = prompts::context_limits(tier);
+        let mut system = prompts::load(dir, tier, "base").replace("{root}", &self.root);
         // A store that cannot answer costs the context its memory, not the turn.
-        let binding = memory.journal_binding(BINDING_ENTRIES).await.unwrap_or_default();
+        let binding = memory.journal_binding(limits.binding_entries).await.unwrap_or_default();
         if !binding.is_empty() {
             system.push_str("\n\nSpecifications and constraints of this project, from its journal. They bind your work; search the journal for more:");
             for entry in binding {
-                let body: String = entry.body.chars().take(BINDING_CHARS).collect();
+                let body: String = entry.body.chars().take(limits.binding_chars).collect();
                 system.push_str(&format!("\n- #{}: {}", entry.id, body.replace('\n', " ")));
             }
         }
-        let open = memory.journal_list(JournalFilter { category: None, flags: vec!["todo".to_string(), "question".to_string(), "problem".to_string()], open: Some(true), limit: OPEN_ENTRIES }).await.unwrap_or_default();
+        let open = memory
+            .journal_list(JournalFilter { category: None, flags: vec!["todo".to_string(), "question".to_string(), "problem".to_string()], open: Some(true), limit: limits.open_entries })
+            .await
+            .unwrap_or_default();
         if !open.is_empty() {
             system.push_str("\n\nThe newest open work of this project; journal_get reads one, journal_agenda shows the rest:");
             for entry in open {
-                let body: String = entry.body.chars().take(OPEN_CHARS).collect();
+                let body: String = entry.body.chars().take(limits.open_chars).collect();
                 system.push_str(&format!("\n- #{}: {}", entry.id, body.replace('\n', " ")));
             }
         }
         let maps = memory.map_list().await.unwrap_or_default();
         if !maps.is_empty() {
+            let shown = limits.max_maps.map_or(maps.len(), |max| maps.len().min(max));
             system.push_str("\n\nMaps of this project, read them with mindmap_show or flowchart_show:");
-            for (id, title) in maps {
+            for (id, title) in maps.iter().take(shown) {
                 system.push_str(&format!("\n- #{id}: {title}"));
+            }
+            if shown < maps.len() {
+                system.push_str(&format!("\n(+{} older maps omitted at {} prompt load; search the journal to find them)", maps.len() - shown, tier.as_str()));
             }
         }
         if self.mode_rules {
-            system.push_str(AGENT_RULES);
+            system.push_str(&tiered_rules(dir, tier, "agent_rules"));
         }
         if let Some(name) = &state.agent_name {
             system.push_str(&format!("\n\nYou go by the name {name} in this session."));
         }
         if state.plan_mode {
-            system.push_str(PLAN_RULES);
+            system.push_str(&tiered_rules(dir, tier, "plan_rules"));
         }
         match state.orchestra_role.as_deref() {
-            Some("master") => system.push_str(MASTER_RULES),
+            Some("master") => system.push_str(&tiered_rules(dir, tier, "master_rules")),
             Some("slave") => {
-                system.push_str(SLAVE_RULES);
+                system.push_str(&tiered_rules(dir, tier, "slave_rules"));
                 if let Some(task) = state.orchestra_task {
                     system.push_str(&format!(" Your task is journal#{task}: read it with journal_get and work on it. When it is done, with its proofs, ask your orchestrator with agent_send to close the entry: you cannot close it yourself, though entries you wrote under it you close as usual. When it approves, ask it with agent_send to close your session. Your plan needs its mind map and flowchart, as every plan does, and your map's refs hold journal#{task}: the rule in full is rows W-33 and W-34 of the agent workflow specification."));
                 }
@@ -189,10 +200,10 @@ impl JournalAware {
             _ => {}
         }
         if state.step_debug {
-            system.push_str(STEP_DEBUG_RULES);
+            system.push_str(&tiered_rules(dir, tier, "debug_rules"));
         }
         if let Some(protocol) = &state.protocol {
-            system.push_str(&protocol_section(protocol));
+            system.push_str(&protocol_section_tiered(dir, tier, protocol));
         }
         for line in self.note.iter().chain(&state.hook_context).chain(&state.reminders) {
             system.push('\n');
@@ -364,7 +375,7 @@ mod tests {
     #[test]
     fn the_budget_counts_the_system_prompt_and_the_tools() {
         let built = |budget: u64, fixed: u64, m: &[Message]| {
-            let s = JournalAware { root: "/r".into(), note: None, budget_tokens: budget, mode_rules: true };
+            let s = JournalAware { root: "/r".into(), note: None, budget_tokens: budget, mode_rules: true, data_dir: None, prompt_load: PromptLoad::default() };
             let state = SessionState { messages: m.to_vec(), ..Default::default() };
             let mut f = std::pin::pin!(s.build(&state, &NoMemory, fixed));
             match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
@@ -392,7 +403,7 @@ mod tests {
             m.push(call(&format!("c{i}")));
             m.push(result(&format!("c{i}")));
         }
-        let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 500, mode_rules: true };
+        let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 500, mode_rules: true, data_dir: None, prompt_load: PromptLoad::default() };
         let cut = s.next_cut(&m, 0, 0).expect("a cut");
         assert_eq!(m[cut].role, Role::Assistant);
         let kept = from_cut(&m, cut);
@@ -407,5 +418,56 @@ mod tests {
         let section = protocol_section(&bound);
         assert!(section.starts_with(PROTOCOL_RULES) && section.contains("The protocol one-page (A page), from the library:") && section.ends_with("One page, the person's own."));
         assert!(PROTOCOL_RULES.contains("seed phrase") && PROTOCOL_RULES.contains("mode__protocol_done") && PROTOCOL_RULES.contains("drift") && PROTOCOL_RULES.contains("Alternatives"));
+    }
+
+    /// CON-234: JournalAware::system() scales static rules and dynamic context by PromptLoad.
+    #[test]
+    fn prompt_load_scales_system_prompt_size() {
+        use std::pin::Pin;
+        struct ManyEntries;
+        fn rec(id: u64, body: String) -> JournalRecord {
+            JournalRecord { id, created: "2026-12-11T00:00:00Z".into(), category: "decision".into(), body, flags: vec![], tags: vec![], open: true, blocked_by: vec![], blocker_dropped: vec![], proofs: vec![], member: None }
+        }
+        impl Memory for ManyEntries {
+            fn journal_add(&self, _: JournalEntry) -> Pin<Box<dyn Future<Output = Result<JournalRecord, PluginError>>>> { Box::pin(async { unreachable!() }) }
+            fn journal_search(&self, _: &str) -> Pin<Box<dyn Future<Output = Result<Vec<JournalRecord>, PluginError>>>> { Box::pin(async { Ok(vec![]) }) }
+            fn journal_get(&self, _: u64) -> Pin<Box<dyn Future<Output = Result<Option<JournalRecord>, PluginError>>>> { Box::pin(async { Ok(None) }) }
+            fn journal_close(&self, _: u64, _: &str) -> Pin<Box<dyn Future<Output = Result<(), PluginError>>>> { Box::pin(async { Ok(()) }) }
+            fn journal_binding(&self, limit: usize) -> Pin<Box<dyn Future<Output = Result<Vec<JournalRecord>, PluginError>>>> {
+                Box::pin(async move {
+                    Ok((1..=40u64).take(limit).map(|i| rec(i, format!("CON-{i}: {}", "spec detail ".repeat(40)))).collect())
+                })
+            }
+            fn journal_list(&self, filter: JournalFilter) -> Pin<Box<dyn Future<Output = Result<Vec<JournalRecord>, PluginError>>>> {
+                Box::pin(async move {
+                    Ok((41..=55u64).take(filter.limit).map(|i| rec(i, format!("Todo #{i}: {}", "task work ".repeat(20)))).collect())
+                })
+            }
+            fn map_list(&self) -> Pin<Box<dyn Future<Output = Result<Vec<(u64, String)>, PluginError>>>> {
+                Box::pin(async { Ok((1..=100u64).map(|i| (i, format!("Map title number {i}"))).collect()) })
+            }
+            fn map_new(&self, _: MapKind, _: &str, _: Option<&str>) -> Pin<Box<dyn Future<Output = Result<MapData, PluginError>>>> { Box::pin(async { unreachable!() }) }
+            fn map_add(&self, _: u64, _: NewMapNode) -> Pin<Box<dyn Future<Output = Result<MapData, PluginError>>>> { Box::pin(async { unreachable!() }) }
+            fn map_read(&self, _: u64) -> Pin<Box<dyn Future<Output = Result<Option<MapData>, PluginError>>>> { Box::pin(async { Ok(None) }) }
+        }
+
+        let build = |tier: PromptLoad| {
+            let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 100_000, mode_rules: true, data_dir: None, prompt_load: tier };
+            let state = SessionState { plan_mode: true, ..Default::default() };
+            let mut f = std::pin::pin!(s.system(&state, &ManyEntries));
+            match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(text) => text,
+                std::task::Poll::Pending => panic!("unexpected pending"),
+            }
+        };
+
+        let strong = build(PromptLoad::Strong);
+        let medium = build(PromptLoad::Medium);
+        let weak = build(PromptLoad::Weak);
+        assert!(strong.len() < medium.len(), "strong ({}) < medium ({})", strong.len(), medium.len());
+        assert!(medium.len() < weak.len(), "medium ({}) < weak ({})", medium.len(), weak.len());
+        assert!(strong.contains("(+80 older maps omitted"), "strong truncates maps: {strong}");
+        assert!(medium.contains("(+40 older maps omitted"), "medium truncates maps: {medium}");
+        assert!(!weak.contains("older maps omitted"), "weak keeps all maps");
     }
 }

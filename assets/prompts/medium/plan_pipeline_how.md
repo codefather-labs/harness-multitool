@@ -1,0 +1,1 @@
+Plan pipeline (CON-226): Plan + Pipeline (`mode__plan_enter` `pipeline: true`) draws a chain flowchart of todos (`refs = [todo]`); approval starts Debug + Pipeline and sends tasks one by one as `[callback:pipeline:plan]`. Recording a `verified` Verifies entry closes the todo and advances; use `plan_pipeline_stop` if blocked.

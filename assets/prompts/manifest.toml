@@ -1,0 +1,101 @@
+# Multitool Harness Prompt Map (CON-234, journal#2558)
+#
+# All harness prompt instructions live in portable files under `assets/prompts/<tier>/<key>.md`
+# (unpacked to `<data_dir>/prompts/` on startup and loaded at runtime) instead of hardcoded
+# strings inside binaries.
+#
+# Tiers:
+# - strong ("This is strong model"): minimal tokens for frontier models (e.g. Carbon, Fable).
+# - medium ("This is medium model"): balanced guidance for mid-tier models (e.g. Opus, Neon).
+# - weak   ("This is weak model"):   full pool of harness instructions (e.g. Sonnet).
+
+[budgets.strong]
+binding_entries = 12
+binding_chars = 240
+open_entries = 6
+open_chars = 90
+max_maps = 20
+
+[budgets.medium]
+binding_entries = 25
+binding_chars = 320
+open_entries = 10
+open_chars = 100
+max_maps = 60
+
+[budgets.weak]
+binding_entries = 40
+binding_chars = 400
+open_entries = 12
+open_chars = 110
+max_maps = 0 # 0 = unbounded (all maps)
+
+[[modules]]
+key = "base"
+scope = "system"
+description = "Base coding-agent identity and project root framing"
+
+[[modules]]
+key = "agent_rules"
+scope = "own_loop"
+description = "Harness tools vs modes, search synonym expansion (CON-227), plan-first discipline"
+
+[[modules]]
+key = "plan_rules"
+scope = "mode:plan"
+description = "Plan mode constraints, knowledge graph updates (CON-196/CON-227), mind map & flowchart, Plan + Pipeline (CON-226)"
+
+[[modules]]
+key = "debug_rules"
+scope = "mode:debug"
+description = "Debug and step-debug mode reproduction, pipeline callbacks, debug router, verification"
+
+[[modules]]
+key = "master_rules"
+scope = "mode:orchestrate"
+description = "Orchestration master rules, spawning/reviewing/closing agents (CON-100..CON-112), rooms (CON-203)"
+
+[[modules]]
+key = "slave_rules"
+scope = "role:slave"
+description = "Orchestra slave rules, permissions, master contact, plan approval"
+
+[[modules]]
+key = "protocol_rules"
+scope = "mode:protocol"
+description = "Bound behaviour protocol rules, drift guard, secret safety, protocol_done (CON-223)"
+
+[[modules]]
+key = "room_rules"
+scope = "feature:rooms"
+description = "Group chat room participant rules (CON-203)"
+
+[[modules]]
+key = "mcp_harness"
+scope = "mcp:harness"
+description = "MCP server instructions for the `harness` utility server"
+
+[[modules]]
+key = "mcp_mode"
+scope = "mcp:mode"
+description = "MCP server instructions for the `mode` server"
+
+[[modules]]
+key = "plan_pipeline_how"
+scope = "pipeline:plan"
+description = "Plan pipeline task-by-task execution instructions (CON-226)"
+
+[[modules]]
+key = "pasm_how"
+scope = "pipeline:pasm"
+description = "PASM state-driven durable pipeline instructions (CON-216)"
+
+[[modules]]
+key = "tunnel_how"
+scope = "feature:tunnel"
+description = "Dashboard tunnel instructions for Telegram (CON-215)"
+
+[[modules]]
+key = "agent_workflow"
+scope = "spec:workflow"
+description = "Agent workflow specification (W-rules) unpacked to <data_dir>/prompts/<tier>/agent_workflow.md"

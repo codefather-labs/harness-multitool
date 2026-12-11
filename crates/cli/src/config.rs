@@ -957,6 +957,11 @@ pub fn search_page() -> u64 {
     load().map_or(harness_session::Settings::default().search_max_linked, |c| c.session.search_max_linked)
 }
 
+/// The `prompt_load` tier (`strong` / `medium` / `weak`, CON-234); defaults to `Medium`.
+pub fn prompt_load() -> harness_api::PromptLoad {
+    load().map_or(harness_api::PromptLoad::default(), |c| c.session.prompt_load)
+}
+
 fn map_limit_from_text(p: &std::path::Path, text: &str) -> (u64, Option<String>) {
     match toml::from_str::<Config>(text) {
         Ok(c) => (c.session.map_max_nodes, None),
@@ -1422,6 +1427,19 @@ mod tests {
         assert!(text.contains("map_max_nodes = 0"), "{text}");
         assert_eq!(toml::from_str::<Config>(&text).unwrap().session.map_max_nodes, 0);
         assert_eq!(toml::from_str::<Config>("[session]\nmap_max_nodes = 42\n").unwrap().session.map_max_nodes, 42);
+    }
+
+    #[test]
+    fn prompt_load_round_trips_and_defaults_to_medium() {
+        use harness_api::PromptLoad;
+        assert_eq!(toml::from_str::<Config>("").unwrap().session.prompt_load, PromptLoad::Medium);
+        for tier in PromptLoad::ALL {
+            let mut c = Config::default();
+            c.session.prompt_load = tier;
+            let text = toml::to_string_pretty(&c).unwrap();
+            assert!(text.contains(&format!("prompt_load = \"{}\"", tier.as_str())), "{text}");
+            assert_eq!(toml::from_str::<Config>(&text).unwrap().session.prompt_load, tier);
+        }
     }
 
     #[cfg(unix)]

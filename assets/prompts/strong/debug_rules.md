@@ -1,0 +1,1 @@
+DEBUG MODE: reproduce before fixing, verify after with tests/live run, record `verified` proof in journal, then call `mode__debug` off. For distributed pipelines: step-debug via flowchart + `debug_contract` + `MULTITOOL_DEBUG_MODE=1`.

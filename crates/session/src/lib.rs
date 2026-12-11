@@ -64,6 +64,8 @@ pub struct Settings {
     pub mcp_servers: BTreeMap<String, Value>,
     /// The MCP servers found that this profile leaves off: neither started nor sent (CON-201).
     pub mcp_off: Vec<String>,
+    /// Harness prompt load tier (`strong` / `medium` / `weak`, CON-234).
+    pub prompt_load: PromptLoad,
 }
 
 impl Default for Settings {
@@ -84,6 +86,7 @@ impl Default for Settings {
             auth: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             mcp_off: Vec::new(),
+            prompt_load: PromptLoad::default(),
         }
     }
 }
@@ -201,6 +204,16 @@ fn agent_workflow_file(data_dir: &str) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Ensures bundled tiered prompt files are unpacked under `<data_dir>/prompts/` (CON-234) and
+/// returns the path to the active tier's `agent_workflow.md` (keeping `<data_dir>/spec/agent-workflow.md`
+/// updated as well for backward compatibility).
+pub(crate) fn agent_workflow_file_for(data_dir: &str, tier: PromptLoad) -> String {
+    let _ = agent_workflow_file(data_dir);
+    let dir = std::path::Path::new(data_dir);
+    harness_context_default::prompts::ensure_unpacked(dir);
+    harness_context_default::prompts::workflow_spec_path(dir, tier).to_string_lossy().into_owned()
+}
+
 /// How long a session waits for a server that has not listed its tools yet; one slower lists them
 /// in the background, for a later session (CON-201).
 const MCP_LIST_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -279,7 +292,7 @@ fn mcp_tools(settings: &Settings, root: &str, data_dir: &std::path::Path, read: 
 }
 
 fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String>, env: WindowEnvRead) -> Registry {
-    let spec_path = agent_workflow_file(data_dir);
+    let spec_path = agent_workflow_file_for(data_dir, settings.prompt_load);
     let spec_read = spec_path.clone();
     let mut r = Registry::new();
     let (root_a, root_b, root_c) = (root.to_string(), root.to_string(), root.to_string());
@@ -287,6 +300,8 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     let context_budget = settings.compact_at_tokens.unwrap_or(settings.context_window() * 7 / 10);
     let sessions_dir = sessions_dir(data_dir, root);
     let (root_d, data_d) = (root.to_string(), std::path::PathBuf::from(data_dir));
+    let context_data_dir = PathBuf::from(data_dir);
+    let prompt_load = settings.prompt_load;
     let auth_data = PathBuf::from(data_dir);
     r.auth("api-key", move |cx| Ok(Rc::new(ProviderAuth::new(harness_auth_apikey::ApiKeyAuth::new({ let env = env.clone(); move |name: &str| env(name) }, cx.settings), cx.settings, chatgpt_store(&|name: &str| env(name), &auth_data)))))
         .router("one-model", |cx| Ok(Rc::new(harness_router_default::OneModel::new(cx.settings)?)))
@@ -311,7 +326,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
                 None,
             )?))
         })
-        .context("journal-aware", move |_| Ok(Rc::new(harness_context_default::JournalAware { root: root_b.clone(), note: note.clone(), budget_tokens: context_budget, mode_rules: !delegate_session })))
+        .context("journal-aware", move |_| Ok(Rc::new(harness_context_default::JournalAware { root: root_b.clone(), data_dir: Some(context_data_dir.clone()), prompt_load, note: note.clone(), budget_tokens: context_budget, mode_rules: !delegate_session })))
         .store("files", move |cx| Ok(Rc::new(harness_session_files::FileSessions::new(cx.platform.fs.clone(), &sessions_dir))))
         .verifier("protocol", move |cx| Ok(Rc::new(harness_verifier_protocol::ProtocolRunner::new(cx.platform.process.clone(), &root_c))));
     let map_max_nodes = settings.map_max_nodes;
@@ -741,20 +756,20 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             // The dashboard's tunnel (CON-215).
             selection.tools.extend(host_tools::TUNNEL_TOOLS.iter().map(|name| name.to_string()));
             for name in host_tools::TUNNEL_TOOLS {
-                let (client, window) = (client.clone(), window.clone());
-                registry.tool(name, move |_| Ok(Rc::new(host_tools::TunnelTool { name, client: client.clone(), window: window.clone(), tab })));
+                let (client, window, dir, tier) = (client.clone(), window.clone(), data_dir.clone(), settings.prompt_load);
+                registry.tool(name, move |_| Ok(Rc::new(host_tools::TunnelTool { name, client: client.clone(), window: window.clone(), tab, data_dir: Some(dir.clone()), prompt_load: tier })));
             }
             // PASM pipelines (CON-216).
             selection.tools.extend(host_tools::PASM_TOOLS.iter().map(|name| name.to_string()));
             for name in host_tools::PASM_TOOLS {
-                let (client, window) = (client.clone(), window.clone());
-                registry.tool(name, move |_| Ok(Rc::new(host_tools::PasmTool { name, client: client.clone(), window: window.clone(), tab })));
+                let (client, window, dir, tier) = (client.clone(), window.clone(), data_dir.clone(), settings.prompt_load);
+                registry.tool(name, move |_| Ok(Rc::new(host_tools::PasmTool { name, client: client.clone(), window: window.clone(), tab, data_dir: Some(dir.clone()), prompt_load: tier })));
             }
             // A plan pipeline (CON-226).
             selection.tools.extend(host_tools::PLAN_PIPELINE_TOOLS.iter().map(|name| name.to_string()));
             for name in host_tools::PLAN_PIPELINE_TOOLS {
-                let (client, window) = (client.clone(), window.clone());
-                registry.tool(name, move |_| Ok(Rc::new(host_tools::PlanPipelineTool { name, client: client.clone(), window: window.clone(), tab })));
+                let (client, window, dir, tier) = (client.clone(), window.clone(), data_dir.clone(), settings.prompt_load);
+                registry.tool(name, move |_| Ok(Rc::new(host_tools::PlanPipelineTool { name, client: client.clone(), window: window.clone(), tab, data_dir: Some(dir.clone()), prompt_load: tier })));
             }
             for name in host_tools::MODE_TOOLS {
                 let (client, window) = (client.clone(), window.clone());
@@ -828,8 +843,8 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         parts.background = background.map(|b| b as Rc<dyn harness_api::BackgroundWatch>);
         if settings.runs_delegate() {
             // The harness's own tools go with it, whichever way the row runs.
-            let mcp = harness_daemon::own_program().ok().map(|program| mcp::config(&program, &root, host.window.as_deref(), tab, !delegate_user_env));
-            let spec_dir = std::path::Path::new(&agent_workflow_file(&data)).parent().map(|d| d.to_string_lossy().into_owned());
+            let mcp = harness_daemon::own_program().ok().map(|program| mcp::config(&program, &root, host.window.as_deref(), tab, !delegate_user_env, settings.prompt_load));
+            let spec_dir = std::path::Path::new(&agent_workflow_file_for(&data, settings.prompt_load)).parent().map(|d| d.to_string_lossy().into_owned());
             // In a daemon's window its permission prompts come to the user in the tab, as the native
             // loop's do, rather than being refused with nobody asked (journal#814). A slave's go to its master.
             let mut settings = settings.clone();

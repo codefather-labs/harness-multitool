@@ -25,6 +25,8 @@ pub struct Serving {
     pub search_max_linked: u64,
     /// Isolated delegate or orchestra slave (`CON-61`, `CON-108`): user-global skills stay out.
     pub isolated: bool,
+    /// Prompt load tier (`CON-234`): scales MCP instructions and tool prompt blocks.
+    pub prompt_load: PromptLoad,
 }
 
 /// Asks the window to rebuild and swap the harness, through the daemon.
@@ -90,11 +92,9 @@ impl Tool for SetNick {
 
 const MODE_PREFIX: &str = "mode__";
 
-/// What an agent on the modes' server reads before its tools.
-const MODE_INSTRUCTIONS: &str = "Modes of the harness, not utilities: entering one changes how you are run. plan_enter and plan_exit for studying and planning before anything is built; debug for reproducing a fix and verifying it; orchestrate makes you the master of agents you start, and the agent_ tools here work only in that mode. Where the agent workflow specification says mode__x, on this server it is mcp__mode__x on Claude Code, mcp_mode_x on Antigravity, and mode__x on Codex.";
-
-/// What an agent on this server reads before its tools (CON-96).
-const INSTRUCTIONS: &str = "The harness you run under: its project journal, maps and flowcharts, Telegram, your name, other agents, and rebuilding it. These are utilities: each does one thing and answers. Read the journal's agenda on a fresh context. The harness's modes are on the server named mode. Its documentation, every tool and mode included, is at https://harness-multitool.dev/docs; for an agent, https://harness-multitool.dev/llms.txt indexes every page as Markdown (CON-208).";
+/// What an agent on this server reads before its tools (CON-96, weak/full default).
+#[cfg(test)]
+const INSTRUCTIONS: &str = include_str!("../../../assets/prompts/weak/mcp_harness.md");
 
 fn tools(serving: &Serving) -> Result<Vec<Rc<dyn Tool>>, String> {
     tools_with_env(serving, Client::find(&serving.data_dir), &|name| std::env::var(name).ok())
@@ -158,13 +158,13 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
             out.push(Rc::new(crate::host_tools::GameTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
         }
         for name in crate::host_tools::TUNNEL_TOOLS {
-            out.push(Rc::new(crate::host_tools::TunnelTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
+            out.push(Rc::new(crate::host_tools::TunnelTool { name, client: client.clone(), window: window.clone(), tab: *tab, data_dir: Some(serving.data_dir.clone()), prompt_load: serving.prompt_load }));
         }
         for name in crate::host_tools::PASM_TOOLS {
-            out.push(Rc::new(crate::host_tools::PasmTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
+            out.push(Rc::new(crate::host_tools::PasmTool { name, client: client.clone(), window: window.clone(), tab: *tab, data_dir: Some(serving.data_dir.clone()), prompt_load: serving.prompt_load }));
         }
         for name in crate::host_tools::PLAN_PIPELINE_TOOLS {
-            out.push(Rc::new(crate::host_tools::PlanPipelineTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
+            out.push(Rc::new(crate::host_tools::PlanPipelineTool { name, client: client.clone(), window: window.clone(), tab: *tab, data_dir: Some(serving.data_dir.clone()), prompt_load: serving.prompt_load }));
         }
         for name in crate::host_tools::ROOM_TOOLS {
             out.push(Rc::new(crate::host_tools::RoomTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
@@ -183,29 +183,71 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
     Ok(out)
 }
 
+/// Which tools of `harness` / `mode` are marked `_meta["antigravity/alwaysLoad"] = true`
+/// so Antigravity loads them as native eager tools while staying well below its 20,000-token
+/// `CustomizationBudget` even when a project adds external MCP servers (CON-229, journal#2571).
+/// Niche/heavy `harness` tools (`game_*`, `pasm_*`, `plan_pipeline_*`, `protocol_*`,
+/// `dashboard_tunnel_*`, `room_*`, `skill_create`/`edit`/`delete`, `debug_*`) stay lazy-loadable
+/// via `call_mcp_tool` without risking eviction of core tools like `journal_add`.
+fn is_eager_tool(name: &str, in_mode: bool) -> bool {
+    if in_mode {
+        return true;
+    }
+    name.starts_with("journal_")
+        || name.starts_with("mindmap_")
+        || name.starts_with("flowchart_")
+        || name.starts_with("map_")
+        || name.starts_with("chrome_")
+        || matches!(
+            name,
+            "skill_list"
+                | "skill_load"
+                | "agent_list"
+                | "agent_send"
+                | "set_nick"
+                | "telegram_send"
+                | "callback_url"
+                | "callback_check"
+                | "callback_handlers"
+                | "plugins_reload"
+                | "model_list"
+                | "model_switch"
+                | "session_exit"
+        )
+}
+
 /// Answers one message; `None` for a notification, which is not answered.
 fn answer(message: &Value, tools: &[Rc<dyn Tool>], serving: &Serving) -> Option<Value> {
     let id = message.get("id")?.clone();
     let params = &message["params"];
     let result = match message["method"].as_str().unwrap_or_default() {
-        "initialize" => json!({
-            "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
-            "capabilities": {"tools": {}},
-            "serverInfo": {"name": "harness", "version": env!("CARGO_PKG_VERSION")},
-            "instructions": if serving.namespace.as_deref() == Some("mode") { MODE_INSTRUCTIONS } else { INSTRUCTIONS },
-        }),
+        "initialize" => {
+            let key = if serving.namespace.as_deref() == Some("mode") { "mcp_mode" } else { "mcp_harness" };
+            let instructions = harness_context_default::prompts::load(Some(&serving.data_dir), serving.prompt_load, key);
+            json!({
+                "protocolVersion": params["protocolVersion"].as_str().unwrap_or("2025-06-18"),
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "harness", "version": env!("CARGO_PKG_VERSION")},
+                "instructions": instructions,
+            })
+        }
         "ping" => json!({}),
         "tools/list" => {
+            let in_mode = serving.namespace.as_deref() == Some("mode");
             let list: Vec<Value> = tools
                 .iter()
                 .map(|t| t.spec())
                 .map(|s| {
-                    json!({
-                        "name": s.name.strip_prefix(MODE_PREFIX).unwrap_or(&s.name),
+                    let short = s.name.strip_prefix(MODE_PREFIX).unwrap_or(&s.name);
+                    let mut obj = json!({
+                        "name": short,
                         "description": s.description,
                         "inputSchema": s.schema,
-                        "_meta": {"antigravity/alwaysLoad": true},
-                    })
+                    });
+                    if is_eager_tool(short, in_mode) {
+                        obj["_meta"] = json!({"antigravity/alwaysLoad": true});
+                    }
+                    obj
                 })
                 .collect();
             json!({"tools": list})
@@ -257,8 +299,8 @@ pub fn serve(serving: &Serving, input: impl BufRead, mut output: impl Write) -> 
 }
 
 /// How a delegate backend is told to start the `harness` and `mode` MCP servers for this tab.
-pub fn config(program: &std::path::Path, root: &str, window: Option<&str>, tab: u64, isolated: bool) -> String {
-    let mut args = vec![json!("mcp"), json!("--root"), json!(root)];
+pub fn config(program: &std::path::Path, root: &str, window: Option<&str>, tab: u64, isolated: bool, prompt_load: PromptLoad) -> String {
+    let mut args = vec![json!("mcp"), json!("--root"), json!(root), json!("--prompt-load"), json!(prompt_load.as_str())];
     if let Some(window) = window {
         args.extend([json!("--window"), json!(window), json!("--tab"), json!(tab.to_string())]);
     }
@@ -290,7 +332,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mt-mcp-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("root")).unwrap();
-        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 200, search_max_linked: 100, isolated: false };
+        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 200, search_max_linked: 100, isolated: false, prompt_load: PromptLoad::default() };
         let messages = [
             json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}}),
             json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -309,10 +351,13 @@ mod tests {
         let listed_tools = replies[1]["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = listed_tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
         assert!(names.contains(&"journal_add") && names.contains(&"mindmap_new") && names.contains(&"telegram_send"), "{names:?}");
-        assert!(
-            listed_tools.iter().all(|t| t["_meta"]["antigravity/alwaysLoad"] == json!(true)),
-            "every harness/mode tool carries _meta.antigravity/alwaysLoad = true for eager Antigravity loading"
-        );
+        let eager: Vec<&Value> = listed_tools.iter().filter(|t| t["_meta"]["antigravity/alwaysLoad"] == json!(true)).collect();
+        let eager_names: Vec<&str> = eager.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(eager_names.contains(&"journal_add") && eager_names.contains(&"mindmap_new") && eager_names.contains(&"telegram_send"), "{eager_names:?}");
+        assert!(!eager_names.contains(&"game_invite") && !eager_names.contains(&"pasm_create"), "niche tools stay lazy to protect agy 20k budget (journal#2571)");
+        // Include ~180 bytes/tool for agy's injected toolSummary; keep eager harness tools well under 10k tokens.
+        let eager_bytes: usize = eager.iter().map(|t| t.to_string().len() + 180).sum();
+        assert!(eager_bytes / 4 <= 10_000, "eager harness tools too large ({} est. tokens): risk of agy 20k truncation", eager_bytes / 4);
         assert_eq!(replies[2]["result"]["isError"], false, "{}", replies[2]);
         assert!(replies[3]["result"]["content"][0]["text"].as_str().unwrap().contains("written over mcp"), "{}", replies[3]);
         assert_eq!(replies[4]["error"]["code"], -32602);
@@ -326,7 +371,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("mt-mcp-limit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("root")).unwrap();
-        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 2, search_max_linked: 100, isolated: false };
+        let serving = Serving { data_dir: dir.clone(), root: dir.join("root").to_string_lossy().into_owned(), window: None, namespace: None, map_max_nodes: 2, search_max_linked: 100, isolated: false, prompt_load: PromptLoad::default() };
         let call = |id: u64, name: &str, arguments: Value| json!({"jsonrpc": "2.0", "id": id, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
         let messages = [
             call(1, "mindmap_new", json!({"title": "limited"})),
@@ -364,8 +409,9 @@ mod tests {
             map_max_nodes: 200,
             search_max_linked: 100,
             isolated: false,
+            prompt_load: PromptLoad::default(),
         };
-        let mode_serving = Serving { namespace: Some("mode".into()), data_dir: dir.clone(), root: harness_serving.root.clone(), window: Some(("w1".into(), 1)), map_max_nodes: 200, search_max_linked: 100, isolated: false };
+        let mode_serving = Serving { namespace: Some("mode".into()), data_dir: dir.clone(), root: harness_serving.root.clone(), window: Some(("w1".into(), 1)), map_max_nodes: 200, search_max_linked: 100, isolated: false, prompt_load: PromptLoad::default() };
         let no_env = |_: &str| None;
         let mut offered: std::collections::HashSet<String> = tools_with_env(&harness_serving, Some(client.clone()), &no_env).unwrap().into_iter().map(|t| t.spec().name).collect();
         offered.extend(tools_with_env(&mode_serving, Some(client), &no_env).unwrap().into_iter().map(|t| t.spec().name));
@@ -389,10 +435,10 @@ mod tests {
         for name in expected {
             assert!(offered.contains(name), "delegate MCP servers missing shared tool {name:?}");
         }
-        let cfg = config(std::path::Path::new("/bin/mt"), "/r", Some("w"), 2, true);
-        assert!(cfg.contains("\"--isolated\""), "{cfg}");
-        let cfg_user = config(std::path::Path::new("/bin/mt"), "/r", Some("w"), 2, false);
-        assert!(!cfg_user.contains("\"--isolated\""), "{cfg_user}");
+        let cfg = config(std::path::Path::new("/bin/mt"), "/r", Some("w"), 2, true, PromptLoad::Strong);
+        assert!(cfg.contains("\"--isolated\"") && cfg.contains("\"--prompt-load\",\"strong\""), "{cfg}");
+        let cfg_user = config(std::path::Path::new("/bin/mt"), "/r", Some("w"), 2, false, PromptLoad::Medium);
+        assert!(!cfg_user.contains("\"--isolated\"") && cfg_user.contains("\"--prompt-load\",\"medium\""), "{cfg_user}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -426,6 +472,7 @@ mod tests {
             map_max_nodes: 200,
             search_max_linked: 100,
             isolated: false,
+            prompt_load: PromptLoad::default(),
         };
         let user_tools = tools_with_env(&user_serving, None, &env).unwrap();
         let list_tool = user_tools.iter().find(|t| t.spec().name == "skill_list").unwrap();

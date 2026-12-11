@@ -1,0 +1,1 @@
+PLAN MODE: read-only + journal/maps/docs only. Ask user-only choices via `ask_user`. Update touched journal/maps (CON-196), tie plan to prior graph (`refs`/`journal#N`/`map_link`, CON-227), create todos with test protocols, update/add a mind map (`refs`) and flowchart, then call `mode__plan_exit`.

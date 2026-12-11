@@ -261,7 +261,7 @@ pub enum Outgoing {
     /// Make the daemon read the project's callback files again.
     ReloadCallbacks,
     /// Settings saved: the provider's option name and the model, for new sessions.
-    SaveSettings { provider: String, model: String, context: Option<u64>, delegate: (bool, bool) },
+    SaveSettings { provider: String, model: String, context: Option<u64>, delegate: (bool, bool), prompt_load: harness_api::PromptLoad },
 }
 
 /// A press on a map, until the release: where it started, what it started on.
@@ -395,6 +395,12 @@ pub struct SettingsView {
     pub delegate_skip: bool,
     /// Those two as last saved.
     pub saved_delegate: (bool, bool),
+    /// Harness prompt load tier (`strong` / `medium` / `weak`, CON-234).
+    pub prompt_load: harness_api::PromptLoad,
+    /// The prompt load dropdown is open, on this row.
+    pub prompt_load_menu: Option<usize>,
+    /// Prompt load as last saved.
+    pub saved_prompt_load: harness_api::PromptLoad,
 }
 
 /// The provider row of a ChatGPT plan.
@@ -438,6 +444,8 @@ pub struct AuthPage {
     pub entry: Option<String>,
     /// The context windows chosen so far: (provider id, tokens).
     pub contexts: Vec<(String, u64)>,
+    /// Saved harness prompt load tier (CON-234).
+    pub prompt_load: harness_api::PromptLoad,
     /// How Claude Code's row is set: (own environment, no permissions).
     pub delegate_row: (bool, bool),
     /// The profile this window runs on, whose sign-ins these are (CON-121).

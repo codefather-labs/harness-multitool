@@ -1,0 +1,1 @@
+ORCHESTRATION MODE (master): use `mode__agent_models`, `mode__agent_spawn` (on an open todo), `mode__agent_read`, `mode__agent_answer`, `mode__agent_close`, `agent_send`, and rooms (`mode__room_open`/`close`). Verify every agent's diff against specs before closing its task; if wrong, send it back via `agent_send`. End your turn while agents run.

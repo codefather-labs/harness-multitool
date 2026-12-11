@@ -587,7 +587,8 @@ impl DaemonHost {
                 if pipeline {
                     window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "agent".into(), ..Default::default() });
                 }
-                Ok(json!({"text": format!("{when}{} Until the plan is approved, write nothing but the journal, maps and docs.{}", if pipeline { format!(" {}", harness_core::engine::PLAN_AND_PIPELINE_ON) } else { String::new() }, harness_context_default::PLAN_RULES)}))
+                let rules = harness_context_default::tiered_rules(Some(&self.data_dir), window.settings.prompt_load, "plan_rules");
+                Ok(json!({"text": format!("{when}{} Until the plan is approved, write nothing but the journal, maps and docs.{rules}", if pipeline { format!(" {}", harness_core::engine::PLAN_AND_PIPELINE_ON) } else { String::new() })}))
             }
             "mode__pipeline" => {
                 let on = op["on"].as_bool().ok_or("on is required: true or false")?;
@@ -715,7 +716,8 @@ impl DaemonHost {
                     return Err(harness_core::engine::PIPELINE_KEEPS_DEBUG.to_string());
                 }
                 window.sessions.step_debug(tab, on);
-                Ok(if on { json!({"text": format!("Debug mode is on.{}", harness_context_default::STEP_DEBUG_RULES)}) } else { json!({"text": "Debug mode is off."}) })
+                let rules = harness_context_default::tiered_rules(Some(&self.data_dir), window.settings.prompt_load, "debug_rules");
+                Ok(if on { json!({"text": format!("Debug mode is on.{rules}")}) } else { json!({"text": "Debug mode is off."}) })
             }
         }
     }
@@ -738,7 +740,8 @@ impl DaemonHost {
                         orchestra.on.remove(&session);
                     }
                     self.save_orchestra(&orchestra);
-                    Ok(if on { json!({"role_on": true, "text": format!("Orchestration mode is on.{}", harness_context_default::MASTER_RULES)}) } else { json!({"role_off": true, "text": "Orchestration mode is off. Your agents stay until you close them."}) })
+                    let rules = harness_context_default::tiered_rules(Some(&self.data_dir), window.settings.prompt_load, "master_rules");
+                    Ok(if on { json!({"role_on": true, "text": format!("Orchestration mode is on.{rules}")}) } else { json!({"role_off": true, "text": "Orchestration mode is off. Your agents stay until you close them."}) })
                 }
                 "mode__agent_models" => {
                     self.master_of_tab(window, tab)?;
@@ -859,7 +862,9 @@ impl DaemonHost {
                 let (topic, goal) = (room["topic"].as_str().unwrap_or_default().to_string(), room["goal"].as_str().unwrap_or_default().to_string());
                 let members: Vec<String> = room["members"].as_array().map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default();
                 let joined = self.rooms.lock().expect("rooms").rooms.last().map(|r| r.members.iter().skip(1).map(|m| m.session.clone()).collect::<Vec<_>>()).unwrap_or_default();
-                let invitation = format!("You are invited to the room '{topic}' ({}), with {}.{}\n\n{}", room["room"].as_str().unwrap_or_default(), members.join(", "), if goal.is_empty() { String::new() } else { format!(" Its goal: {goal}") }, crate::rooms::MEMBER_RULES);
+                let tier = windows.get(id).map(|w| w.settings.prompt_load).unwrap_or_default();
+                let room_rules = crate::rooms::member_rules(Some(&self.data_dir), tier);
+                let invitation = format!("You are invited to the room '{topic}' ({}), with {}.{}\n\n{room_rules}", room["room"].as_str().unwrap_or_default(), members.join(", "), if goal.is_empty() { String::new() } else { format!(" Its goal: {goal}") });
                 let deliveries: Vec<crate::rooms::Delivery> = joined.into_iter().map(|session| crate::rooms::Delivery { session, label: format!("room:{topic}"), text: invitation.clone(), as_user: false }).collect();
                 Self::deliver(windows, &deliveries);
                 if let Some(window) = windows.get_mut(id) {
@@ -1002,7 +1007,7 @@ impl DaemonHost {
             self.save_orchestra(&orchestra);
         }
         window.sessions.role(tab, Some("slave".to_string()), Some(master_name.clone()), Some(task));
-        window.sessions.inbound(tab, harness_api::HARNESS_LABEL.to_string(), format!("You have just been started as an agent working for the orchestrator {master_name}. Your task is journal#{task}. Read the agent workflow specification, {}, read the entry with journal_get, and work on it now.", crate::agent_workflow_file(&self.data_dir.to_string_lossy())));
+        window.sessions.inbound(tab, harness_api::HARNESS_LABEL.to_string(), format!("You have just been started as an agent working for the orchestrator {master_name}. Your task is journal#{task}. Read the agent workflow specification, {}, read the entry with journal_get, and work on it now.", crate::agent_workflow_file_for(&self.data_dir.to_string_lossy(), window.settings.prompt_load)));
         Ok(json!({"ok": true}))
     }
 

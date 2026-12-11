@@ -1,0 +1,1 @@
+Telegram dashboard tunnel: ask user via `ask_user` to choose `'site'` (harness-multitool.dev relay, zero install) or `'ngrok'` (needs ngrok authtoken + free domain); confirm 'should work now' once open.

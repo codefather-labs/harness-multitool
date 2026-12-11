@@ -52,6 +52,10 @@ pub enum Target {
     ModelRow,
     /// A row of the open dropdown.
     ModelChoice(usize),
+    /// The prompt load row: opens the 3-tier dropdown (CON-234).
+    PromptLoadRow,
+    /// A row of the open prompt load dropdown (CON-234).
+    PromptLoadChoice(usize),
     ContextRow,
     DelegateOwn,
     DelegateSkip,
@@ -217,8 +221,10 @@ fn workspace(f: &mut Frame, area: Rect, s: &AppState, w: &Workspace, t: &Theme, 
     widgets::background(f, Rect { height: running, ..queue }, t, &v.background, v.background_now_ms);
     let queue = Rect { y: queue.y + running, height: queue.height - running, ..queue };
     match &v.question {
-        Some((question, cursor)) if !v.generating => widgets::question(f, queue, t, question, *cursor),
-        _ => widgets::queue(f, queue, t, &v.queued),
+        // journal#2571: render an open `ask_user` card even while `v.generating == true`
+        // (e.g. `agy acp` holding a turn open for background tasks), matching `input.rs` (journal#2503).
+        Some((question, cursor)) => widgets::question(f, queue, t, question, *cursor),
+        None => widgets::queue(f, queue, t, &v.queued),
     }
     let [input, _, button] =
         Layout::horizontal([Constraint::Fill(1), Constraint::Length(1), Constraint::Length(14)]).areas(inset(bottom));
@@ -576,5 +582,34 @@ mod reconnecting_tests {
         assert_ne!(bar(&first).find('█'), bar(&later).find('█'), "the lit part moved");
         assert_eq!(pulse_at(20, 4, 0), 0);
         assert!((0..400).all(|n| pulse_at(20, 4, n * 80) <= 16), "it stays inside the bar");
+    }
+
+    /// journal#2571: an open `ask_user` card renders even while `v.generating == true`
+    /// (e.g. `agy acp` keeping a turn open for background tasks).
+    #[test]
+    fn question_card_renders_while_generating() {
+        let mut app = crate::fixtures::question_options();
+        let crate::model::Mode::Session(ref mut w) = app.mode else { panic!("session fixture") };
+        {
+            let v = w.view_mut();
+            v.generating = true;
+            v.question = Some((
+                harness_api::question::Question {
+                    text: "Pick a pool strategy?".into(),
+                    options: vec![
+                        harness_api::question::QuestionOption { label: "Fill from EU/APAC".into(), description: None },
+                        harness_api::question::QuestionOption { label: "Keep 30 Americas".into(), description: None },
+                    ],
+                },
+                0,
+            ));
+        }
+        assert!(widgets::panel_height(w.view(), 80) >= 4, "panel_height must reserve rows for question while generating");
+        let theme = crate::theme::Theme::builtin("dark").unwrap();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| { draw(f, &app, &theme); }).unwrap();
+        let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(screen.contains("Pick a pool strategy?"), "question text missing while generating:\n{screen}");
+        assert!(screen.contains("Fill from EU/APAC") && screen.contains("Keep 30 Americas"), "question options missing:\n{screen}");
     }
 }

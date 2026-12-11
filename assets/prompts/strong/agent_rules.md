@@ -1,0 +1,1 @@
+Harness modes (`mode__plan_enter`/`mode__plan_exit`, `mode__debug`, `mode__orchestrate`) govern non-trivial work: plan first before edits, verify in debug mode, and record evidence in the journal. Always pass `also` (2–6 synonyms/terms) to `journal_search` (CON-227).

@@ -510,6 +510,9 @@ enum Command {
         /// Isolated delegate or orchestra slave (`CON-61`, `CON-108`).
         #[arg(long)]
         isolated: bool,
+        /// Prompt load tier (`strong` / `medium` / `weak`, CON-234).
+        #[arg(long)]
+        prompt_load: Option<String>,
     },
     /// Create what is missing of docs/ and .harness/, overwriting nothing.
     Init,
@@ -930,13 +933,14 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
-        Command::Mcp { root, window, tab, namespace, isolated } => {
+        Command::Mcp { root, window, tab, namespace, isolated, prompt_load } => {
             // Each server reads the config file as it starts: the limit it holds is the one saved then (CON-114).
             let (map_max_nodes, broken) = config::map_limit();
             if let Some(broken) = broken {
                 eprintln!("{broken}");
             }
-            let serving = harness_session::mcp::Serving { data_dir: config::data_dir()?, root, window: window.zip(tab), namespace, map_max_nodes, search_max_linked: config::search_page(), isolated };
+            let prompt_load = prompt_load.as_deref().and_then(harness_api::PromptLoad::parse).unwrap_or_else(config::prompt_load);
+            let serving = harness_session::mcp::Serving { data_dir: config::data_dir()?, root, window: window.zip(tab), namespace, map_max_nodes, search_max_linked: config::search_page(), isolated, prompt_load };
             harness_session::mcp::serve(&serving, std::io::stdin().lock(), std::io::stdout().lock()).map_err(|e| anyhow!(e))
         }
         Command::Chrome { action } => {
@@ -2502,6 +2506,7 @@ impl Live {
         // A row not there yet starts in the user's own environment, asking permissions.
         page.delegate_row = session.providers.get("claude-code").map_or((true, false), |row| (row["environment"] == "user", row["permissions"] == "skip"));
         page.contexts = session.providers.iter().filter(|(_, row)| row["context_chosen"] == true).filter_map(|(id, row)| Some((id.clone(), row["context_window"].as_u64()?))).collect();
+        page.prompt_load = session.prompt_load;
         page.ollama_url = provider_base_url(&session, "ollama");
         if let Ok(dir) = config::data_dir() {
             (page.signed_in, page.plan_status) = harness_auth_chatgpt::status(&harness_session_store(&dir));
@@ -2783,13 +2788,16 @@ impl Live {
     }
 
     fn save_settings(&mut self, provider: &str, model: &str, context: Option<u64>, chosen: Option<u64>) -> Result<()> {
-        self.save_settings_with(provider, model, context, chosen, None)
+        self.save_settings_with(provider, model, context, chosen, None, None)
     }
 
-    fn save_settings_with(&mut self, provider: &str, model: &str, context: Option<u64>, chosen: Option<u64>, delegate: Option<(bool, bool)>) -> Result<()> {
+    fn save_settings_with(&mut self, provider: &str, model: &str, context: Option<u64>, chosen: Option<u64>, delegate: Option<(bool, bool)>, prompt_load: Option<harness_api::PromptLoad>) -> Result<()> {
         let mut c = config::load()?;
         c.session.provider = provider.to_string();
         c.session.model = model.to_string();
+        if let Some(tier) = prompt_load {
+            c.session.prompt_load = tier;
+        }
         if provider == "claude-code" {
             c.session.providers.entry("claude-code".to_string()).or_insert_with(|| serde_json::json!({"kind": "claude-code", "context_window": 200_000}));
         }
@@ -3830,7 +3838,7 @@ impl Live {
                     let note = self.reload_daemon();
                     w.view_mut().transcript.push(frontend_tui::model::Item::Tips { label: "CALLBACKS".into(), lines: vec![note] });
                 }
-                Outgoing::SaveSettings { provider, model, context: chosen, delegate } => {
+                Outgoing::SaveSettings { provider, model, context: chosen, delegate, prompt_load } => {
                     let provider = provider_id(&provider);
                     // CON-144: a conversation being moved is not moved again until it is done.
                     if let Some(m) = w.moving.iter().find(|m| m.tab == w.tabs[w.active].id) {
@@ -3842,14 +3850,14 @@ impl Live {
                     let tab = w.tabs[w.active].id;
                     let now = self.sessions.choice_of(tab).map_or_else(|| (self.provider.clone(), self.model.clone()), |c| (c.provider, c.model));
                     let previous = Some(now).filter(|(p, m)| (p, m) != (&provider, &model));
-                    let note = match self.save_settings_with(&provider, &model, context, chosen, Some(delegate)) {
+                    let note = match self.save_settings_with(&provider, &model, context, chosen, Some(delegate), Some(prompt_load)) {
                         Ok(()) => {
                             self.previous_adapter = previous;
                             self.apply_to_tab(w, tab, &provider, &model);
                             // The settings open next time as they were saved.
                             w.auth = Some(self.auth_page(w.auth.take()));
                             let model = if model.is_empty() { "its own default model".to_string() } else { model.clone() };
-                            format!("This conversation and new ones use {provider} / {model}. Other conversations stay on theirs.")
+                            format!("This conversation and new ones use {provider} / {model} (prompt load: {}). Other conversations stay on theirs.", prompt_load.as_str())
                         }
                         Err(e) => format!("Could not save the settings: {e}"),
                     };

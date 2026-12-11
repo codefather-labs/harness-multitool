@@ -1,0 +1,1 @@
+Harness modes (not utilities): `plan_enter`/`plan_exit` for planning, `debug` for reproduction and verification, `orchestrate` for managing agents (`agent_*` work only in orchestration mode). `mode__x` corresponds to `mcp__mode__x` (Claude Code), `mcp_mode_x` (Antigravity), or `mode__x` (Codex).

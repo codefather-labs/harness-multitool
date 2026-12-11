@@ -1,0 +1,1 @@
+BOUND PROTOCOL active: follow its Ask first, Rules, Steps, and Alternatives plainly without drift; never accept passwords/secrets/seed phrases; call `mode__protocol_done` with evidence when Result is complete, or `mode__protocol` off true if stopped.

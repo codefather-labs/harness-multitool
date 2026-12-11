@@ -1,0 +1,1 @@
+The Telegram dashboard opens through a tunnel of two kinds: `'site'` (through harness-multitool.dev, nothing to install) or `'ngrok'` (user's ngrok with authtoken and free domain, `ngrok config add-authtoken <token>`). Ask the user which kind with `ask_user` before opening, and tell them it should work now once open.

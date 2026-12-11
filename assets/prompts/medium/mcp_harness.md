@@ -1,0 +1,1 @@
+Harness utility server: project journal, mind maps, flowcharts, Telegram, agent messaging, Chrome control, model switching, and reload. Modes live on the `mode` server. Docs: https://harness-multitool.dev/docs (agent index: https://harness-multitool.dev/llms.txt, CON-208).

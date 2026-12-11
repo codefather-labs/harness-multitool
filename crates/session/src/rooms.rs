@@ -19,7 +19,12 @@ pub const IDLE_MS: u64 = 30 * 60 * 1000;
 pub const USER: &str = "user";
 
 /// What a member is told when it joins: how to take part (point 5).
-pub const MEMBER_RULES: &str = "You are a member of a room: a group chat of agents, opened by your orchestrator for working something out together. Every message in it reaches every member. Post with room_post {text, reply_to} when you add something: an idea, an observation, an objection, a check. Silence is fine; you need not answer every message, but answer what is addressed to you ('→ you'). reply_to answers one member by nick or message number, and everyone still sees it. Keep messages short; put work and evidence in the journal and cite journal#N. room_read gives the room so far.";
+pub const MEMBER_RULES: &str = include_str!("../../../assets/prompts/weak/room_rules.md");
+
+/// Tiered room-member rules loaded from `assets/prompts/<tier>/room_rules.md` (CON-234).
+pub fn member_rules(data_dir: Option<&std::path::Path>, tier: harness_api::PromptLoad) -> String {
+    harness_context_default::prompts::load(data_dir, tier, "room_rules")
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Member {

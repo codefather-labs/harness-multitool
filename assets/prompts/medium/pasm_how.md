@@ -1,0 +1,1 @@
+PASM (CON-216): an outside client drives flowchart runs via daemon callbacks `[callback:pasm:<pipeline>]` (state instructions from `.harness/pasm/<pipeline>/states/<state>.md`, then callback data). Answer each step with `pasm_reply`; end-node replies finish the run and start the next.

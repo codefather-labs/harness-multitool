@@ -532,7 +532,11 @@ impl Agy {
                 }
                 let env_arr: Vec<Value> = env_map.into_iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
                 let mut entry = json!({"name": name, "command": command, "args": args, "env": env_arr});
-                if matches!(name.as_str(), "harness" | "mode") {
+                // Keep `"mode"` forced eager (16 small tools); `"harness"` uses per-tool
+                // `_meta["antigravity/alwaysLoad"]` so core tools stay eager while niche tools
+                // (`game_*`, `pasm_*`, `protocol_*`, etc.) stay lazy and never push `agy` past
+                // its 20,000-token `CustomizationBudget` (CON-229, journal#2571).
+                if name == "mode" {
                     entry["_meta"] = json!({"forceAllToolsEager": true});
                 }
                 list.push(entry);
@@ -682,7 +686,7 @@ impl Agy {
             params["additionalDirectories"] = json!([dir]);
         }
         let mut antigravity_meta = serde_json::Map::new();
-        antigravity_meta.insert("eagerMcpServers".to_string(), json!(["harness", "mode"]));
+        antigravity_meta.insert("eagerMcpServers".to_string(), json!(["mode"]));
         if let Some(system) = request.system.filter(|s| !s.is_empty()) {
             antigravity_meta.insert("systemPrompt".to_string(), json!({"append": system}));
         }
@@ -1271,7 +1275,7 @@ mod tests {
         assert!(names.contains(&"harness") && names.contains(&"mode") && names.contains(&"custom"));
         let harness_srv = servers.iter().find(|s| s["name"] == "harness").unwrap();
         assert_eq!(harness_srv["command"], "/bin/mt", "harness's own server wins over user's");
-        assert_eq!(harness_srv["_meta"]["forceAllToolsEager"], json!(true), "harness is marked eager");
+        assert!(harness_srv.get("_meta").is_none(), "harness uses per-tool antigravity/alwaysLoad instead of forceAllToolsEager (journal#2571)");
         let mode_srv = servers.iter().find(|s| s["name"] == "mode").unwrap();
         assert_eq!(mode_srv["_meta"]["forceAllToolsEager"], json!(true), "mode is marked eager");
         let custom_srv = servers.iter().find(|s| s["name"] == "custom").unwrap();
@@ -1381,7 +1385,7 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
     elif method in ("session/new", "session/resume", "session/fork"):
         eager = m["params"].get("_meta", {}).get("antigravity", {}).get("eagerMcpServers")
-        assert eager == ["harness", "mode"], f"expected eagerMcpServers, got {eager}"
+        assert eager == ["mode"], f"expected eagerMcpServers=['mode'], got {eager}"
         sid = m["params"].get("sessionId") or sid
         send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid}})
     elif method in ("session/set_model", "session/set_mode", "session/close"):
