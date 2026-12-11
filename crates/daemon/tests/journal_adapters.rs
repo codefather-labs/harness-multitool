@@ -114,7 +114,7 @@ fn run_backend_conformance(client: &Client, data_dir: &Path, root: &str, other_r
         json!({
             "op": "journal_add",
             "entry": {
-                "body": format!("Todo step 2 waiting on blocker, mentions Cypher_BM25_Token_Alpha."),
+                "body": "Todo step 2 waiting on blocker, mentions Cypher_BM25_Token_Alpha.",
                 "category": "todo",
                 "tags": ["storage"],
                 "flags": ["todo"],
