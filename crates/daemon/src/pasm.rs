@@ -370,11 +370,28 @@ impl Store {
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch("PRAGMA journal_mode=WAL;")?;
         conn.execute_batch(SCHEMA)?;
+        let has_col = |table: &str, col: &str| -> bool {
+            conn.prepare(&format!("PRAGMA table_info({table})"))
+                .and_then(|mut st| {
+                    let cols: rusqlite::Result<Vec<String>> = st.query_map([], |r| r.get::<_, String>(1))?.collect();
+                    cols
+                })
+                .map(|cols| cols.iter().any(|c| c == col))
+                .unwrap_or(false)
+        };
         // A store made before iterations had tools_ms / attempts or callbacks had handed_ms.
-        let _ = conn.execute_batch("ALTER TABLE iterations ADD COLUMN tools_ms INTEGER;");
-        let _ = conn.execute_batch("ALTER TABLE callbacks ADD COLUMN handed_ms INTEGER;");
-        let _ = conn.execute_batch("ALTER TABLE iterations ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1;");
-        let _ = conn.execute_batch("UPDATE callbacks SET handed_ms = delivered_ms WHERE handed_ms IS NULL AND delivered_ms IS NOT NULL;");
+        if !has_col("iterations", "tools_ms") {
+            let _ = conn.execute_batch("ALTER TABLE iterations ADD COLUMN tools_ms INTEGER;");
+        }
+        if !has_col("callbacks", "handed_ms") {
+            let _ = conn.execute_batch(
+                "ALTER TABLE callbacks ADD COLUMN handed_ms INTEGER;
+                 UPDATE callbacks SET handed_ms = delivered_ms WHERE handed_ms IS NULL AND delivered_ms IS NOT NULL;",
+            );
+        }
+        if !has_col("iterations", "attempts") {
+            let _ = conn.execute_batch("ALTER TABLE iterations ADD COLUMN attempts INTEGER NOT NULL DEFAULT 1;");
+        }
         Ok(Store { conn })
     }
 
@@ -445,7 +462,7 @@ impl Store {
         let uuid = body["uuid"].as_str().unwrap_or_default();
         let key = body["idempotent_id"].as_str().unwrap_or_default();
         let named = body["state"].as_str().and_then(|s| template.state(s)).map(|s| s.node);
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         if tx.query_row("SELECT 1 FROM callbacks WHERE uuid = ?1", params![uuid], |_| Ok(())).optional()?.is_some() {
             return Ok(Outcome::Duplicate);
         }
@@ -496,7 +513,7 @@ impl Store {
     /// Runs with no agent yet are given to free pool sessions, the longest free first, oldest run
     /// first (INV-28). Answers the runs given.
     pub fn assign(&mut self, project: &str, pipeline: &str) -> Sql<Vec<Run>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let waiting: Vec<String> = {
             let mut st = tx.prepare("SELECT id FROM runs WHERE project = ?1 AND pipeline = ?2 AND session IS NULL AND closed_ms IS NULL ORDER BY opened_ms, rowid")?;
             st.query_map(params![project, pipeline], |r| r.get(0))?.collect::<Sql<_>>()?
@@ -521,7 +538,7 @@ impl Store {
     /// the run waits for its reply. For a new node callback, opens its iteration and moves the run
     /// there, leaving `handed_ms` and `delivered_ms` unset until each step completes (INV-26).
     pub fn prepare_delivery(&mut self, run: &str, now_ms: i64) -> Sql<Option<Callback>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let Some(r) = tx.query_row(&format!("SELECT {RUN_COLUMNS} FROM runs WHERE id = ?1"), params![run], run_of).optional()? else { return Ok(None) };
         if r.session.is_none() || r.closed_ms.is_some() {
             return Ok(None);
@@ -597,7 +614,7 @@ impl Store {
     /// `session_callbacks.json` into memory (`delivered_ms IS NOT NULL`), keeping the same
     /// iteration number `n` and incrementing `attempts` up to `max_attempts` (INV-26).
     pub fn redeliver_interrupted(&mut self, session_filter: Option<&str>, max_attempts: i64) -> Sql<Vec<String>> {
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let interrupted: Vec<(String, i64, String, i64)> = {
             let mut st = tx.prepare(
                 "SELECT i.run, i.n, c.uuid, i.attempts
@@ -740,7 +757,7 @@ impl Store {
     /// tries. Answers how many runs went.
     pub fn sweep(&mut self, keep_days: u64, now_ms: i64) -> Sql<usize> {
         let before = now_ms - (keep_days as i64) * 86_400_000;
-        let tx = self.conn.transaction()?;
+        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let old: Vec<String> = {
             let mut st = tx.prepare("SELECT id FROM runs WHERE closed_ms IS NOT NULL AND closed_ms < ?1")?;
             st.query_map(params![before], |r| r.get(0))?.collect::<Sql<_>>()?

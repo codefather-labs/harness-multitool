@@ -269,13 +269,22 @@ impl Daemon {
 
     fn pasm_send_from(&self, run: &pasm::Run, iteration: i64, body: Value, from_attempt: i64) {
         let Ok(Some(token)) = self.with_pasm(|s| s.token(&run.project, &run.pipeline)) else { return };
-        let (data_dir, run) = (self.data_dir.clone(), run.clone());
+        let (pasm, run) = (std::sync::Arc::downgrade(&self.pasm), run.clone());
         std::thread::spawn(move || {
             let text = body.to_string();
             let sig = signature(&token, &text);
             let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(Duration::from_secs(30))).build().into();
-            let Ok(store) = pasm::Store::open(&data_dir) else { return };
+            let record_try = |attempt: i64, status: Option<u16>, err: Option<&str>| {
+                if let Some(lock) = pasm.upgrade()
+                    && let Some(store) = lock.lock().expect("pasm").as_mut()
+                {
+                    let _ = store.reply_try(&run.id, iteration, attempt, now_ms() as i64, status, err);
+                }
+            };
             for (attempt, wait) in [(1, 0u64), (2, 1), (3, 5)] {
+                if pasm.upgrade().is_none() {
+                    return;
+                }
                 if attempt < from_attempt {
                     continue;
                 }
@@ -285,13 +294,13 @@ impl Daemon {
                 match agent.post(&run.reply_url).header("content-type", "application/json").header("x-multitool-signature", &sig).send(text.as_str()) {
                     Ok(reply) => {
                         let status = reply.status().as_u16();
-                        let _ = store.reply_try(&run.id, iteration, attempt, now_ms() as i64, Some(status), None);
+                        record_try(attempt, Some(status), None);
                         if status < 500 {
                             return;
                         }
                     }
                     Err(e) => {
-                        let _ = store.reply_try(&run.id, iteration, attempt, now_ms() as i64, None, Some(&e.to_string()));
+                        record_try(attempt, None, Some(&e.to_string()));
                     }
                 }
                 if attempt == 2 {

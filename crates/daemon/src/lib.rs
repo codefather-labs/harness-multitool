@@ -297,7 +297,7 @@ pub struct Daemon {
     /// The dashboards' tunnels running now, by project (CON-215).
     tunnels: Mutex<HashMap<String, tunnels::Running>>,
     /// PASM pipelines' runs, routes and history (CON-216); None until PASM is first used.
-    pasm: Mutex<Option<pasm::Store>>,
+    pasm: Arc<Mutex<Option<pasm::Store>>>,
     /// When closed PASM runs were last swept.
     pasm_swept: Mutex<Option<std::time::Instant>>,
     /// Memory calls served, for `multitool daemon --status`.
@@ -542,7 +542,7 @@ impl Daemon {
             tunnels: Mutex::new(HashMap::new()),
             // Opened when PASM is first used: an open file would keep the data folder from being
             // removed on Windows (CON-155's stop when the folder goes).
-            pasm: Mutex::new(None),
+            pasm: Arc::new(Mutex::new(None)),
             pasm_swept: Mutex::new(None),
             memory_ops: std::sync::atomic::AtomicU64::new(0),
             telegram: Mutex::new(None),
@@ -1224,6 +1224,7 @@ impl Daemon {
         for running in self.tunnels.lock().expect("tunnels").values() {
             running.stop();
         }
+        *self.pasm.lock().expect("pasm") = None;
     }
 
     /// How many clients are connected on the local socket.
@@ -2653,8 +2654,11 @@ impl Daemon {
     /// An event naming a node the chart lacks is recorded as off-chart, never added to it.
     /// The registered windows of the tabs that hold `session` now (CON-216).
     pub(crate) fn tab_windows_of(&self, session: &str) -> Vec<String> {
-        let Some(host) = self.host() else { return Vec::new() };
         let tabs: Vec<(String, String, u64)> = self.state.lock().expect("daemon state").windows.values().filter_map(|w| w.tab.clone().map(|(h, t)| (w.id.clone(), h, t))).collect();
+        if tabs.is_empty() {
+            return Vec::new();
+        }
+        let Some(host) = self.conversations() else { return Vec::new() };
         tabs.into_iter().filter(|(_, h, t)| host.session_of(h, *t).as_deref() == Some(session)).map(|(id, _, _)| id).collect()
     }
 
