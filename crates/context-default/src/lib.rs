@@ -416,7 +416,7 @@ mod tests {
     fn a_bound_protocol_brings_its_rules_and_text() {
         let bound = harness_api::BoundProtocol { name: "one-page".into(), title: "A page".into(), source: "the library".into(), text: "## Goal\nOne page, the person's own.".into() };
         let section = protocol_section(&bound);
-        assert!(section.starts_with(PROTOCOL_RULES) && section.contains("The protocol one-page (A page), from the library:") && section.ends_with("One page, the person's own."));
+        assert!(section.starts_with(PROTOCOL_RULES.trim_end()) && section.contains("The protocol one-page (A page), from the library:") && section.ends_with("One page, the person's own."));
         assert!(PROTOCOL_RULES.contains("seed phrase") && PROTOCOL_RULES.contains("mode__protocol_done") && PROTOCOL_RULES.contains("drift") && PROTOCOL_RULES.contains("Alternatives"));
     }
 
