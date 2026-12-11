@@ -350,10 +350,21 @@ impl Client {
     /// [`REPLY_WAIT`] for its reply, after which the daemon counts as lost (CON-132); elsewhere it
     /// waits while the connection is down (CON-131).
     pub fn request(&self, method: &str, path: &str, query: &str, body: &str) -> Result<(u16, Value), String> {
+        let in_hook = IN_HOOK.with(|h| h.get());
+        self.request_with(method, path, query, body, WINDOW.load(Ordering::SeqCst) && !in_hook, in_hook)
+    }
+
+    /// One request that never waits while the connection is down and bounds the reply by
+    /// [`REPLY_WAIT`], even outside a window (e.g. a local daemon forwarding to a shared daemon,
+    /// journal#2496).
+    pub fn request_now(&self, method: &str, path: &str, query: &str, body: &str) -> Result<(u16, Value), String> {
+        let in_hook = IN_HOOK.with(|h| h.get());
+        self.request_with(method, path, query, body, !in_hook, in_hook)
+    }
+
+    fn request_with(&self, method: &str, path: &str, query: &str, body: &str, window: bool, in_hook: bool) -> Result<(u16, Value), String> {
         let id = self.inner.next.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
-        let in_hook = IN_HOOK.with(|h| h.get());
-        let window = WINDOW.load(Ordering::SeqCst) && !in_hook;
         {
             let mut link = self.inner.link.lock().expect("link");
             while !(link.ready || in_hook && link.writer.is_some()) {

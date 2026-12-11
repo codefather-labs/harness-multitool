@@ -1863,7 +1863,7 @@ impl Daemon {
             if !client.current() {
                 return None;
             }
-            let (status, r) = client.request("POST", "/register", "", &json!({"root": root, "remote": origin}).to_string()).ok()?;
+            let (status, r) = client.request_now("POST", "/register", "", &json!({"root": root, "remote": origin}).to_string()).ok()?;
             (status == 200).then(|| r["window"].as_str().map(str::to_string)).flatten()
         };
         // On a thread of its own: a window's registration never waits for it (CON-132).
@@ -1927,7 +1927,7 @@ impl Daemon {
             // The session it came from, so the team feed does not tell it its own news.
             o.insert("origin_session".to_string(), json!(session));
         }
-        match client.request("POST", "/memory", "", &input.to_string()) {
+        match client.request_now("POST", "/memory", "", &input.to_string()) {
             Ok((status, reply)) => (status, reply),
             Err(e) => (503, json!({"error": format!("the shared daemon at {url}: {e}: nothing was written")})),
         }
