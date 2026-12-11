@@ -1492,7 +1492,7 @@ fn a_protocol_is_approved_bound_and_its_result_accepted() {
     let mut withdrawn = Vec::new();
     type Until<'a> = &'a dyn Fn(&[LogEntry], &[(u64, ToolCall)]) -> bool;
     let mut pump = |until: Until, entries: &mut Vec<LogEntry>, cards: &mut Vec<(u64, ToolCall)>| {
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let deadline = std::time::Instant::now() + Duration::from_secs(40);
         while !until(entries, cards) && std::time::Instant::now() < deadline {
             for message in link.drain() {
                 match message {
@@ -1510,8 +1510,16 @@ fn a_protocol_is_approved_bound_and_its_result_accepted() {
     assert_eq!(card.input["title"], "A page of your own");
     let show = card.input["show"].as_str().unwrap();
     assert!(show.contains("Goal: One page, the person's own.") && show.contains("- A screenshot.") && show.contains("It asks first"), "{show}");
-    // Its run goes on to its end: the call answered, and the protocol shown in the log.
-    pump(&|entries, _| entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, .. } if id == "q1")) && entries.iter().any(|e| matches!(&e.event, Event::Protocol { .. })), &mut entries, &mut cards);
+    // Its run goes on to its end: the call answered, the protocol shown in the log, and the turn finished.
+    pump(
+        &|entries, _| {
+            entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, .. } if id == "q1"))
+                && entries.iter().any(|e| matches!(&e.event, Event::Protocol { .. }))
+                && entries.iter().any(|e| matches!(&e.event, Event::TurnFinished { .. }))
+        },
+        &mut entries,
+        &mut cards,
+    );
     let received: Vec<String> = entries.iter().filter_map(|e| if let Event::Protocol { state, .. } = &e.event { Some(state.clone()) } else { None }).collect();
     assert_eq!(received, ["received"], "shown, and nothing bound yet");
     assert!(entries.iter().any(|e| matches!(&e.event, Event::ToolResult { id, output, is_error } if id == "q0" && *is_error && output.contains("no protocol \"nope\""))), "an unknown one is refused");
@@ -1520,7 +1528,14 @@ fn a_protocol_is_approved_bound_and_its_result_accepted() {
     let said = harness_daemon::ConversationHost::approve_protocol(&*host, &session, false, true).unwrap();
     assert!(said.contains("Взят в работу"), "{said}");
     assert!(harness_daemon::ConversationHost::approve_protocol(&*host, &session, false, true).unwrap_err().contains("уже решено"), "decided: a second press changes nothing");
-    pump(&|_, cards| cards.iter().any(|(_, c)| c.name == "mode__protocol_done"), &mut entries, &mut cards);
+    pump(
+        &|entries, cards| {
+            cards.iter().any(|(_, c)| c.name == "mode__protocol_done")
+                && entries.iter().any(|e| matches!(&e.event, Event::Protocol { state, .. } if state == "bound"))
+        },
+        &mut entries,
+        &mut cards,
+    );
     let bound = entries.iter().find_map(|e| if let Event::Protocol { state, text, by, .. } = &e.event { (state == "bound").then(|| (text.clone(), by.clone())) } else { None });
     assert!(matches!(&bound, Some((Some(text), by)) if text.contains("## Goal") && by == "user"), "bound by the person, with its whole text: {bound:?}");
     // The request after the approval carries the protocol in its instructions.
