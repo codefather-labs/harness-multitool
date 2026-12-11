@@ -69,9 +69,16 @@ impl Store {
         }
     }
 
-    /// Keeps a callback for a session not open: the oldest goes past the limit, and is answered.
+    /// Keeps a callback for a session not open: deduplicated by `uuid` so a redelivery never queues
+    /// twice; the oldest goes past the limit, and is answered.
     pub fn push(&mut self, session: &str, queued: Queued) -> Option<Queued> {
         let entry = self.entries.get_mut(session)?;
+        if let Some(existing) = entry.queue.iter_mut().find(|q| q.uuid == queued.uuid) {
+            existing.at_ms = queued.at_ms;
+            existing.label = queued.label;
+            existing.text = queued.text;
+            return None;
+        }
         entry.queue.push_back(queued);
         if entry.queue.len() > MAX_QUEUED { entry.queue.pop_front() } else { None }
     }
@@ -138,6 +145,18 @@ mod tests {
         assert_eq!(gone.len(), 1, "only the one older than a week: {gone:?}");
         assert_eq!(store.waiting(), ["s1"]);
         assert_eq!(store.push("nobody", queued(1)), None, "a session with no token keeps nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_push_with_the_same_uuid_updates_in_place_without_duplicating() {
+        let dir = temp("dedup");
+        let mut store = Store::load(&dir);
+        store.token_for("s1", "/p");
+        assert_eq!(store.push("s1", Queued { at_ms: 10, uuid: "pasm-u1".into(), label: "pasm:orders".into(), text: "first".into() }), None);
+        assert_eq!(store.push("s1", Queued { at_ms: 20, uuid: "pasm-u1".into(), label: "pasm:orders".into(), text: "redelivered".into() }), None);
+        assert_eq!(store.entries["s1"].queue.len(), 1);
+        assert_eq!(store.entries["s1"].queue[0].text, "redelivered");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

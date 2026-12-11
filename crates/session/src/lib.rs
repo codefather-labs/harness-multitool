@@ -663,7 +663,7 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             platform.net = Rc::new(wire::WireLog::new(platform.net.clone(), path));
         }
         let mut selection = settings.selection();
-        selection.tools.extend(["plugins_list".to_string(), "plugins_reload".to_string(), "debug_contract".to_string(), "debug_runs".to_string()]);
+        selection.tools.extend(["plugins_list".to_string(), "plugins_reload".to_string(), "session_exit".to_string(), "debug_contract".to_string(), "debug_runs".to_string()]);
         let root_debug = root.clone();
 
         // Where callbacks reach it: the session's own URL (CON-164), or else its tab's; plus
@@ -696,6 +696,14 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         let (plugins, reload) = (host.plugins.clone(), host.reload.clone());
         registry.tool("plugins_list", move |_| Ok(Rc::new(host_tools::PluginsList(plugins.clone()))));
         registry.tool("plugins_reload", move |_| Ok(Rc::new(host_tools::PluginsReload(reload.clone()))));
+        let exit_daemon = harness_daemon::client::Client::find(&data_dir).zip(host.window.clone());
+        registry.tool("session_exit", move |_| {
+            let target = match &exit_daemon {
+                Some((client, window)) => host_tools::ExitTarget::Daemon { client: client.clone(), window: window.clone(), tab },
+                None => host_tools::ExitTarget::Local,
+            };
+            Ok(Rc::new(host_tools::SessionExit(target)))
+        });
         registry.tool("debug_contract", |_| Ok(Rc::new(host_tools::DebugContract)));
         registry.tool("debug_runs", move |_| Ok(Rc::new(host_tools::DebugRuns { root: root_debug.clone() })));
         // Other agents are reached through a daemon: with none, there is nobody to reach.
@@ -1444,12 +1452,17 @@ impl Sessions {
         }
     }
 
-    /// A protocol's state changes (CON-223): queued as a mode is, so a run going on takes it at its
-    /// next step, and the log keeps it.
-    pub fn protocol(&mut self, tab: u64, change: harness_core::ProtocolChange) {
+    /// Starts a conversation handle on `tab` if none exists yet (e.g. `/protocol` on a brand-new tab).
+    pub fn ensure(&mut self, tab: u64) {
         if !self.handles.contains_key(&tab) {
             self.start(tab, None);
         }
+    }
+
+    /// A protocol's state changes (CON-223): queued as a mode is, so a run going on takes it at its
+    /// next step, and the log keeps it.
+    pub fn protocol(&mut self, tab: u64, change: harness_core::ProtocolChange) {
+        self.ensure(tab);
         if let Some(handle) = self.handles.get(&tab) {
             self.modes.entry(tab).or_default().lock().expect("modes").push_back(harness_core::ModeChange::Protocol(change.clone()));
             let _ = handle.prompts.send(Input::Protocol(change));
@@ -1789,6 +1802,7 @@ mod every_tool {
             Rc::new(harness_tools_builtin::Fetch),
             Rc::new(host_tools::PluginsList(Arc::new(|| json!({})))),
             Rc::new(host_tools::PluginsReload(Default::default())),
+            Rc::new(host_tools::SessionExit(host_tools::ExitTarget::Local)),
             Rc::new(host_tools::DebugContract),
             Rc::new(host_tools::DebugRuns { root: String::new() }),
             Rc::new(host_tools::TelegramSend { data_dir: dir.clone(), from: None }),

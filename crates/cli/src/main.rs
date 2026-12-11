@@ -32,6 +32,9 @@ struct Cli {
     /// Open a new session tab at once, with no start page (CON-167).
     #[arg(long)]
     new: bool,
+    /// Open a new session tab and propose this protocol at once: a name, a PROTOCOL.md path, or its link (CON-223).
+    #[arg(long, conflicts_with = "resume")]
+    protocol: Option<String>,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -627,15 +630,16 @@ fn main() -> Result<()> {
         unsafe { std::env::set_var(name, dir) };
     }
     // Bare `multitool` opens the start page, as run.sh does (journal#780).
-    // --resume and --new: one tab at once, as a reload hands its tabs over (CON-167).
-    let opened = match (&cli.resume, cli.new) {
-        (Some(session), _) => Some(Some(resolve_cli_resume(session)?)),
-        (None, true) => Some(None),
-        (None, false) => None,
+    // --resume, --new and --protocol: one tab at once, as a reload hands its tabs over (CON-167, CON-223).
+    let opened = match (&cli.resume, cli.new, &cli.protocol) {
+        (Some(session), _, _) => Some((Some(resolve_cli_resume(session)?), None)),
+        (None, _, Some(proto)) => Some((None, Some(proto.clone()))),
+        (None, true, None) => Some((None, None)),
+        (None, false, None) => None,
     };
     let command = match (cli.command, opened) {
         (Some(command), _) => command,
-        (None, Some(session)) => Command::Preview { name: "splash".into(), theme: "dark".into(), script: None, handoff: Some(one_tab_handoff(session)?) },
+        (None, Some((session, protocol))) => Command::Preview { name: "splash".into(), theme: "dark".into(), script: None, handoff: Some(one_tab_handoff(session, protocol)?) },
         (None, None) => Command::Preview { name: "splash".into(), theme: "dark".into(), script: None, handoff: None },
     };
     match command {
@@ -1478,6 +1482,9 @@ impl Live {
                     self.sessions.inbound(id, harness_api::HARNESS_LABEL.to_string(), what.to_string());
                 }
             }
+            if let Some(proto) = &saved.protocol {
+                w.outbox.push(frontend_tui::model::Outgoing::Protocol { tab: id, name: Some(proto.clone()) });
+            }
         }
         w.active = handoff.active.min(w.tabs.len().saturating_sub(1));
         w.callbacks = Some(self.callbacks_page());
@@ -1626,6 +1633,7 @@ impl Live {
                     url: self.registered.get(&t.id).map(|r| r.url.clone()),
                     scroll: t.view.scroll,
                     draft: t.view.composer.text.clone(),
+                    protocol: None,
                 })
                 .collect(),
         };
@@ -3952,12 +3960,20 @@ fn daemon_restart(start: bool, only_pid: Option<u32>) -> Result<()> {
     Ok(())
 }
 
-/// A hand-off of one tab, for `--resume <session>` (its conversation) or `--new` (none yet).
-fn one_tab_handoff(session: Option<String>) -> Result<PathBuf> {
+/// A hand-off of one tab, for `--resume <session>` (its conversation), `--new`, or `--protocol <name|file|link>`.
+fn one_tab_handoff(session: Option<String>, protocol: Option<String>) -> Result<PathBuf> {
     let handoff = reload::Handoff {
         active: 0,
         theme: "dark".into(),
-        tabs: vec![reload::TabHandoff { title: if session.is_some() { "resumed".into() } else { "new".into() }, session, window: None, url: None, scroll: 0, draft: String::new() }],
+        tabs: vec![reload::TabHandoff {
+            title: if session.is_some() { "resumed".into() } else { "new".into() },
+            session,
+            window: None,
+            url: None,
+            scroll: 0,
+            draft: String::new(),
+            protocol,
+        }],
         tell: None,
         installed: false,
     };
@@ -5043,6 +5059,12 @@ fn preview(name: &str, theme: &str, script: Option<&str>, handoff: Option<&std::
             }
             state.pictures = picker.is_some();
             live.connect_windows(&mut state);
+            if matches!(&state.mode, frontend_tui::model::Mode::Session(w) if !w.outbox.is_empty())
+                && live.sessions.client().is_none_or(|c| c.current())
+            {
+                live.send(&mut state);
+                dirty = true;
+            }
             live.tick_linking(&mut state);
             dirty |= live.receive(&mut state);
             dirty |= live.receive_daemon(&mut state);

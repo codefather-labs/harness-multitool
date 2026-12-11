@@ -112,7 +112,7 @@ An outside client drives runs of a flowchart by callbacks to the daemon; a pool 
 
 | Tool | Does |
 |---|---|
-| `pasm_create` | Makes a pipeline from a flowchart of the project's journal (one start, at least one end, distinct state names); answers the callback URL, the client's token, and each state's instruction file. |
+| `pasm_create` | Makes a pipeline from a flowchart of the project's journal (one start, at least one end, distinct state names, optional `protocol` / per-state `protocols`); answers the callback URL, the client's token, and each state's instruction file. |
 | `pasm_join` | Puts this session in a pipeline's pool. |
 | `pasm_leave` | Takes it out; refused while it holds an open run, unless `abandon: true`. |
 | `pasm_reply` | Answers the waiting iteration of this session's run (`iteration` to be sure); the daemon sends it, signed, to the run's `reply_url`. |
@@ -155,5 +155,6 @@ The daemon holds the tables (ADR 0029). An agent is told what concerns it as an 
 | `callback_handlers` | The project's custom callbacks (CON-183, [callbacks.md](callbacks.md)): `.harness/callbacks/<name>/`, Rust programs on the harness-callback crate, as they stand for this conversation. Read only: the user approves and subscribes in Settings > Callbacks. | Each callback's name, description, types, handler, timeout, problem, standing (unapproved, approved, changed) and subscribed (yes, no, stale), and this conversation's callback URL. |
 | `plugins_list` | What is connected in this build. | Plugins and handlers. |
 | `plugins_reload` | Rebuilding the harness and swapping it, with the conversation. Swaps when the turn ends. | That it began; a message after the swap. |
+| `session_exit` | Closing this session and its window once the current turn finishes, as `/exit` with 'finish the work' does (CON-230), when the user asked for it (so an unattended session does not stand open all night). Refused on orchestra slaves and in plan mode; asks no interactive permission card. | That the window will leave once the turn ends. |
 | `debug_contract` | The contract a step-debug router is built by. A utility to read; the mode is `mode__debug`. | The OpenAPI document. |
 | `debug_runs` | Saved step-debug runs, to compare. A utility to read. | Runs with their steps. |

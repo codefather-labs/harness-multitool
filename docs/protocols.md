@@ -1,4 +1,4 @@
-# Protocols (planned, CON-223)
+# Protocols (CON-223)
 
 A **protocol** is one Markdown file, `PROTOCOL.md` in a folder named after it, that you hand to an agent to get one concrete result, done the right way: one action, for one person, with its end result written down. It is written once, for a case, and anyone with the same case can run it again: a person who is not an engineer or a prompt engineer gets the result from their own agent subscription, without a middleman, and without drifting on the way.
 
@@ -52,7 +52,8 @@ One page about you, with your links and a payment button, published under your o
 ## Running one
 
 - In the window: `/protocol <name, file or link>`; `/protocol off` stops it; `/protocols` lists them.
-- From the command line: `multitool protocol list`, `show`, `new <name>`, `check <file>`, `get <link>` (a flag that starts a window with one is planned).
+- From the command line: `multitool --protocol <name, file or link>` opens a new session tab and proposes that protocol on the first frame; `multitool protocol list`, `show`, `new <name>`, `check <file>`, `get <link>`.
+- In a PASM pipeline (optional, CON-216, [pipelines.md](pipelines.md)): attach `protocol = "<name or path>"` or `[protocols]` `<state> = "<name or path>"` in `.harness/pasm/<pipeline>/pipeline.toml` (or via `pasm_create`) to augment those states' instructions automatically with the protocol's rules.
 - On Telegram: send its link, or the `PROTOCOL.md` file, to the bot.
 - Give the agent a protocol's link: it downloads it into `.harness/protocols/<name>/PROTOCOL.md` (`protocol_get`, or `multitool protocol get <link>`), and shows it to you.
 

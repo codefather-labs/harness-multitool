@@ -17,6 +17,9 @@ pub struct TabHandoff {
     pub url: Option<String>,
     pub scroll: usize,
     pub draft: String,
+    /// Protocol to propose on this tab as soon as the window opens (`multitool --protocol`, CON-223).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,11 +148,22 @@ mod tests {
             installed: true,
             active: 1,
             theme: "dark".into(),
-            tabs: vec![TabHandoff { title: "a".into(), session: Some("s".into()), window: Some("w".into()), url: Some("u".into()), scroll: 3, draft: "half a thought".into() }],
+            tabs: vec![TabHandoff {
+                title: "a".into(),
+                session: Some("s".into()),
+                window: Some("w".into()),
+                url: Some("u".into()),
+                scroll: 3,
+                draft: "half a thought".into(),
+                protocol: Some("ne-mimic".into()),
+            }],
         };
         let path = write_handoff(&dir, &h).unwrap();
         assert_eq!(take_handoff(&path).unwrap(), h);
         assert!(take_handoff(&path).is_err(), "good for one start");
+        // Backwards compatibility: a handoff written before `protocol` existed still deserializes.
+        let legacy: TabHandoff = serde_json::from_str(r#"{"title":"a","session":null,"window":null,"url":null,"scroll":0,"draft":""}"#).unwrap();
+        assert_eq!(legacy.protocol, None);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1044,10 +1044,7 @@ impl DaemonHost {
     /// `mode__protocol` and `mode__protocol_done` (CON-223), on every adapter: the person is shown
     /// the protocol, or its result, as a card here and with buttons on Telegram, and decides.
     fn protocol_op(&self, window: &mut Window, tab: u64, name: &str, op: &Value) -> Result<Value, String> {
-        let session = window.sessions.session_of(tab).ok_or("this tab has no conversation yet")?.to_string();
-        let bound = self.bound_protocol(window, tab, &session);
-        let title_of_session = self.name_of(window, &session);
-        let ask = |this: &Self, window: &mut Window, done: bool, title: &str, line: &str, show: String, change: harness_core::ProtocolChange| {
+        let ask = |this: &Self, window: &mut Window, session: &str, title_of_session: &str, done: bool, title: &str, line: &str, show: String, change: harness_core::ProtocolChange| {
             let id = this.next_ask.fetch_add(1, Ordering::SeqCst);
             let call_id = format!("protocol-ask-{id}");
             let tool = if done { "mode__protocol_done" } else { "mode__protocol" };
@@ -1058,8 +1055,8 @@ impl DaemonHost {
                 window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": old.call_id, "approved": false}));
             }
             window.say(json!({"kind": "ask", "tab": tab, "call": call, "capabilities": [harness_api::Capability::Command(what)]}));
-            window.protocol_asks.insert(tab, ProtocolAsk { session: session.clone(), call_id, done, change });
-            let (data, session, kind, heading, text) = (this.data_dir.clone(), session.clone(), if done { "protodone" } else { "proto" }, title_of_session.clone(), show);
+            window.protocol_asks.insert(tab, ProtocolAsk { session: session.to_string(), call_id, done, change });
+            let (data, session, kind, heading, text) = (this.data_dir.clone(), session.to_string(), if done { "protodone" } else { "proto" }, title_of_session.to_string(), show);
             std::thread::spawn(move || {
                 if let Some(client) = harness_daemon::client::Client::find(&data) {
                     let _ = client.telegram_ask(kind, &session, &heading, &text);
@@ -1067,7 +1064,9 @@ impl DaemonHost {
             });
         };
         if name == "mode__protocol_done" {
-            let bound = bound.ok_or("no protocol binds this conversation: there is no result to show")?;
+            let session = window.sessions.session_of(tab).ok_or("this tab has no conversation yet")?.to_string();
+            let bound = self.bound_protocol(window, tab, &session).ok_or("no protocol binds this conversation: there is no result to show")?;
+            let title_of_session = self.name_of(window, &session);
             let report = op["report"].as_str().map(str::trim).unwrap_or_default();
             if report.is_empty() {
                 return Err("the report goes through every Result item of the protocol, each with its evidence".into());
@@ -1075,15 +1074,18 @@ impl DaemonHost {
             let show = format!("{}\n\n{report}", bound.title);
             window.sessions.protocol(tab, harness_core::ProtocolChange { state: "submitted".into(), text: None, by: "agent".into(), ..bound.clone() });
             let line = report.lines().find(|l| !l.trim().is_empty()).unwrap_or_default().trim().to_string();
-            ask(self, window, true, &bound.title.clone(), &line, show, harness_core::ProtocolChange { state: "accepted".into(), text: None, by: "user".into(), ..bound });
+            ask(self, window, &session, &title_of_session, true, &bound.title.clone(), &line, show, harness_core::ProtocolChange { state: "accepted".into(), text: None, by: "user".into(), ..bound });
             return Ok(json!({"text": "The result is shown to the person in their window and on their Telegram. End your turn and wait: accepted, the protocol ends; if not, they say what is missing, and you go on, still bound."}));
         }
         if op["off"] == true {
-            let bound = bound.ok_or("no protocol binds this conversation")?;
+            let session = window.sessions.session_of(tab).ok_or("this tab has no conversation yet")?.to_string();
+            let bound = self.bound_protocol(window, tab, &session).ok_or("no protocol binds this conversation")?;
             window.sessions.protocol(tab, harness_core::ProtocolChange { state: "stopped".into(), text: None, by: "user".into(), ..bound.clone() });
             return Ok(json!({"text": format!("The protocol {} is stopped: it binds this conversation no more.", bound.title)}));
         }
-        if let Some(bound) = &bound {
+        if let Some(existing) = window.sessions.session_of(tab).map(str::to_string)
+            && let Some(bound) = self.bound_protocol(window, tab, &existing)
+        {
             return Err(format!("the protocol {} binds this conversation already: finish it (mode__protocol_done) or stop it (off) first", bound.title));
         }
         let wanted = op["name"].as_str().map(str::trim).unwrap_or_default();
@@ -1093,7 +1095,8 @@ impl DaemonHost {
         let root = window.root.clone();
         let sandboxed = (!crate::finds_users_servers(&self.data_dir)).then(|| self.data_dir.join("home"));
         let places = crate::protocols::Places::from_env(&|name| std::env::var(name).ok(), &root, sandboxed.as_deref());
-        // A link is downloaded into the project's library first (journal#2097).
+        // Validated/downloaded before creating a session on a brand-new tab (`--protocol` or `/protocol`
+        // typed first, journal#2103): a bad name or failed link leaves no orphan session.
         let (protocol, source) = if wanted.starts_with("http://") || wanted.starts_with("https://") {
             let (protocol, url) = crate::protocols::fetch(wanted)?;
             crate::protocols::install(&root, &protocol)?;
@@ -1107,6 +1110,14 @@ impl DaemonHost {
             };
             (found.protocol, source)
         };
+        if window.sessions.session_of(tab).is_none() && op["by"] == "user" {
+            window.sessions.ensure(tab);
+            if let Some(s) = window.sessions.session_of(tab).map(str::to_string) {
+                self.settle(window, tab, &s);
+            }
+        }
+        let session = window.sessions.session_of(tab).ok_or("this tab has no conversation yet")?.to_string();
+        let title_of_session = self.name_of(window, &session);
         let mut show = format!("{}\n{}\n\nGoal: {}", protocol.title, protocol.description, protocol.goal);
         if !protocol.ask_first.is_empty() {
             show.push_str(&format!("\n\nIt asks first:\n{}", protocol.ask_first));
@@ -1116,7 +1127,7 @@ impl DaemonHost {
         let by = if op["by"] == "user" { "user" } else { "agent" };
         let received = harness_core::ProtocolChange { name: protocol.name.clone(), title: protocol.title.clone(), state: "received".into(), source: source.clone(), description: Some(protocol.description.clone()), text: None, by: by.into() };
         window.sessions.protocol(tab, received.clone());
-        ask(self, window, false, &protocol.title, &protocol.description, show, harness_core::ProtocolChange { state: "bound".into(), text: Some(protocol.text.clone()), by: "user".into(), ..received });
+        ask(self, window, &session, &title_of_session, false, &protocol.title, &protocol.description, show, harness_core::ProtocolChange { state: "bound".into(), text: Some(protocol.text.clone()), by: "user".into(), ..received });
         Ok(json!({"text": format!("The protocol {} is shown to the person, in their window and on their Telegram. It binds nothing until they approve it. End your turn now and wait for their answer.", protocol.title)}))
     }
 
@@ -1395,6 +1406,7 @@ impl DaemonHost {
         // What a master is to be told of its agents.
         let mut waiting_word: Vec<(String, String)> = Vec::new();
         let mut ended_runs: Vec<(String, String)> = Vec::new();
+        let mut interrupted_pasm: HashSet<String> = HashSet::new();
         for (id, window) in windows.iter_mut() {
             let messages = window.sessions.drain();
             let reload = window.reload.swap(false, Ordering::SeqCst);
@@ -1503,10 +1515,13 @@ impl DaemonHost {
                         }
                         window.said.entry(*tab).or_default().push(to_wire(message));
                     }
-                    FromSession::Ended { tab, .. } => {
+                    FromSession::Ended { tab, end } => {
                         window.said.remove(tab);
                         if let Some(session) = window.sessions.session_of(*tab) {
                             ended_runs.push((session.to_string(), window.root.clone()));
+                            if matches!(end, harness_core::RunEnd::Failed(_) | harness_core::RunEnd::Abandoned) {
+                                interrupted_pasm.insert(session.to_string());
+                            }
                         }
                     }
                     FromSession::Queued { .. } => {},
@@ -1549,12 +1564,28 @@ impl DaemonHost {
             let mut ended = self.ended_seq.lock().expect("ended seq");
             for (id, w) in windows.iter().filter(|(_, w)| w.closed && !w.holds_on()) {
                 ended.insert(id.clone(), w.next);
+                if w.leave != Some(Leave::Keep) {
+                    for (_, session) in w.sessions.open() {
+                        interrupted_pasm.insert(session);
+                    }
+                }
             }
         }
         windows.retain(|_, w| !w.closed || w.holds_on());
         waiting_word.append(&mut self.program_words.lock().expect("words"));
         any |= self.tell_masters(&mut windows, waiting_word, ended_runs);
         any |= self.remind_masters(&mut windows);
+        drop(windows);
+        if !interrupted_pasm.is_empty() {
+            let data = self.data_dir.clone();
+            std::thread::spawn(move || {
+                if let Some(client) = harness_daemon::client::Client::find(&data) {
+                    for session in interrupted_pasm {
+                        let _ = client.request("POST", "/pasm/interrupted", "", &json!({"session": session}).to_string());
+                    }
+                }
+            });
+        }
         if any {
             self.wake.notify_all();
         }
@@ -1977,6 +2008,24 @@ impl ConversationHost for DaemonHost {
                 return Err("rebuilding restarts every agent: ask your orchestrator to do it".to_string());
             }
             window.say(json!({"kind": "reload", "tab": tab}));
+            self.wake.notify_all();
+            return Ok(json!({"ok": true}));
+        }
+        // An agent closes its own session and window on the user's request (CON-230, journal#2270).
+        if name == "session_exit" {
+            if let Some(session) = window.sessions.session_of(tab) {
+                let orchestra = self.orchestra.lock().expect("orchestra");
+                if orchestra.slaves.contains_key(session) {
+                    return Err("closing the window ends every agent: ask your orchestrator to close your session with agent_send".to_string());
+                }
+                if orchestra.planning.contains(session) {
+                    return Err("plan mode is on: finish or leave plan mode before closing the session".to_string());
+                }
+            }
+            if window.closed && window.leave == Some(Leave::Keep) {
+                window.leave = Some(Leave::FinishWork);
+            }
+            window.say(json!({"kind": "exit", "leave": "finish-work"}));
             self.wake.notify_all();
             return Ok(json!({"ok": true}));
         }
@@ -2555,7 +2604,7 @@ impl SessionLink {
     /// How this window was asked from outside to leave, if it was (CON-192).
     pub fn exit_asked(&self) -> Option<String> {
         match self {
-            SessionLink::Local(_) => None,
+            SessionLink::Local(s) => (!s.busy() && crate::host_tools::take_local_exit()).then(|| "finish-work".to_string()),
             SessionLink::Remote(r) => r.exit.lock().expect("exit").take(),
         }
     }

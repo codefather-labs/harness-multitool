@@ -665,19 +665,22 @@ impl Daemon {
                 }
             });
         }
+        daemon.pasm_recover_on_start();
         Ok(daemon)
     }
 
     /// From now on the conversations of its windows run here.
     pub fn host_conversations(&self, host: Arc<dyn ConversationHost>) {
         *self.conversations.lock().expect("conversations") = Some(host);
+        self.flush_sessions();
         self.wake.notify_all();
     }
 
-    /// The conversations' host. A daemon that is starting plugs it in right after it listens, and a
-    /// window may connect in between: it waits for it a little rather than be refused.
+    /// The conversations' host. A daemon that is starting plugs it in after unloading any leftover
+    /// Ollama holds (`take_leftovers`), and a reconnecting window may reach the socket in between:
+    /// wait up to 30 s rather than refuse its `reopen` with 503 (journal#2485).
     fn host(&self) -> Option<Arc<dyn ConversationHost>> {
-        let end = std::time::Instant::now() + Duration::from_secs(2);
+        let end = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             if let Some(host) = self.conversations.lock().expect("conversations").clone() {
                 return Some(host);
@@ -808,8 +811,14 @@ impl Daemon {
                 (_, reply) => json!({"error": reply["error"]}),
             };
         }
+        let op_name = input["op"].as_str().unwrap_or_default().to_string();
         match host.op(window, &input) {
-            Ok(reply) => (200, reply),
+            Ok(reply) => {
+                if matches!(op_name.as_str(), "open" | "resume") {
+                    self.flush_sessions();
+                }
+                (200, reply)
+            }
             Err(error) => (400, json!({"error": error})),
         }
     }
@@ -1732,6 +1741,15 @@ impl Daemon {
             },
             ("POST", "/session/callback") => (401, json!({"error": "bad token"})),
             ("POST", "/telegram/reload") if admin => self.reload_telegram(),
+            ("POST", "/pasm/interrupted") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => {
+                    if let Some(session) = input["session"].as_str().filter(|s| !s.is_empty()) {
+                        self.pasm_session_interrupted(session);
+                    }
+                    (200, json!({"ok": true}))
+                }
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
             // What a session's host saw that colleagues' agents should know (CON-225 T4): a plan
             // approved. Only this machine's own processes send it.
             ("POST", "/team/feed") if admin => match serde_json::from_str::<Value>(&body) {
@@ -2037,22 +2055,25 @@ impl Daemon {
         format!("http://127.0.0.1:{}/callback/{token}", self.port)
     }
 
+    /// Persists a callback in `<data>/daemon/session_callbacks.json` without flushing yet (INV-26).
+    pub(crate) fn queue_to_session(&self, session: &str, queued: session_callbacks::Queued) {
+        let mut store = self.sessions.lock().expect("session callbacks");
+        if let Some(dropped) = store.push(session, queued) {
+            self.trigger_log(&dropped.uuid, "notification", session, "dropped", "more than 500 waited for the session");
+        }
+        store.save();
+    }
+
     /// To the session if it is open; otherwise, or while older ones wait, kept in order. True
     /// when it waits.
     fn deliver_to_session(&self, session: &str, queued: session_callbacks::Queued) -> bool {
-        {
-            let mut store = self.sessions.lock().expect("session callbacks");
-            if let Some(dropped) = store.push(session, queued) {
-                self.trigger_log(&dropped.uuid, "notification", session, "dropped", "more than 500 waited for the session");
-            }
-            store.save();
-        }
+        self.queue_to_session(session, queued);
         self.flush_session(session)
     }
 
     /// Delivers what waits for a session, oldest first, while it is open. True when something
     /// still waits.
-    fn flush_session(&self, session: &str) -> bool {
+    pub(crate) fn flush_session(&self, session: &str) -> bool {
         let Some(host) = self.conversations.lock().expect("conversations").clone() else { return true };
         loop {
             // Taken out under the store's lock, delivered with no lock held, put back if not.
@@ -2068,6 +2089,10 @@ impl Daemon {
                 }
                 store.save();
                 return true;
+            }
+            self.sessions.lock().expect("session callbacks").save();
+            if let Some(cb_uuid) = next.uuid.strip_prefix("pasm-") {
+                self.pasm_mark_delivered(cb_uuid, now_ms() as i64);
             }
         }
     }

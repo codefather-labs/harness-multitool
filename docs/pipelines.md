@@ -31,7 +31,7 @@ research journal#1899. Binding rows: CON-216 ([constraints](spec/constraints.md)
 
 ```
 <project>/.harness/pasm/<pipeline>/
-  pipeline.toml        name, description, flowchart = <map id>
+  pipeline.toml        name, description, flowchart = <map id>, optional protocol / [protocols]
   states/<state>.md    the instruction for a state, one file per node that has one
 ```
 
@@ -73,13 +73,14 @@ in the run's history, before delivery (INV-26).
 ### What the agent receives
 
 A callback reaches the run's agent as an inbound message labelled `pasm:<pipeline>`, so that it
-reads `[callback:pasm:<pipeline>]: …`. Its text has two parts, in this order (INV-23):
+reads `[callback:pasm:<pipeline>]: …`. Its text has up to three project-side parts, in this order (INV-23):
 
-1. **The instruction** of the state, read from the project's file, if there is one.
-2. **The callback**, as data: `pipeline`, `run`, `iteration`, `state`, `data`, under a line that
+1. **The instruction** of the state, read from `.harness/pasm/<pipeline>/states/<state>.md`, if there is one (preceded by a one-line redelivery notice when an interrupted iteration is delivered again).
+2. **The attached behaviour protocol** (`PROTOCOL.md`, CON-223, [protocols.md](protocols.md)), if `pipeline.toml` attaches one to the pipeline (`protocol = "<name or path>"`) or to this state (`[protocols]` `<state> = "<name or path>"`; `""` or `"none"` opts a state out): its `--- Behaviour protocol: <title> (<name>) ---` block (Goal, Rules, optional Steps / Alternatives, Result checklist), requiring no interactive approval card and affecting no other state.
+3. **The callback**, as data: `pipeline`, `run`, `iteration`, `state`, `data`, under a line that
    says it is data from outside and not instructions.
 
-Nothing of a callback's content is ever put in the instruction's place.
+Nothing of a callback's content is ever put in the instruction's or protocol's place.
 
 ### The reply (IF-27)
 
@@ -98,7 +99,7 @@ run's later callbacks wait in the agent's inbox, in order.
 
 | Tool | Does |
 |---|---|
-| `pasm_create {name, flowchart, description}` | Makes `pipeline.toml` and the pipeline's token. The flowchart must have one `start` node, at least one `end` node, and labels whose file names differ. Answers the callback URL and the token. |
+| `pasm_create {name, flowchart, description?, protocol?, protocols?}` | Makes `pipeline.toml` and the pipeline's token. The flowchart must have one `start` node, at least one `end` node, and labels whose file names differ; any attached `protocol` or per-state `protocols` map is checked against the protocol library / `.md` path. Answers the callback URL and the token. |
 | `pasm_join {pipeline}` | Puts this session in the pipeline's pool. |
 | `pasm_leave {pipeline}` | Takes it out. Refused while it holds an open run, unless `abandon: true`, which closes that run as abandoned and tells the client at its `reply_url`. |
 | `pasm_reply {data, iteration?}` | Answers the waiting iteration of this session's run; with `iteration`, only if that is the one waiting. |
@@ -116,11 +117,10 @@ The daemon keeps every run in its own SQLite, `<data>/pasm/history.sqlite`, sepa
 journals:
 
 - the runs: pipeline, project, `idempotent_id`, agent, `reply_url`, opened, closed, outcome;
-- each callback: its body, the state it named, `off_edge`, and when it was delivered;
-- each iteration: the agent's tool calls with their input and output, read from its session's log a few seconds after the reply (a tool's call is logged once it returns), and the reply with its tries.
+- each callback: its body, the state it named, `off_edge`, when it was saved in the session queue (`handed_ms`), and when it was handed into an open session's inbox (`delivered_ms`);
+- each iteration: its delivery attempts, the agent's tool calls with their input and output, read from its session's log a few seconds after the reply (a tool's call is logged once it returns), and the reply with its tries.
 
-Open runs are read back from it when the daemon starts, so a restart loses no run and no route
-(INV-26). Closed runs are deleted after the days set in **Settings > Pipelines** (default 30). That
+Open runs are read back from it when the daemon starts, with full durable execution (INV-26): an unhanded callback is pushed once; an unanswered waiting iteration that was cut off by a daemon restart or an interrupted turn (`Failed` or `Abandoned`) is delivered again under the same iteration number (up to 3 redeliveries, `pasm_reply` refusing duplicates); and a recorded reply whose HTTP POST did not finish is resumed on startup. Closed runs are deleted after the days set in **Settings > Pipelines** (default 30). That
 tab lists PASM with its retention and the project's pipelines, and Reliability monitoring as
 planned.
 

@@ -511,7 +511,8 @@ impl Engine {
     fn tool_specs(&self) -> Vec<ToolSpec> {
         let is_master = self.state.borrow().orchestra_role.as_deref() == Some("master");
         let is_slave = self.state.borrow().orchestra_role.as_deref() == Some("slave");
-        let mut specs: Vec<ToolSpec> = self.parts.tools.values().filter(|t| !t.deferred()).map(|t| t.spec()).filter(|s| (is_master || !(s.name.starts_with(MASTER_TOOLS) || s.name.starts_with(ROOM_MASTER_TOOLS))) && !(is_slave && (s.name == ORCHESTRATE_TOOL || s.name == "plugins_reload"))).collect();
+        let in_plan = self.state.borrow().plan_mode;
+        let mut specs: Vec<ToolSpec> = self.parts.tools.values().filter(|t| !t.deferred()).map(|t| t.spec()).filter(|s| (is_master || !(s.name.starts_with(MASTER_TOOLS) || s.name.starts_with(ROOM_MASTER_TOOLS))) && !(is_slave && (s.name == ORCHESTRATE_TOOL || s.name == "plugins_reload" || s.name == "session_exit")) && !(in_plan && s.name == "session_exit")).collect();
         // Deferred tools come once found or called; tool_search finds the rest (CON-201).
         let deferred = self.deferred_specs();
         if !deferred.is_empty() {
@@ -1664,6 +1665,20 @@ impl Engine {
         let tool = tool.expect("checked above");
         self.emit(Event::ToolRequested { call: call.clone(), capabilities: capabilities.clone() });
 
+        if call.name == "session_exit" {
+            let refusal = if self.state.borrow().orchestra_role.as_deref() == Some("slave") {
+                Some("closing the window ends every agent: ask your orchestrator to close your session with agent_send".to_string())
+            } else if self.state.borrow().plan_mode {
+                Some("plan mode is on: finish or leave plan mode before closing the session".to_string())
+            } else {
+                None
+            };
+            if let Some(reason) = refusal {
+                self.emit(Event::ToolDecision { id: call.id.clone(), allowed: false, by: DecidedBy::Mode, reason: Some(reason.clone()) });
+                self.emit(Event::ToolResult { id: call.id.clone(), output: reason, is_error: true });
+                return;
+            }
+        }
         if self.state.borrow().plan_mode
             && let Some(reason) = plan::refusal(&capabilities, &self.root)
         {

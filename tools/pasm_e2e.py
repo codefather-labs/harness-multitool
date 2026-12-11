@@ -11,16 +11,24 @@ The agents are told to make and join the pipeline. Then a client opens two runs,
 reply's signature, sends each run's next state after each reply, and checks that both close.
 Usage: tools/pasm_e2e.py <absolute path to multitool> <proof dir> [model]
 """
-import sys, os, json, time, pty, fcntl, struct, termios, select, sqlite3, subprocess, threading, hmac, hashlib, uuid
+import sys, os; sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import pty_cleanup
+import json, time, pty, fcntl, struct, termios, select, sqlite3, subprocess, tempfile, threading, hmac, hashlib, uuid
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import urllib.request, urllib.error
+
+for _k in list(os.environ):
+    if _k.startswith("MULTITOOL_OWN_"):
+        os.environ.pop(_k, None)
 
 binary, proofs = sys.argv[1], sys.argv[2]
 # A bind mount of a missing path is made by Docker, as root: never ask for one.
 if not os.path.isfile(binary): sys.exit(f"no binary at {binary}: build it first")
-model = sys.argv[3] if len(sys.argv) > 3 else "gemma4:e2b"
+extra_args = [a for a in sys.argv[3:] if not a.startswith("--")]
+flags = {a for a in sys.argv[3:] if a.startswith("--")}
+model = extra_args[0] if extra_args else "gemma4:e2b"
+kill_mid_iteration = "--no-kill" not in flags
 os.makedirs(proofs, exist_ok=True)
-base = "/tmp/pasm-e2e"
+base = tempfile.mkdtemp(prefix="pasm-e2e-")
 home, data, cfg, mt, project = (f"{base}/{d}" for d in ("home", "data", "cfg", "mt", "project"))
 for d in (home, data, cfg + "/harness-multitool", mt, project):
     os.makedirs(d, exist_ok=True)
@@ -50,13 +58,25 @@ bindir = os.path.dirname(binary)
 run = ["docker", "run", "-d", "--name", "pasm-e2e", "--network", "host", "--user", f"{os.getuid()}:{os.getgid()}", "-v", f"{base}:{base}", "-v", f"{bindir}:{bindir}:ro", "-w", project]
 for k in ("HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "MULTITOOL_HOME", "TERM"):
     run += ["-e", f"{k}={env[k]}"]
-subprocess.run(run + ["pasm-e2e-daemon:local", binary, "daemon"], check=True, capture_output=True)
+def start_container(prev_admin=None):
+    subprocess.run(["docker", "rm", "-f", "pasm-e2e"], capture_output=True)
+    subprocess.run(run + ["pasm-e2e-daemon:local", binary, "daemon"], check=True, capture_output=True)
+    def ready():
+        if not (os.path.exists(f"{datadir}/daemon/address.json") and os.path.exists(f"{datadir}/daemon/daemon.sock")):
+            return False
+        try:
+            a = json.load(open(f"{datadir}/daemon/address.json"))
+            return a.get("admin") and a.get("admin") != prev_admin
+        except Exception:
+            return False
+    until("the daemon in the container", ready, 60)
+    return json.load(open(f"{datadir}/daemon/address.json"))
+
 def until(what, ok, sec):
     end = time.time() + sec
     while time.time() < end and not ok(): time.sleep(0.5)
     if not ok(): sys.exit(f"timed out: {what}")
-until("the daemon in the container", lambda: os.path.exists(f"{datadir}/daemon/address.json") and os.path.exists(f"{datadir}/daemon/daemon.sock"), 60)
-address = json.load(open(f"{datadir}/daemon/address.json"))
+address = start_container()
 say("daemon in container pasm-e2e, port", address["port"], "pid", address.get("pid"))
 
 # Two windows, each with one agent.
@@ -122,9 +142,10 @@ class Reply(BaseHTTPRequestHandler):
 server = HTTPServer(("127.0.0.1", 0), Reply)
 threading.Thread(target=server.serve_forever, daemon=True).start()
 reply_url = f"http://127.0.0.1:{server.server_port}/reply"
-url = f"http://127.0.0.1:{address['port']}/pasm/{project_id}/orders/callback"
+def callback_url():
+    return f"http://127.0.0.1:{address['port']}/pasm/{project_id}/orders/callback"
 def post(body):
-    req = urllib.request.Request(url, json.dumps(body).encode(), {"content-type": "application/json", "authorization": f"Bearer {token}"})
+    req = urllib.request.Request(callback_url(), json.dumps(body).encode(), {"content-type": "application/json", "authorization": f"Bearer {token}"})
     try:
         with urllib.request.urlopen(req) as r: return r.status, json.loads(r.read())
     except urllib.error.HTTPError as e: return e.code, json.loads(e.read() or b"{}")
@@ -132,6 +153,25 @@ amounts = {"order-1": 50, "order-2": 150}
 for key in amounts:
     status, answer = post({"uuid": str(uuid.uuid4()), "idempotent_id": key, "state": "Order placed", "data": {"order": key}, "reply_url": reply_url})
     say("open", key, status, answer)
+
+killed_mid_run = False
+redelivered_after_kill = False
+if kill_mid_iteration:
+    # Wait until at least one opening callback has entered an agent's inbox in memory (`delivered_ms IS NOT NULL`)
+    # while still unanswered (`replied_ms IS NULL`), then SIGKILL the daemon container mid-iteration!
+    t_wait = time.time() + 30
+    while time.time() < t_wait:
+        pump_all(0.05)
+        if rows("SELECT 1 FROM iterations i JOIN callbacks c ON c.run=i.run AND c.iteration=i.n WHERE i.replied_ms IS NULL AND c.delivered_ms IS NOT NULL"):
+            break
+    prev_admin = address["admin"]
+    subprocess.run(["docker", "logs", "pasm-e2e"], stdout=open(f"{proofs}/daemon-before-kill.log", "w"), stderr=subprocess.STDOUT)
+    subprocess.run(["docker", "kill", "-s", "KILL", "pasm-e2e"], check=True, capture_output=True)
+    killed_mid_run = True
+    say("SIGKILLed pasm-e2e mid-iteration; restarting container on the same data dir")
+    address = start_container(prev_admin=prev_admin)
+    say("restarted daemon in container pasm-e2e, new port", address["port"], "pid", address.get("pid"))
+    redelivered_after_kill = len(rows("SELECT 1 FROM iterations WHERE attempts >= 2")) >= 1
 nxt = {"Order placed": ("Check card", lambda k: {"amount": amounts[k]}), "Check card": ("Shipped", lambda k: {})}
 sent = set()
 def drive():
@@ -148,7 +188,7 @@ wait("every iteration's tool calls read", lambda: len(rows("SELECT 1 FROM iterat
 
 # The evidence.
 runs = rows("SELECT idempotent_id, session, outcome, iteration FROM runs WHERE pipeline='orders' ORDER BY idempotent_id")
-iterations = rows("SELECT r.idempotent_id, i.n, i.node, i.reply FROM iterations i JOIN runs r ON r.id = i.run ORDER BY r.idempotent_id, i.n")
+iterations = rows("SELECT r.idempotent_id, i.n, i.node, i.attempts, i.reply FROM iterations i JOIN runs r ON r.id = i.run ORDER BY r.idempotent_id, i.n")
 tools = rows("SELECT r.idempotent_id, t.iteration, t.name FROM tool_calls t JOIN runs r ON r.id = t.run ORDER BY r.idempotent_id, t.iteration")
 by_key = {}
 for (k, s) in rows("SELECT r.idempotent_id, r.session FROM runs r"): by_key[k] = s
@@ -159,6 +199,7 @@ check = {
     "the instructions followed": {r["idempotent_id"]: r["data"] for r in replies if r.get("state") == "Check card"} == {"order-1": {"ok": True}, "order-2": {"ok": False}},
     "the tool calls of every iteration recorded": len({(t[0], t[1]) for t in tools if t[2] == "pasm_reply"}) == 6,
     "accepted with the order": all(r["data"].get("order") == r["idempotent_id"] for r in replies if r.get("state") == "Order placed"),
+    "durable recovery after SIGKILL": (not kill_mid_iteration) or (killed_mid_run and any(i[3] >= 2 for i in iterations)),
 }
 result = {"model": model, "seconds": round(time.time() - t0), "runs": runs, "iterations": iterations, "tool_calls": tools, "replies": replies, "unsigned": bad, "check": check}
 json.dump(result, open(f"{proofs}/e2e.json", "w"), indent=1, default=str)

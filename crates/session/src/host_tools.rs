@@ -54,6 +54,54 @@ impl Tool for PluginsReload {
     }
 }
 
+static LOCAL_EXIT_ASKED: AtomicBool = AtomicBool::new(false);
+
+/// Consumes a local `session_exit` request raised when a window runs without a daemon.
+pub fn take_local_exit() -> bool {
+    LOCAL_EXIT_ASKED.swap(false, Ordering::SeqCst)
+}
+
+/// How [`SessionExit`] reaches the window holding this session (CON-230).
+pub enum ExitTarget {
+    Daemon {
+        client: harness_daemon::client::Client,
+        window: String,
+        tab: u64,
+    },
+    Local,
+}
+
+/// Closes this session and its window once the current turn ends (CON-230, journal#2270).
+pub struct SessionExit(pub ExitTarget);
+
+impl Tool for SessionExit {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "session_exit".into(),
+            description: "Close this session and its window once your current turn ends, as `/exit` with 'finish the work' does (CON-230). Call it ONLY when the user explicitly asked you to close your session after finishing a task (so it does not stand open all night); never call it unasked or on an orchestra slave. Write a brief final summary and end your turn right after calling it.".into(),
+            schema: json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn capabilities(&self, _input: &Value) -> Result<Vec<Capability>, String> {
+        Ok(vec![])
+    }
+
+    fn execute<'a>(&'a self, _input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let output = match &self.0 {
+            ExitTarget::Daemon { client, window, tab } => match client.conversation_op(&json!({"window": window, "op": "session_exit", "tab": tab})) {
+                Ok(_) => ToolOutput::ok("Closing: this window will leave once your turn ends. Write a short closing note and end your turn now."),
+                Err(error) => ToolOutput::error(error),
+            },
+            ExitTarget::Local => {
+                LOCAL_EXIT_ASKED.store(true, Ordering::SeqCst);
+                ToolOutput::ok("Closing: this window will leave once your turn ends. Write a short closing note and end your turn now.")
+            }
+        };
+        Box::pin(std::future::ready(output))
+    }
+}
+
 /// The agent's reply through the Telegram channel, which the daemon holds. It leaves this
 /// machine, so it asks permission like any outward action.
 pub struct TelegramSend {
@@ -471,8 +519,18 @@ impl Tool for PasmTool {
         let pipeline = json!({"type": "string", "description": "The pipeline's name."});
         let (what, schema) = match self.name {
             "pasm_create" => (
-                "Make a PASM pipeline in this project from a flowchart of its journal: one start node, at least one end node, labels that name distinct states. Answers the callback URL, the token for the client, and each state's instruction file to write.",
-                json!({"type": "object", "properties": {"name": {"type": "string", "description": "1-40 of a-z, 0-9, -."}, "flowchart": {"type": "integer", "description": "The template flowchart's id."}, "description": {"type": "string"}}, "required": ["name", "flowchart"]}),
+                "Make a PASM pipeline in this project from a flowchart of its journal: one start node, at least one end node, labels that name distinct states. Optional `protocol` (pipeline-wide) and `protocols` (per-state overrides, `\"none\"` to opt out) attach behaviour protocols (CON-223) before the callback data line. Answers the callback URL, the token for the client, and each state's instruction file to write.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "1-40 of a-z, 0-9, -."},
+                        "flowchart": {"type": "integer", "description": "The template flowchart's id."},
+                        "description": {"type": "string"},
+                        "protocol": {"type": "string", "description": "Optional default behaviour protocol name or PROTOCOL.md path for every state."},
+                        "protocols": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Optional per-state protocol map (<state label or slug> -> protocol name/path, or \"none\" to opt out)."}
+                    },
+                    "required": ["name", "flowchart"]
+                }),
             ),
             "pasm_join" => ("Join this session to a pipeline's pool: runs are given to it when it is free.", json!({"type": "object", "properties": {"pipeline": pipeline}, "required": ["pipeline"]})),
             "pasm_leave" => (

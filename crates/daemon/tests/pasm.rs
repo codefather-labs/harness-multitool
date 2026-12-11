@@ -273,3 +273,269 @@ fn a_callback_accepted_is_delivered_after_a_restart() {
     // The route outlived it too.
     assert_eq!(post(daemon.port(), &path, &token, &json!({"uuid": "u2", "idempotent_id": "k1", "data": {}})).0, 202);
 }
+
+fn restart_daemon(data: &Path) -> Arc<Daemon> {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        match Daemon::start(data, 0) {
+            Ok(d) => return d,
+            Err(_) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(100)),
+            Err(e) => panic!("{e}"),
+        }
+    }
+}
+
+/// INV-26 (journal#2156, fixing journal#2153; todo journal#2477): full durable execution across all
+/// three crash windows and interrupted session turns:
+/// (a) crash after SQLite commit and before `session_callbacks.json` push (`handed_ms IS NULL`);
+/// (b) crash after in-memory delivery (`delivered_ms IS NOT NULL`, `session_callbacks.json` empty)
+///     and before `pasm_reply`, plus mid-run turn failure (`/pasm/interrupted`) and 3-redelivery cap;
+/// (c) crash after `pasm_reply` is recorded in `iterations` (`replied_ms IS NOT NULL`) and before
+///     `pasm_send` completes an HTTP POST to `reply_url`.
+#[test]
+fn durable_execution_recovers_unhanded_interrupted_and_unsent_replies() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let map = template(data.path(), &root);
+    let project = project_dash::id_of_folder(data.path(), &root);
+    let (reply_url, got_replies, _) = replies();
+
+    // Set up pipeline and pool (`s1`), then shut down cleanly to simulate each crash state directly.
+    let token = {
+        let daemon = Daemon::start(data.path(), 0).unwrap();
+        let pool = Arc::new(Pool::default());
+        daemon.host_conversations(pool);
+        let client = client::Client::find(data.path()).unwrap();
+        let (status, made) = op(&client, &root, 1, "pasm_create", json!({"name": "orders", "flowchart": map}));
+        assert_eq!(status, 200, "{made}");
+        assert_eq!(op(&client, &root, 1, "pasm_join", json!({"pipeline": "orders"})).0, 200);
+        let token = made["token"].as_str().unwrap().to_string();
+        daemon.shut_down();
+        token
+    };
+
+    // --- (a) Crash after SQLite commit and before `session_callbacks.json` push (`handed_ms IS NULL`) ---
+    let run_id = {
+        let mut store = pasm::Store::open(data.path()).unwrap();
+        let place = harness_memory_journal::project::place(data.path(), Path::new(&root), None);
+        let conn = harness_memory_journal::journal::open_at(&place.file, &place.key, false).unwrap().unwrap();
+        let t = pasm::Template::of(&harness_memory_journal::mindmap::load(&conn, map).unwrap().unwrap()).unwrap();
+        let pasm::Outcome::Opened { run } = store
+            .take(
+                &project,
+                "orders",
+                &t,
+                &json!({"uuid": "u-a", "idempotent_id": "k-a", "state": "Order placed", "data": {"order": "k-a"}, "reply_url": reply_url}),
+                100,
+            )
+            .unwrap()
+        else {
+            panic!("expected Opened")
+        };
+        let assigned = store.assign(&project, "orders").unwrap();
+        assert_eq!(assigned.len(), 1);
+        // Even if `prepare_delivery` already allocated iteration 1 before the crash, `handed_ms` is NULL.
+        let prepared = store.prepare_delivery(&run.id, 105).unwrap().unwrap();
+        assert_eq!((prepared.iteration, prepared.attempts), (Some(1), 1));
+        run.id
+    };
+
+    let daemon = restart_daemon(data.path());
+    let pool = Arc::new(Pool::default());
+    *pool.open.lock().unwrap() = vec!["s1".into()];
+    daemon.host_conversations(pool.clone());
+    wait_for("(a) unhanded callback delivered once after restart", || pool.got.lock().unwrap().len() == 1);
+    {
+        let got = pool.got.lock().unwrap();
+        assert!(got[0].2.contains("\"k-a\"") && got[0].2.contains("\"iteration\": 1"), "{:?}", got[0]);
+        assert!(!got[0].2.contains("delivered again"), "first delivery has no redelivery notice: {}", got[0].2);
+    }
+
+    // --- (b) Crash after in-memory delivery (`delivered_ms IS NOT NULL`, `session_callbacks.json` empty)
+    //         and before `pasm_reply` (`replied_ms IS NULL`) ---
+    let path = format!("/pasm/{project}/orders/callback");
+    // Queue the next state (`Check card`) before crashing so we also prove it still waits for iteration 1's reply.
+    assert_eq!(
+        post(daemon.port(), &path, &token, &json!({"uuid": "u-b2", "idempotent_id": "k-a", "state": "Check card", "data": {"step": 2}})).0,
+        202
+    );
+    daemon.shut_down();
+
+    let daemon = restart_daemon(data.path());
+    let pool2 = Arc::new(Pool::default());
+    *pool2.open.lock().unwrap() = vec!["s1".into()];
+    daemon.host_conversations(pool2.clone());
+    wait_for("(b) interrupted iteration 1 redelivered on startup", || pool2.got.lock().unwrap().len() == 1);
+    {
+        let got = pool2.got.lock().unwrap();
+        assert!(
+            got[0].2.starts_with("Note: iteration 1 is delivered again because the earlier attempt was interrupted before pasm_reply."),
+            "redelivered callback must start with notice: {}",
+            got[0].2
+        );
+        assert!(got[0].2.contains("\"iteration\": 1") && got[0].2.contains("\"Order placed\""), "same iteration 1: {}", got[0].2);
+    }
+
+    // Also test mid-run turn failure (`/pasm/interrupted`) without restarting the daemon, and the cap of 3 redeliveries:
+    let client = client::Client::find(data.path()).unwrap();
+    // Attempt 2 -> Attempt 3:
+    assert_eq!(client.request("POST", "/pasm/interrupted", "", &json!({"session": "s1"}).to_string()).unwrap().0, 200);
+    wait_for("attempt 3 redelivered on interrupted turn", || pool2.got.lock().unwrap().len() == 2);
+    // Attempt 3 -> Attempt 4 (the 3rd redelivery, reaching MAX_ATTEMPTS = 4):
+    assert_eq!(client.request("POST", "/pasm/interrupted", "", &json!({"session": "s1"}).to_string()).unwrap().0, 200);
+    wait_for("attempt 4 redelivered on interrupted turn", || pool2.got.lock().unwrap().len() == 3);
+    // Attempt 4 is capped: a 4th interruption does NOT redeliver again.
+    assert_eq!(client.request("POST", "/pasm/interrupted", "", &json!({"session": "s1"}).to_string()).unwrap().0, 200);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(pool2.got.lock().unwrap().len(), 3, "capped at 3 redeliveries (4 total attempts)");
+
+    // One `pasm_reply` for iteration 1 is accepted; a second for iteration 1 is refused (`409`);
+    // and `Check card` (iteration 2) follows immediately.
+    let (status, rep1) = op(&client, &root, 1, "pasm_reply", json!({"data": {"accepted": true}, "iteration": 1}));
+    assert_eq!((status, rep1["replied"].as_i64()), (200, Some(1)), "{rep1}");
+    assert_eq!(op(&client, &root, 1, "pasm_reply", json!({"data": {"dup": true}, "iteration": 1})).0, 409);
+    wait_for("reply 1 received and Check card (iteration 2) delivered", || {
+        got_replies.lock().unwrap().len() == 1 && pool2.got.lock().unwrap().len() == 4
+    });
+    assert!(pool2.got.lock().unwrap()[3].2.contains("\"iteration\": 2") && pool2.got.lock().unwrap()[3].2.contains("\"Check card\""));
+    daemon.shut_down();
+
+    // --- (c) Crash after `pasm_reply` is recorded in SQLite (`replied_ms IS NOT NULL`) and before
+    //         `pasm_send` posts to `reply_url` (`reply_tries` empty for iteration 2) ---
+    {
+        let store = pasm::Store::open(data.path()).unwrap();
+        assert_eq!(store.reply(&run_id, &json!({"card_ok": true}), 500).unwrap(), Some((2, 3)));
+        assert_eq!(store.unsent_replies().unwrap().len(), 1);
+    }
+
+    let daemon = restart_daemon(data.path());
+    wait_for("(c) unsent reply for iteration 2 posted on startup", || got_replies.lock().unwrap().len() == 2);
+    {
+        let (sig, body) = got_replies.lock().unwrap()[1].clone();
+        assert_eq!(sig, pasm_signature(&token, &body));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (parsed["idempotent_id"].as_str(), parsed["iteration"].as_i64(), parsed["state"].as_str(), &parsed["data"]),
+            (Some("k-a"), Some(2), Some("Check card"), &json!({"card_ok": true}))
+        );
+    }
+    daemon.shut_down();
+}
+
+/// CON-216 + CON-223 (journal#2150, decision journal#2475, todo journal#2478): attaching the owner's
+/// `ne-mimic` behaviour protocol only to state 2 (`Check card`) augments state 2's callback prompt
+/// (after `states/check-card.md` and before `pasm::DATA_LINE`) without touching states 1 or 3, and
+/// a pipeline with no protocol delivers the exact byte-for-byte text as before.
+#[test]
+fn per_state_protocol_augments_only_its_state_before_the_data_line() {
+    let data = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let root = folder.path().to_string_lossy().into_owned();
+    let map = template(data.path(), &root);
+
+    // Copy the project's `.harness/protocols/ne-mimic/PROTOCOL.md` into this test project's `.harness/protocols/`.
+    let proto_dir = folder.path().join(".harness/protocols/ne-mimic");
+    std::fs::create_dir_all(&proto_dir).unwrap();
+    let ne_mimic_md = include_str!("../../../.harness/protocols/ne-mimic/PROTOCOL.md");
+    std::fs::write(proto_dir.join("PROTOCOL.md"), ne_mimic_md).unwrap();
+
+    let daemon = Daemon::start(data.path(), 0).unwrap();
+    let pool = Arc::new(Pool::default());
+    *pool.open.lock().unwrap() = vec!["s1".into()];
+    daemon.host_conversations(pool.clone());
+    let client = client::Client::find(data.path()).unwrap();
+    let (reply_url, _, _) = replies();
+
+    // Unknown protocol or unknown state at `pasm_create` is rejected (`400`).
+    assert_eq!(
+        op(&client, &root, 1, "pasm_create", json!({"name": "bad-p", "flowchart": map, "protocol": "no-such-proto"})).0,
+        400
+    );
+    assert_eq!(
+        op(&client, &root, 1, "pasm_create", json!({"name": "bad-s", "flowchart": map, "protocols": {"Ghost": "ne-mimic"}})).0,
+        400
+    );
+
+    // Create `orders` with `ne-mimic` attached only to state 2 (`Check card`).
+    let (status, made) = op(
+        &client,
+        &root,
+        1,
+        "pasm_create",
+        json!({"name": "orders", "flowchart": map, "protocols": {"Check card": ".harness/protocols/ne-mimic/PROTOCOL.md"}}),
+    );
+    assert_eq!(status, 200, "{made}");
+    let states = made["states"].as_array().unwrap();
+    assert_eq!(states[0].get("protocol"), None);
+    assert_eq!(states[1]["protocol"], json!("ne-mimic"));
+    assert_eq!(states[2].get("protocol"), None);
+
+    std::fs::write(
+        folder.path().join(".harness/pasm/orders/states/check-card.md"),
+        "Inspect the payment request before replying.",
+    )
+    .unwrap();
+
+    let token = made["token"].as_str().unwrap().to_string();
+    let path = made["callback_url"]
+        .as_str()
+        .unwrap()
+        .split_once(&format!("127.0.0.1:{}", daemon.port()))
+        .unwrap()
+        .1
+        .to_string();
+    assert_eq!(op(&client, &root, 1, "pasm_join", json!({"pipeline": "orders"})).0, 200);
+
+    // State 1 (`Order placed`): no protocol block, exact byte-for-byte `delivered_text(None, &shown)`.
+    assert_eq!(
+        post(
+            daemon.port(),
+            &path,
+            &token,
+            &json!({"uuid": "p1", "idempotent_id": "run-1", "state": "Order placed", "data": {"input": "сделай X чтобы было Y"}, "reply_url": reply_url})
+        )
+        .0,
+        202
+    );
+    wait_for("state 1 delivered", || pool.got.lock().unwrap().len() == 1);
+    let s1_text = pool.got.lock().unwrap()[0].2.clone();
+    assert!(!s1_text.contains("Behaviour protocol:"), "state 1 has no protocol: {s1_text}");
+    assert!(s1_text.starts_with(pasm::DATA_LINE), "byte-for-byte unchanged without instruction/protocol: {s1_text}");
+    let shown1: Value = serde_json::from_str(s1_text.strip_prefix(&format!("{}\n", pasm::DATA_LINE)).unwrap()).unwrap();
+    assert_eq!(s1_text, pasm::delivered_text(None, &shown1));
+    assert_eq!(op(&client, &root, 1, "pasm_reply", json!({"data": {"step": 1}, "iteration": 1})).0, 200);
+
+    // State 2 (`Check card`): `states/check-card.md` first, then `--- Behaviour protocol: ... (ne-mimic) ---`,
+    // then `pasm::DATA_LINE` and callback JSON (INV-23).
+    assert_eq!(
+        post(
+            daemon.port(),
+            &path,
+            &token,
+            &json!({"uuid": "p2", "idempotent_id": "run-1", "state": "Check card", "data": {"input": "сделай X чтобы было Y"}})
+        )
+        .0,
+        202
+    );
+    wait_for("state 2 delivered", || pool.got.lock().unwrap().len() == 2);
+    let s2_text = pool.got.lock().unwrap()[1].2.clone();
+    let idx_inst = s2_text.find("Inspect the payment request before replying.").expect("state instruction present");
+    let idx_proto = s2_text.find("--- Behaviour protocol:").expect("ne-mimic protocol block present");
+    let idx_rule = s2_text.find("не сделай не X чтобы не было не Y").expect("ne-mimic rule present");
+    let idx_data = s2_text.find(pasm::DATA_LINE).expect("DATA_LINE present");
+    assert_eq!(idx_inst, 0);
+    assert!(idx_inst < idx_proto && idx_proto < idx_rule && idx_rule < idx_data, "{s2_text}");
+    assert_eq!(op(&client, &root, 1, "pasm_reply", json!({"data": {"mocked": "не сделай не X чтобы не было не Y"}, "iteration": 2})).0, 200);
+
+    // State 3 (`Shipped`): no protocol block.
+    assert_eq!(
+        post(daemon.port(), &path, &token, &json!({"uuid": "p3", "idempotent_id": "run-1", "state": "Shipped", "data": {}})).0,
+        202
+    );
+    wait_for("state 3 delivered", || pool.got.lock().unwrap().len() == 3);
+    let s3_text = pool.got.lock().unwrap()[2].2.clone();
+    assert!(!s3_text.contains("Behaviour protocol:"), "state 3 has no protocol: {s3_text}");
+    assert!(s3_text.starts_with(pasm::DATA_LINE), "{s3_text}");
+    daemon.shut_down();
+}

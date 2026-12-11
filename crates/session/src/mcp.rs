@@ -169,7 +169,8 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
         for name in crate::host_tools::ROOM_TOOLS {
             out.push(Rc::new(crate::host_tools::RoomTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
         }
-        out.push(Rc::new(Reload { client, window: window.clone(), tab: *tab }));
+        out.push(Rc::new(Reload { client: client.clone(), window: window.clone(), tab: *tab }));
+        out.push(Rc::new(crate::host_tools::SessionExit(crate::host_tools::ExitTarget::Daemon { client, window: window.clone(), tab: *tab })));
     }
     // Of the two servers, each offers its own.
     let in_mode = serving.namespace.as_deref() == Some("mode");
@@ -351,7 +352,7 @@ mod tests {
         let expected = harness_tools_memory::NAMES
             .into_iter()
             .chain(harness_tools_memory::MORE)
-            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "mode__permission_ask", "mode__ask_user"])
+            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "session_exit", "mode__permission_ask", "mode__ask_user"])
             .chain(crate::skills::WRITE_TOOLS)
             .chain(crate::protocols::READ_TOOLS)
             .chain(crate::protocols::WRITE_TOOLS)
