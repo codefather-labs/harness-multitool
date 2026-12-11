@@ -157,6 +157,12 @@ pub enum Outgoing {
     SaveMapLimit { limit: u64 },
     /// The project's tracker settings, from the Journal page (ADR 0028).
     SaveJournalIssues { tracker: String, gh_dir: String, enabled: bool, public_ok: bool },
+    /// The project's storage adapter settings, from Settings > Journal (CON-231).
+    SaveJournalAdapter { adapter: String, url: String, database: String, user: String, password: String },
+    /// Pins a compiled journal storage adapter's SHA-256 in `<data_dir>/daemon/journal_adapters.json` (CON-231).
+    ApproveJournalAdapter { name: String },
+    /// Transfers all journal entries, mind maps and flowcharts onto `adapter`, then switches `.harness/journal.toml` (CON-231).
+    MigrateJournalAdapter { adapter: String, url: String, database: String, user: String, password: String },
     /// gh's own sign-in, in the project's gh folder, in the terminal.
     JournalConnect,
     /// Ask gh who it is and what the repository is, off the window's thread.
@@ -1365,7 +1371,24 @@ pub struct ChatsPage {
 /// The trackers the Journal page offers, and whether each is built (ADR 0028, CON-143).
 pub const TRACKERS: [(&str, bool); 4] = [("github", true), ("gitlab", false), ("asana", false), ("clickup", false)];
 
-/// The settings' Journal page: the window's project's todos as issues in its tracker (ADR 0028).
+/// One storage backend offered in Settings > Journal (CON-231): built-in `sqlite` or a compiled
+/// Rust adapter in `~/.harness/journal-adapters/<name>/`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JournalAdapterRow {
+    pub name: String,
+    pub template: String,
+    pub description: String,
+    /// `"built-in"`, `"approved"`, `"unapproved"`, or `"changed"`.
+    pub standing: String,
+    pub problem: String,
+    pub default_url: String,
+    pub default_database: String,
+    pub default_user: String,
+    pub has_password: bool,
+}
+
+/// The settings' Journal page: the window's project's todos as issues in its tracker (ADR 0028)
+/// and its pluggable journal/map storage backend & migration (CON-231).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct JournalPage {
     /// The project, as the window has it.
@@ -1388,13 +1411,47 @@ pub struct JournalPage {
     pub why: String,
     pub queued: usize,
     pub issues: usize,
-    /// 0 the tracker, 1 the gh folder, 2 the option.
+    /// Available storage adapters (`sqlite` at 0, followed by installed compiled adapters).
+    pub adapters: Vec<JournalAdapterRow>,
+    /// Selected index into `adapters`.
+    pub adapter_index: usize,
+    /// Currently active storage backend name (`sqlite`, `postgres`, `neo4j`, ...).
+    pub active_adapter: String,
+    /// Non-empty when `MULTITOOL_JOURNAL_ADAPTER` overrides `.harness/journal.toml` at runtime.
+    pub env_override: String,
+    pub adapter_url: String,
+    pub adapter_database: String,
+    pub adapter_user: String,
+    /// Masked password typed in TUI; saved 0600 in `<data_dir>/daemon/journal_secrets.json`, never in `.harness/journal.toml`.
+    pub adapter_password: String,
+    /// True when a secret is already stored in `journal_secrets.json` (or env) for the selected adapter.
+    pub adapter_has_password: bool,
+    pub adapters_dir: String,
+    /// Internal: when true, an async refresh preserves unsaved adapter draft edits in the open Settings form.
+    pub preserve_draft: bool,
+    /// 0 tracker, 1 gh folder, 2 send todos, 3 storage adapter, 4 url, 5 database, 6 user, 7 password, 8 migrate & switch.
     pub cursor: usize,
     pub editing: bool,
     pub typed: String,
     /// A public repository's sending waits for `y`.
     pub confirming: bool,
     pub status: String,
+}
+
+impl JournalPage {
+    pub fn selected_adapter_row(&self) -> JournalAdapterRow {
+        self.adapters.get(self.adapter_index).cloned().unwrap_or_else(|| JournalAdapterRow {
+            name: "sqlite".into(),
+            template: "built-in".into(),
+            description: "built-in zero-setup SQLite store".into(),
+            standing: "built-in".into(),
+            ..Default::default()
+        })
+    }
+
+    pub fn selected_adapter_name(&self) -> String {
+        self.selected_adapter_row().name
+    }
 }
 
 /// A row of Settings > Tools: an MCP server found for the own loop (CON-201).

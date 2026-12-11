@@ -104,7 +104,7 @@ mod tests {
         let key = Path::new("git:example/repo");
         // What was here goes aside.
         let mut conn = journal::open(&dir, key, true).unwrap().unwrap();
-        let old = journal::ImportedEntry { id: 5, created_at: 1, category: "note".into(), body: "other".into(), tags: vec![], salience: "low".into(), agent: None, agent_id: None, session_id: None, feature: None, source_artifact: None, flags: vec![], links: vec![], proofs: vec![] };
+        let old = journal::ImportedEntry { id: 5, created_at: 1, category: "note".into(), body: "other".into(), tags: vec![], salience: "low".into(), agent: None, agent_id: None, session_id: None, member: None, feature: None, source_artifact: None, flags: vec![], links: vec![], proofs: vec![] };
         journal::import_exact(&mut conn, &[old]).unwrap();
         drop(conn);
         assert!(import(&dir, key, &stream("second"), false).is_err(), "another text under an id is refused");

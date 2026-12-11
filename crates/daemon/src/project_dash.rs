@@ -28,9 +28,14 @@ pub fn id_of_folder(data_dir: &Path, root: &str) -> String {
     project_id(&place.key)
 }
 
-/// Whether a folder's project already has a journal: only then has it a dashboard to show (CON-212).
+/// Whether a folder's project already has a journal: only then has it a dashboard to show (CON-212, CON-231).
 pub fn has_journal(data_dir: &Path, root: &str) -> bool {
-    harness_memory_journal::project::place(data_dir, Path::new(root), crate::git_origin(root).as_deref()).file.exists()
+    crate::journal_adapters::ProjectStore::has_journal(
+        data_dir,
+        root,
+        &crate::journal_adapters::shared_pool(),
+        None,
+    )
 }
 
 /// Where a folder's session logs are, `<data>/sessions/<root as a slug>`.
@@ -201,6 +206,8 @@ pub struct Feed {
     relink: bool,
     conn: Option<Connection>,
     version: Option<i64>,
+    ext_version: Option<String>,
+    pool: std::sync::Arc<crate::journal_adapters::WorkerPool>,
     sent: BTreeMap<String, u64>,
     scans: HashMap<String, Scan>,
     stats: HashMap<String, (u64, std::time::SystemTime)>,
@@ -224,8 +231,35 @@ pub fn journal_version(file: &Path) -> String {
 
 impl Feed {
     pub fn new(project: Project) -> Feed {
-        let conn = journal::open_at(&project.file, &project.key, false).ok().flatten();
-        Feed { project, hashes: Vec::new(), refs: None, relink: false, conn, version: None, sent: BTreeMap::new(), scans: HashMap::new(), stats: HashMap::new(), online: Vec::new(), svgs: HashMap::new(), shared: None }
+        Self::with_pool(project, crate::journal_adapters::shared_pool())
+    }
+
+    pub fn with_pool(project: Project, pool: std::sync::Arc<crate::journal_adapters::WorkerPool>) -> Feed {
+        let uses_ext = matches!(
+            crate::journal_adapters::resolve_backend(&project.data_dir, &project.root, None),
+            Ok(crate::journal_adapters::ResolvedBackend::External { .. })
+        );
+        let conn = if uses_ext {
+            None
+        } else {
+            journal::open_at(&project.file, &project.key, false).ok().flatten()
+        };
+        Feed {
+            project,
+            hashes: Vec::new(),
+            refs: None,
+            relink: false,
+            conn,
+            version: None,
+            ext_version: None,
+            pool,
+            sent: BTreeMap::new(),
+            scans: HashMap::new(),
+            stats: HashMap::new(),
+            online: Vec::new(),
+            svgs: HashMap::new(),
+            shared: None,
+        }
     }
 
     /// The feed of a bound project: its journal is the shared daemon's.
@@ -236,11 +270,36 @@ impl Feed {
         feed
     }
 
+    fn uses_external(&self) -> bool {
+        matches!(
+            crate::journal_adapters::resolve_backend(&self.project.data_dir, &self.project.root, None),
+            Ok(crate::journal_adapters::ResolvedBackend::External { .. })
+        )
+    }
+
     /// Every entry, mind map and flowchart of this feed's journal, keyed by kind and id ("e:", "m:",
     /// "f:"): what a shared daemon answers its members' daemons with.
     pub fn journal_items(&mut self) -> Vec<(String, Value)> {
-        let Some(conn) = journal::open_at(&self.project.file, &self.project.key, false).ok().flatten() else { return Vec::new() };
-        let (entries, minds, flows) = self.items_of(&conn);
+        let (entries, minds, flows) = if self.uses_external() {
+            let Ok(store) = crate::journal_adapters::ProjectStore::open(
+                &self.project.data_dir,
+                &self.project.root,
+                "dashboard",
+                self.pool.clone(),
+                None,
+            ) else {
+                return Vec::new();
+            };
+            let Ok((raw_entries, maps)) = store.dashboard_data() else {
+                return Vec::new();
+            };
+            self.format_items(raw_entries, maps)
+        } else {
+            let Some(conn) = journal::open_at(&self.project.file, &self.project.key, false).ok().flatten() else {
+                return Vec::new();
+            };
+            self.items_of(&conn)
+        };
         entries.into_iter().map(|(k, v)| (format!("e:{k}"), v)).chain(minds.into_iter().map(|(k, v)| (format!("m:{k}"), v))).chain(flows.into_iter().map(|(k, v)| (format!("f:{k}"), v))).collect()
     }
 
@@ -305,6 +364,41 @@ impl Feed {
             self.diff("f:", flows, "flowchart_gone", &mut out);
             return out;
         }
+        if self.uses_external() {
+            self.conn = None;
+            let now = Some(crate::journal_adapters::ProjectStore::version_of(
+                &self.project.data_dir,
+                &self.project.root,
+                &self.pool,
+                None,
+            ));
+            let moved = now != self.ext_version;
+            self.ext_version = now;
+            if !moved && !self.sent.is_empty() && !relink {
+                return out;
+            }
+            let Ok(store) = crate::journal_adapters::ProjectStore::open(
+                &self.project.data_dir,
+                &self.project.root,
+                "dashboard",
+                self.pool.clone(),
+                None,
+            ) else {
+                return out;
+            };
+            let Ok((raw_entries, maps)) = store.dashboard_data() else {
+                return out;
+            };
+            let (entries, minds, flows) = self.format_items(raw_entries, maps);
+            self.diff("e:", entries, "entry_gone", &mut out);
+            self.diff("m:", minds, "map_gone", &mut out);
+            self.diff("f:", flows, "flowchart_gone", &mut out);
+            return out;
+        }
+        // Switched back to SQLite after previously using an external adapter: force a re-read.
+        if self.ext_version.take().is_some() {
+            self.version = None;
+        }
         if !self.journal_moved() && !self.sent.is_empty() && !relink {
             return out;
         }
@@ -321,8 +415,20 @@ impl Feed {
     /// keyed by its id.
     #[allow(clippy::type_complexity)]
     fn items_of(&mut self, conn: &rusqlite::Connection) -> (Vec<(String, Value)>, Vec<(String, Value)>, Vec<(String, Value)>) {
+        let raw_entries = all_entries(conn);
+        let summaries = mindmap::list(conn, None, true).unwrap_or_default();
+        let maps: Vec<mindmap::Map> = summaries.iter().filter_map(|s| mindmap::load(conn, s.id).ok().flatten()).collect();
+        self.format_items(raw_entries, maps)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn format_items(
+        &mut self,
+        raw_entries: Vec<Value>,
+        maps: Vec<mindmap::Map>,
+    ) -> (Vec<(String, Value)>, Vec<(String, Value)>, Vec<(String, Value)>) {
         let hashes = &self.hashes;
-        let entries: Vec<(String, Value)> = all_entries(conn)
+        let entries: Vec<(String, Value)> = raw_entries
             .into_iter()
             .map(|mut e| {
                 // The commits it names (CON-209): for the Updates graph.
@@ -333,8 +439,6 @@ impl Feed {
                 (e["id"].to_string(), json!({"t": "entry", "entry": e}))
             })
             .collect();
-        let summaries = mindmap::list(conn, None, true).unwrap_or_default();
-        let maps: Vec<mindmap::Map> = summaries.iter().filter_map(|s| mindmap::load(conn, s.id).ok().flatten()).collect();
         let mut minds = Vec::new();
         let mut flows = Vec::new();
         for map in maps {

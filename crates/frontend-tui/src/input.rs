@@ -468,7 +468,7 @@ pub fn click(s: &mut AppState, drawn: &Drawn, col: u16, row: u16) -> Outcome {
 /// The options of an open question, while nothing is typed: typing is the free answer. The chosen
 /// label goes as the user's message, like anything else they say (CON-67).
 fn answer_question(w: &mut Workspace, k: Key) -> bool {
-    if w.view().generating || !w.view().composer.text.is_empty() {
+    if !w.view().composer.text.is_empty() {
         return false;
     }
     let Some((question, cursor)) = &mut w.view_mut().question else { return false };
@@ -493,6 +493,7 @@ fn answer_question(w: &mut Workspace, k: Key) -> bool {
         _ => return false,
     };
     let label = question.options[chosen].label.clone();
+    w.view_mut().question = None;
     w.view_mut().composer.text = label;
     crate::debug::submit(w);
     true
@@ -996,5 +997,51 @@ mod tests {
         assert_eq!(interrupt(&mut s, &mut idle, start + Duration::from_secs(11)), Outcome::Quit, "'On exit' set: it quits at once");
         let mut page = crate::fixtures::splash();
         assert_eq!(interrupt(&mut page, &mut None, start), Outcome::Quit, "no session: it quits at once");
+    }
+
+    /// journal#2503: an `ask_user` card visible while `generating == true` (e.g. during an `agy`
+    /// auto-compaction mid-turn) must still handle `Up`/`Down`/`1..9`/`Enter` and queue the
+    /// selected option label rather than falling through to CON-199 composer history recall.
+    #[test]
+    fn an_open_question_takes_up_down_and_enter_even_while_generating() {
+        use crate::model::{Item, Outgoing, Role};
+        let mut s = crate::fixtures::welcome();
+        let Mode::Session(w) = &mut s.mode else { unreachable!() };
+        w.live = true;
+        w.view_mut().generating = true;
+        w.view_mut().transcript.push(Item::Turn {
+            role: Role::User,
+            time: "12:00".into(),
+            lines: vec!["earlier prompt message that must NOT be recalled".into()],
+            attached: vec![],
+        });
+        w.view_mut().question = Some((
+            harness_api::question::Question {
+                text: "Which storage backend?".into(),
+                options: vec![
+                    harness_api::question::QuestionOption { label: "PostgreSQL".into(), description: Some("SQL".into()) },
+                    harness_api::question::QuestionOption { label: "Neo4j 5".into(), description: Some("Graph".into()) },
+                    harness_api::question::QuestionOption { label: "PostgreSQL + Neo4j 5".into(), description: Some("Both".into()) },
+                ],
+            },
+            0,
+        ));
+
+        // Up wraps cursor from 0 -> 2 (option 3), without recalling composer history!
+        key(&mut s, Key::Up);
+        let Mode::Session(w) = &s.mode else { unreachable!() };
+        assert!(w.view().composer.text.is_empty(), "Up must navigate question options, not CON-199 history");
+        assert_eq!(w.view().question.as_ref().map(|(_, c)| *c), Some(2));
+
+        // Enter submits option 3, queues it during generating, and clears `v.question`.
+        key(&mut s, Key::Enter);
+        let Mode::Session(w) = &s.mode else { unreachable!() };
+        assert!(w.view().question.is_none(), "answered question card is dismissed immediately");
+        assert_eq!(w.view().queued, vec![harness_api::PendingMessage::from("PostgreSQL + Neo4j 5".to_string())]);
+        assert!(
+            w.outbox.iter().any(|o| matches!(o, Outgoing::Prompt { text, .. } if text == "PostgreSQL + Neo4j 5")),
+            "{:?}",
+            w.outbox
+        );
     }
 }

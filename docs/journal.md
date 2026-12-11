@@ -145,6 +145,20 @@ A journal write never waits on GitHub: the daemon queues the work and retries it
 
 The tab lists GitLab, Asana and ClickUp as trackers that are not available yet: they exist behind the same interface with empty bodies (CON-143).
 
+### Storage backends (CON-231)
+
+By default, every project's journal, mind maps and flowcharts live in the built-in SQLite store (`crates/memory-journal`) with zero setup. A project can switch its storage backend in **Settings > Journal** or `.harness/journal.toml` to a compiled adapter kept globally in `~/.harness/journal-adapters/<name>/` (`$MULTITOOL_HOME/journal-adapters/<name>/` when set):
+
+- `multitool journal adapter new <name> [--template custom|postgres|neo4j]` scaffolds a Rust adapter crate against `<data_dir>/sdk/harness-journal`;
+- `multitool journal adapter build <name>` compiles `target/release/<name>` (scripts `#!` are refused);
+- **Settings > Journal** displays each adapter's SHA-256 trust standing (`approved`, `unapproved`, `changed`), lets the user approve it with `a`, edits all connection fields (`Storage adapter`, `URL`, `Database`, `User`, and masked `Password`, keeping secrets in `0600` `<data_dir>/daemon/journal_secrets.json` and non-secret settings in `.harness/journal.toml`), and offers **`[ Migrate all data & switch ]`** (`m`), which streams the entire existing journal, mind maps, flowcharts and cross-map links onto the chosen adapter off the UI thread (`POST /journal/migrate`, CON-132), switches `.harness/journal.toml` and open tabs/dashboards immediately, and leaves the old store intact;
+- **Startup environment override:** launching `MULTITOOL_JOURNAL_ADAPTER=<sqlite|name> multitool` (with optional `MULTITOOL_JOURNAL_URL`, `MULTITOOL_JOURNAL_DATABASE`, `MULTITOOL_JOURNAL_USER`, `MULTITOOL_JOURNAL_PASSWORD`) forwards that project override on `/register` to the local daemon in memory (as `MULTITOOL_DAEMON_URL` does for a shared daemon) and applies directly to CLI commands, without mutating `.harness/journal.toml`;
+- `multitool journal migrate --to <sqlite|name>` performs the same lossless exact-ID migration (`SQLite ↔ PostgreSQL ↔ Neo4j 5 ↔ SQLite`) from the command line.
+
+Two external adapters ship ready to build:
+- **PostgreSQL (`--template postgres`)**: pure-Rust wire-protocol client (`postgres`), normalized project-isolated tables, and `tsvector`/GIN + token search fused across `query` and `also` by weighted RRF.
+- **Neo4j 5 (`--template neo4j`)**: native Cypher property graph over `/db/<database>/tx/commit` (`:Entry`, `:Flag`, `:Subject`, `:Map`, `:MapNode` and typed graph relationships), native Lucene BM25 fulltext search (`db.index.fulltext.queryNodes`) fused across `query` and `also` by weighted RRF, and native Cypher multi-hop graph traversal (with zero bundled or downloaded embedding models, CON-119, CON-227).
+
 ## Limits and status
 
 - One journal per project; every checkout of a repository shares it.
@@ -162,6 +176,7 @@ The tab lists GitLab, Asana and ClickUp as trackers that are not available yet: 
 - CON-178, CON-179: `wait-for-decision` and `research`
 - CON-202: `finding` on any entry
 - CON-139 to CON-143: journal todos as GitHub issues
+- CON-231, IF-28: pluggable journal, mind map and flowchart storage adapters (`sqlite`, `postgres`, `neo4j`, custom `~/.harness/journal-adapters/`) and lossless migration
 - [ADR 0017](decisions/0017-docs-mirror-memory.md): the docs mirror the journal
 - [ADR 0028](decisions/0028-journal-todos-as-tracker-issues.md): journal todos as tracker issues
 - [Agent workflow](agent-workflow.md): W-10 to W-47

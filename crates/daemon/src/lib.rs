@@ -10,7 +10,6 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness_api::{TELEGRAM_LABEL, Callback, CallbackHandler, HandlerEffect, JournalEntry, JournalRecord, MapData, Memory};
-use harness_memory_journal::plugin::JournalMemory;
 use harness_memory_journal::project::key_for;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -23,6 +22,7 @@ pub mod terminal;
 pub mod session_callbacks;
 pub mod project_callbacks;
 pub mod conditions;
+pub mod journal_adapters;
 pub mod memory;
 pub mod socket;
 pub mod stepdebug;
@@ -350,6 +350,8 @@ pub struct Daemon {
     dash_wake: (Mutex<u64>, Condvar),
     /// The projects found by their dashboard id, so a folder's git remote is asked once.
     dash_projects: Mutex<HashMap<String, project_dash::Project>>,
+    /// Compiled journal storage adapter workers (CON-231, IF-28).
+    journal_pool: Arc<journal_adapters::WorkerPool>,
 }
 
 /// A project handler's run, while it may still answer (CON-183).
@@ -531,6 +533,7 @@ impl Daemon {
             roots: Mutex::new(Default::default()),
             dash_wake: (Mutex::new(0), Condvar::new()),
             dash_projects: Mutex::new(HashMap::new()),
+            journal_pool: Arc::new(journal_adapters::WorkerPool::new()),
             wake: Condvar::new(),
             admin,
             view: Mutex::new((view, view_written)),
@@ -888,13 +891,105 @@ impl Daemon {
         let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let Some(root) = input["root"].as_str() else { return (400, json!({"error": "root is required"})) };
         let place = harness_memory_journal::project::place(&self.data_dir, Path::new(root), git_origin(root).as_deref());
-        let version = project_dash::journal_version(&place.file);
+        let version = match journal_adapters::resolve_backend(&self.data_dir, root, None) {
+            Ok(journal_adapters::ResolvedBackend::External { .. }) => {
+                journal_adapters::ProjectStore::version_of(&self.data_dir, root, &self.journal_pool, None)
+            }
+            _ => project_dash::journal_version(&place.file),
+        };
         if input["version"].as_str() == Some(version.as_str()) {
             return (200, json!({"same": true}));
         }
         let project = project_dash::Project { root: root.to_string(), file: place.file, key: place.key, data_dir: self.data_dir.clone() };
-        let items: Vec<Value> = project_dash::Feed::new(project).journal_items().into_iter().map(|(k, v)| json!([k, v])).collect();
+        let items: Vec<Value> = project_dash::Feed::with_pool(project, self.journal_pool.clone()).journal_items().into_iter().map(|(k, v)| json!([k, v])).collect();
         (200, json!({"version": version, "items": items}))
+    }
+
+    fn journal_adapters_view(&self, query: &str, body: &str) -> (u16, Value) {
+        let root = serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v["root"].as_str().map(str::to_string))
+            .or_else(|| query.split('&').find_map(|kv| kv.strip_prefix("root=")).map(webapp::url_decode))
+            .unwrap_or_default();
+        (200, journal_adapters::view_for_project(&self.data_dir, &root))
+    }
+
+    fn journal_adapter_approve(&self, body: &str) -> (u16, Value) {
+        let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let Some(name) = input["name"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+            return (400, json!({"error": "name is required"}));
+        };
+        match journal_adapters::approve_adapter(&self.data_dir, name, &self.journal_pool) {
+            Ok(()) => {
+                self.wake_dashboards();
+                (200, json!({"ok": true, "standing": "approved"}))
+            }
+            Err(e) => (400, json!({"error": e})),
+        }
+    }
+
+    fn journal_adapter_save(&self, body: &str) -> (u16, Value) {
+        let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let Some(root) = input["root"].as_str().filter(|s| !s.is_empty()) else {
+            return (400, json!({"error": "root is required"}));
+        };
+        let mut cfg = journal_adapters::read_project_config(root).unwrap_or_default();
+        cfg.adapter = input["adapter"].as_str().unwrap_or("sqlite").trim().to_string();
+        if let Some(url) = input.get("url").and_then(Value::as_str) {
+            cfg.url = Some(url.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        if let Some(db) = input.get("database").and_then(Value::as_str) {
+            cfg.database = Some(db.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        if let Some(user) = input.get("user").and_then(Value::as_str) {
+            cfg.user = Some(user.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        let pw = input.get("password").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let clear_pw = input["clear_password"] == true;
+        match journal_adapters::save_project_adapter(&self.data_dir, root, &cfg, pw, clear_pw, &self.journal_pool) {
+            Ok(()) => {
+                self.roots.lock().expect("roots").insert(root.to_string());
+                self.wake_dashboards();
+                (200, json!({"ok": true}))
+            }
+            Err(e) => (400, json!({"error": e})),
+        }
+    }
+
+    fn journal_migrate(&self, body: &str) -> (u16, Value) {
+        let input: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let Some(root) = input["root"].as_str().filter(|s| !s.is_empty()) else {
+            return (400, json!({"error": "root is required"}));
+        };
+        let mut cfg = journal_adapters::read_project_config(root).unwrap_or_default();
+        cfg.adapter = input["adapter"].as_str().unwrap_or("sqlite").trim().to_string();
+        if let Some(url) = input.get("url").and_then(Value::as_str) {
+            cfg.url = Some(url.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        if let Some(db) = input.get("database").and_then(Value::as_str) {
+            cfg.database = Some(db.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        if let Some(user) = input.get("user").and_then(Value::as_str) {
+            cfg.user = Some(user.trim().to_string()).filter(|s| !s.is_empty());
+        }
+        let pw = input.get("password").and_then(Value::as_str).filter(|s| !s.is_empty());
+        let aside = input["aside"] == true;
+        match journal_adapters::migrate_project(
+            &self.data_dir,
+            root,
+            self.journal_pool.clone(),
+            None,
+            &cfg,
+            pw,
+            aside,
+        ) {
+            Ok(report) => {
+                self.roots.lock().expect("roots").insert(root.to_string());
+                self.wake_dashboards();
+                (200, serde_json::to_value(report).unwrap_or_else(|_| json!({"ok": true})))
+            }
+            Err(e) => (400, json!({"error": e})),
+        }
     }
 
     /// The team as Settings > Team shows it: members with no hash of a token, the projects, the
@@ -1224,6 +1319,8 @@ impl Daemon {
         for running in self.tunnels.lock().expect("tunnels").values() {
             running.stop();
         }
+        self.journal_pool.stop_all();
+        journal_adapters::clear_all_registered_overrides(&self.data_dir);
         *self.pasm.lock().expect("pasm") = None;
     }
 
@@ -1495,7 +1592,7 @@ impl Daemon {
                 });
                 project_dash::Feed::shared(project, ask)
             }
-            None => project_dash::Feed::new(project),
+            None => project_dash::Feed::with_pool(project, self.journal_pool.clone()),
         };
         // Commits first: the entries name them (CON-209).
         let mut items = feed.commit_changes();
@@ -1655,7 +1752,7 @@ impl Daemon {
             return (403, json!({"error": "a member may send only a plan approved to the team feed (CON-225)"}));
         }
         // A member's own daemon reads the project's journal for its dashboard (journal#2254 p.6).
-        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
+        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/journal/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
         if admin_only && !admin {
             return (403, json!({"error": format!("{path} is an admin's on a shared daemon, and {name} is not one (CON-225)")}));
         }
@@ -1729,6 +1826,11 @@ impl Daemon {
             ("GET", "/events") if admin => self.events(query),
             ("POST", "/reload") if admin => self.reload(),
             ("POST", "/memory") if admin => self.memory_op(&body),
+            ("GET" | "POST", "/journal/adapters") if admin => self.journal_adapters_view(query, &body),
+            ("POST", "/journal/adapter/approve") if admin => self.journal_adapter_approve(&body),
+            ("POST", "/journal/adapter/save") if admin => self.journal_adapter_save(&body),
+            ("POST", "/journal/migrate") if admin => self.journal_migrate(&body),
+            ("GET" | "POST", "/journal/adapters") | ("POST", "/journal/adapter/approve" | "/journal/adapter/save" | "/journal/migrate") => (401, json!({"error": "bad token"})),
             ("GET", "/stats") if admin => (200, self.stats()),
             ("POST", "/telegram/send") if admin => self.telegram_send(&body),
             ("POST", "/telegram/plan") if admin => self.telegram_plan(&body),
@@ -1956,6 +2058,14 @@ impl Daemon {
             },
             _ => Value::Null,
         };
+        // Startup MULTITOOL_JOURNAL_ADAPTER override forwarded by the window (CON-231).
+        if let Some(j) = input.get("journal").filter(|v| v.is_object())
+            && let Ok(ov) = serde_json::from_value::<journal_adapters::RuntimeOverride>(j.clone())
+            && !ov.adapter.trim().is_empty()
+        {
+            journal_adapters::set_registered_override(&self.data_dir, root, ov);
+            self.wake_dashboards();
+        }
         let id = uuid::Uuid::new_v4().to_string();
         let (mut window, problem) = Window::new(id.clone(), root.to_string(), None);
         window.tab = input["host"].as_str().zip(input["tab"].as_u64()).map(|(h, t)| (h.to_string(), t));
@@ -2459,7 +2569,7 @@ impl Daemon {
         Ok(if queued { json!({"queued": true}) } else { json!({}) })
     }
 
-    fn memory(&self, root: &str) -> Result<JournalMemory, String> {
+    fn memory(&self, root: &str) -> Result<journal_adapters::ProjectStore, String> {
         self.memory_of(root, "daemon")
     }
 
@@ -2468,10 +2578,8 @@ impl Daemon {
         trackers::folder(&self.data_dir, &key_for(git_origin(root).as_deref(), Path::new(root)))
     }
 
-    fn memory_of(&self, root: &str, owner: &str) -> Result<JournalMemory, String> {
-        // A folder that is no repository keeps its journal under the harness's home (CON-197).
-        let place = harness_memory_journal::project::place(&self.data_dir, Path::new(root), git_origin(root).as_deref());
-        JournalMemory::open_at(&place.file, &place.key, owner)
+    pub(crate) fn memory_of(&self, root: &str, owner: &str) -> Result<journal_adapters::ProjectStore, String> {
+        journal_adapters::ProjectStore::open(&self.data_dir, root, owner, self.journal_pool.clone(), None)
     }
 
     /// The team feed (CON-225 T4): on a shared daemon, what one session did that every other agent of
@@ -2854,7 +2962,7 @@ pub fn inline_scripts(page: &str) -> Vec<&str> {
 }
 
 /// A project's journal as the tracker worker reads it.
-struct TrackerJournal(JournalMemory);
+struct TrackerJournal(journal_adapters::ProjectStore);
 
 impl trackers::Journal for TrackerJournal {
     fn get(&self, id: u64) -> Option<JournalRecord> {

@@ -46,7 +46,8 @@ One page about you, with your links and a payment button, published under your o
 ## Where protocols live
 
 - `.harness/protocols/<name>/PROTOCOL.md` in a project, and `~/.harness/protocols/<name>/PROTOCOL.md` for every project, then multitool's own public ones, built into it; the project's wins on a name, then yours. The folder is the protocol, as a skill's folder holds its SKILL.md.
-- The public ones are in harness-multitool's repository, `protocols/<name>/PROTOCOL.md`, and on the site: https://harness-multitool.dev/protocols/<name> is a protocol's link to share, its file at `<link>/PROTOCOL.md`.
+- The public starter catalogue lives in harness-multitool's repository under `protocols/<name>/PROTOCOL.md` (`creator-one-page-site`, `personal-cv-portfolio`, `service-price-list`, `event-landing-rsvp`, `telegram-faq-intake-bot`), embedded in `multitool` and served on the site: `https://harness-multitool.dev/protocols/<name>` is a protocol's link to share, its raw file is at `<link>/PROTOCOL.md`, and each card offers a one-click `multitool --protocol https://harness-multitool.dev/protocols/<name>` launch line.
+- **Publishing a protocol:** additions to the public catalogue on `harness-multitool.dev/protocols/` go through reviewed pull requests adding `protocols/<name>/PROTOCOL.md` (validated by `multitool protocol check`, containing zero secrets or middleman lock-in). Anyone may also host a `PROTOCOL.md` at their own `https://` URL (at most 64 KB) and share that URL directly: `multitool --protocol <https-url>` fetches, validates, and displays it on the approval card before binding.
 - Agents list, read, write, change and delete them with `protocol_list`, `protocol_show`, `protocol_create`, `protocol_edit`, `protocol_delete`.
 
 ## Running one

@@ -1,0 +1,6 @@
+description = "Neo4j 5 property-graph + BM25 storage adapter for journal, mind maps and flowcharts (CON-231)"
+template = "neo4j"
+handler = "target/release/{{name}}"
+default_url = "http://127.0.0.1:7474"
+default_database = "neo4j"
+default_user = "neo4j"

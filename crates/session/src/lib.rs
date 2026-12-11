@@ -302,8 +302,13 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
             if let Some(client) = harness_daemon::client::Client::find(&data_d) {
                 return Ok(Rc::new(harness_daemon::memory::DaemonMemory::new(client, data_d.clone(), &root_d, "multitool")));
             }
-            let place = harness_memory_journal::project::place(&data_d, std::path::Path::new(&root_d), git_origin(&root_d).as_deref());
-            Ok(Rc::new(harness_memory_journal::plugin::JournalMemory::open_at(&place.file, &place.key, "multitool")?))
+            Ok(Rc::new(harness_daemon::journal_adapters::ProjectStore::open(
+                &data_d,
+                &root_d,
+                "multitool",
+                harness_daemon::journal_adapters::shared_pool(),
+                None,
+            )?))
         })
         .context("journal-aware", move |_| Ok(Rc::new(harness_context_default::JournalAware { root: root_b.clone(), note: note.clone(), budget_tokens: context_budget, mode_rules: !delegate_session })))
         .store("files", move |cx| Ok(Rc::new(harness_session_files::FileSessions::new(cx.platform.fs.clone(), &sessions_dir))))
@@ -1111,14 +1116,14 @@ impl Auth for ProviderAuth {
 /// Brings a whole journal, as a stream of JSON documents, into this project's. With `aside`, what
 /// was here is moved out of the way first, not deleted.
 pub fn journal_import(data_dir: &str, root: &str, text: &str, aside: bool) -> Result<harness_memory_journal::transfer::Report, String> {
-    let place = journal_place(data_dir, root);
-    harness_memory_journal::transfer::import_at(&place.file, &place.key, text, aside).map_err(|e| format!("{e:#}"))
+    let store = project_memory(data_dir, root)?;
+    store.import_stream(text, aside)
 }
 
 /// This project's whole journal as such a stream.
 pub fn journal_export(data_dir: &str, root: &str) -> Result<String, String> {
-    let place = journal_place(data_dir, root);
-    harness_memory_journal::transfer::export_at(&place.file, &place.key).map_err(|e| format!("{e:#}"))
+    let store = project_memory(data_dir, root)?;
+    store.export_stream()
 }
 
 /// Where a project's journal is (CON-197): in the data dir for a repository, under the harness's
@@ -1147,10 +1152,15 @@ pub fn open_todos(data_dir: &str, root: &str) -> Result<Vec<u64>, String> {
     Ok(ids)
 }
 
-/// The journal of a project, opened directly: for a look from the command line.
-pub fn project_memory(data_dir: &str, root: &str) -> Result<harness_memory_journal::plugin::JournalMemory, String> {
-    let place = journal_place(data_dir, root);
-    harness_memory_journal::plugin::JournalMemory::open_at(&place.file, &place.key, "multitool")
+/// The journal of a project, opened directly through its configured storage backend (`CON-231`).
+pub fn project_memory(data_dir: &str, root: &str) -> Result<harness_daemon::journal_adapters::ProjectStore, String> {
+    harness_daemon::journal_adapters::ProjectStore::open(
+        std::path::Path::new(data_dir),
+        root,
+        "multitool",
+        harness_daemon::journal_adapters::shared_pool(),
+        None,
+    )
 }
 
 /// Whether to ask about initializing this project: true once, when it has neither `docs/` nor

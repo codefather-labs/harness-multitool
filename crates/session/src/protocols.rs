@@ -55,7 +55,13 @@ fn read_dir(dir: &Path, from: &str) -> Vec<Found> {
 
 /// The public protocols of harness-multitool's repository (protocols/, journal#2095), in this binary
 /// (journal#2102): the library's last, after the project's and the user's.
-pub const BUILT_IN: &[(&str, &str)] = &[("creator-one-page-site", include_str!("../../../protocols/creator-one-page-site/PROTOCOL.md"))];
+pub const BUILT_IN: &[(&str, &str)] = &[
+    ("creator-one-page-site", include_str!("../../../protocols/creator-one-page-site/PROTOCOL.md")),
+    ("event-landing-rsvp", include_str!("../../../protocols/event-landing-rsvp/PROTOCOL.md")),
+    ("personal-cv-portfolio", include_str!("../../../protocols/personal-cv-portfolio/PROTOCOL.md")),
+    ("service-price-list", include_str!("../../../protocols/service-price-list/PROTOCOL.md")),
+    ("telegram-faq-intake-bot", include_str!("../../../protocols/telegram-faq-intake-bot/PROTOCOL.md")),
+];
 
 fn built_in() -> Vec<Found> {
     BUILT_IN

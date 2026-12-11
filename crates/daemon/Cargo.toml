@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 harness-platform-native = { version = "0.1.0-dev", path = "../platform-native" }
 harness-api = { version = "0.1.0-dev", path = "../api" }
+harness-journal = { version = "0.1.0-dev", path = "../journal-sdk" }
 harness-memory-journal = { version = "0.1.0-dev", path = "../memory-journal" }
 harness-protocols = { version = "0.1.0-dev", path = "../protocols" }
 harness-tools-memory = { version = "0.1.0-dev", path = "../tools-memory" }

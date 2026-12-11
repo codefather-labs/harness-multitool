@@ -442,7 +442,16 @@ impl Client {
         // A shared daemon named by the environment holds this project's context: the local daemon
         // binds the project to it, with this member's token (journal#2254 p.2).
         let shared = remote_address().map(|url| json!({"url": url, "token": crate::remote::token_for(&url)}));
-        let body = self.ok("POST", "/register", &json!({"root": root, "host": host, "tab": tab, "shared": shared}).to_string()).map_err(|e| format!("registering with the daemon: {e}"))?;
+        // A journal storage adapter named by MULTITOOL_JOURNAL_ADAPTER (CON-231): forwarded on
+        // registration so an already-running daemon binds this project's backend at runtime.
+        let journal = crate::journal_adapters::RuntimeOverride::from_env();
+        let body = self
+            .ok(
+                "POST",
+                "/register",
+                &json!({"root": root, "host": host, "tab": tab, "shared": shared, "journal": journal}).to_string(),
+            )
+            .map_err(|e| format!("registering with the daemon: {e}"))?;
         match (body["window"].as_str(), body["url"].as_str()) {
             (Some(window), Some(url)) => Ok(Registered { window: window.to_string(), url: url.to_string(), shared: body["shared"].clone() }),
             _ => Err(format!("the daemon refused: {body}")),
@@ -586,6 +595,70 @@ impl Client {
             return Err(body["error"].as_str().unwrap_or("a bad answer from the daemon").to_string());
         }
         body["events"].as_array().cloned().ok_or_else(|| "a bad answer from the daemon".to_string())
+    }
+
+    /// Settings > Journal (CON-231): configured storage backend, runtime override, and installed adapters.
+    pub fn journal_adapters_view(&self, root: &str) -> Result<Value, String> {
+        self.ok("POST", "/journal/adapters", &json!({"root": root}).to_string())
+    }
+
+    /// Pins a compiled journal adapter's SHA-256 in `<data_dir>/daemon/journal_adapters.json`.
+    pub fn journal_adapter_approve(&self, name: &str) -> Result<Value, String> {
+        self.ok("POST", "/journal/adapter/approve", &json!({"name": name}).to_string())
+    }
+
+    /// Saves `.harness/journal.toml` (non-secret fields) and `0600` `journal_secrets.json` (when `password` is non-empty).
+    pub fn journal_adapter_save(
+        &self,
+        root: &str,
+        adapter: &str,
+        url: &str,
+        database: &str,
+        user: &str,
+        password: &str,
+    ) -> Result<Value, String> {
+        self.ok(
+            "POST",
+            "/journal/adapter/save",
+            &json!({
+                "root": root,
+                "adapter": adapter,
+                "url": url,
+                "database": database,
+                "user": user,
+                "password": password,
+            })
+            .to_string(),
+        )
+    }
+
+    /// Streams the active journal, mind maps and flowcharts into `adapter`, then switches `.harness/journal.toml`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn journal_migrate(
+        &self,
+        root: &str,
+        adapter: &str,
+        url: &str,
+        database: &str,
+        user: &str,
+        password: &str,
+        aside: bool,
+    ) -> Result<crate::journal_adapters::MigrateReport, String> {
+        let reply = self.ok(
+            "POST",
+            "/journal/migrate",
+            &json!({
+                "root": root,
+                "adapter": adapter,
+                "url": url,
+                "database": database,
+                "user": user,
+                "password": password,
+                "aside": aside,
+            })
+            .to_string(),
+        )?;
+        serde_json::from_value(reply).map_err(|e| format!("decoding migrate reply: {e}"))
     }
 }
 

@@ -1221,6 +1221,7 @@ dependencies = [
  "chrono",
  "harness-api",
  "harness-games",
+ "harness-journal",
  "harness-memory-journal",
  "harness-platform-native",
  "harness-protocols",
@@ -1276,6 +1277,16 @@ version = "0.1.0-dev"
 dependencies = [
  "harness-api",
  "serde_json",
+]
+
+[[package]]
+name = "harness-journal"
+version = "0.1.0-dev"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
 ]
 
 [[package]]

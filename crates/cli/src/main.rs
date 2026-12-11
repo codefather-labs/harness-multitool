@@ -12,6 +12,7 @@ mod callback_cmd;
 mod clipboard;
 mod config;
 mod file_picker;
+mod journal_adapter_cmd;
 mod plugins;
 mod reload;
 mod telegram_server;
@@ -348,6 +349,44 @@ enum JournalAction {
         #[command(subcommand)]
         action: IssuesAction,
     },
+    /// Compiled storage adapters for the journal, mind maps and flowcharts (CON-231, IF-28).
+    Adapter {
+        #[command(subcommand)]
+        action: JournalAdapterAction,
+    },
+    /// Transfer this project's journal, mind maps and flowcharts onto another storage adapter and switch `.harness/journal.toml` (CON-231).
+    Migrate {
+        /// Target adapter: `sqlite` or an installed compiled adapter (`postgres`, `neo4j`, ...).
+        #[arg(long)]
+        to: String,
+        /// Connection URL (non-secret; passwords go in Settings > Journal or MULTITOOL_JOURNAL_PASSWORD).
+        #[arg(long)]
+        url: Option<String>,
+        /// Target database name (optional).
+        #[arg(long)]
+        database: Option<String>,
+        /// Target database user (optional).
+        #[arg(long)]
+        user: Option<String>,
+        /// Move any existing conflicting data on the target out of the way first.
+        #[arg(long)]
+        aside: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum JournalAdapterAction {
+    /// List the active storage backend and every compiled adapter in ~/.harness/journal-adapters.
+    List,
+    /// Scaffold a new Rust storage adapter in ~/.harness/journal-adapters/<name>/ (`custom`, `postgres`, or `neo4j`).
+    New {
+        name: String,
+        /// Template: `custom`, `postgres`, or `neo4j` (inferred from <name> when omitted).
+        #[arg(long)]
+        template: Option<String>,
+    },
+    /// Build ~/.harness/journal-adapters/<name>/ with `cargo build --release`.
+    Build { name: String },
 }
 
 #[derive(Subcommand)]
@@ -830,7 +869,8 @@ fn main() -> Result<()> {
         Command::Protocol { action } => protocol(action),
         Command::Journal { action } => {
             let root = std::env::current_dir()?.to_string_lossy().into_owned();
-            let data = config::data_dir()?.to_string_lossy().into_owned();
+            let data_path = config::data_dir()?;
+            let data = data_path.to_string_lossy().into_owned();
             match action {
                 JournalAction::Import { file, aside } => {
                     let text = if file == "-" { std::io::read_to_string(std::io::stdin())? } else { std::fs::read_to_string(&file).with_context(|| format!("reading {file}"))? };
@@ -842,6 +882,31 @@ fn main() -> Result<()> {
                 }
                 JournalAction::Export => print!("{}", harness_session::journal_export(&data, &root).map_err(|e| anyhow!(e))?),
                 JournalAction::Issues { action } => journal_issues(&data, &root, action)?,
+                JournalAction::Adapter { action } => match action {
+                    JournalAdapterAction::List => journal_adapter_cmd::list(&data_path, &root)?,
+                    JournalAdapterAction::New { name, template } => {
+                        let dir = journal_adapter_cmd::new(&data_path, &name, template.as_deref())?;
+                        println!("created {}", dir.display());
+                        println!("next:   multitool journal adapter build {name}");
+                        println!("then:   open Settings > Journal in multitool, select `{name}`, press `a` to approve its SHA-256, and `m` to migrate data (CON-231)");
+                    }
+                    JournalAdapterAction::Build { name } => {
+                        let bin = journal_adapter_cmd::build(&data_path, &name)?;
+                        println!("built {}", bin.display());
+                        println!("approve its SHA-256 in Settings > Journal (`a` key) before using or migrating to `{name}` (CON-231)");
+                    }
+                },
+                JournalAction::Migrate { to, url, database, user, aside } => {
+                    journal_adapter_cmd::migrate(
+                        &data_path,
+                        &root,
+                        &to,
+                        url.as_deref(),
+                        database.as_deref(),
+                        user.as_deref(),
+                        aside,
+                    )?;
+                }
             }
             Ok(())
         }
@@ -2116,7 +2181,9 @@ impl Live {
     fn check_journal_issues(&self, status: String) {
         let (root, sender) = (self.root.clone(), self.journal_checks.0.clone());
         std::thread::spawn(move || {
-            let _ = sender.send(journal_page_for(&root, status, true));
+            let mut page = journal_page_for(&root, status, true);
+            page.preserve_draft = true;
+            let _ = sender.send(page);
         });
     }
 
@@ -2230,13 +2297,45 @@ impl Live {
     }
 
     fn tick_journal_checks(&mut self, w: &mut frontend_tui::model::Workspace) -> bool {
-        let Ok(page) = self.journal_checks.1.try_recv() else { return false };
-        if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
-            let cursor = s.journal.cursor;
-            s.journal = frontend_tui::model::JournalPage { cursor, ..page.clone() };
+        let mut changed = false;
+        while let Ok(page) = self.journal_checks.1.try_recv() {
+            changed = true;
+            if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
+                let prev = &s.journal;
+                let cursor = prev.cursor;
+                if page.preserve_draft {
+                    let prev_name = prev.selected_adapter_name();
+                    let adapter_index = page
+                        .adapters
+                        .iter()
+                        .position(|a| a.name == prev_name)
+                        .unwrap_or(page.adapter_index);
+                    let adapter_has_password = page
+                        .adapters
+                        .get(adapter_index)
+                        .map_or(page.adapter_has_password, |a| a.has_password);
+                    s.journal = frontend_tui::model::JournalPage {
+                        cursor,
+                        editing: prev.editing,
+                        typed: prev.typed.clone(),
+                        adapter_index,
+                        adapter_url: prev.adapter_url.clone(),
+                        adapter_database: prev.adapter_database.clone(),
+                        adapter_user: prev.adapter_user.clone(),
+                        adapter_password: prev.adapter_password.clone(),
+                        adapter_has_password,
+                        preserve_draft: false,
+                        ..page.clone()
+                    };
+                } else {
+                    s.journal = frontend_tui::model::JournalPage { cursor, preserve_draft: false, ..page.clone() };
+                }
+            }
+            let mut clean = page;
+            clean.preserve_draft = false;
+            w.journal_issues = Some(clean);
         }
-        w.journal_issues = Some(page);
-        true
+        changed
     }
 
     /// Saves the Journal page for this project; turning sending on queues its open todos (ADR 0028).
@@ -3248,13 +3347,112 @@ impl Live {
                 }
                 Outgoing::SaveJournalIssues { tracker, gh_dir, enabled, public_ok } => {
                     let said = self.save_journal_issues(&tracker, &gh_dir, enabled, public_ok).unwrap_or_else(|e| format!("Not saved: {e}"));
-                    self.check_journal_issues(said.clone());
-                    let page = self.journal_issues_page(said);
-                    if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
-                        let cursor = s.journal.cursor;
-                        s.journal = frontend_tui::model::JournalPage { cursor, ..page.clone() };
+                    let has_adapter_save = w.outbox.iter().any(|o| matches!(o, Outgoing::SaveJournalAdapter { .. }));
+                    if !has_adapter_save {
+                        self.check_journal_issues(said.clone());
+                        let page = self.journal_issues_page(said);
+                        if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
+                            let cursor = s.journal.cursor;
+                            s.journal = frontend_tui::model::JournalPage { cursor, ..page.clone() };
+                        }
+                        w.journal_issues = Some(page);
                     }
-                    w.journal_issues = Some(page);
+                }
+                Outgoing::ApproveJournalAdapter { name } => {
+                    let (root, sender) = (self.root.clone(), self.journal_checks.0.clone());
+                    std::thread::spawn(move || {
+                        let res = config::data_dir().map_err(|e| e.to_string()).and_then(|data| {
+                            if let Some(client) = harness_daemon::client::Client::find(&data) {
+                                client.journal_adapter_approve(&name).map(|_| ())
+                            } else {
+                                harness_daemon::journal_adapters::approve_adapter(
+                                    &data,
+                                    &name,
+                                    &harness_daemon::journal_adapters::shared_pool(),
+                                )
+                            }
+                        });
+                        let status = match res {
+                            Ok(()) => format!("Approved SHA-256 of `{name}`: press `m` to migrate data & switch, or Ctrl+S to switch empty."),
+                            Err(e) => format!("Could not approve `{name}`: {e}"),
+                        };
+                        let mut page = journal_page_for(&root, status, false);
+                        page.preserve_draft = true;
+                        let _ = sender.send(page);
+                    });
+                }
+                Outgoing::SaveJournalAdapter { adapter, url, database, user, password } => {
+                    let (root, sender) = (self.root.clone(), self.journal_checks.0.clone());
+                    std::thread::spawn(move || {
+                        let res = config::data_dir().map_err(|e| e.to_string()).and_then(|data| {
+                            if let Some(client) = harness_daemon::client::Client::find(&data) {
+                                client
+                                    .journal_adapter_save(&root, &adapter, &url, &database, &user, &password)
+                                    .map(|_| ())
+                            } else {
+                                let mut cfg = harness_daemon::journal_adapters::read_project_config(&root).unwrap_or_default();
+                                cfg.adapter = adapter.clone();
+                                cfg.url = (!url.trim().is_empty()).then(|| url.trim().to_string());
+                                cfg.database = (!database.trim().is_empty()).then(|| database.trim().to_string());
+                                cfg.user = (!user.trim().is_empty()).then(|| user.trim().to_string());
+                                let pw = (!password.is_empty()).then_some(password.as_str());
+                                harness_daemon::journal_adapters::save_project_adapter(
+                                    &data,
+                                    &root,
+                                    &cfg,
+                                    pw,
+                                    false,
+                                    &harness_daemon::journal_adapters::shared_pool(),
+                                )
+                            }
+                        });
+                        let (status, preserve_draft) = match res {
+                            Ok(()) => (format!("Saved for this project (storage adapter: `{adapter}`)."), false),
+                            Err(e) => (format!("Not saved: {e}"), true),
+                        };
+                        let mut page = journal_page_for(&root, status, true);
+                        page.preserve_draft = preserve_draft;
+                        let _ = sender.send(page);
+                    });
+                }
+                Outgoing::MigrateJournalAdapter { adapter, url, database, user, password } => {
+                    let (root, sender) = (self.root.clone(), self.journal_checks.0.clone());
+                    std::thread::spawn(move || {
+                        let res = config::data_dir().map_err(|e| e.to_string()).and_then(|data| {
+                            if let Some(client) = harness_daemon::client::Client::find(&data) {
+                                client.journal_migrate(&root, &adapter, &url, &database, &user, &password, false)
+                            } else {
+                                let mut cfg = harness_daemon::journal_adapters::read_project_config(&root).unwrap_or_default();
+                                cfg.adapter = adapter.clone();
+                                cfg.url = (!url.trim().is_empty()).then(|| url.trim().to_string());
+                                cfg.database = (!database.trim().is_empty()).then(|| database.trim().to_string());
+                                cfg.user = (!user.trim().is_empty()).then(|| user.trim().to_string());
+                                let pw = (!password.is_empty()).then_some(password.as_str());
+                                harness_daemon::journal_adapters::migrate_project(
+                                    &data,
+                                    &root,
+                                    harness_daemon::journal_adapters::shared_pool(),
+                                    None,
+                                    &cfg,
+                                    pw,
+                                    false,
+                                )
+                            }
+                        });
+                        let (status, preserve_draft) = match res {
+                            Ok(r) => (
+                                format!(
+                                    "Migrated {} → {}: {} new entries, {} updated, {} maps (.harness/journal.toml switched; old store intact).",
+                                    r.from_adapter, r.to_adapter, r.new_entries, r.updated_entries, r.maps
+                                ),
+                                false,
+                            ),
+                            Err(e) => (format!("Migration failed (nothing switched): {e}"), true),
+                        };
+                        let mut page = journal_page_for(&root, status, false);
+                        page.preserve_draft = preserve_draft;
+                        let _ = sender.send(page);
+                    });
                 }
                 Outgoing::Login => self.start_login(w),
                 Outgoing::LoginCancel => {
@@ -4611,6 +4809,44 @@ fn journal_page_for(root: &str, status: String, check: bool) -> frontend_tui::mo
         let why = if settings.enabled { String::new() } else { "off: 'Send todos to issues' is not turned on".to_string() };
         ("not checked yet: r checks gh".to_string(), String::new(), why)
     };
+    let adapter_view = if check
+        && let Some(client) = harness_daemon::client::Client::find(&data)
+        && let Ok(v) = client.journal_adapters_view(root)
+    {
+        v
+    } else {
+        harness_daemon::journal_adapters::view_for_project(&data, root)
+    };
+    let mut adapters = vec![frontend_tui::model::JournalAdapterRow {
+        name: "sqlite".into(),
+        template: "built-in".into(),
+        description: "built-in zero-setup SQLite store".into(),
+        standing: "built-in".into(),
+        ..Default::default()
+    }];
+    if let Some(arr) = adapter_view["adapters"].as_array() {
+        for item in arr {
+            adapters.push(frontend_tui::model::JournalAdapterRow {
+                name: item["name"].as_str().unwrap_or_default().to_string(),
+                template: item["template"].as_str().unwrap_or_default().to_string(),
+                description: item["description"].as_str().unwrap_or_default().to_string(),
+                standing: item["standing"].as_str().unwrap_or("unapproved").to_string(),
+                problem: item["problem"].as_str().unwrap_or_default().to_string(),
+                default_url: item["default_url"].as_str().unwrap_or_default().to_string(),
+                default_database: item["default_database"].as_str().unwrap_or_default().to_string(),
+                default_user: item["default_user"].as_str().unwrap_or_default().to_string(),
+                has_password: item["has_password"] == true,
+            });
+        }
+    }
+    let configured = adapter_view["configured_adapter"].as_str().unwrap_or("sqlite");
+    let adapter_index = adapters.iter().position(|a| a.name == configured).unwrap_or(0);
+    let status = if status.is_empty() {
+        adapter_view["config_error"].as_str().unwrap_or_default().to_string()
+    } else {
+        status
+    };
+
     frontend_tui::model::JournalPage {
         project: root.to_string(),
         tracker: frontend_tui::model::TRACKERS.iter().position(|(n, _)| Some(*n) == settings.tracker.as_deref()).unwrap_or(0),
@@ -4624,6 +4860,16 @@ fn journal_page_for(root: &str, status: String, check: bool) -> frontend_tui::mo
         why,
         queued: std::fs::read_to_string(folder.join("queue.jsonl")).map_or(0, |t| t.lines().count()),
         issues: trackers::issues(&folder).len(),
+        adapters,
+        adapter_index,
+        active_adapter: adapter_view["active_adapter"].as_str().unwrap_or("sqlite").to_string(),
+        env_override: adapter_view["env_override"].as_str().unwrap_or_default().to_string(),
+        adapter_url: adapter_view["url"].as_str().unwrap_or_default().to_string(),
+        adapter_database: adapter_view["database"].as_str().unwrap_or_default().to_string(),
+        adapter_user: adapter_view["user"].as_str().unwrap_or_default().to_string(),
+        adapter_password: String::new(),
+        adapter_has_password: adapter_view["has_password"] == true,
+        adapters_dir: adapter_view["adapters_dir"].as_str().unwrap_or_default().to_string(),
         status,
         ..Default::default()
     }

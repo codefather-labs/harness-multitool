@@ -1047,41 +1047,90 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
 /// The settings section of the project's tracker (ADR 0028).
 pub const JOURNAL_SECTION: &str = "Journal";
 
-/// The window's project's todos as issues (ADR 0028): the tracker, the gh folder, the option, and
-/// what stands in the way. Saved with Ctrl+S, for this project only (CON-142).
+/// The window's project's todos as issues (ADR 0028) and pluggable journal/map storage backend &
+/// one-step data migration (CON-231). Saved with Ctrl+S, or migrated & switched with `m`.
 fn journal_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     let p = &s.journal;
     let focus = s.focus == SettingsPane::Page;
     let muted = Style::default().fg(t.text_muted);
     let strong = Style::default().fg(t.text);
     let (tracker, built) = crate::model::TRACKERS.get(p.tracker).copied().unwrap_or(("github", true));
+    let selected = p.selected_adapter_row();
+    let standing_badge = match (selected.problem.as_str(), selected.standing.as_str()) {
+        ("", "built-in") => "built-in".to_string(),
+        ("", "approved") => "approved".to_string(),
+        ("", "changed") => "changed — press `a` to approve SHA-256".to_string(),
+        ("", _) => "unapproved — press `a` to approve SHA-256".to_string(),
+        (prob, _) => format!("not ready ({prob})"),
+    };
+    let active_name = if p.active_adapter.is_empty() { "sqlite" } else { p.active_adapter.as_str() };
+    let active_tag = if active_name == selected.name { " · active" } else { "" };
+    let field_or = |row: usize, val: &str, placeholder: &str| {
+        if p.cursor == row && p.editing {
+            p.typed.clone()
+        } else if val.is_empty() {
+            placeholder.to_string()
+        } else {
+            val.to_string()
+        }
+    };
+    let pw_shown = if p.cursor == 7 && p.editing {
+        "•".repeat(p.typed.chars().count())
+    } else if !p.adapter_password.is_empty() {
+        "•".repeat(p.adapter_password.chars().count())
+    } else if p.adapter_has_password {
+        "(saved •••••••• — Enter to replace)".to_string()
+    } else if selected.name == "sqlite" {
+        "(not used for sqlite)".to_string()
+    } else {
+        "(empty — stored 0600 locally, never in git)".to_string()
+    };
+    let na = if selected.name == "sqlite" { "(not used for sqlite)" } else { "(default)" };
     let rows = [
         (" Tracker              ", format!("{tracker}{}", if built { "" } else { "  (not built yet)" })),
         (" gh folder            ", if p.cursor == 1 && p.editing { p.typed.clone() } else if p.gh_dir.is_empty() { format!("the project's own: {}", p.gh_dir_used) } else { p.gh_dir.clone() }),
         (" Send todos to issues ", format!("[{}]", if p.enabled { "x" } else { " " })),
+        (" Storage adapter      ", format!("{}  ({standing_badge}{active_tag})", selected.name)),
+        (" Adapter URL          ", field_or(4, &p.adapter_url, if selected.default_url.is_empty() { na } else { &selected.default_url })),
+        (" Database             ", field_or(5, &p.adapter_database, if selected.default_database.is_empty() { na } else { &selected.default_database })),
+        (" User                 ", field_or(6, &p.adapter_user, if selected.default_user.is_empty() { na } else { &selected.default_user })),
+        (" Password             ", pw_shown),
+        (" Migrate & switch     ", format!("[ Migrate all data & switch to {} ]  (m)", selected.name)),
     ];
     for (row, (label, value)) in rows.into_iter().enumerate() {
+        if 1 + (row as u16) >= r.height {
+            break;
+        }
         let under = focus && p.cursor == row;
         let cursor = if under && p.editing { "█" } else { "" };
-        text(f, r.x, r.y + 1 + row as u16, r.width, vec![Span::styled(label, muted), Span::styled(value, strong), Span::styled(cursor.to_string(), Style::default().fg(t.accent_line))], if under { t.surface_raised } else { bg });
+        let val_style = if row == 8 { Style::default().fg(t.accent) } else { strong };
+        text(f, r.x, r.y + 1 + row as u16, r.width, vec![Span::styled(label, muted), Span::styled(value, val_style), Span::styled(cursor.to_string(), Style::default().fg(t.accent_line))], if under { t.surface_raised } else { bg });
     }
     let place = if p.place.is_empty() { "none: the project has no GitHub remote".to_string() } else if p.visibility.is_empty() { p.place.clone() } else { format!("{} ({})", p.place, p.visibility.to_lowercase()) };
     let sending = if p.why.is_empty() { "on: todos go to issues as they are written".to_string() } else { p.why.clone() };
+    let storage_line = if !p.env_override.is_empty() {
+        format!("Storage   {} (runtime override MULTITOOL_JOURNAL_ADAPTER={})", p.active_adapter, p.env_override)
+    } else if !p.active_adapter.is_empty() {
+        format!("Storage   {}  ·  adapters folder: {}", p.active_adapter, p.adapters_dir)
+    } else {
+        "Storage   sqlite (built-in default)".to_string()
+    };
     let notes = [
-        format!("Project   {}", p.project),
-        format!("As        {}", p.account),
-        format!("Place     {place}"),
-        format!("Sending   {sending}"),
-        format!("Queued    {}   ·   issues opened {}", p.queued, p.issues),
+        format!("Project   {}   ·   Place {place}", p.project),
+        format!("Issues    as {}   ·   {sending} (queued {}, opened {})", p.account, p.queued, p.issues),
+        storage_line,
         String::new(),
         if p.confirming { format!("{} is public: its issues are seen by everyone. y sends to it anyway, n does not.", p.place) } else { p.status.clone() },
         String::new(),
-        "A todo opens an issue; what is linked to it comments; closing it closes the issue.".to_string(),
-        "For this project only: another project keeps its own. gh runs with this folder alone.".to_string(),
-        "Up and Down choose, Enter changes, Space turns sending on or off, c connects gh, r checks it, Ctrl+S saves.".to_string(),
+        "Enter cycles Tracker / Storage adapter or edits fields; `a` approves adapter SHA-256; `m` migrates all entries & maps and switches.".to_string(),
+        "Passwords stay in 0600 local journal_secrets.json (never in .harness/journal.toml). `c` connects gh, `r` refreshes, Ctrl+S saves.".to_string(),
     ];
+    let base_y = r.y + 11;
     for (i, note) in notes.iter().enumerate() {
-        text(f, r.x, r.y + 5 + i as u16, r.width, vec![Span::styled(format!(" {note}"), muted)], bg);
+        if base_y + (i as u16) >= r.y + r.height {
+            break;
+        }
+        text(f, r.x, base_y + i as u16, r.width, vec![Span::styled(format!(" {note}"), muted)], bg);
     }
 }
 
@@ -2476,6 +2525,46 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
         }
         Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == JOURNAL_SECTION) && !matches!(k, Key::Esc) && (s.focus == SettingsPane::Page || matches!(k, Key::Ctrl('s'))) => {
             let p = &mut s.journal;
+            let commit_edit = |p: &mut crate::model::JournalPage| {
+                if p.editing {
+                    p.editing = false;
+                    let val = if p.cursor == 7 { p.typed.clone() } else { p.typed.trim().to_string() };
+                    match p.cursor {
+                        1 => p.gh_dir = val,
+                        4 => p.adapter_url = val,
+                        5 => p.adapter_database = val,
+                        6 => p.adapter_user = val,
+                        7 => p.adapter_password = val,
+                        _ => {}
+                    }
+                }
+            };
+            let cycle_adapter = |p: &mut crate::model::JournalPage| {
+                if p.adapters.len() <= 1 {
+                    p.status = "Only built-in `sqlite` is installed; create an adapter with `multitool journal adapter new postgres` or `neo4j`.".to_string();
+                    return;
+                }
+                let prev = p.selected_adapter_row();
+                p.adapter_index = (p.adapter_index + 1) % p.adapters.len();
+                let next = p.selected_adapter_row();
+                p.adapter_has_password = next.has_password;
+                if next.name == "sqlite" {
+                    p.adapter_url.clear();
+                    p.adapter_database.clear();
+                    p.adapter_user.clear();
+                    p.adapter_password.clear();
+                } else {
+                    if p.adapter_url.is_empty() || p.adapter_url == prev.default_url {
+                        p.adapter_url = next.default_url.clone();
+                    }
+                    if p.adapter_database.is_empty() || p.adapter_database == prev.default_database {
+                        p.adapter_database = next.default_database.clone();
+                    }
+                    if p.adapter_user.is_empty() || p.adapter_user == prev.default_user {
+                        p.adapter_user = next.default_user.clone();
+                    }
+                }
+            };
             match k {
                 Key::Char('y') if p.confirming => {
                     p.confirming = false;
@@ -2488,18 +2577,24 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     p.status = "Not sent to the public repository.".to_string();
                 }
                 _ if p.confirming => {}
-                Key::Tab | Key::Left | Key::Right if !p.editing => s.focus = SettingsPane::Sections,
+                Key::Tab | Key::Left if !p.editing => s.focus = SettingsPane::Sections,
+                Key::Right if !p.editing && p.cursor != 3 => s.focus = SettingsPane::Sections,
                 Key::Up if !p.editing => p.cursor = p.cursor.saturating_sub(1),
-                Key::Down if !p.editing => p.cursor = (p.cursor + 1).min(2),
+                Key::Down if !p.editing => p.cursor = (p.cursor + 1).min(8),
                 Key::Enter if !p.editing && p.cursor == 0 => p.tracker = (p.tracker + 1) % crate::model::TRACKERS.len(),
-                Key::Enter | Key::Char('e') if !p.editing && p.cursor == 1 => {
+                Key::Enter | Key::Char(' ') | Key::Right if !p.editing && p.cursor == 3 => cycle_adapter(p),
+                Key::Enter | Key::Char('e') if !p.editing && matches!(p.cursor, 1 | 4 | 5 | 6 | 7) => {
                     p.editing = true;
-                    p.typed = p.gh_dir.clone();
+                    p.typed = match p.cursor {
+                        1 => p.gh_dir.clone(),
+                        4 => p.adapter_url.clone(),
+                        5 => p.adapter_database.clone(),
+                        6 => p.adapter_user.clone(),
+                        7 => p.adapter_password.clone(),
+                        _ => String::new(),
+                    };
                 }
-                Key::Enter if p.editing => {
-                    p.editing = false;
-                    p.gh_dir = p.typed.trim().to_string();
-                }
+                Key::Enter if p.editing => commit_edit(p),
                 Key::Backspace if p.editing => {
                     p.typed.pop();
                 }
@@ -2511,22 +2606,57 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                         p.enabled = !p.enabled;
                     }
                 }
+                Key::Char('a') if !p.editing => {
+                    let name = p.selected_adapter_name();
+                    if name == "sqlite" {
+                        p.status = "`sqlite` is built in and needs no SHA-256 approval.".to_string();
+                    } else {
+                        p.status = format!("Approving SHA-256 of `{name}`...");
+                        w.outbox.push(Outgoing::ApproveJournalAdapter { name });
+                    }
+                }
+                Key::Char('m') if !p.editing => {
+                    let adapter = p.selected_adapter_name();
+                    p.status = format!("Migrating journal, mind maps & flowcharts to `{adapter}`...");
+                    w.outbox.push(Outgoing::MigrateJournalAdapter {
+                        adapter,
+                        url: p.adapter_url.clone(),
+                        database: p.adapter_database.clone(),
+                        user: p.adapter_user.clone(),
+                        password: p.adapter_password.clone(),
+                    });
+                }
+                Key::Char(' ') | Key::Enter if !p.editing && p.cursor == 8 => {
+                    let adapter = p.selected_adapter_name();
+                    p.status = format!("Migrating journal, mind maps & flowcharts to `{adapter}`...");
+                    w.outbox.push(Outgoing::MigrateJournalAdapter {
+                        adapter,
+                        url: p.adapter_url.clone(),
+                        database: p.adapter_database.clone(),
+                        user: p.adapter_user.clone(),
+                        password: p.adapter_password.clone(),
+                    });
+                }
                 Key::Char('c') if !p.editing => {
                     p.status = "gh auth login runs in the terminal...".to_string();
                     w.outbox.push(Outgoing::JournalConnect);
                 }
                 Key::Char('r') if !p.editing => {
-                    p.status = "Checking gh...".to_string();
+                    p.status = "Checking gh & journal adapters...".to_string();
                     w.outbox.push(Outgoing::JournalCheck);
                 }
                 Key::Ctrl('s') => {
-                    if p.editing {
-                        p.editing = false;
-                        p.gh_dir = p.typed.trim().to_string();
-                    }
+                    commit_edit(p);
                     let (tracker, _) = crate::model::TRACKERS.get(p.tracker).copied().unwrap_or(("github", true));
                     p.status = "Saved for this project.".to_string();
                     w.outbox.push(Outgoing::SaveJournalIssues { tracker: tracker.to_string(), gh_dir: p.gh_dir.clone(), enabled: p.enabled, public_ok: p.public_ok });
+                    w.outbox.push(Outgoing::SaveJournalAdapter {
+                        adapter: p.selected_adapter_name(),
+                        url: p.adapter_url.clone(),
+                        database: p.adapter_database.clone(),
+                        user: p.adapter_user.clone(),
+                        password: p.adapter_password.clone(),
+                    });
                 }
                 _ => {}
             }
@@ -4101,6 +4231,82 @@ mod tests {
         // Space again turns it off, with no question.
         key(&mut w, Key::Char(' '));
         assert!(!page(&w).enabled && !page(&w).confirming);
+    }
+
+    /// CON-231: Settings > Journal cycles compiled storage adapters, fills defaults, masks the
+    /// typed password on screen, approves SHA-256 on `a`, and triggers full migration on `m`.
+    #[test]
+    fn the_journal_page_approves_adapter_masks_password_and_migrates() {
+        let mut w = Workspace::one(Default::default(), "t");
+        let mut s = sample_settings();
+        s.section = s.sections.iter().position(|n| n == JOURNAL_SECTION).unwrap();
+        s.focus = SettingsPane::Page;
+        s.journal = crate::model::JournalPage {
+            project: "/tmp/app".into(),
+            active_adapter: "sqlite".into(),
+            adapters: vec![
+                crate::model::JournalAdapterRow {
+                    name: "sqlite".into(),
+                    template: "built-in".into(),
+                    standing: "built-in".into(),
+                    ..Default::default()
+                },
+                crate::model::JournalAdapterRow {
+                    name: "neo4j".into(),
+                    template: "neo4j".into(),
+                    standing: "unapproved".into(),
+                    default_url: "http://127.0.0.1:7474".into(),
+                    default_database: "neo4j".into(),
+                    default_user: "neo4j".into(),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        w.overlay = Some(Overlay::Settings(s));
+
+        // Move down to row 3 (Storage adapter) and cycle to neo4j.
+        for _ in 0..3 {
+            key(&mut w, Key::Down);
+        }
+        key(&mut w, Key::Enter);
+
+        // Move down to row 7 (Password) and type a secret.
+        for _ in 0..4 {
+            key(&mut w, Key::Down);
+        }
+        key(&mut w, Key::Enter);
+        for ch in "SuperSecret99".chars() {
+            key(&mut w, Key::Char(ch));
+        }
+        key(&mut w, Key::Enter);
+
+        // Render and verify the raw password never appears on screen.
+        let theme = crate::theme::Theme::builtin("dark").unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 36)).unwrap();
+        let mut drawn = Drawn::default();
+        term.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(!screen.contains("SuperSecret99"), "password must be masked on screen: {screen}");
+        assert!(screen.contains("•••••••••••••"), "masked bullets must render: {screen}");
+
+        // Press `a` to approve SHA-256, then `m` to migrate & switch.
+        key(&mut w, Key::Char('a'));
+        key(&mut w, Key::Char('m'));
+        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::ApproveJournalAdapter { name } if name == "neo4j")), "{:?}", w.outbox);
+        assert!(
+            w.outbox.iter().any(|o| matches!(
+                o,
+                Outgoing::MigrateJournalAdapter { adapter, url, database, user, password }
+                if adapter == "neo4j"
+                    && url == "http://127.0.0.1:7474"
+                    && database == "neo4j"
+                    && user == "neo4j"
+                    && password == "SuperSecret99"
+            )),
+            "{:?}",
+            w.outbox
+        );
     }
 
     /// CON-216: Settings > Pipelines names PASM and Reliability monitoring, and a typed number of

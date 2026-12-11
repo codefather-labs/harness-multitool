@@ -2434,6 +2434,8 @@ pub struct ImportedEntry {
     #[serde(default)]
     pub source_artifact: Option<String>,
     #[serde(default)]
+    pub member: Option<String>,
+    #[serde(default)]
     pub flags: Vec<ImportedFlag>,
     #[serde(default)]
     pub links: Vec<ImportedLink>,
@@ -2478,19 +2480,22 @@ pub fn import_exact(conn: &mut Connection, entries: &[ImportedEntry]) -> Result<
         match held {
             Some(other) if other != sha => bail!("entry {} here says something else; move this journal aside first (--aside)", e.id),
             Some(_) => {
+                t.execute("UPDATE entries SET member = COALESCE(?1, member) WHERE id = ?2", params![e.member, e.id])?;
                 t.execute("DELETE FROM entry_flags WHERE entry_id = ?1", params![e.id])?;
                 t.execute("DELETE FROM entry_tags WHERE entry_id = ?1", params![e.id])?;
                 t.execute("DELETE FROM entry_proofs WHERE entry_id = ?1", params![e.id])?;
+                t.execute("DELETE FROM entry_subjects WHERE entry_id = ?1", params![e.id])?;
                 updated += 1;
             }
             None => {
                 t.execute(
-                    "INSERT INTO entries(id, created_at, category, body, sha256, salience, agent, agent_id, session_id, feature, source_artifact) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-                    params![e.id, e.created_at, e.category, e.body.trim(), sha, e.salience, e.agent, e.agent_id, e.session_id, e.feature, e.source_artifact],
+                    "INSERT INTO entries(id, created_at, category, body, sha256, salience, agent, agent_id, session_id, feature, source_artifact, member) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+                    params![e.id, e.created_at, e.category, e.body.trim(), sha, e.salience, e.agent, e.agent_id, e.session_id, e.feature, e.source_artifact, e.member],
                 )?;
                 new += 1;
             }
         }
+        insert_subjects(&t, e.id, e.body.trim())?;
         for tag in &e.tags {
             t.execute("INSERT OR IGNORE INTO entry_tags(entry_id, tag) VALUES (?1, ?2)", params![e.id, tag])?;
         }

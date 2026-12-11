@@ -1,0 +1,3 @@
+description = "Custom journal, mind map and flowchart storage adapter ({{name}})"
+template = "custom"
+handler = "target/release/{{name}}"

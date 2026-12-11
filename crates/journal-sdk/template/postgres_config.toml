@@ -1,0 +1,6 @@
+description = "PostgreSQL storage adapter for journal, mind maps and flowcharts (CON-231)"
+template = "postgres"
+handler = "target/release/{{name}}"
+default_url = "postgres://127.0.0.1:5432"
+default_database = "postgres"
+default_user = "postgres"

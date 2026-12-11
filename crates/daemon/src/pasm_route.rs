@@ -1,7 +1,6 @@
 //! The daemon's side of PASM (CON-216): the client's callback endpoint (IF-26), delivery to the
 //! pool's agents through their session queues (CON-164), and the agents' tools (IF-27).
 
-use std::path::Path;
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -36,9 +35,10 @@ impl Daemon {
     /// A pipeline's template, read from its project's journal now, with any attached protocols checked.
     fn pasm_template(&self, root: &str, pipeline: &str) -> Result<(pasm::Definition, Template), String> {
         let def = pasm::definition(root, pipeline)?;
-        let place = harness_memory_journal::project::place(&self.data_dir, Path::new(root), crate::git_origin(root).as_deref());
-        let conn = harness_memory_journal::journal::open_at(&place.file, &place.key, false).map_err(|e| e.to_string())?.ok_or("this project has no journal yet")?;
-        let map = harness_memory_journal::mindmap::load(&conn, def.flowchart).map_err(|e| e.to_string())?.ok_or(format!("flowchart #{} is not in this project's journal", def.flowchart))?;
+        let store = self.memory_of(root, "pasm")?;
+        let map = store
+            .load_full_map(def.flowchart)?
+            .ok_or_else(|| format!("flowchart #{} is not in this project's journal", def.flowchart))?;
         let template = Template::of(&map)?;
         pasm::check_protocols(root, &def, &template)?;
         Ok((def, template))
