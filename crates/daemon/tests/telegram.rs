@@ -702,7 +702,21 @@ fn the_harness_is_run_from_telegram() {
     let (root1, root2) = (r1.path().to_string_lossy().into_owned(), r2.path().to_string_lossy().into_owned());
     let tools = tempfile::tempdir().unwrap();
     let record = tools.path().join("asked");
-    std::fs::write(tools.path().join("term.sh"), format!("printf '%s\\n' \"$PWD\" \"$@\" >> {}\n", record.display())).unwrap();
+    let terminal_cmd = if cfg!(windows) {
+        let cmd_file = tools.path().join("term.cmd");
+        std::fs::write(
+            &cmd_file,
+            format!(
+                "@echo off\r\n(\r\n  echo %CD%\r\n  if not \"%~1\"==\"\" echo %~1\r\n  if not \"%~2\"==\"\" echo %~2\r\n  if not \"%~3\"==\"\" echo %~3\r\n  if not \"%~4\"==\"\" echo %~4\r\n  if not \"%~5\"==\"\" echo %~5\r\n) >> \"{}\"\r\n",
+                record.display()
+            ),
+        )
+        .unwrap();
+        cmd_file.to_string_lossy().into_owned()
+    } else {
+        std::fs::write(tools.path().join("term.sh"), format!("printf '%s\\n' \"$PWD\" \"$@\" >> {}\n", record.display())).unwrap();
+        format!("sh {}", tools.path().join("term.sh").display())
+    };
     let data = tempfile::tempdir().unwrap();
     // s2 was open once, in another project, and is closed now.
     std::fs::create_dir_all(data.path().join("daemon")).unwrap();
@@ -712,7 +726,7 @@ fn the_harness_is_run_from_telegram() {
     *host.open.lock().unwrap() = vec![OpenSession { root: root1.clone(), ..session("s1", "alpha") }];
     *host.windows.lock().unwrap() = vec!["conv-1-1".into()];
     daemon.host_conversations(host.clone());
-    daemon.start_telegram(Config { terminal: Some(format!("sh {}", tools.path().join("term.sh").display())), ..config(&url, &[42]) });
+    daemon.start_telegram(Config { terminal: Some(terminal_cmd), ..config(&url, &[42]) });
     fake.lock().unwrap().updates = vec![message(1, -100, None, "/reload"), message(2, -100, None, "/open")];
     until("reloaded", || *host.reloads.lock().unwrap() == 1 && said(&fake).iter().any(|t| t.contains("Reloading 1 window")));
     until("the list", || said(&fake).iter().any(|t| t.contains("alpha · open") && t.contains("beta · closed")));
@@ -721,10 +735,10 @@ fn the_harness_is_run_from_telegram() {
     assert_eq!(buttons, ["o:0", "o:1"], "the open one first, as the one open most lately");
     // The closed one: a window in its own root, resuming it.
     fake.lock().unwrap().updates.push(tap(3, 42, -100, "o:1"));
-    // With no desktop (a CI runner), or off Linux, no window can open, and the chat is told why
-    // (journal#1578).
-    let desktop = cfg!(target_os = "linux") && harness_daemon::terminal::graphical_session();
-    let why = if cfg!(target_os = "linux") { "no graphical session is open" } else { "works on Linux only" };
+    // With no desktop on Linux (a CI runner), or on macOS, no window can open, and the chat is told
+    // why; on Windows CON-228 opens a new console window (journal#1578, journal#2490).
+    let desktop = cfg!(windows) || (cfg!(target_os = "linux") && harness_daemon::terminal::graphical_session());
+    let why = if cfg!(target_os = "linux") { "no graphical session is open" } else { "works on Linux and Windows only" };
     if desktop {
         until("the window was asked for", || std::fs::read_to_string(&record).is_ok_and(|t| t.contains("--resume")));
         let asked = std::fs::read_to_string(&record).unwrap();
@@ -745,7 +759,7 @@ fn the_harness_is_run_from_telegram() {
     fake.lock().unwrap().updates.push(tap(6, 42, -100, "n:1"));
     if desktop {
         until("a new session asked for", || std::fs::read_to_string(&record).is_ok_and(|t| t.contains("--new")));
-        assert!(std::fs::read_to_string(&record).unwrap().contains(&format!("--dir\n{root2}\n--new")));
+        assert!(std::fs::read_to_string(&record).unwrap().replace("\r\n", "\n").contains(&format!("--dir\n{root2}\n--new")));
     } else {
         until("told there is no desktop again", || said(&fake).iter().any(|t| t.contains("Could not open a window in") && t.contains(why)));
     }

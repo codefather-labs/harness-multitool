@@ -89,36 +89,52 @@ pub fn open(configured: Option<&str>, root: &str, args: &[&str]) -> Result<Strin
     let program = crate::own_program().map_err(|e| e.to_string())?;
     let mut command = vec![program.to_string_lossy().into_owned(), "--dir".to_string(), root.to_string()];
     command.extend(args.iter().map(|a| a.to_string()));
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
         let line = windows_command_line(configured, root, on_path, &command);
-        let mut spawn = std::process::Command::new(&line[0]);
-        spawn.args(&line[1..]).current_dir(root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
-            const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
-            spawn.creation_flags(CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB);
-        }
-        let mut child = spawn.spawn().map_err(|e| format!("{}: {e}", line[0]))?;
+        let spawn_window = |breakaway: bool| {
+            let mut spawn = std::process::Command::new(&line[0]);
+            spawn
+                .args(&line[1..])
+                .current_dir(root)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .creation_flags(if breakaway { CREATE_NEW_CONSOLE | CREATE_BREAKAWAY_FROM_JOB } else { CREATE_NEW_CONSOLE });
+            spawn.spawn()
+        };
+        // Under multitool-daemon.exe (CON-228), the supervisor job sets JOB_OBJECT_LIMIT_BREAKAWAY_OK
+        // so the window outlives daemon restarts. Under a parent job that forbids breakaway (e.g. a
+        // CI runner), ERROR_ACCESS_DENIED (5) retries with CREATE_NEW_CONSOLE alone (journal#2490).
+        let mut child = match spawn_window(true) {
+            Ok(child) => child,
+            Err(e) if e.raw_os_error() == Some(5) => spawn_window(false).map_err(|e| format!("{}: {e}", line[0]))?,
+            Err(e) => return Err(format!("{}: {e}", line[0])),
+        };
         std::thread::spawn(move || {
             let _ = child.wait();
         });
-        return Ok(line[0].clone());
+        Ok(line[0].clone())
     }
-    let display = display_now();
-    if !shows(&display) {
-        return Err("no graphical session is open: log in to the desktop first".to_string());
+    #[cfg(not(windows))]
+    {
+        let display = display_now();
+        if !shows(&display) {
+            return Err("no graphical session is open: log in to the desktop first".to_string());
+        }
+        let line = command_line(configured, on_path, &command)?;
+        let mut spawn = harness_platform_native::scope::window_command(&line[0]);
+        spawn.args(&line[1..]).envs(display).current_dir(root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = spawn.spawn().map_err(|e| format!("{}: {e}", line[0]))?;
+        // Reaped when it ends: a terminal's launcher returns at once, the window lives on elsewhere.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(line[0].clone())
     }
-    let line = command_line(configured, on_path, &command)?;
-    let mut spawn = harness_platform_native::scope::window_command(&line[0]);
-    spawn.args(&line[1..]).envs(display).current_dir(root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
-    let mut child = spawn.spawn().map_err(|e| format!("{}: {e}", line[0]))?;
-    // Reaped when it ends: a terminal's launcher returns at once, the window lives on elsewhere.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(line[0].clone())
 }
 
 #[cfg(test)]
