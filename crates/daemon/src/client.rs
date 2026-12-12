@@ -173,7 +173,12 @@ impl Drop for Inner {
 static WINDOW: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How long a window waits for a reply before it counts the daemon as lost (CON-132).
+/// How long a window waits for a local daemon reply before treating the daemon as lost (CON-132).
 pub const REPLY_WAIT: Duration = Duration::from_secs(2);
+/// How long `request_now` (e.g. forwarding `/memory` to a shared daemon over WebSocket) waits for a
+/// reply: long enough for cold SQLite+FTS5 init on Windows/remote networks, while still failing
+/// fast if the remote daemon is hung (journal#2496).
+pub const REMOTE_REPLY_WAIT: Duration = Duration::from_secs(10);
 
 /// This process is a window: it must never hang on the daemon (CON-132).
 pub fn this_is_a_window() {
@@ -351,24 +356,26 @@ impl Client {
     /// waits while the connection is down (CON-131).
     pub fn request(&self, method: &str, path: &str, query: &str, body: &str) -> Result<(u16, Value), String> {
         let in_hook = IN_HOOK.with(|h| h.get());
-        self.request_with(method, path, query, body, WINDOW.load(Ordering::SeqCst) && !in_hook, in_hook)
+        let timeout = (WINDOW.load(Ordering::SeqCst) && !in_hook).then_some(REPLY_WAIT);
+        self.request_with(method, path, query, body, timeout, in_hook)
     }
 
     /// One request that never waits while the connection is down and bounds the reply by
-    /// [`REPLY_WAIT`], even outside a window (e.g. a local daemon forwarding to a shared daemon,
-    /// journal#2496).
+    /// [`REMOTE_REPLY_WAIT`], even outside a window (e.g. a local daemon forwarding to a shared
+    /// daemon, journal#2496).
     pub fn request_now(&self, method: &str, path: &str, query: &str, body: &str) -> Result<(u16, Value), String> {
         let in_hook = IN_HOOK.with(|h| h.get());
-        self.request_with(method, path, query, body, !in_hook, in_hook)
+        let timeout = (!in_hook).then_some(REMOTE_REPLY_WAIT);
+        self.request_with(method, path, query, body, timeout, in_hook)
     }
 
-    fn request_with(&self, method: &str, path: &str, query: &str, body: &str, window: bool, in_hook: bool) -> Result<(u16, Value), String> {
+    fn request_with(&self, method: &str, path: &str, query: &str, body: &str, timeout: Option<Duration>, in_hook: bool) -> Result<(u16, Value), String> {
         let id = self.inner.next.fetch_add(1, Ordering::SeqCst);
         let (to, from) = channel();
         {
             let mut link = self.inner.link.lock().expect("link");
             while !(link.ready || in_hook && link.writer.is_some()) {
-                if window {
+                if timeout.is_some() {
                     return Err(NOT_CONNECTED.to_string());
                 }
                 link = self.inner.changed.wait(link).expect("link");
@@ -382,10 +389,10 @@ impl Client {
             }
         }
         // A stop waits for the daemon's runs to close: it may take longer, and it ends the daemon anyway.
-        if !window || path == "/shutdown" {
+        let Some(wait) = timeout.filter(|_| path != "/shutdown") else {
             return from.recv().unwrap_or_else(|_| Err("the connection to the daemon dropped before it answered".to_string()));
-        }
-        match from.recv_timeout(REPLY_WAIT) {
+        };
+        match from.recv_timeout(wait) {
             Ok(answer) => answer,
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err("the connection to the daemon dropped before it answered".to_string()),
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -395,7 +402,7 @@ impl Client {
                 if let Some(writer) = self.inner.link.lock().expect("link").writer.as_ref() {
                     let _ = writer.shutdown(std::net::Shutdown::Both);
                 }
-                Err(format!("the daemon did not answer in {} s", REPLY_WAIT.as_secs()))
+                Err(format!("the daemon did not answer in {} s", wait.as_secs()))
             }
         }
     }
