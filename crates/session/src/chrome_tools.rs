@@ -109,12 +109,12 @@ impl Tool for ChromeTool {
                 }),
             ),
             "chrome_act" => (
-                "Interact with a live Chrome tab: click, double_click, right_click, hover, fill, type, press_key, scroll, select, or wait by ref (from chrome_read), CSS selector, or (x, y) (CON-233).",
+                "Interact with a live Chrome tab: click, double_click, right_click, hover, fill, type, press_key, scroll, select, upload_file (via CDP DOM.setFileInputFiles with paths or file_path), or wait by ref (from chrome_read), CSS selector, or (x, y) (CON-233).",
                 json!({
                     "type": "object",
                     "properties": {
                         "tab_id": {"type": "integer"},
-                        "action": {"type": "string", "enum": ["click", "double_click", "right_click", "hover", "fill", "type", "press_key", "scroll", "select", "wait"]},
+                        "action": {"type": "string", "enum": ["click", "double_click", "right_click", "hover", "fill", "type", "press_key", "scroll", "select", "upload_file", "wait"]},
                         "ref": {"type": "string"},
                         "selector": {"type": "string"},
                         "x": {"type": "number"},
@@ -122,6 +122,8 @@ impl Tool for ChromeTool {
                         "text": {"type": "string"},
                         "value": {"type": "string"},
                         "key": {"type": "string"},
+                        "paths": {"type": "array", "items": {"type": "string"}},
+                        "file_path": {"type": "string"},
                         "delta_x": {"type": "number"},
                         "delta_y": {"type": "number"},
                         "timeout_ms": {"type": "integer"}
@@ -130,7 +132,7 @@ impl Tool for ChromeTool {
                 }),
             ),
             "chrome_eval" => (
-                "Evaluate JavaScript in a live Chrome tab's MAIN world and return the JSON-serializable result (CON-233).",
+                "Evaluate JavaScript in a live Chrome tab's MAIN world (transparently falling back to CDP Runtime.evaluate under strict page CSP) and return the JSON-serializable result (CON-233).",
                 json!({
                     "type": "object",
                     "properties": {
@@ -186,7 +188,22 @@ impl Tool for ChromeTool {
 
     fn execute<'a>(&'a self, input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
         let timeout_ms = input["timeout_ms"].as_u64();
-        let output = match self.client.chrome_call(self.op_name(), input, timeout_ms) {
+        let forwarded: std::borrow::Cow<'_, Value> = if self.name == "chrome_act" && input["action"].as_str() == Some("upload_file") {
+            match resolve_upload_paths(&self.root, input) {
+                Ok(paths) => {
+                    let mut obj = input.clone();
+                    if let Some(map) = obj.as_object_mut() {
+                        map.insert("paths".to_string(), json!(paths));
+                        map.remove("file_path");
+                    }
+                    std::borrow::Cow::Owned(obj)
+                }
+                Err(e) => return Box::pin(std::future::ready(ToolOutput::error(e))),
+            }
+        } else {
+            std::borrow::Cow::Borrowed(input)
+        };
+        let output = match self.client.chrome_call(self.op_name(), &forwarded, timeout_ms) {
             Ok(result) if self.name == "chrome_screenshot" => match self.save_screenshot(input, &result) {
                 Ok(saved) => ToolOutput::ok(saved.to_string()),
                 Err(e) => ToolOutput::error(e),
@@ -196,6 +213,45 @@ impl Tool for ChromeTool {
         };
         Box::pin(std::future::ready(output))
     }
+}
+
+/// Validates and canonicalizes local file path(s) for `chrome_act` `action: "upload_file"`
+/// (accepting `paths: [...]` and/or `file_path: "..."`, resolving relative paths against `root`).
+fn resolve_upload_paths(root: &str, input: &Value) -> Result<Vec<String>, String> {
+    let mut raw: Vec<&str> = Vec::new();
+    if let Some(arr) = input.get("paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                raw.push(s);
+            }
+        }
+    }
+    if let Some(s) = input.get("file_path").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+        && !raw.contains(&s)
+    {
+        raw.push(s);
+    }
+    if raw.is_empty() {
+        return Err("upload_file requires `paths` (array of file paths) or `file_path`".to_string());
+    }
+    let mut resolved = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let candidate = Path::new(entry);
+        let full = if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            Path::new(root).join(candidate)
+        };
+        let canonical = std::fs::canonicalize(&full)
+            .map_err(|e| format!("upload_file path not found ({}): {e}", full.display()))?;
+        let meta = std::fs::metadata(&canonical)
+            .map_err(|e| format!("upload_file cannot read ({}): {e}", canonical.display()))?;
+        if !meta.is_file() {
+            return Err(format!("upload_file path is not a regular file: {}", canonical.display()));
+        }
+        resolved.push(canonical.to_string_lossy().into_owned());
+    }
+    Ok(resolved)
 }
 
 #[cfg(test)]
@@ -212,5 +268,32 @@ mod tests {
         assert_eq!(rel, PathBuf::from("/work/proj/shots/a.png"));
         assert!(resolve_screenshot_path(data, root, Some("../etc/passwd")).is_err());
         assert!(resolve_screenshot_path(data, root, Some("/etc/passwd")).is_err());
+    }
+
+    #[test]
+    fn upload_paths_resolve_and_validate_existing_files() {
+        let dir = std::env::temp_dir().join(format!("mt-con233-upload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("media")).unwrap();
+        let f1 = dir.join("media/video.mp4");
+        let f2 = dir.join("media/thumb.png");
+        std::fs::write(&f1, b"mp4").unwrap();
+        std::fs::write(&f2, b"png").unwrap();
+        let root = dir.to_string_lossy().into_owned();
+
+        // Single relative file_path
+        let r1 = resolve_upload_paths(&root, &json!({"action": "upload_file", "file_path": "media/video.mp4"})).unwrap();
+        assert_eq!(r1, vec![std::fs::canonicalize(&f1).unwrap().to_string_lossy().into_owned()]);
+
+        // Multiple paths (mixed relative + absolute)
+        let r2 = resolve_upload_paths(&root, &json!({"action": "upload_file", "paths": ["media/video.mp4", f2.to_string_lossy()]})).unwrap();
+        assert_eq!(r2.len(), 2);
+
+        // Missing file / directory / empty
+        assert!(resolve_upload_paths(&root, &json!({"action": "upload_file", "file_path": "media/missing.mp4"})).is_err());
+        assert!(resolve_upload_paths(&root, &json!({"action": "upload_file", "file_path": "media"})).is_err());
+        assert!(resolve_upload_paths(&root, &json!({"action": "upload_file"})).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

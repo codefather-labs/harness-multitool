@@ -388,5 +388,7 @@ mod tests {
         assert!(manifest["key"].as_str().is_some_and(|k| !k.is_empty()), "deterministic key must be preserved");
         assert!(EXT_BACKGROUND.contains("MULTITOOL_GROUP_TITLE = \"Multitool\""));
         assert!(EXT_BACKGROUND.contains("async function ensureMultitoolTabGroup("));
+        assert!(EXT_BACKGROUND.contains("DOM.setFileInputFiles"));
+        assert!(EXT_BACKGROUND.contains("Runtime.evaluate"));
     }
 }

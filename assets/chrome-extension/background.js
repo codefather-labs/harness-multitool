@@ -334,7 +334,8 @@ async function handleRead(params) {
         const tag = el.tagName;
         if (tag === "SCRIPT" || tag === "STYLE" || tag === "NOSCRIPT" || tag === "SVG") return;
         const style = getComputedStyle(el);
-        if (style.display === "none" || style.visibility === "hidden") return;
+        const isFileInput = tag === "INPUT" && (el.type || "").toLowerCase() === "file";
+        if ((style.display === "none" || style.visibility === "hidden") && !isFileInput) return;
 
         const role = el.getAttribute("role") || "";
         const isInteractive =
@@ -361,10 +362,11 @@ async function handleRead(params) {
           const ref = isInteractive ? `e${nextRef++}` : null;
           if (ref) window.__multitoolRefs[ref] = el;
           const indent = "  ".repeat(Math.min(depth, 8));
-          const kind = role || tag.toLowerCase();
+          const kind = isFileInput ? 'input[type="file"]' : role || tag.toLowerCase();
           const val = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" ? ` value=${JSON.stringify(el.value || "")}` : "";
+          const accept = isFileInput && el.getAttribute("accept") ? ` accept=${JSON.stringify(el.getAttribute("accept"))}` : "";
           const href = tag === "A" && el.getAttribute("href") ? ` href=${JSON.stringify(el.getAttribute("href").slice(0, 120))}` : "";
-          lines.push(`${indent}${ref ? `[${ref}] ` : ""}${kind}${label ? ` "${label}"` : ""}${val}${href}`);
+          lines.push(`${indent}${ref ? `[${ref}] ` : ""}${kind}${label ? ` "${label}"` : ""}${accept}${val}${href}`);
         }
         for (const child of el.children) walk(child, depth + 1);
       };
@@ -392,6 +394,116 @@ async function handleAct(params) {
     const ms = Math.min(Number(params.timeout_ms || 1000), 30000);
     await new Promise((r) => setTimeout(r, ms));
     return { waited_ms: ms };
+  }
+
+  // Native local file upload via CDP DOM.setFileInputFiles (works under strict CSP and on hidden
+  // <input type="file"> without opening a system file picker, CON-233).
+  if (action === "upload_file") {
+    const rawFiles = Array.isArray(params.paths)
+      ? params.paths
+      : params.file_path
+        ? [params.file_path]
+        : [];
+    const files = rawFiles.map((p) => String(p || "").trim()).filter(Boolean);
+    if (files.length === 0) {
+      throw new Error("paths (or file_path) is required for upload_file");
+    }
+    await ensureDebugger(tab.id);
+    await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.enable");
+    const doc = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.getDocument", {
+      depth: -1,
+      pierce: true,
+    });
+    const rootNodeId = doc && doc.root ? doc.root.nodeId : 0;
+    let nodeId = 0;
+    let markerToken = null;
+    try {
+      if (!params.ref && params.selector && rootNodeId) {
+        try {
+          const found = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.querySelector", {
+            nodeId: rootNodeId,
+            selector: params.selector,
+          });
+          nodeId = found && found.nodeId ? found.nodeId : 0;
+        } catch (_) {
+          nodeId = 0;
+        }
+      }
+      if (!nodeId && !params.ref && !params.selector && rootNodeId) {
+        try {
+          const found = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.querySelector", {
+            nodeId: rootNodeId,
+            selector: 'input[type="file"]',
+          });
+          nodeId = found && found.nodeId ? found.nodeId : 0;
+        } catch (_) {
+          nodeId = 0;
+        }
+      }
+      if (!nodeId && rootNodeId) {
+        markerToken = `mt-upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        const [{ result: tagged }] = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: (refArg, selArg, token) => {
+            const deepQuery = (root, sel) => {
+              const direct = root.querySelector(sel);
+              if (direct) return direct;
+              for (const node of root.querySelectorAll("*")) {
+                if (node.shadowRoot) {
+                  const inside = deepQuery(node.shadowRoot, sel);
+                  if (inside) return inside;
+                }
+              }
+              return null;
+            };
+            let el = null;
+            if (refArg && window.__multitoolRefs && window.__multitoolRefs[refArg]) {
+              el = window.__multitoolRefs[refArg];
+            }
+            if (!el && selArg) el = deepQuery(document, selArg);
+            if (!el) el = deepQuery(document, 'input[type="file"]');
+            if (!el) return { found: false };
+            el.setAttribute("data-multitool-upload-target", token);
+            return { found: true, tag: el.tagName, type: el.type || "" };
+          },
+          args: [params.ref || null, params.selector || null, markerToken],
+        });
+        if (tagged && tagged.found) {
+          const doc2 = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.getDocument", {
+            depth: -1,
+            pierce: true,
+          });
+          const found = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.querySelector", {
+            nodeId: doc2 && doc2.root ? doc2.root.nodeId : rootNodeId,
+            selector: `[data-multitool-upload-target="${markerToken}"]`,
+          });
+          nodeId = found && found.nodeId ? found.nodeId : 0;
+        }
+      }
+      if (!nodeId) {
+        throw new Error(
+          `File input element not found (ref=${params.ref || ""}, selector=${params.selector || 'input[type="file"]'})`
+        );
+      }
+      await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.setFileInputFiles", {
+        nodeId,
+        files,
+      });
+      return { ok: true, action: "upload_file", files, count: files.length };
+    } finally {
+      if (markerToken) {
+        try {
+          await chrome.scripting.executeScript({
+            target: { tabId: tab.id },
+            func: (token) => {
+              const el = document.querySelector(`[data-multitool-upload-target="${token}"]`);
+              if (el) el.removeAttribute("data-multitool-upload-target");
+            },
+            args: [markerToken],
+          });
+        } catch (_) {}
+      }
+    }
   }
 
   // Coordinate click/hover/press_key via CDP when (x, y) is provided.
@@ -485,10 +597,49 @@ async function handleAct(params) {
   return result;
 }
 
+async function evalViaCdp(tabId, code) {
+  await ensureDebugger(tabId);
+  const run = async (expression) =>
+    await chrome.debugger.sendCommand({ tabId }, "Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    });
+  const errOf = (res) => {
+    const ex = res && res.exceptionDetails;
+    if (!ex) return null;
+    return (ex.exception && ex.exception.description) || ex.text || "Runtime.evaluate failed";
+  };
+  // Try async statement block first, then expression-style script (e.g. `document.title`).
+  const stmtRes = await run(`(async () => { ${code} })()`);
+  const stmtErr = errOf(stmtRes);
+  if (!stmtErr) {
+    const hasVal = stmtRes && stmtRes.result && stmtRes.result.type !== "undefined";
+    if (hasVal) {
+      return { value: "value" in stmtRes.result ? stmtRes.result.value : null };
+    }
+    const exprRes = await run(`(${code})`);
+    if (!errOf(exprRes) && exprRes && exprRes.result && "value" in exprRes.result) {
+      return { value: exprRes.result.value };
+    }
+    return { value: null };
+  }
+  const exprRes = await run(`(${code})`);
+  const exprErr = errOf(exprRes);
+  if (!exprErr) {
+    return { value: exprRes && exprRes.result && "value" in exprRes.result ? exprRes.result.value : null };
+  }
+  throw new Error(exprErr || stmtErr);
+}
+
 async function handleEval(params) {
   const tab = await resolveTab(params.tab_id);
   await ensureMultitoolTabGroup(tab);
   if (!params.script) throw new Error("script is required");
+  // When debugger is already attached to this tab, CDP Runtime.evaluate avoids page CSP issues immediately.
+  if (getObserveState(tab.id).attached) {
+    return await evalViaCdp(tab.id, params.script);
+  }
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
     world: "MAIN",
@@ -514,8 +665,15 @@ async function handleEval(params) {
     },
     args: [params.script],
   });
-  if (!result || !result.ok) throw new Error((result && result.error) || "eval failed");
-  return { value: result.value };
+  if (result && result.ok) {
+    return { value: result.value };
+  }
+  const errMsg = (result && result.error) || "eval failed";
+  // Transparently bypass strict page CSP (`unsafe-eval` blocked on LinkedIn, X, GitHub, etc.) via CDP Runtime.evaluate (CON-233).
+  if (/Content Security Policy|unsafe-eval|EvalError/i.test(errMsg)) {
+    return await evalViaCdp(tab.id, params.script);
+  }
+  throw new Error(errMsg);
 }
 
 async function handleScreenshot(params) {

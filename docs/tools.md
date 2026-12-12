@@ -166,8 +166,8 @@ The daemon holds the tables (ADR 0029). An agent is told what concerns it as an 
 | `chrome_tabs` | Listing, opening, closing, or activating tabs in the user's live Chrome browser via Multitool's native extension on every adapter (CON-233, IF-29). | Tab list or affected tab info. |
 | `chrome_navigate` | Navigating a live Chrome tab (`goto`, `back`, `forward`, `reload`) and waiting for page load (CON-233). | Final tab `{id, title, url, status}`. |
 | `chrome_read` | Reading a live Chrome tab as a compact interactive DOM tree with stable element refs `[e1]`..`[eN]`, plain text, or HTML (CON-233). | Page metadata and tree/text/HTML snapshot. |
-| `chrome_act` | Acting on a live Chrome tab (`click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `press_key`, `scroll`, `select`, `wait`) by `ref`, CSS `selector`, or `(x, y)` (CON-233). | Action confirmation. |
-| `chrome_eval` | Evaluating JavaScript in a live Chrome tab's MAIN world (CON-233). | `{value}` JSON result. |
+| `chrome_act` | Acting on a live Chrome tab (`click`, `double_click`, `right_click`, `hover`, `fill`, `type`, `press_key`, `scroll`, `select`, `upload_file` via CDP `DOM.setFileInputFiles` with `paths`/`file_path`, `wait`) by `ref`, CSS `selector`, or `(x, y)` (CON-233). | Action confirmation. |
+| `chrome_eval` | Evaluating JavaScript in a live Chrome tab's MAIN world, with automatic CDP `Runtime.evaluate` fallback under strict page CSP (CON-233). | `{value}` JSON result. |
 | `chrome_screenshot` | Capturing a PNG screenshot of a live Chrome tab (visible viewport or `full_page`) and saving it to `<data_dir>/chrome-screenshots/` or a project path (CON-233). | `{path, bytes, tab_id, url, full_page}`. |
 | `chrome_observe` | Reading captured `console` logs, `network` requests, or `cookies` for a live Chrome tab (CON-233). | Captured items or cookie metadata. |
 | `debug_contract` | The contract a step-debug router is built by. A utility to read; the mode is `mode__debug`. | The OpenAPI document. |
