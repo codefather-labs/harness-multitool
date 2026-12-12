@@ -379,4 +379,14 @@ mod tests {
         assert!(origins.iter().any(|o| o.as_str() == Some("chrome-extension://customid123/")));
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn embedded_extension_declares_tab_groups_and_multitool_grouper() {
+        let manifest: Value = serde_json::from_str(EXT_MANIFEST).expect("valid manifest.json");
+        let perms = manifest["permissions"].as_array().expect("permissions array");
+        assert!(perms.iter().any(|p| p.as_str() == Some("tabGroups")), "manifest must declare tabGroups permission");
+        assert!(manifest["key"].as_str().is_some_and(|k| !k.is_empty()), "deterministic key must be preserved");
+        assert!(EXT_BACKGROUND.contains("MULTITOOL_GROUP_TITLE = \"Multitool\""));
+        assert!(EXT_BACKGROUND.contains("async function ensureMultitoolTabGroup("));
+    }
 }

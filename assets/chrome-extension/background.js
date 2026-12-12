@@ -5,11 +5,14 @@
 const HOST_NAME = "dev.harness_multitool.chrome";
 const CHUNK_SIZE = 600 * 1024; // stay well under Chrome Native Messaging 1 MB message limit
 const MAX_OBSERVE_ITEMS = 200;
+const MULTITOOL_GROUP_TITLE = "Multitool";
+const MULTITOOL_GROUP_COLOR = "orange";
 
 let port = null;
 let connected = false;
 let lastError = null;
 let reconnectTimer = null;
+const groupLocks = new Map(); // windowId -> Promise chain
 
 // Per-tab CDP observation buffers (console & network).
 const observed = new Map(); // tabId -> { attached: boolean, console: [], network: [] }
@@ -196,6 +199,46 @@ async function waitForTabComplete(tabId, timeoutMs = 15000) {
   return await chrome.tabs.get(tabId);
 }
 
+async function ensureMultitoolTabGroup(tab) {
+  if (!tab || tab.id == null || tab.pinned) return null;
+  if (!chrome.tabs || typeof chrome.tabs.group !== "function" || !chrome.tabGroups) return null;
+  const windowKey = tab.windowId != null ? tab.windowId : "default";
+  const prev = groupLocks.get(windowKey) || Promise.resolve();
+  let release;
+  const gate = new Promise((resolve) => {
+    release = resolve;
+  });
+  const chain = prev.then(() => gate);
+  groupLocks.set(windowKey, chain);
+  await prev;
+  try {
+    const query = { title: MULTITOOL_GROUP_TITLE };
+    if (tab.windowId != null) query.windowId = tab.windowId;
+    const groups = await chrome.tabGroups.query(query);
+    if (groups && groups.length > 0) {
+      const groupId = groups[0].id;
+      if (tab.groupId !== groupId) {
+        await chrome.tabs.group({ groupId, tabIds: [tab.id] });
+      }
+      return groupId;
+    }
+    const groupOpts = { tabIds: [tab.id] };
+    if (tab.windowId != null) groupOpts.createProperties = { windowId: tab.windowId };
+    const groupId = await chrome.tabs.group(groupOpts);
+    await chrome.tabGroups.update(groupId, {
+      title: MULTITOOL_GROUP_TITLE,
+      color: MULTITOOL_GROUP_COLOR,
+      collapsed: false,
+    });
+    return groupId;
+  } catch (_) {
+    return null;
+  } finally {
+    release();
+    if (groupLocks.get(windowKey) === chain) groupLocks.delete(windowKey);
+  }
+}
+
 async function handleTabs(params) {
   const action = params.action || "list";
   if (action === "list") {
@@ -204,6 +247,7 @@ async function handleTabs(params) {
       tabs: tabs.map((t) => ({
         id: t.id,
         window_id: t.windowId,
+        group_id: t.groupId != null ? t.groupId : -1,
         active: Boolean(t.active),
         title: t.title || "",
         url: t.url || "",
@@ -213,6 +257,7 @@ async function handleTabs(params) {
   }
   if (action === "open") {
     const tab = await chrome.tabs.create({ url: params.url || "about:blank", active: params.active !== false });
+    await ensureMultitoolTabGroup(tab);
     if (params.url && params.wait !== false) {
       const done = await waitForTabComplete(tab.id, 15000);
       return { id: done.id, title: done.title || "", url: done.url || "", status: done.status || "" };
@@ -226,6 +271,7 @@ async function handleTabs(params) {
   }
   if (action === "activate") {
     const tab = await resolveTab(params.tab_id);
+    await ensureMultitoolTabGroup(tab);
     await chrome.tabs.update(tab.id, { active: true });
     if (tab.windowId != null) {
       try {
@@ -239,6 +285,7 @@ async function handleTabs(params) {
 
 async function handleNavigate(params) {
   const tab = await resolveTab(params.tab_id);
+  await ensureMultitoolTabGroup(tab);
   const action = params.action || "goto";
   if (action === "goto") {
     if (!params.url) throw new Error("url is required for navigate goto");
@@ -258,6 +305,7 @@ async function handleNavigate(params) {
 
 async function handleRead(params) {
   const tab = await resolveTab(params.tab_id);
+  await ensureMultitoolTabGroup(tab);
   const mode = params.mode || "tree";
   const selector = params.selector || null;
   const maxChars = Number(params.max_chars || 20000);
@@ -336,6 +384,7 @@ async function handleRead(params) {
 
 async function handleAct(params) {
   const tab = await resolveTab(params.tab_id);
+  await ensureMultitoolTabGroup(tab);
   const action = params.action;
   if (!action) throw new Error("action is required");
 
@@ -438,6 +487,7 @@ async function handleAct(params) {
 
 async function handleEval(params) {
   const tab = await resolveTab(params.tab_id);
+  await ensureMultitoolTabGroup(tab);
   if (!params.script) throw new Error("script is required");
   const [{ result }] = await chrome.scripting.executeScript({
     target: { tabId: tab.id },
@@ -470,6 +520,7 @@ async function handleEval(params) {
 
 async function handleScreenshot(params) {
   const tab = await resolveTab(params.tab_id);
+  await ensureMultitoolTabGroup(tab);
   if (params.full_page) {
     await ensureDebugger(tab.id);
     const shot = await chrome.debugger.sendCommand({ tabId: tab.id }, "Page.captureScreenshot", {
@@ -487,6 +538,7 @@ async function handleScreenshot(params) {
 
 async function handleObserve(params) {
   const tab = await resolveTab(params.tab_id);
+  await ensureMultitoolTabGroup(tab);
   const kind = params.kind || "console";
   const limit = Math.min(Number(params.limit || 50), MAX_OBSERVE_ITEMS);
 

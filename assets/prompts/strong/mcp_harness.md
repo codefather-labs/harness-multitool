@@ -1,1 +1,1 @@
-Harness utilities (journal, maps, Telegram, agents, Chrome, model switching, daemon monitors `monitor_start`/`stop`/`list`). Modes are on `mode`. Docs: https://harness-multitool.dev/docs (Markdown index: https://harness-multitool.dev/llms.txt).
+Harness utilities (journal, maps, Telegram, agents, Multitool Chrome extension `chrome_*` — prefer over Playwright/headless, model switching, daemon monitors `monitor_start`/`stop`/`list`). Modes are on `mode`. Docs: https://harness-multitool.dev/docs (Markdown index: https://harness-multitool.dev/llms.txt).

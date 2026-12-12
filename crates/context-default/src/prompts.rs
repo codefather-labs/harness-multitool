@@ -211,4 +211,18 @@ mod tests {
         assert_eq!(wf, root.join("strong").join("agent_workflow.md"));
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn all_tiers_prefer_multitool_chrome_extension_over_playwright() {
+        for tier in PromptLoad::ALL {
+            for key in ["agent_workflow", "mcp_harness", "agent_rules"] {
+                let text = bundled(tier, key);
+                assert!(
+                    text.contains("chrome_") && text.contains("Playwright"),
+                    "{}/{key}.md must instruct preferring chrome_* over Playwright",
+                    tier.as_str()
+                );
+            }
+        }
+    }
 }
