@@ -22,6 +22,7 @@ harness-provider-ollama = { version = "0.1.0-dev", path = "../provider-ollama" }
 harness-backend-claude-code = { version = "0.1.0-dev", path = "../backend-claude-code", optional = true }
 harness-backend-codex = { version = "0.1.0-dev", path = "../backend-codex" }
 harness-backend-agy = { version = "0.1.0-dev", path = "../backend-agy" }
+harness-backend-opencode = { version = "0.1.0-dev", path = "../backend-opencode" }
 harness-docs-mirror = { version = "0.1.0-dev", path = "../docs-mirror" }
 harness-daemon = { version = "0.1.0-dev", path = "../daemon" }
 harness-memory-journal = { version = "0.1.0-dev", path = "../memory-journal" }

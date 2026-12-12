@@ -132,7 +132,7 @@ fn of_log(log: &str) -> (Option<String>, Option<String>, Option<String>) {
                 }
                 source_name = Some(source);
             }
-            Event::TurnStarted { provider, .. } if matches!(provider.as_str(), "claude-code" | "codex" | "agy") => {
+            Event::TurnStarted { provider, .. } if matches!(provider.as_str(), "claude-code" | "codex" | "agy" | "opencode") => {
                 source_name = Some(provider);
             }
             Event::AgentName { name, .. } => nick = Some(name),

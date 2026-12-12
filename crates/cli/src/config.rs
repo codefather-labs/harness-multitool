@@ -169,14 +169,15 @@ static USERS_CLAUDE_VAR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::
 static USERS_CODEX_VAR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
 /// `MULTITOOL_AGY_GEMINI_DIR` as this process found it, the user's own Gemini folder when set.
 static USERS_AGY_VAR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+/// `MULTITOOL_OPENCODE_DIR` as this process found it, the user's own OpenCode folder when set.
+static USERS_OPENCODE_VAR: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
 
-/// The user's own `CLAUDE_CONFIG_DIR`, `CODEX_HOME` and `MULTITOOL_AGY_GEMINI_DIR`, as the first
-/// multitool of a chain found them, empty when unset (journal#1025). A multitool sets its profile's
-/// in its own environment, which every multitool started from it inherits (a reloaded window, a
-/// daemon, one an agent runs): these tell it the user's own all the same.
+/// The user's own `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `MULTITOOL_AGY_GEMINI_DIR` and
+/// `MULTITOOL_OPENCODE_DIR`, as the first multitool of a chain found them, empty when unset (journal#1025).
 pub const OWN_CLAUDE_VAR: &str = "MULTITOOL_OWN_CLAUDE_CONFIG_DIR";
 pub const OWN_CODEX_VAR: &str = "MULTITOOL_OWN_CODEX_HOME";
 pub const OWN_AGY_VAR: &str = "MULTITOOL_OWN_AGY_GEMINI_DIR";
+pub const OWN_OPENCODE_VAR: &str = "MULTITOOL_OWN_OPENCODE_DIR";
 
 /// The user's own value: the marker when there is one (empty: none), else the plain variable.
 /// A folder inside the harness's own profiles (`profiles`) is a profile's, never the user's: a
@@ -201,7 +202,12 @@ fn own_var(marker: &str, plain: &str) -> Option<std::ffi::OsString> {
 /// The markers to set before this process sets its profile's variables: the ones not set yet,
 /// with the value the environment has now (journal#1025).
 pub fn own_markers() -> Vec<(&'static str, std::ffi::OsString)> {
-    [(OWN_CLAUDE_VAR, "CLAUDE_CONFIG_DIR"), (OWN_CODEX_VAR, "CODEX_HOME"), (OWN_AGY_VAR, harness_backend_agy::GEMINI_DIR_VAR)]
+    [
+        (OWN_CLAUDE_VAR, "CLAUDE_CONFIG_DIR"),
+        (OWN_CODEX_VAR, "CODEX_HOME"),
+        (OWN_AGY_VAR, harness_backend_agy::GEMINI_DIR_VAR),
+        (OWN_OPENCODE_VAR, harness_backend_opencode::OPENCODE_DIR_VAR),
+    ]
         .into_iter()
         .filter(|(marker, _)| std::env::var_os(marker).is_none())
         .map(|(marker, plain)| (marker, own_value(None, std::env::var_os(plain), &profiles_root()).unwrap_or_default()))
@@ -270,6 +276,7 @@ pub fn select(name: &str) -> Result<()> {
     let _ = USERS_CLAUDE_VAR.set(own_var(OWN_CLAUDE_VAR, "CLAUDE_CONFIG_DIR"));
     let _ = USERS_CODEX_VAR.set(own_var(OWN_CODEX_VAR, "CODEX_HOME"));
     let _ = USERS_AGY_VAR.set(own_var(OWN_AGY_VAR, harness_backend_agy::GEMINI_DIR_VAR));
+    let _ = USERS_OPENCODE_VAR.set(own_var(OWN_OPENCODE_VAR, harness_backend_opencode::OPENCODE_DIR_VAR));
     *CURRENT.write().map_err(|_| anyhow!("the profile lock is poisoned"))? = Some(name.to_string());
     Ok(())
 }
@@ -383,6 +390,35 @@ pub fn prepare_agy(dir: &std::path::Path, users: &std::path::Path) -> Result<()>
     share(&app_dir, &users_app, AGY_APP_SHARED)?;
     share(&cfg_dir, &users_cfg, AGY_CONFIG_SHARED)?;
     share_settings(&app_dir, &users_app)
+}
+
+/// A profile's OpenCode folder for isolated XDG state when requested (CON-145, CON-236).
+#[allow(dead_code)]
+pub fn opencode_dir(name: &str) -> Result<PathBuf> {
+    Ok(profile_dir(name)?.join("opencode"))
+}
+
+/// The OpenCode (`opencode`) program a profile runs: its `opencode` row's `binary`, else `opencode`.
+pub fn opencode_binary(c: &Config) -> String {
+    c.session
+        .providers
+        .values()
+        .find(|row| row["kind"] == harness_backend_opencode::NAME)
+        .and_then(|row| row["binary"].as_str())
+        .unwrap_or("opencode")
+        .to_string()
+}
+
+/// Whether `opencode` is installed and runnable on PATH (or at the configured path).
+#[allow(dead_code)]
+pub fn opencode_installed(binary: &str) -> bool {
+    let mut command = std::process::Command::new(harness_platform_native::scope::program_path(binary));
+    command
+        .arg("--version")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    command.status().is_ok_and(|s| s.success())
 }
 
 /// The Antigravity (`agy`) program a profile runs: its `agy` row's `binary`, else `agy`.
@@ -667,6 +703,7 @@ pub fn environment_for(base: std::collections::BTreeMap<String, String>, name: &
     env.remove("CODEX_HOME");
     env.remove(harness_backend_agy::GEMINI_DIR_VAR);
     env.remove(harness_backend_agy::conversations::AGY_DIR_VAR);
+    env.remove(harness_backend_opencode::OPENCODE_DIR_VAR);
     if let Some(Some(own)) = USERS_CODEX_VAR.get() {
         env.insert("CODEX_HOME".to_string(), own.to_string_lossy().into_owned());
     }
@@ -674,6 +711,9 @@ pub fn environment_for(base: std::collections::BTreeMap<String, String>, name: &
         let own_path = PathBuf::from(own);
         env.insert(harness_backend_agy::GEMINI_DIR_VAR.to_string(), own_path.to_string_lossy().into_owned());
         env.insert(harness_backend_agy::conversations::AGY_DIR_VAR.to_string(), own_path.join("antigravity-cli").to_string_lossy().into_owned());
+    }
+    if let Some(Some(own)) = USERS_OPENCODE_VAR.get() {
+        env.insert(harness_backend_opencode::OPENCODE_DIR_VAR.to_string(), own.to_string_lossy().into_owned());
     }
     if let Some(Some(own)) = USERS_CLAUDE_VAR.get() {
         env.insert("CLAUDE_CONFIG_DIR".to_string(), own.to_string_lossy().into_owned());
@@ -746,6 +786,8 @@ pub fn sign_in_kind(session: &harness_session::Settings) -> String {
         "claude-code".to_string()
     } else if session.providers.get(id).is_some_and(|row| row["kind"] == harness_backend_agy::NAME) {
         "agy".to_string()
+    } else if session.providers.get(id).is_some_and(|row| row["kind"] == harness_backend_opencode::NAME) {
+        "opencode".to_string()
     } else if id == "chatgpt" || session.auth.get(id).is_some_and(|a| a["oauth"] == "chatgpt") {
         "chatgpt".to_string()
     } else {
@@ -1465,6 +1507,27 @@ mod tests {
         std::fs::write(&fake, "#!/bin/sh\necho 'Signed in as dev@example.com (Google OAuth).'\n").unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(agy_signed_in(fake.to_str().unwrap()), Some(true));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opencode_config_helpers_resolve_binary_kind_and_install_status() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut c = Config::default();
+        assert_eq!(opencode_binary(&c), "opencode");
+        c.session.provider = "opencode".into();
+        c.session.providers.insert("opencode".into(), serde_json::json!({"kind": "opencode", "binary": "/custom/opencode"}));
+        assert_eq!(opencode_binary(&c), "/custom/opencode");
+        assert_eq!(sign_in_kind(&c.session), "opencode");
+
+        let root = temp_root("opencode-prof");
+        std::fs::create_dir_all(&root).unwrap();
+        let fake = root.join("opencode");
+        std::fs::write(&fake, "#!/bin/sh\necho '2.5.1'\n").unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(opencode_installed(fake.to_str().unwrap()));
+        assert!(!opencode_installed(root.join("missing-opencode").to_str().unwrap()));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

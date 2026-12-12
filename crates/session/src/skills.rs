@@ -555,6 +555,7 @@ pub fn prompt_catalog(
     }
     let (load_tool, list_tool) = match adapter_kind {
         Some("agy") => ("mcp_harness_skill_load", "mcp_harness_skill_list"),
+        Some("opencode") => ("harness_skill_load", "harness_skill_list"),
         Some("codex") => ("harness__skill_load", "harness__skill_list"),
         Some("claude-code") => ("mcp__harness__skill_load", "mcp__harness__skill_list"),
         _ => ("skill_load", "skill_list"),

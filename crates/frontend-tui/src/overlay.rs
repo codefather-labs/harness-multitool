@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::input::{Key, Outcome};
-use crate::model::{AGY_PROVIDER, AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, PLAN_PROVIDER, ProfilesMode, ProfilesPage, Toast};
+use crate::model::{AGY_PROVIDER, AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, OPENCODE_PROVIDER, PLAN_PROVIDER, ProfilesMode, ProfilesPage, Toast};
 use crate::model::{
     Item, Overlay, PermissionView, ProviderOption, Role, SettingsPane, SettingsView, Tone, ToolBody, ToolCall, ToolIcon, ToolState, Workspace, Outgoing, CallbacksPage, StandardRow, CustomRow, ConditionRow, ProjectCallbackRow,
 };
@@ -41,6 +41,21 @@ const AGY_MODELS: [(&str, &str, u64); 20] = [
     ("claude-sonnet-5-5-medium", "Claude Sonnet 5.5 (Medium)", 1_000_000),
     ("claude-sonnet-5-5-high", "Claude Sonnet 5.5 (High)", 1_000_000),
 ];
+const OPENCODE_FREE_MODELS: [(&str, &str, u64); 11] = [
+    ("opencode/big-pickle", "Big Pickle (Free)", 200_000),
+    ("opencode/mimo-v2.6-flash-free", "MiMo v2.6 Flash (Free)", 200_000),
+    ("opencode/deepseek-v4.1-flash-free", "DeepSeek v4.1 Flash (Free)", 200_000),
+    ("opencode/iceman-free", "Iceman (Free)", 200_000),
+    ("opencode/nemotron-3.5-super-vl-free", "Nemotron 3.5 Super VL (Free)", 200_000),
+    ("opencode/jev-1.13-free", "Jev 1.13 (Free)", 200_000),
+    ("opencode/nemotron-3.5-lightning-free", "Nemotron 3.5 Lightning (Free)", 200_000),
+    ("opencode/hy4-flash-free", "HY4 Flash (Free)", 200_000),
+    ("opencode/subq-savant-1.4-free", "SubQ Savant 1.4 (Free)", 200_000),
+    ("opencode/muse-ember-1.1-free", "Muse Ember 1.1 (Free)", 200_000),
+    ("opencode/flint-v1.1-free", "Flint 1.1 (Free)", 200_000),
+];
+const OPENCODE_INSTALL_HINT: &str = "install opencode: curl -fsSL https://opencode.ai/install | bash";
+const OPENCODE_PRIVACY_NOTE: &str = "Note: some OpenCode Zen free models retain and train on prompt data during their free period.";
 const TIMEOUTS: [u32; 4] = [30, 60, 120, 300];
 
 pub fn sample_permission() -> PermissionView {
@@ -126,6 +141,18 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
         let at = s.providers.len();
         s.providers.insert(at, ProviderOption { name: AGY_PROVIDER.into(), description: "runs your signed-in Antigravity CLI (agy) as an agent".into(), local_build: false, disabled: None });
     }
+    if let Some(installed) = s.auth.opencode_installed {
+        let at = s.providers.len();
+        s.providers.insert(
+            at,
+            ProviderOption {
+                name: OPENCODE_PROVIDER.into(),
+                description: "runs OpenCode CLI (opencode acp) with free Zen & signed-in models".into(),
+                local_build: false,
+                disabled: (!installed).then(|| OPENCODE_INSTALL_HINT.into()),
+            },
+        );
+    }
     // Yesterday's outcome is not news; an address still waiting to be opened is.
     if !s.auth.pending {
         s.auth.message.clear();
@@ -153,7 +180,13 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     s.saved = (s.provider, s.model.clone());
     s.context = chosen_context(&s);
     s.saved_context = s.context;
-    let delegate_flags = if on_agy(&s) { s.auth.agy_row } else { s.auth.delegate_row };
+    let delegate_flags = if on_opencode(&s) {
+        s.auth.opencode_row
+    } else if on_agy(&s) {
+        s.auth.agy_row
+    } else {
+        s.auth.delegate_row
+    };
     (s.delegate_own, s.delegate_skip) = delegate_flags;
     s.saved_delegate = delegate_flags;
     s.prompt_load = s.auth.prompt_load;
@@ -1799,6 +1832,7 @@ fn login_label(s: &SettingsView) -> &'static str {
             Some(false) => "Login",
             None => "agy not found",
         },
+        (false, ..) if on_opencode(s) => "No key needed",
         (false, ..) => "Enter a key",
     }
 }
@@ -1873,6 +1907,10 @@ fn on_agy(s: &SettingsView) -> bool {
     s.providers.get(s.provider).is_some_and(|p| p.name == AGY_PROVIDER)
 }
 
+fn on_opencode(s: &SettingsView) -> bool {
+    s.providers.get(s.provider).is_some_and(|p| p.name == OPENCODE_PROVIDER)
+}
+
 fn on_plan(s: &SettingsView) -> bool {
     s.providers.get(s.provider).is_some_and(|p| p.name == PLAN_PROVIDER)
 }
@@ -1913,6 +1951,8 @@ fn sign_in_rows(f: &mut Frame, r: Rect, mut y: u16, s: &SettingsView, t: &Theme,
             Some(false) => "Not signed in to Antigravity".to_string(),
             None => "Antigravity CLI (agy) is not on this machine".to_string(),
         }
+    } else if on_opencode(s) {
+        "OpenCode CLI (opencode acp) — free Zen models + your opencode providers".to_string()
     } else { a.keys.iter().find(|(p, _)| p == provider).map_or("not set".to_string(), |(_, w)| format!("key {w}")) };
     text(f, r.x, y, r.width, vec![label("Sign-in"), Span::styled(status, Style::default().fg(if on_plan(s) && a.signed_in { t.success } else { t.text_muted }))], bg);
     y += 1;
@@ -2001,6 +2041,9 @@ fn press_sign_in(w: &mut Workspace) {
             Some(_) => w.outbox.push(Outgoing::ProfileAgy { name: s.auth.profile.clone(), login: true }),
             None => s.auth.message = vec!["Antigravity CLI (agy) is not on this machine's PATH.".to_string()],
         },
+        (false, ..) if on_opencode(s) => {
+            s.auth.message = vec!["OpenCode runs Zen free models with no key, or any provider signed in via `opencode auth login`.".to_string()];
+        }
         (false, ..) => s.auth.entry = Some(String::new()),
     }
 }
@@ -2041,6 +2084,12 @@ fn models_for(s: &SettingsView) -> Vec<ModelChoice> {
             .map(|(id, detail, ctx)| ModelChoice { id: (*id).to_string(), detail: (*detail).to_string(), context: Some(*ctx) })
             .collect();
     }
+    if listed.is_empty() && row == OPENCODE_PROVIDER {
+        return OPENCODE_FREE_MODELS
+            .iter()
+            .map(|(id, detail, ctx)| ModelChoice { id: (*id).to_string(), detail: (*detail).to_string(), context: Some(*ctx) })
+            .collect();
+    }
     listed
 }
 
@@ -2054,6 +2103,7 @@ pub fn fit_model(s: &mut SettingsView) {
     let has = |known: &[ModelChoice]| known.iter().any(|m| m.id == s.model);
     let elsewhere = MODELS.iter().any(|m| *m == s.model)
         || AGY_MODELS.iter().any(|(m, _, _)| *m == s.model)
+        || OPENCODE_FREE_MODELS.iter().any(|(m, _, _)| *m == s.model)
         || has(&s.auth.models)
         || s.auth.provider_models.iter().any(|(_, m)| has(m));
     match list.first() {
@@ -2080,7 +2130,9 @@ fn choose_provider(w: &mut Workspace, i: usize) {
     s.provider = i;
     fit_model(s);
     s.context = chosen_context(s);
-    if on_agy(s) {
+    if on_opencode(s) {
+        (s.delegate_own, s.delegate_skip) = s.auth.opencode_row;
+    } else if on_agy(s) {
         (s.delegate_own, s.delegate_skip) = s.auth.agy_row;
     } else if on_delegate(s) {
         (s.delegate_own, s.delegate_skip) = s.auth.delegate_row;
@@ -2092,7 +2144,7 @@ fn choose_provider(w: &mut Workspace, i: usize) {
 /// staying open (journal#806). A model still to be typed waits for its name.
 fn save_now(w: &mut Workspace) {
     let Some(Overlay::Settings(s)) = &mut w.overlay else { return };
-    if !w.live || s.run_on || (s.model.trim().is_empty() && !on_codex(s) && !on_agy(s)) {
+    if !w.live || s.run_on || (s.model.trim().is_empty() && !on_codex(s) && !on_agy(s) && !on_opencode(s)) {
         return;
     }
     s.saved = (s.provider, s.model.clone());
@@ -2206,7 +2258,7 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
     out.hits.push(Hit { rect: Rect::new(r.x, model_y, r.width, 1), target: Target::ModelRow });
     out.hits.push(Hit { rect: Rect::new(r.x, prompt_load_y, r.width, 1), target: Target::PromptLoadRow });
     out.hits.push(Hit { rect: Rect::new(r.x, context_y, r.width, 1), target: Target::ContextRow });
-    if on_delegate(s) || on_agy(s) {
+    if on_delegate(s) || on_agy(s) || on_opencode(s) {
         let n = s.providers.len() + 1;
         let tick = |on: bool, words: &str| -> Vec<Span<'static>> {
             vec![Span::styled(if on { "[x]" } else { "[ ]" }, Style::default().fg(if on { t.success } else { t.text_muted })), Span::styled(format!("  {words}"), Style::default().fg(if on { t.text } else { t.text_muted }))]
@@ -2225,6 +2277,10 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
             out.hits.push(Hit { rect: Rect::new(r.x, y, r.width, 1), target });
             y += 1;
         }
+    }
+    if on_opencode(s) && y < r.y + r.height {
+        text(f, r.x, y, r.width, vec![Span::styled(OPENCODE_PRIVACY_NOTE, Style::default().fg(t.text_muted))], bg);
+        y += 1;
     }
     sign_in_message(f, r, y + 1, s, t, bg);
     if let Some(at) = s.context_menu {
@@ -2858,7 +2914,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                 let adapter = s.providers[s.provider].name.to_lowercase().replace(' ', "-");
                 let model = s.model.clone();
                 // Codex and Antigravity with no model named run their own default (journal#926): nothing to choose.
-                if model.trim().is_empty() && !on_codex(s) && !on_agy(s) {
+                if model.trim().is_empty() && !on_codex(s) && !on_agy(s) && !on_opencode(s) {
                     w.toast = Some(system_toast("Choose a model first."));
                     return Some(Outcome::Stay);
                 }
@@ -2895,7 +2951,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             },
             Key::Down => match s.focus {
                 SettingsPane::Sections => s.section = (s.section + 1).min(s.sections.len() - 1),
-                SettingsPane::Page => s.cursor = (s.cursor + 1).min(s.providers.len() + if on_delegate(s) || on_agy(s) { 7 } else { 5 }),
+                SettingsPane::Page => s.cursor = (s.cursor + 1).min(s.providers.len() + if on_delegate(s) || on_agy(s) || on_opencode(s) { 7 } else { 5 }),
             },
             // Enter types a model's name; the list only knows a few.
             Key::Enter if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() + 1 && !on_plan(s) && models_for(s).is_empty() => s.editing_model = true,
@@ -2953,11 +3009,11 @@ fn activate(w: &mut Workspace) {
             s.timeout_s = TIMEOUTS[(at + 1) % TIMEOUTS.len()];
         }
         i if i == n + 5 => s.fallback = !s.fallback,
-        i if i == n + 6 && (on_delegate(s) || on_agy(s)) => {
+        i if i == n + 6 && (on_delegate(s) || on_agy(s) || on_opencode(s)) => {
             s.delegate_own = !s.delegate_own;
             save_now(w);
         }
-        i if i == n + 7 && (on_delegate(s) || on_agy(s)) => {
+        i if i == n + 7 && (on_delegate(s) || on_agy(s) || on_opencode(s)) => {
             s.delegate_skip = !s.delegate_skip;
             save_now(w);
         }
@@ -4765,5 +4821,59 @@ mod tests {
         assert_eq!(page(&w).prompt_load, PromptLoad::Weak);
         assert_eq!(page(&w).prompt_load_menu, None);
         assert!(matches!(w.outbox.last(), Some(Outgoing::SaveSettings { prompt_load: PromptLoad::Weak, .. })));
+    }
+
+    #[test]
+    fn opencode_provider_shows_install_hint_when_missing_and_free_models_with_privacy_note_when_installed() {
+        // 1. Missing opencode -> disabled row with install hint, selecting shows toast and does not switch.
+        let mut w = on_provider_page();
+        w.overlay = None;
+        w.auth = Some(AuthPage { profile: "default".into(), opencode_installed: Some(false), ..Default::default() });
+        let s_missing = settings_for(&w);
+        let oc_idx = s_missing.providers.iter().position(|p| p.name == OPENCODE_PROVIDER).expect("opencode row present");
+        assert!(
+            s_missing.providers[oc_idx].disabled.as_deref().is_some_and(|d| d.contains("curl -fsSL https://opencode.ai/install | bash")),
+            "expected install hint: {:?}",
+            s_missing.providers[oc_idx].disabled
+        );
+        w.overlay = Some(Overlay::Settings(s_missing));
+        choose_provider(&mut w, oc_idx);
+        assert!(w.toast.as_ref().is_some_and(|t| t.text.contains("opencode.ai/install")), "toast should show install hint");
+        assert_ne!(page(&w).provider, oc_idx, "disabled row must not be selected");
+
+        // 2. Installed opencode -> selectable, fallback free models dropdown, privacy note rendered, SaveSettings emitted.
+        let mut w2 = on_provider_page();
+        w2.live = true;
+        w2.overlay = None;
+        w2.auth = Some(AuthPage {
+            profile: "default".into(),
+            opencode_installed: Some(true),
+            opencode_row: (true, true),
+            ..Default::default()
+        });
+        let s_ok = settings_for(&w2);
+        let oc_idx2 = s_ok.providers.iter().position(|p| p.name == OPENCODE_PROVIDER).unwrap();
+        assert!(s_ok.providers[oc_idx2].disabled.is_none());
+        w2.overlay = Some(Overlay::Settings(s_ok));
+        choose_provider(&mut w2, oc_idx2);
+        assert_eq!(page(&w2).provider, oc_idx2);
+        assert_eq!(page(&w2).model, "opencode/big-pickle");
+        assert!(
+            matches!(w2.outbox.last(), Some(Outgoing::SaveSettings { provider, model, .. }) if provider == OPENCODE_PROVIDER && model == "opencode/big-pickle"),
+            "choosing opencode should emit SaveSettings: {:?}",
+            w2.outbox
+        );
+        let models = models_for(page(&w2));
+        assert!(models.iter().any(|m| m.id == "opencode/big-pickle"));
+        assert!(models.iter().any(|m| m.id == "opencode/mimo-v2.6-flash-free"));
+
+        let backend = ratatui::backend::TestBackend::new(110, 28);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::builtin("dark").unwrap();
+        let s_draw = page(&w2).clone();
+        terminal.draw(|f| provider_page(f, f.area(), &s_draw, &theme, Color::Reset, &mut Drawn::default())).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..28).map(|y| (0..110).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("retain and train on prompt data"), "privacy note must be rendered:\n{screen}");
     }
 }

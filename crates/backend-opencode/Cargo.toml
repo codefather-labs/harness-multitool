@@ -1,0 +1,16 @@
+[package]
+name = "harness-backend-opencode"
+description = "Runs a session through the unmodified OpenCode CLI (opencode acp), including OpenCode Zen free models and the user's configured providers (CON-236)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+harness-api = { version = "0.1.0-dev", path = "../api" }
+harness-platform-native = { version = "0.1.0-dev", path = "../platform-native" }
+serde_json = "1"
+
+[dev-dependencies]
+pollster = "0.4"
+tempfile = "3"

@@ -414,6 +414,8 @@ pub const DELEGATE_PROVIDER: &str = "claude-code";
 pub const CODEX_PROVIDER: &str = "codex";
 /// Google Antigravity CLI (`agy`) as a delegate (ADR 0033).
 pub const AGY_PROVIDER: &str = "agy";
+/// OpenCode CLI (`opencode acp`) as a delegate (CON-236).
+pub const OPENCODE_PROVIDER: &str = "opencode";
 
 /// A model on offer: its id, and what it costs and holds, as a line.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -466,6 +468,10 @@ pub struct AuthPage {
     pub agy_account: Option<String>,
     /// How `agy`'s row is set: `(own environment, no permission prompts)`.
     pub agy_row: (bool, bool),
+    /// Whether `opencode` CLI is installed on PATH (`None` when not probed, `Some(false)` shows disabled row with install hint, CON-236).
+    pub opencode_installed: Option<bool>,
+    /// How `opencode`'s row is set: `(own environment, no permission prompts)`.
+    pub opencode_row: (bool, bool),
     /// The Ollama row's server, as its configuration has it (CON-190 point 12).
     pub ollama_url: String,
     /// An Ollama server address being typed.

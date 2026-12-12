@@ -1224,6 +1224,7 @@ fn provider_label(provider: &str) -> String {
         "claude-code" => "Claude Code".to_string(),
         "codex" => "Codex".to_string(),
         "agy" => "Antigravity".to_string(),
+        "opencode" => "OpenCode".to_string(),
         other => other.to_string(),
     }
 }
@@ -2524,7 +2525,15 @@ impl Live {
                 || row.get("permissions") == Some(&serde_json::Value::Bool(false));
             (row["environment"] == "user", !ask)
         });
+        // OpenCode (`opencode`) CLI row toggles from config; user sessions skip permission prompts by default unless `"ask"`.
+        page.opencode_row = session.providers.get("opencode").map_or((true, true), |row| {
+            let ask = matches!(row.get("permissions"), Some(serde_json::Value::String(s)) if matches!(s.as_str(), "ask" | "prompt"))
+                || row.get("permissions") == Some(&serde_json::Value::Bool(false));
+            (row["environment"] == "user", !ask)
+        });
         if probe_clis {
+            let oc_bin = loaded.as_ref().map_or_else(|| "opencode".to_string(), config::opencode_binary);
+            page.opencode_installed = Some(config::opencode_installed(&oc_bin));
             page.claude_note = config::claude_note();
             let account = loaded.as_ref().and_then(|c| config::claude_account(&config::claude_binary(c), &config::claude_dir(&page.profile).ok()?));
             page.claude_signed = account.as_ref().map(|a| a.signed_in);
@@ -2624,7 +2633,22 @@ impl Live {
         let Ok(dir) = config::data_dir() else { return };
         let loaded = config::load().ok();
         let agy_bin = loaded.as_ref().map_or_else(|| "agy".to_string(), config::agy_binary);
+        let opencode_bin = loaded.as_ref().map_or_else(|| "opencode".to_string(), config::opencode_binary);
         let session = loaded.map(|c| c.session).unwrap_or_default();
+        // Spawn `opencode models` on its own thread so slow or missing binaries never block
+        // the Provider model dropdown; falls back to OpenCode Zen free models (CON-236).
+        let opencode_sender = self.plan_models.0.clone();
+        std::thread::spawn(move || {
+            let parsed = harness_backend_opencode::list_models(&opencode_bin, None);
+            let oc_choices = parsed
+                .into_iter()
+                .map(|(id, detail)| {
+                    let context = Some(harness_backend_opencode::model_context_window(&id));
+                    frontend_tui::model::ModelChoice { id, detail, context }
+                })
+                .collect();
+            let _ = opencode_sender.send((frontend_tui::model::OPENCODE_PROVIDER.to_string(), Ok(oc_choices)));
+        });
         // Spawn `agy models` on its own thread so slow or unreachable HTTP endpoints never delay
         // the Antigravity / Google Gemini model dropdown (journal#2539).
         let agy_sender = self.plan_models.0.clone();
@@ -2813,6 +2837,11 @@ impl Live {
                 serde_json::json!({"kind": "agy", "environment": "user", "permissions": "skip"})
             });
         }
+        if provider == "opencode" {
+            c.session.providers.entry("opencode".to_string()).or_insert_with(|| {
+                serde_json::json!({"kind": "opencode", "environment": "user", "permissions": "skip"})
+            });
+        }
         if provider == "ollama" {
             c.session.providers.entry("ollama".to_string()).or_insert_with(|| serde_json::json!({"kind": "ollama", "base_url": harness_provider_ollama::DEFAULT_BASE_URL}));
             c.session.auth.entry("ollama".to_string()).or_insert_with(|| serde_json::json!({"none": true}));
@@ -2827,7 +2856,7 @@ impl Live {
         }
         // What the server said this model holds: TOKENS and compaction go by it.
         // How the user has Claude Code or Antigravity run: their word alone (CON-70).
-        if matches!(provider, "claude-code" | "agy")
+        if matches!(provider, "claude-code" | "agy" | "opencode")
             && let (Some((own, skip)), Some(object)) = (delegate, c.session.providers.get_mut(provider).and_then(|row| row.as_object_mut()))
         {
             if own {
@@ -2837,7 +2866,7 @@ impl Live {
             }
             if skip {
                 object.insert("permissions".to_string(), serde_json::json!("skip"));
-            } else if provider == "agy" {
+            } else if matches!(provider, "agy" | "opencode") {
                 object.insert("permissions".to_string(), serde_json::json!("ask"));
             } else {
                 object.remove("permissions");

@@ -1,6 +1,6 @@
-# Adapters and providers: Claude Code, Codex, Antigravity, Ollama and APIs
+# Adapters and providers: Claude Code, Codex, Antigravity, OpenCode, Ollama and APIs
 
-The harness runs an agent in one of two ways: its own agent loop on a model provider, or an unmodified agent program (Claude Code, Codex CLI, Google Antigravity CLI `agy`) as a delegate. One conversation can move between them at any moment and stays the same conversation.
+The harness runs an agent in one of two ways: its own agent loop on a model provider, or an unmodified agent program (Claude Code, Codex CLI, Google Antigravity CLI `agy`, OpenCode CLI `opencode`) as a delegate. One conversation can move between them at any moment and stays the same conversation.
 
 ## What it is
 
@@ -67,6 +67,7 @@ How the harness runs the vendors' own CLIs, unmodified, over their JSON streams,
 | Claude Code (`claude-code`) | the unmodified `claude`: `claude -p` with stream-json per message and `--resume` for the next (CON-58); always with `--chrome` (CON-133) | only by the unmodified `claude auth login`, in the profile's own folder (CON-123) |
 | Codex CLI (`codex`) | the unmodified `codex`: one `codex exec --json` per message and `resume <thread>` for the next, the prompt on stdin (CON-137) | only by its own `codex login`, in the profile's own Codex folder |
 | Google Antigravity (`agy`) | the unmodified `agy`: `agy acp --stdio` held per session tab across turns, resuming by `sessionId` ([ADR 0033](decisions/0033-agy-delegate.md), [spec/agy-adapter.md](spec/agy-adapter.md), CON-229) | only by its own `agy login`, in the user's OS keyring |
+| OpenCode CLI (`opencode`) | the unmodified `opencode`: `opencode acp` over stdio JSON-RPC held per session tab across turns, passing `harness` and `mode` stdio MCP servers without `"type"`, selecting models via `session/set_config_option` (`crates/backend-opencode`, CON-236) | zero-auth OpenCode Zen free models out of the box, or any provider configured via `opencode auth login` (note: some OpenCode Zen free models retain and train on prompt data during their free period) |
 
 The harness never reads, stores or passes on a delegate's credentials (CON-57, CON-137).
 
@@ -188,6 +189,6 @@ While the daemon writes a conversation's form for another adapter or profile, th
 
 - [Conversations](spec/conversations.md): INV-15 to INV-21.
 
-- [Constraints](spec/constraints.md): CON-56, CON-57, CON-58, CON-73, CON-78, CON-79, CON-120, CON-123, CON-126, CON-133, CON-134, CON-136, CON-137, CON-138, CON-144, CON-145, CON-166, CON-191, CON-201, CON-204, CON-229, CON-232, CON-233.
+- [Constraints](spec/constraints.md): CON-56, CON-57, CON-58, CON-73, CON-78, CON-79, CON-120, CON-123, CON-126, CON-133, CON-134, CON-136, CON-137, CON-138, CON-144, CON-145, CON-166, CON-191, CON-201, CON-204, CON-229, CON-232, CON-233, CON-236.
 
 - [Terminal UI](tui.md): [Profiles](tui.md#profiles), [Provider, model and keys](tui.md#provider-model-and-keys), [Claude Code, Codex and Antigravity as delegates](tui.md#claude-code-codex-and-antigravity-as-delegates).

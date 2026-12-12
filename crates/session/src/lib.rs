@@ -98,11 +98,16 @@ impl Settings {
         if row.is_some_and(|p| p["kind"] == harness_backend_agy::NAME && p["context_chosen"] != true) {
             return harness_backend_agy::model_context_window(&self.model);
         }
+        if row.is_some_and(|p| p["kind"] == harness_backend_opencode::NAME && p["context_chosen"] != true) {
+            return harness_backend_opencode::model_context_window(&self.model);
+        }
         // An Ollama row runs its model with the window it is sent (CON-190).
         let usual = if self.provider == "anthropic" {
             1_000_000
         } else if row.is_some_and(|p| p["kind"] == harness_backend_agy::NAME) {
             harness_backend_agy::model_context_window(&self.model)
+        } else if row.is_some_and(|p| p["kind"] == harness_backend_opencode::NAME) {
+            harness_backend_opencode::model_context_window(&self.model)
         } else if row.is_some_and(|p| p["kind"] == "ollama") {
             harness_provider_ollama::DEFAULT_CONTEXT
         } else {
@@ -454,7 +459,7 @@ fn delegate_ids<'a>(events: impl Iterator<Item = &'a Event>) -> Vec<String> {
     for e in events {
         let id = match e {
             Event::BackendSession { id } => id,
-            Event::FormSynced { source, id, .. } if matches!(source.as_str(), "claude-code" | "codex" | "agy") => id,
+            Event::FormSynced { source, id, .. } if matches!(source.as_str(), "claude-code" | "codex" | "agy" | "opencode") => id,
             _ => continue,
         };
         if !ids.contains(id) {
@@ -476,7 +481,7 @@ pub fn linked_session(data_dir: &str, root: &str, source: &str, id: &str) -> Opt
     if let Some(found) = names.iter().rev().filter(|n| n.starts_with(&prefix)).find(|name| read_log(data_dir, root, name).iter().rev().any(|e| matches!(&e.event, Event::FormSynced { source: s, id: i, .. } if s == source && i == id))) {
         return Some(found.clone());
     }
-    if !matches!(source, "claude-code" | "codex" | "agy") {
+    if !matches!(source, "claude-code" | "codex" | "agy" | "opencode") {
         return None;
     }
     names.into_iter().rev().filter(|n| !n.starts_with("imported-")).find(|name| {
@@ -608,7 +613,7 @@ fn isolate_slave(settings: &mut Settings) {
         }
         return;
     }
-    if row["kind"] == harness_backend_agy::NAME {
+    if row["kind"] == harness_backend_agy::NAME || row["kind"] == harness_backend_opencode::NAME {
         if let Some(row) = row.as_object_mut() {
             row.remove("environment");
             row.insert("permissions".to_string(), json!("ask"));
@@ -865,7 +870,7 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                     host_tools::ask_daemon_permission(&client, &window, tab, tool, input, stopped)
                 }) as harness_backend_agy::PermissionGate)
             });
-            let discovered_mcp = (active_kind == Some(harness_backend_agy::NAME) && delegate_user_env).then(|| {
+            let discovered_mcp = (matches!(active_kind, Some(harness_backend_agy::NAME | harness_backend_opencode::NAME)) && delegate_user_env).then(|| {
                 mcp_servers(&settings, &root, &data_dir, &|name| read(name))
                     .into_iter()
                     .map(|s| harness_backend_agy::DiscoveredMcp {
@@ -930,7 +935,10 @@ pub const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_millis
 
 /// Whether a provider row runs a delegate program rather than a provider through the harness's loop.
 pub fn is_delegate_row(row: &serde_json::Value) -> bool {
-    row["kind"] == "claude-code" || row["kind"] == harness_backend_codex::NAME || row["kind"] == harness_backend_agy::NAME
+    row["kind"] == "claude-code"
+        || row["kind"] == harness_backend_codex::NAME
+        || row["kind"] == harness_backend_agy::NAME
+        || row["kind"] == harness_backend_opencode::NAME
 }
 
 /// The delegate of the chosen row: Codex and Antigravity in every build (journal#913, ADR 0033),
@@ -954,6 +962,30 @@ fn delegate(
         return Ok(Rc::new(match environment {
             Some(environment) => codex.with_environment(environment),
             None => codex,
+        }));
+    }
+    if row["kind"] == harness_backend_opencode::NAME {
+        let mut opencode = harness_backend_opencode::OpenCode::new(&settings.model, root, &row)
+            .with_permission_gate(permission_gate);
+        if let Some(discovered) = discovered_mcp {
+            let mapped = discovered
+                .into_iter()
+                .map(|s| harness_backend_opencode::DiscoveredMcp {
+                    name: s.name,
+                    command: s.command,
+                    args: s.args,
+                    env: s.env,
+                })
+                .collect();
+            opencode = opencode.with_discovered_mcp(mapped);
+        }
+        let opencode = match mcp {
+            Some(mcp) => opencode.with_mcp(mcp),
+            None => opencode,
+        };
+        return Ok(Rc::new(match environment {
+            Some(environment) => opencode.with_environment(environment),
+            None => opencode,
         }));
     }
     if row["kind"] == harness_backend_agy::NAME {

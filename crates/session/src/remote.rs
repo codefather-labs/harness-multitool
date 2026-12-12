@@ -3051,6 +3051,9 @@ fn authorized_adapters(settings: &Settings, data_dir: &Path, environment: Option
             continue;
         }
         let mut models: Vec<String> = row.and_then(|r| r["models"].as_array()).map_or_else(Vec::new, |list| list.iter().filter_map(|m| m.as_str().map(str::to_string)).collect());
+        if models.is_empty() && row.and_then(|r| r["kind"].as_str()) == Some(harness_backend_opencode::NAME) {
+            models.extend(harness_backend_opencode::FREE_MODELS.iter().map(|(id, _)| (*id).to_string()));
+        }
         if name == settings.provider && !models.contains(&settings.model) {
             models.push(settings.model.clone());
         }
@@ -3248,6 +3251,7 @@ mod wire_tests {
         };
         settings.providers.insert("claude-code".into(), json!({"kind": "claude-code", "models": ["claude-sonnet-4-6"]}));
         settings.providers.insert("agy".into(), json!({"kind": "agy", "models": ["gemini-4-neon-medium"]}));
+        settings.providers.insert("opencode".into(), json!({"kind": "opencode"}));
         settings.providers.insert("ollama".into(), json!({"kind": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen2.5-coder:14b"]}));
         settings.providers.insert("anthropic".into(), json!({"kind": "anthropic", "models": ["claude-opus-4-6"]}));
         let dir = std::env::temp_dir().join(format!("mt-con232-{}", std::process::id()));
@@ -3256,6 +3260,9 @@ mod wire_tests {
         let names: Vec<&str> = rows.iter().filter_map(|r| r["adapter"].as_str()).collect();
         assert!(names.contains(&"claude-code"), "{names:?}");
         assert!(names.contains(&"agy"), "{names:?}");
+        assert!(names.contains(&"opencode"), "{names:?}");
+        let oc_row = rows.iter().find(|r| r["adapter"] == "opencode").unwrap();
+        assert!(oc_row["models"].as_array().is_some_and(|m| m.iter().any(|v| v == "opencode/big-pickle")), "{oc_row}");
         assert!(names.contains(&"ollama"), "local ollama must appear in model_list: {names:?}");
         assert!(!names.contains(&"anthropic"), "unauthenticated API provider must be omitted: {names:?}");
     }
