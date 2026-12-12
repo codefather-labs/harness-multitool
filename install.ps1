@@ -560,10 +560,26 @@ try {
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     # A running daemon keeps its file open: it stops first, and the task starts the new one.
     if (-not $NoService) { Stop-RunningDaemon }
-    Copy-Item (Join-Path $src 'target\release\multitool.exe') $Exe -Force
+    function Install-Binary([string]$Source, [string]$Dest) {
+        if (-not (Test-Path $Source)) { return }
+        if (Test-Path $Dest) {
+            try {
+                Copy-Item $Source $Dest -Force -ErrorAction Stop
+                return
+            } catch {
+                # Windows locks running .exe files (e.g. chrome-host, open TUI windows, or a
+                # service running without elevation), but NTFS allows renaming a running .exe.
+                $old = "$Dest.old." + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+                Move-Item $Dest $old -Force
+            }
+        }
+        Copy-Item $Source $Dest -Force
+    }
+    Install-Binary (Join-Path $src 'target\release\multitool.exe') $Exe
     Log-Ok "installed $Exe"
     $builtLauncher = Join-Path $src 'target\release\multitool-daemon.exe'
-    if (Test-Path $builtLauncher) { Copy-Item $builtLauncher $Launcher -Force; Log-Ok "installed $Launcher" }
+    if (Test-Path $builtLauncher) { Install-Binary $builtLauncher $Launcher; Log-Ok "installed $Launcher" }
+    Get-ChildItem $BinDir -Filter '*.old.*' -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue }
 
     $path = [Environment]::GetEnvironmentVariable('Path', 'User')
     if (($path -split ';') -notcontains $BinDir) {
