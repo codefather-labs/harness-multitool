@@ -252,6 +252,103 @@ pub fn mcp_servers(settings: &Settings, root: &str, data_dir: &std::path::Path, 
     servers
 }
 
+/// The MCP servers to inject into `delegate` (`claude-code`, `codex`, `agy`, `opencode`),
+/// excluding servers that `delegate` already loads natively from its own config files and
+/// excluding any server disabled in `settings.mcp_off` (CON-237).
+/// When `include_user_delegates` is false (isolated/slave session), only `[session.mcp_servers]`
+/// are considered and user delegate configs are not scanned.
+pub fn mcp_servers_for_delegate(
+    settings: &Settings,
+    root: &str,
+    data_dir: &std::path::Path,
+    delegate: &str,
+    include_user_delegates: bool,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Vec<harness_tools_mcp::discovery::Server> {
+    let places = if include_user_delegates && finds_users_servers_in(data_dir, env) {
+        harness_tools_mcp::discovery::Places::from_env(env, root, settings.mcp_servers.clone())
+    } else {
+        harness_tools_mcp::discovery::Places {
+            root: root.to_string(),
+            own: settings.mcp_servers.clone(),
+            ..Default::default()
+        }
+    };
+    let mut servers = harness_tools_mcp::discovery::servers_for_delegate(&places, delegate, env);
+    servers.retain(|s| !settings.mcp_off.contains(&s.name));
+    servers
+}
+
+/// Merges non-native external MCP servers into the base `mcpServers` JSON (`harness` + `mode`)
+/// passed to `claude-code` (`--mcp-config`) and `codex` (`-c mcp_servers.<name>...`) (CON-237).
+fn merge_mcp_config(base: Option<String>, extra: &[harness_tools_mcp::discovery::Server]) -> Option<String> {
+    if extra.is_empty() {
+        return base;
+    }
+    let mut root_val: serde_json::Value = base
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({"mcpServers": {}}));
+    if !root_val.get("mcpServers").is_some_and(serde_json::Value::is_object) {
+        root_val["mcpServers"] = json!({});
+    }
+    if let Some(map) = root_val["mcpServers"].as_object_mut() {
+        for s in extra {
+            if s.name == "harness" || s.name == "mode" || map.contains_key(&s.name) {
+                continue;
+            }
+            let mut entry = serde_json::Map::new();
+            entry.insert("command".to_string(), json!(s.command));
+            if !s.args.is_empty() {
+                entry.insert("args".to_string(), json!(s.args));
+            }
+            if !s.env.is_empty() {
+                entry.insert("env".to_string(), json!(s.env));
+            }
+            map.insert(s.name.clone(), serde_json::Value::Object(entry));
+        }
+    }
+    Some(root_val.to_string())
+}
+
+/// Scans all 4 delegates' MCP configs (`claude-code`, `codex`, `agy`, `opencode`, `.mcp.json`)
+/// and upserts discovered stdio MCP servers into `settings.mcp_servers` (`[session.mcp_servers]`),
+/// preserving any manually-configured servers and `settings.mcp_off` (CON-237).
+/// Returns `(added, refreshed)`.
+pub fn sync_delegate_mcp_servers(
+    settings: &mut Settings,
+    root: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> (usize, usize) {
+    let places = harness_tools_mcp::discovery::Places::from_env(env, root, BTreeMap::new());
+    let discovered = harness_tools_mcp::discovery::servers(&places, env);
+    let mut added = 0;
+    let mut refreshed = 0;
+    for s in discovered {
+        let mut entry = serde_json::Map::new();
+        entry.insert("command".to_string(), json!(s.command));
+        if !s.args.is_empty() {
+            entry.insert("args".to_string(), json!(s.args));
+        }
+        if !s.env.is_empty() {
+            entry.insert("env".to_string(), json!(s.env));
+        }
+        let val = serde_json::Value::Object(entry);
+        match settings.mcp_servers.get(&s.name) {
+            None => {
+                settings.mcp_servers.insert(s.name, val);
+                added += 1;
+            }
+            Some(existing) if *existing != val => {
+                settings.mcp_servers.insert(s.name, val);
+                refreshed += 1;
+            }
+            Some(_) => {}
+        }
+    }
+    (added, refreshed)
+}
+
 /// A server as Settings > Tools shows it (CON-201).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpRow {
@@ -870,8 +967,16 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                     host_tools::ask_daemon_permission(&client, &window, tab, tool, input, stopped)
                 }) as harness_backend_agy::PermissionGate)
             });
-            let discovered_mcp = (matches!(active_kind, Some(harness_backend_agy::NAME | harness_backend_opencode::NAME)) && delegate_user_env).then(|| {
-                mcp_servers(&settings, &root, &data_dir, &|name| read(name))
+            let delegate_mcp_servers = active_kind
+                .map(|kind| mcp_servers_for_delegate(&settings, &root, &data_dir, kind, delegate_user_env, &|name| read(name)))
+                .unwrap_or_default();
+            let mcp = if matches!(active_kind, Some("claude-code" | harness_backend_codex::NAME)) {
+                merge_mcp_config(mcp, &delegate_mcp_servers)
+            } else {
+                mcp
+            };
+            let discovered_mcp = matches!(active_kind, Some(harness_backend_agy::NAME | harness_backend_opencode::NAME)).then(|| {
+                delegate_mcp_servers
                     .into_iter()
                     .map(|s| harness_backend_agy::DiscoveredMcp {
                         name: s.name,
@@ -1997,6 +2102,96 @@ mod recent_title_tests {
         assert_eq!(names["imported-e30f0149-1"], "orchestrator-3");
         assert_eq!(names["imported-bcca3d37-1"], "[callback]: {}", "a title that is only the id is no name: the pasted block's own words");
         assert_eq!(names["1794-2"], "make the feed faster");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mcp_servers_for_delegate_deduplicates_native_and_merges_config() {
+        let dir = std::env::temp_dir().join(format!("mt-con237-t2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let home = dir.join("home");
+        let root = dir.join("app");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Native `rea` in `~/.claude.json` AND synced in `[session.mcp_servers]`.
+        let claude_json = home.join(".claude.json");
+        std::fs::write(
+            &claude_json,
+            json!({"mcpServers": {"rea": {"command": "npx", "args": ["-y", "rea-agents@6.7.0", "mcp"], "env": {"GHIDRA_INSTALL_DIR": "/opt/ghidra"}}}}).to_string(),
+        )
+        .unwrap();
+
+        let mut settings = Settings::default();
+        settings.mcp_servers.insert(
+            "rea".into(),
+            json!({"command": "npx", "args": ["-y", "rea-agents@6.7.0", "mcp"], "env": {"GHIDRA_INSTALL_DIR": "/opt/ghidra"}}),
+        );
+        settings.mcp_servers.insert("off-srv".into(), json!({"command": "nope"}));
+        settings.mcp_off.push("off-srv".into());
+
+        let home_s = home.to_string_lossy().into_owned();
+        let mt_home = dir.join("mt").to_string_lossy().into_owned();
+        let env = |k: &str| match k {
+            "HOME" => Some(home_s.clone()),
+            "MULTITOOL_HOME" => Some(mt_home.clone()),
+            _ => None,
+        };
+        let root_s = root.to_string_lossy().into_owned();
+
+        // Claude Code already has `rea` natively -> NOT injected (no duplicate!).
+        let for_claude = mcp_servers_for_delegate(&settings, &root_s, &data, "claude-code", true, &env);
+        assert!(for_claude.is_empty(), "claude-code must not receive duplicate rea or disabled off-srv: {for_claude:?}");
+
+        // Codex, Antigravity, OpenCode do NOT have `rea` natively -> receive `rea`, never `off-srv`.
+        for kind in ["codex", "agy", "opencode"] {
+            let list = mcp_servers_for_delegate(&settings, &root_s, &data, kind, true, &env);
+            assert_eq!(list.len(), 1, "{kind}: {list:?}");
+            assert_eq!(list[0].name, "rea");
+            assert_eq!(list[0].env.get("GHIDRA_INSTALL_DIR").map(String::as_str), Some("/opt/ghidra"));
+        }
+
+        // Merge into base mcpServers JSON preserves `harness`/`mode` and adds `rea`.
+        let codex_list = mcp_servers_for_delegate(&settings, &root_s, &data, "codex", true, &env);
+        let merged = merge_mcp_config(Some(json!({"mcpServers": {"harness": {"command": "/bin/mt"}}}).to_string()), &codex_list).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&merged).unwrap();
+        assert_eq!(parsed["mcpServers"]["harness"]["command"], "/bin/mt");
+        assert_eq!(parsed["mcpServers"]["rea"]["command"], "npx");
+        assert_eq!(parsed["mcpServers"]["rea"]["env"]["GHIDRA_INSTALL_DIR"], "/opt/ghidra");
+
+        // Remove `rea` from `~/.claude.json` -> Claude Code now receives `rea` from `[session.mcp_servers]`.
+        std::fs::write(&claude_json, "{}").unwrap();
+        let for_claude_after = mcp_servers_for_delegate(&settings, &root_s, &data, "claude-code", true, &env);
+        assert_eq!(for_claude_after.len(), 1);
+        assert_eq!(for_claude_after[0].name, "rea");
+
+        // Sync from delegates upserts discovered servers while preserving manual entries and mcp_off.
+        std::fs::write(
+            &claude_json,
+            json!({"mcpServers": {"rea": {"command": "npx", "args": ["-y", "rea-agents@7.0.0", "mcp"]}}}).to_string(),
+        )
+        .unwrap();
+        let mut sync_settings = Settings::default();
+        sync_settings.mcp_servers.insert("manual-only".into(), json!({"command": "my-tool"}));
+        sync_settings.mcp_off.push("rea".into());
+        let (added, refreshed) = sync_delegate_mcp_servers(&mut sync_settings, &root_s, &env);
+        assert_eq!((added, refreshed), (1, 0));
+        assert!(sync_settings.mcp_servers.contains_key("manual-only"), "manual entry preserved");
+        assert!(sync_settings.mcp_off.contains(&"rea".to_string()), "mcp_off preserved");
+        assert_eq!(sync_settings.mcp_servers["rea"]["args"][1], "rea-agents@7.0.0");
+
+        // Second sync with updated version refreshes without duplicating.
+        std::fs::write(
+            &claude_json,
+            json!({"mcpServers": {"rea": {"command": "npx", "args": ["-y", "rea-agents@7.1.0", "mcp"]}}}).to_string(),
+        )
+        .unwrap();
+        let (added2, refreshed2) = sync_delegate_mcp_servers(&mut sync_settings, &root_s, &env);
+        assert_eq!((added2, refreshed2), (0, 1));
+        assert_eq!(sync_settings.mcp_servers["rea"]["args"][1], "rea-agents@7.1.0");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -13,7 +13,7 @@
 //! Only stdio servers (a `command`) are taken; one over HTTP or SSE is not (journal#1660).
 
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// One MCP server, as it would be started.
@@ -42,6 +42,9 @@ pub struct Places {
     pub codex_home: Option<PathBuf>,
     /// Antigravity's Gemini folder: `MULTITOOL_AGY_GEMINI_DIR`, else `~/.gemini`.
     pub agy_gemini_dir: Option<PathBuf>,
+    /// OpenCode's config folder: `MULTITOOL_OPENCODE_DIR/config/opencode`, else
+    /// `XDG_CONFIG_HOME/opencode`, else `~/.config/opencode` (CON-237).
+    pub opencode_config_dir: Option<PathBuf>,
     /// The harness's own servers, `{name: {command, args, env}}`.
     pub own: BTreeMap<String, Value>,
 }
@@ -67,7 +70,11 @@ impl Places {
         }
         let codex_home = set("CODEX_HOME").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".codex")));
         let agy_gemini_dir = set("MULTITOOL_AGY_GEMINI_DIR").map(PathBuf::from).or_else(|| home.as_ref().map(|h| h.join(".gemini")));
-        Places { root: root.to_string(), claude_dir, claude_jsons, codex_home, agy_gemini_dir, own }
+        let opencode_config_dir = set("MULTITOOL_OPENCODE_DIR")
+            .map(|d| PathBuf::from(d).join("config").join("opencode"))
+            .or_else(|| set("XDG_CONFIG_HOME").map(|d| PathBuf::from(d).join("opencode")))
+            .or_else(|| home.as_ref().map(|h| h.join(".config").join("opencode")));
+        Places { root: root.to_string(), claude_dir, claude_jsons, codex_home, agy_gemini_dir, opencode_config_dir, own }
     }
 }
 
@@ -204,7 +211,100 @@ pub fn servers(places: &Places, env: &dyn Fn(&str) -> Option<String>) -> Vec<Ser
             add(Some(server));
         }
     }
+    for server in opencode_servers(&Path::new(&places.root).join("opencode.json"), "opencode: project", &vars) {
+        add(Some(server));
+    }
+    if let Some(oc) = &places.opencode_config_dir {
+        for server in opencode_servers(&oc.join("opencode.json"), "opencode", &vars) {
+            add(Some(server));
+        }
+    }
     found
+}
+
+/// Names of stdio MCP servers that `delegate` already loads natively from its own configuration
+/// files (`claude-code`, `codex`, `agy`, `opencode`), so `multitool` never injects a duplicate
+/// alongside the delegate's native copy (CON-237).
+pub fn native_server_names(places: &Places, delegate: &str, env: &dyn Fn(&str) -> Option<String>) -> BTreeSet<String> {
+    let root = places.root.clone();
+    let vars = |name: &str| if name == "CLAUDE_PROJECT_DIR" { Some(root.clone()) } else { env(name) };
+    let mut names = BTreeSet::new();
+    match delegate {
+        "claude-code" => {
+            let jsons: Vec<Value> = places.claude_jsons.iter().filter_map(|p| json_file(p)).collect();
+            for json in jsons.iter().rev() {
+                for (name, config) in server_map(&json["projects"][&places.root]) {
+                    if let Some(s) = stdio(&name, "claude: local", &config, &vars) {
+                        names.insert(s.name);
+                    }
+                }
+            }
+            let st = settings(places);
+            if let Some(project) = json_file(&Path::new(&places.root).join(".mcp.json")) {
+                let mut sources = st.clone();
+                sources.extend(jsons.iter().map(|j| j["projects"][&places.root].clone()));
+                for (name, config) in server_map(&project) {
+                    if approved(&name, &sources)
+                        && let Some(s) = stdio(&name, "claude: project .mcp.json", &config, &vars)
+                    {
+                        names.insert(s.name);
+                    }
+                }
+            }
+            for json in jsons.iter().rev() {
+                for (name, config) in json["mcpServers"].as_object().cloned().unwrap_or_default() {
+                    if let Some(s) = stdio(&name, "claude: user", &config, &vars) {
+                        names.insert(s.name);
+                    }
+                }
+            }
+            for plugin in plugins(places, &st) {
+                for server in plugin_servers(&plugin, &vars) {
+                    names.insert(server.name);
+                }
+            }
+        }
+        "codex" => {
+            if let Some(codex) = &places.codex_home {
+                for server in codex_servers(&codex.join("config.toml"), &vars) {
+                    names.insert(server.name);
+                }
+            }
+        }
+        "agy" => {
+            if let Some(gemini) = &places.agy_gemini_dir {
+                for server in agy_servers(&gemini.join("config").join("mcp_config.json"), "agy", &vars) {
+                    names.insert(server.name);
+                }
+            }
+            for plugin in enabled_agy_plugins(places) {
+                let p_root = plugin.root.to_string_lossy().into_owned();
+                let p_vars = |name: &str| if name == "PLUGIN_ROOT" { Some(p_root.clone()) } else { vars(name) };
+                for server in agy_servers(&plugin.root.join("mcp_config.json"), &format!("agy plugin {}", plugin.name), &p_vars) {
+                    names.insert(server.name);
+                }
+            }
+        }
+        "opencode" => {
+            for server in opencode_servers(&Path::new(&places.root).join("opencode.json"), "opencode: project", &vars) {
+                names.insert(server.name);
+            }
+            if let Some(oc) = &places.opencode_config_dir {
+                for server in opencode_servers(&oc.join("opencode.json"), "opencode", &vars) {
+                    names.insert(server.name);
+                }
+            }
+        }
+        _ => {}
+    }
+    names
+}
+
+/// Discovered + `[session.mcp_servers]` MCP servers to inject into `delegate`, excluding any
+/// server whose name `delegate` already loads natively (CON-237).
+pub fn servers_for_delegate(places: &Places, delegate: &str, env: &dyn Fn(&str) -> Option<String>) -> Vec<Server> {
+    let native = native_server_names(places, delegate, env);
+    servers(places, env).into_iter().filter(|s| !native.contains(&s.name)).collect()
 }
 
 /// A plugin of Claude Code that is on for the project.
@@ -346,6 +446,43 @@ fn agy_servers(file: &Path, source: &str, vars: &dyn Fn(&str) -> Option<String>)
         .collect()
 }
 
+/// OpenCode's stdio MCP servers from `opencode.json` (`mcp.<name>` with `type: "local"` or
+/// `command: [bin, ...args]` and optional `environment` map; `enabled: false` is skipped, CON-237).
+fn opencode_servers(file: &Path, source: &str, vars: &dyn Fn(&str) -> Option<String>) -> Vec<Server> {
+    let Some(v) = json_file(file) else { return Vec::new() };
+    let Some(map) = v.get("mcp").and_then(Value::as_object) else { return Vec::new() };
+    map.iter()
+        .filter_map(|(name, cfg)| {
+            if cfg.get("enabled").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            if cfg.get("type").and_then(Value::as_str).is_some_and(|t| t != "local" && t != "stdio") {
+                return None;
+            }
+            let (command, args) = if let Some(arr) = cfg.get("command").and_then(Value::as_array) {
+                let mut items = arr.iter().filter_map(Value::as_str).map(|s| expand(s, vars));
+                let cmd = items.next()?;
+                (cmd, items.collect())
+            } else {
+                let cmd = expand(cfg.get("command")?.as_str()?, vars);
+                let args = cfg
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(|s| expand(s, vars)).collect())
+                    .unwrap_or_default();
+                (cmd, args)
+            };
+            let env = cfg
+                .get("environment")
+                .or_else(|| cfg.get("env"))
+                .and_then(Value::as_object)
+                .map(|e| e.iter().filter_map(|(k, val)| Some((k.clone(), expand(val.as_str()?, vars)))).collect())
+                .unwrap_or_default();
+            Some(Server { name: tool_safe(name), source: source.to_string(), command, args, env })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,7 +530,7 @@ mod tests {
         write(&agy.join("config/plugins/my-plug/mcp_config.json"), &json!({"mcpServers": {"plug-srv": {"command": "${PLUGIN_ROOT}/bin"}}}).to_string());
         write(&agy.join("config/plugins/off-plug/plugin.json"), &json!({"name": "off-plug", "disabled": true}).to_string());
         write(&agy.join("config/plugins/off-plug/mcp_config.json"), &json!({"mcpServers": {"dead-plug": {"command": "no"}}}).to_string());
-        let places = Places { root: root_s.clone(), claude_dir: Some(claude.clone()), claude_jsons: vec![users_json], codex_home: Some(codex), agy_gemini_dir: Some(agy.clone()), own: [("mine".to_string(), json!({"command": "own"}))].into() };
+        let places = Places { root: root_s.clone(), claude_dir: Some(claude.clone()), claude_jsons: vec![users_json], codex_home: Some(codex), agy_gemini_dir: Some(agy.clone()), opencode_config_dir: None, own: [("mine".to_string(), json!({"command": "own"}))].into() };
         let found = servers(&places, &|_| None);
         let names: Vec<(&str, &str, &str)> = found.iter().map(|s| (s.name.as_str(), s.source.as_str(), s.command.as_str())).collect();
         assert_eq!(
@@ -436,5 +573,77 @@ mod tests {
         assert_eq!(tool_safe("plugin:a b:c"), "plugin_a_b_c");
         let vars = |n: &str| (n == "A").then(|| "1".to_string());
         assert_eq!(expand("x${A}y${B}z${B:-2}${", &vars), "x1y${B}z2${");
+    }
+
+    #[test]
+    fn opencode_discovery_and_per_delegate_native_deduplication() {
+        let t = tempfile::tempdir().unwrap();
+        let (claude, codex, agy, oc, root) = (
+            t.path().join("claude"),
+            t.path().join("codex"),
+            t.path().join("gemini"),
+            t.path().join("opencode-cfg"),
+            t.path().join("app"),
+        );
+        let root_s = root.to_string_lossy().into_owned();
+        let users_json = t.path().join(".claude.json");
+        write(&users_json, &json!({"mcpServers": {"rea": {"command": "npx", "args": ["-y", "rea-agents", "mcp"]}}}).to_string());
+        write(&codex.join("config.toml"), "[mcp_servers.cx]\ncommand = \"codex-srv\"\n");
+        write(&agy.join("config/mcp_config.json"), &json!({"mcpServers": {"agy-srv": {"command": "agy-mcp"}}}).to_string());
+        write(
+            &oc.join("opencode.json"),
+            &json!({
+                "mcp": {
+                    "oc-srv": {"type": "local", "command": ["npx", "-y", "oc-mcp"], "environment": {"K": "V"}},
+                    "oc-remote": {"type": "remote", "url": "https://example.com"},
+                    "oc-off": {"type": "local", "command": ["no"], "enabled": false}
+                }
+            })
+            .to_string(),
+        );
+        // Simulate `rea` also synced into `[session.mcp_servers]` (multitool level).
+        let mut own = BTreeMap::new();
+        own.insert("rea".into(), json!({"command": "npx", "args": ["-y", "rea-agents", "mcp"]}));
+        own.insert("mt-only".into(), json!({"command": "mt-bin"}));
+
+        let places = Places {
+            root: root_s,
+            claude_dir: Some(claude),
+            claude_jsons: vec![users_json],
+            codex_home: Some(codex),
+            agy_gemini_dir: Some(agy),
+            opencode_config_dir: Some(oc),
+            own,
+        };
+
+        let all = servers(&places, &|_| None);
+        let oc_srv = all.iter().find(|s| s.name == "oc-srv").expect("opencode local MCP discovered");
+        assert_eq!(oc_srv.command, "npx");
+        assert_eq!(oc_srv.args, ["-y", "oc-mcp"]);
+        assert_eq!(oc_srv.env.get("K").map(String::as_str), Some("V"));
+        assert!(!all.iter().any(|s| s.name == "oc-remote" || s.name == "oc-off"));
+
+        let names_for = |delegate: &str| -> Vec<String> {
+            servers_for_delegate(&places, delegate, &|_| None).into_iter().map(|s| s.name).collect()
+        };
+        // Claude Code already loads `rea` natively -> excluded; gets `mt-only`, `cx`, `agy-srv`, `oc-srv`.
+        let for_claude = names_for("claude-code");
+        assert!(!for_claude.contains(&"rea".to_string()), "must not duplicate claude native rea: {for_claude:?}");
+        assert!(for_claude.contains(&"mt-only".to_string()) && for_claude.contains(&"cx".to_string()) && for_claude.contains(&"agy-srv".to_string()) && for_claude.contains(&"oc-srv".to_string()));
+
+        // Codex excludes `cx`, gets `rea`, `mt-only`, `agy-srv`, `oc-srv`.
+        let for_codex = names_for("codex");
+        assert!(!for_codex.contains(&"cx".to_string()), "{for_codex:?}");
+        assert!(for_codex.contains(&"rea".to_string()) && for_codex.contains(&"oc-srv".to_string()));
+
+        // Antigravity excludes `agy-srv`, gets `rea`, `mt-only`, `cx`, `oc-srv`.
+        let for_agy = names_for("agy");
+        assert!(!for_agy.contains(&"agy-srv".to_string()), "{for_agy:?}");
+        assert!(for_agy.contains(&"rea".to_string()) && for_agy.contains(&"oc-srv".to_string()));
+
+        // OpenCode excludes `oc-srv`, gets `rea`, `mt-only`, `cx`, `agy-srv`.
+        let for_oc = names_for("opencode");
+        assert!(!for_oc.contains(&"oc-srv".to_string()), "{for_oc:?}");
+        assert!(for_oc.contains(&"rea".to_string()) && for_oc.contains(&"agy-srv".to_string()));
     }
 }

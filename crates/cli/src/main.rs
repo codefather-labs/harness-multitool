@@ -3820,6 +3820,27 @@ impl Live {
                         s.tools.status = format!("Could not save: {error}");
                     }
                 }
+                Outgoing::SyncMcpServers => {
+                    let status = match config::load().and_then(|mut c| {
+                        let (added, refreshed) = harness_session::sync_delegate_mcp_servers(
+                            &mut c.session,
+                            &self.root,
+                            &|name| std::env::var(name).ok(),
+                        );
+                        config::save(&c)?;
+                        Ok((added, refreshed, c.session.mcp_servers.len()))
+                    }) {
+                        Ok((added, refreshed, total)) => format!(
+                            "Updated: {added} added, {refreshed} refreshed ({total} in multitool). Applies on session restart."
+                        ),
+                        Err(error) => format!("Could not update MCP servers: {error}"),
+                    };
+                    let page = self.tools_page(status);
+                    if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
+                        s.tools = page.clone();
+                    }
+                    w.tools = Some(page);
+                }
                 Outgoing::SaveSearchPage { limit } => {
                     let saved = config::load().and_then(|mut c| {
                         c.session.search_max_linked = limit;

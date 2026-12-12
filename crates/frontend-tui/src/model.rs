@@ -209,6 +209,8 @@ pub enum Outgoing {
     SaveSearchPage { limit: u64 },
     /// An MCP server turned on or off for this profile (CON-201).
     SaveMcpServer { name: String, on: bool },
+    /// Scan all delegate configs and sync discovered stdio MCP servers into `[session.mcp_servers]` (CON-237).
+    SyncMcpServers,
     /// The Profiles tab (CON-125): a new clean profile, one deleted, this window moved onto one, and
     /// Claude Code signed in or out of one, which hands the terminal to `claude auth`.
     ProfileAdd { name: String },

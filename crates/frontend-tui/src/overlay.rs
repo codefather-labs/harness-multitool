@@ -1221,13 +1221,31 @@ fn memory_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
     }
 }
 
-/// The MCP servers of Claude Code, Codex, Antigravity and the harness on the own loop and `agy`, each on or off (CON-201, CON-229).
-fn tools_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
+/// The MCP servers of Claude Code, Codex, Antigravity, OpenCode and the harness, each on or off,
+/// plus `[ Update (u) ]` to sync discovered delegate servers into `[session.mcp_servers]` (CON-201, CON-229, CON-237).
+fn tools_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color, out: &mut Drawn) {
     let p = &s.tools;
     let focus = s.focus == SettingsPane::Page;
     let muted = Style::default().fg(t.text_muted);
     let strong = Style::default().fg(t.text);
-    text(f, r.x, r.y + 1, r.width, vec![Span::styled(" MCP SERVERS", muted.add_modifier(Modifier::BOLD))], bg);
+    let btn_label = " [ Update (u) ] ";
+    let btn_style = Style::default().fg(t.text).bg(t.surface_raised).add_modifier(Modifier::BOLD);
+    text(
+        f,
+        r.x,
+        r.y + 1,
+        r.width,
+        vec![
+            Span::styled(" MCP SERVERS   ", muted.add_modifier(Modifier::BOLD)),
+            Span::styled(btn_label, btn_style),
+        ],
+        bg,
+    );
+    let btn_x = r.x.saturating_add(15);
+    let btn_w = (btn_label.len() as u16).min(r.width.saturating_sub(15));
+    if btn_w > 0 {
+        out.hits.push(Hit { rect: Rect::new(btn_x, r.y + 1, btn_w, 1), target: Target::ToolsUpdate });
+    }
     // The name, then what it listed, then where it is from, which the edge may cut.
     let name_w = p.servers.iter().map(|row| row.name.chars().count()).max().unwrap_or(0).min((r.width as usize).saturating_sub(7 + 15 + 18).max(12));
     let room = r.height.saturating_sub(10) as usize;
@@ -1249,16 +1267,16 @@ fn tools_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
         text(f, r.x, r.y + 2 + (i - first) as u16, r.width, line, if under { t.surface_raised } else { bg });
     }
     if p.servers.is_empty() {
-        text(f, r.x, r.y + 2, r.width, vec![Span::styled(" None found: none in Claude Code's, its plugins', .mcp.json, Codex's or Antigravity's settings.", muted)], bg);
+        text(f, r.x, r.y + 2, r.width, vec![Span::styled(" None found: none in Claude Code, Codex, Antigravity, OpenCode or .mcp.json.", muted)], bg);
     }
     let shown = p.servers.len().clamp(1, room.max(1)) as u16;
     let notes = [
         p.status.as_str(),
         "",
-        "The MCP servers that Claude Code, Codex and Antigravity run here, for the harness's own",
-        "loop (Ollama, an API key, a ChatGPT plan) and Antigravity (agy). Claude Code and Codex run",
-        "their own. A server off is neither started nor offered. On the own loop tools load via",
-        "tool_search; Enter or Space turns one on or off and saves (applies on session restart).",
+        "MCP servers shared across Claude Code, Codex, Antigravity (agy), OpenCode and the own",
+        "loop without duplicating a delegate's own native servers. Press u (or click Update) to",
+        "scan all delegates and sync into multitool. Enter/Space toggles on or off (applies on",
+        "session restart).",
     ];
     for (i, note) in notes.iter().enumerate() {
         text(f, r.x, r.y + 3 + shown + i as u16, r.width, vec![Span::styled(format!(" {note}"), muted)], bg);
@@ -1778,7 +1796,7 @@ fn settings(f: &mut Frame, area: Rect, s: &SettingsView, t: &Theme, out: &mut Dr
     } else if name == "Telegram" {
         telegram_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == "Tools" {
-        tools_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
+        tools_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg, out);
     } else if name == "Memory" {
         memory_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == CHATS_SECTION {
@@ -2830,6 +2848,10 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     p.status = format!("Saved: {} is {}. A running session keeps its tools until it restarts.", row.name, if row.on { "on" } else { "off" });
                     w.outbox.push(Outgoing::SaveMcpServer { name: row.name.clone(), on: row.on });
                 }
+                Key::Char('u') | Key::Char('U') => {
+                    p.status = "Updating MCP servers from delegates…".to_string();
+                    w.outbox.push(Outgoing::SyncMcpServers);
+                }
                 _ => {}
             }
         }
@@ -3139,6 +3161,11 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
         (Some(Overlay::Settings(s)), Target::DelegateSkip) => {
             s.delegate_skip = !s.delegate_skip;
             save_now(w);
+        }
+        (Some(Overlay::Settings(s)), Target::ToolsUpdate) => {
+            s.focus = SettingsPane::Page;
+            s.tools.status = "Updating MCP servers from delegates…".to_string();
+            w.outbox.push(Outgoing::SyncMcpServers);
         }
         (Some(Overlay::Settings(s)), Target::PromptLoadRow) => {
             s.cursor = s.providers.len() + 2;
@@ -4713,12 +4740,18 @@ mod tests {
         w.overlay = Some(Overlay::Settings(s));
         let theme = crate::theme::Theme::builtin("dark").unwrap();
         let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(140, 30)).unwrap();
-        terminal.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut Drawn::default())).unwrap();
+        let mut drawn = Drawn::default();
+        terminal.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
         let screen: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
-        for want in ["MCP SERVERS", "● on", "rea", "claude: user", "207 tools", "○ off", "plugin_chrome-devtools-mcp", "plugin cd", "not listed yet"] {
+        for want in ["MCP SERVERS", "[ Update (u) ]", "● on", "rea", "claude: user", "207 tools", "○ off", "plugin_chrome-devtools-mcp", "plugin cd", "not listed yet"] {
             let rows: Vec<String> = terminal.backend().buffer().content().chunks(140).map(|l| l.iter().map(|c| c.symbol()).collect()).collect();
             assert!(screen.contains(want), "{want} on the page:\n{}", rows.join("\n"));
         }
+        assert!(drawn.hits.iter().any(|h| h.target == Target::ToolsUpdate), "ToolsUpdate hit target");
+        key(&mut w, Key::Char('u'));
+        assert!(matches!(w.outbox.pop(), Some(Outgoing::SyncMcpServers)));
+        click(&mut w, Target::ToolsUpdate);
+        assert!(matches!(w.outbox.pop(), Some(Outgoing::SyncMcpServers)));
         key(&mut w, Key::Enter);
         assert!(matches!(w.outbox.pop(), Some(Outgoing::SaveMcpServer { name, on: false }) if name == "rea"));
         key(&mut w, Key::Down);

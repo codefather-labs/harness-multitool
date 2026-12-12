@@ -224,8 +224,17 @@ impl Codex {
                 // given for this run: their tools run unasked, as the Claude Code delegate's do. The
                 // user's own servers, from their config.toml, keep the approval they set.
                 args.extend(["-c".to_string(), format!("mcp_servers.{name}.default_tools_approval_mode=\"approve\"")]);
+                if let Some(env_map) = server["env"].as_object() {
+                    for (var, val) in env_map {
+                        if let Some(s) = val.as_str() {
+                            args.extend(["-c".to_string(), format!("mcp_servers.{name}.env.{var}={}", Value::from(s))]);
+                        }
+                    }
+                }
                 for var in SERVER_VARS {
-                    if let Some(value) = self.var(var) {
+                    if let Some(value) = self.var(var)
+                        && server["env"].get(var).is_none()
+                    {
                         args.extend(["-c".to_string(), format!("mcp_servers.{name}.env.{var}={}", Value::from(value))]);
                     }
                 }

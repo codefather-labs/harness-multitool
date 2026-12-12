@@ -980,7 +980,14 @@ pub fn tool_title(name: &str) -> (&str, Option<&str>) {
     if let Some(tool) = name.strip_prefix("harness__").or_else(|| name.strip_prefix("mcp_harness_")) {
         return (tool, Some("harness"));
     }
-    name.strip_prefix("mcp__").and_then(|rest| rest.split_once("__")).map_or((name, None), |(server, tool)| (tool, Some(server)))
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        return rest.split_once("__").filter(|(s, t)| !s.is_empty() && !t.is_empty()).map_or((name, None), |(server, tool)| (tool, Some(server)));
+    }
+    // Codex native & injected MCP calls arrive as `<server>__<tool>` (CON-237).
+    if let Some((server, tool)) = name.split_once("__").filter(|(s, t)| !s.is_empty() && !t.is_empty()) {
+        return (tool, Some(server));
+    }
+    (name, None)
 }
 
 /// A tool's arguments in words: the one that says what it does, or each by its name.
@@ -1462,6 +1469,8 @@ mod inbound_tests {
     #[test]
     fn a_tool_reads_as_words() {
         assert_eq!(tool_title("mcp__harness__journal_get"), ("journal_get", Some("harness")));
+        assert_eq!(tool_title("mcp__rea__list_architectures"), ("list_architectures", Some("rea")));
+        assert_eq!(tool_title("rea__list_architectures"), ("list_architectures", Some("rea")));
         assert_eq!(tool_title("mcp__a__b__c"), ("b__c", Some("a")));
         assert_eq!(tool_title("Bash"), ("Bash", None));
         assert_eq!(tool_title("mcp__odd"), ("mcp__odd", None));

@@ -166,10 +166,15 @@ pub enum Mapped {
     End(Result<(), String>),
 }
 
-/// Normalizes OpenCode MCP tool names (`harness_<tool>` / `mode_<tool>` or `mcp__harness__<tool>`)
-/// into the canonical `mcp__<server>__<tool>` form used across the harness (CON-191).
+/// Normalizes OpenCode MCP tool names (`harness_<tool>`, `mode_<tool>`, `<server>_<tool>` for
+/// known MCP servers, or `mcp__<server>__<tool>`) into canonical `mcp__<server>__<tool>` form
+/// so the TUI renders the server badge cleanly (CON-191, CON-237).
 pub fn normalize_tool_name(raw_name: &str) -> String {
-    if raw_name.starts_with("mcp__harness__") || raw_name.starts_with("mcp__mode__") {
+    normalize_tool_name_with_servers(raw_name, &[])
+}
+
+pub fn normalize_tool_name_with_servers(raw_name: &str, known_servers: &[String]) -> String {
+    if raw_name.starts_with("mcp__") {
         return raw_name.to_string();
     }
     if let Some(rest) = raw_name.strip_prefix("harness_").filter(|s| !s.is_empty()) {
@@ -177,6 +182,14 @@ pub fn normalize_tool_name(raw_name: &str) -> String {
     }
     if let Some(rest) = raw_name.strip_prefix("mode_").filter(|s| !s.is_empty()) {
         return format!("mcp__mode__{rest}");
+    }
+    for srv in known_servers {
+        if let Some(rest) = raw_name.strip_prefix(srv.as_str()).and_then(|s| s.strip_prefix('_')).filter(|s| !s.is_empty()) {
+            return format!("mcp__{srv}__{rest}");
+        }
+    }
+    if let Some((srv, rest)) = raw_name.split_once("__").filter(|(s, t)| !s.is_empty() && !t.is_empty()) {
+        return format!("mcp__{srv}__{rest}");
     }
     raw_name.to_string()
 }
@@ -194,11 +207,17 @@ pub struct Mapper {
     last_window_tokens: Option<u64>,
     error_probe: String,
     probe_released: bool,
+    known_mcp_servers: Vec<String>,
 }
 
 impl Mapper {
     pub fn new(turn: u32, model: &str) -> Self {
         Mapper { turn, model: model.to_string(), ..Default::default() }
+    }
+
+    pub fn with_mcp_servers(mut self, servers: Vec<String>) -> Self {
+        self.known_mcp_servers = servers;
+        self
     }
 
     fn ensure_started(&mut self, out: &mut Vec<Mapped>) {
@@ -357,7 +376,7 @@ impl Mapper {
                 } else {
                     &Value::Null
                 };
-                let name = normalize_tool_name(raw_name);
+                let name = normalize_tool_name_with_servers(raw_name, &self.known_mcp_servers);
                 let input = if raw_args.is_object() { raw_args.clone() } else { json!({}) };
                 let status = update["status"].as_str().unwrap_or_default();
 
@@ -833,7 +852,8 @@ impl OpenCode {
             return Ok(BackendEnd::Stopped);
         }
 
-        let mut mapper = Mapper::new(request.turn, &self.model);
+        let mut mapper = Mapper::new(request.turn, &self.model)
+            .with_mcp_servers(self.discovered_mcp.iter().flatten().map(|s| s.name.clone()).collect());
         let mut unechoed: VecDeque<String> = VecDeque::new();
         if !request.woken {
             unechoed.push_back(request.prompt.to_string());
@@ -1166,6 +1186,8 @@ mod tests {
 
     #[test]
     fn acp_stream_maps_thoughts_tools_text_and_usage() {
+        assert_eq!(normalize_tool_name_with_servers("rea_list_architectures", &["rea".to_string()]), "mcp__rea__list_architectures");
+        assert_eq!(normalize_tool_name_with_servers("rea__list_architectures", &[]), "mcp__rea__list_architectures");
         let mut m = Mapper::new(1, DEFAULT_MODEL);
         let messages = [
             json!({"jsonrpc": "2.0", "method": "session/update", "params": {"update": {"sessionUpdate": "usage_update", "used": 0, "size": 200_000}}}),
