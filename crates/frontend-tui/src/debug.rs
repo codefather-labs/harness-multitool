@@ -44,6 +44,7 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("/skills", "the harness's skills here: the project's and yours (.harness/skills)"),
     ("/protocols", "the protocols here: the project's and yours (.harness/protocols)"),
     ("/protocol name|file|link [off]", "propose a protocol for this conversation: you approve its card; off stops it"),
+    ("/monitors [stop <id>]", "list or stop daemon-hosted monitors for this session (CON-235)"),
     ("/clear", "empty the transcript"),
     ("/exit, /quit", "close the harness (also Ctrl+C twice)"),
 ];
@@ -665,6 +666,15 @@ fn command(w: &mut Workspace, cmd: &str) {
                 .collect();
             w.view_mut().transcript.push(Item::Tips { label: "TABS".into(), lines: rows });
         }
+        "monitors" => {
+            let stop = arg.strip_prefix("stop").map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if w.live {
+                let tab = w.tabs[w.active].id;
+                w.outbox.push(Outgoing::Monitors { tab, stop });
+            } else {
+                w.view_mut().transcript.push(Item::Tips { label: "MONITORS".into(), lines: vec!["Daemon-hosted monitors are listed in a live window.".to_string()] });
+            }
+        }
         "skills" => {
             // ADR 0030: the harness's own skills, as an agent's skill_list sees them.
             let lines = match &w.skills {
@@ -896,6 +906,18 @@ mod tests {
         send(&mut w, "/plan");
         assert_eq!(w.outbox.len(), before, "no command goes to the room's agents");
         assert!(matches!(w.view().transcript.last(), Some(Item::Tips { label, .. }) if label == "ROOM"));
+    }
+
+    /// CON-235: /monitors and /monitors stop <id> queue Outgoing::Monitors on a live window.
+    #[test]
+    fn slash_monitors_queues_list_and_stop() {
+        let mut w = Workspace::one(SessionView::default(), "t");
+        w.live = true;
+        let tab = w.tabs[w.active].id;
+        send(&mut w, "/monitors");
+        assert_eq!(w.outbox.last(), Some(&Outgoing::Monitors { tab, stop: None }));
+        send(&mut w, "/monitors stop mon-3");
+        assert_eq!(w.outbox.last(), Some(&Outgoing::Monitors { tab, stop: Some("mon-3".to_string()) }));
     }
 
     /// ADR 0030: /skills lists what the window was given, and says what to do when there is none.

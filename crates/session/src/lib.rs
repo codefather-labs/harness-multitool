@@ -729,7 +729,7 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         registry.tool("debug_runs", move |_| Ok(Rc::new(host_tools::DebugRuns { root: root_debug.clone() })));
         // Other agents are reached through a daemon: with none, there is nobody to reach.
         if let (Some(client), Some(window)) = (harness_daemon::client::Client::find(&data_dir), host.window.clone()) {
-            selection.tools.extend(["agent_list".to_string(), "agent_send".to_string(), "callback_url".to_string(), "callback_check".to_string(), "callback_handlers".to_string(), "model_list".to_string(), "model_switch".to_string()]);
+            selection.tools.extend(["agent_list".to_string(), "agent_send".to_string(), "callback_url".to_string(), "callback_check".to_string(), "callback_handlers".to_string(), "model_list".to_string(), "model_switch".to_string(), "monitor_start".to_string(), "monitor_stop".to_string(), "monitor_list".to_string()]);
             let (url_client, url_window) = (client.clone(), window.clone());
             registry.tool("callback_url", move |_| Ok(Rc::new(host_tools::CallbackUrl { client: url_client.clone(), window: url_window.clone(), tab })));
             let (check_client, check_window) = (client.clone(), window.clone());
@@ -738,6 +738,10 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             registry.tool("callback_handlers", move |_| Ok(Rc::new(host_tools::CallbackHandlers { client: list_client.clone(), window: list_window.clone(), tab })));
             let (ml_client, ml_window) = (client.clone(), window.clone());
             registry.tool("model_list", move |_| Ok(Rc::new(host_tools::ModelList { client: ml_client.clone(), window: ml_window.clone(), tab })));
+            for name in host_tools::MONITOR_TOOLS {
+                let (mc, mw) = (client.clone(), window.clone());
+                registry.tool(name, move |_| Ok(Rc::new(host_tools::MonitorTool { name, client: mc.clone(), window: mw.clone(), tab })));
+            }
             let (ms_client, ms_window) = (client.clone(), window.clone());
             registry.tool("model_switch", move |_| Ok(Rc::new(host_tools::ModelSwitch { client: ms_client.clone(), window: ms_window.clone(), tab })));
             // Native Chrome extension tools (CON-233, IF-29).
@@ -1857,6 +1861,9 @@ mod every_tool {
         tools.push(Rc::new(protocols::ProtocolShow { places: places.clone() }));
         for name in protocols::WRITE_TOOLS {
             tools.push(Rc::new(protocols::ProtocolWrite { name, places: places.clone() }));
+        }
+        for name in host_tools::MONITOR_TOOLS {
+            tools.push(Rc::new(host_tools::MonitorTool { name, client: client.clone(), window: String::new(), tab: 0 }));
         }
         let specs = tools.iter().map(|t| t.spec()).chain(harness_core::engine::own_tool_specs()).collect();
         let _ = std::fs::remove_dir_all(&dir);

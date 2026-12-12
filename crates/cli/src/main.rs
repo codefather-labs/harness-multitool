@@ -3118,7 +3118,7 @@ impl Live {
         // at once and said so; a typed message goes back to the composer. Nothing waits for later.
         let down = self.sessions.client().is_some_and(|c| !c.current());
         for out in std::mem::take(&mut w.outbox) {
-            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Plan { .. } | Outgoing::Protocol { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
+            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Plan { .. } | Outgoing::Protocol { .. } | Outgoing::Monitors { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
             // CON-144: only a conversation being moved is held; what is sent into it is refused.
             let into = match &out {
                 Outgoing::Prompt { tab, .. } | Outgoing::Task { tab, .. } | Outgoing::Answer { tab, .. } | Outgoing::Plan { tab, .. } => Some(*tab),
@@ -3591,6 +3591,67 @@ impl Live {
                     let said = self.sessions.protocol(tab, name.as_deref()).unwrap_or_else(|why| format!("No protocol: {why}"));
                     if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab) {
                         t.view.transcript.push(frontend_tui::model::Item::Tips { label: "PROTOCOL".into(), lines: vec![said] });
+                    }
+                }
+                Outgoing::Monitors { tab, stop } => {
+                    let session = self.sessions.session_of(tab);
+                    let mut lines = Vec::new();
+                    if let Some(client) = self.sessions.client() {
+                        if let Some(id) = stop {
+                            match client.monitor_stop(&id, session.as_deref()) {
+                                Ok(info) => lines.push(format!("Stopped monitor {} ({}).", info["id"].as_str().unwrap_or(&id), info["name"].as_str().unwrap_or_default())),
+                                Err(why) => lines.push(format!("Could not stop {id}: {why}")),
+                            }
+                        }
+                        match client.monitor_list(session.as_deref()) {
+                            Ok(val) => {
+                                let active = val["active"].as_array().cloned().unwrap_or_default();
+                                let sync_list: Vec<(String, String, u64)> = active
+                                    .iter()
+                                    .map(|m| {
+                                        let id = m["id"].as_str().unwrap_or_default().to_string();
+                                        let name = m["name"].as_str().unwrap_or_default();
+                                        let desc = m["description"].as_str().unwrap_or_default();
+                                        let started = m["started_at_ms"].as_u64().unwrap_or(0);
+                                        (id, format!("[monitor] {name}: {desc}"), started)
+                                    })
+                                    .collect();
+                                if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab) {
+                                    frontend_tui::live::sync_monitors(&mut t.view, &sync_list);
+                                }
+                                if active.is_empty() && lines.is_empty() {
+                                    lines.push("No active monitors for this session.".to_string());
+                                }
+                                for m in &active {
+                                    lines.push(format!(
+                                        "{:<8} {:<16} {}  (lines: {})",
+                                        m["id"].as_str().unwrap_or_default(),
+                                        m["name"].as_str().unwrap_or_default(),
+                                        m["description"].as_str().unwrap_or_default(),
+                                        m["lines_sent"].as_u64().unwrap_or(0),
+                                    ));
+                                }
+                                let recent = val["recent"].as_array().cloned().unwrap_or_default();
+                                if !recent.is_empty() {
+                                    lines.push("Recent:".to_string());
+                                    for m in recent.iter().rev().take(5) {
+                                        lines.push(format!(
+                                            "{:<8} {:<16} [{}] {}",
+                                            m["id"].as_str().unwrap_or_default(),
+                                            m["name"].as_str().unwrap_or_default(),
+                                            m["status"].as_str().unwrap_or_default(),
+                                            m["description"].as_str().unwrap_or_default(),
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(why) => lines.push(format!("Could not list monitors: {why}")),
+                        }
+                    } else {
+                        lines.push("The daemon is not running.".to_string());
+                    }
+                    if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.view.transcript.push(frontend_tui::model::Item::Tips { label: "MONITORS".into(), lines });
                     }
                 }
                 Outgoing::StepDebug { tab, on } => self.sessions.step_debug(tab, on),

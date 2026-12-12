@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 
 pub mod chrome;
 pub mod client;
+pub mod monitors;
 pub mod service;
 pub mod signals;
 pub mod known;
@@ -355,6 +356,8 @@ pub struct Daemon {
     journal_pool: Arc<journal_adapters::WorkerPool>,
     /// Native Chrome extension bridge (CON-233, IF-29).
     chrome: chrome::ChromeBridge,
+    /// Cross-adapter daemon-hosted monitors (CON-235, IF-30).
+    monitors: Arc<monitors::Monitors>,
 }
 
 /// A project handler's run, while it may still answer (CON-183).
@@ -538,6 +541,7 @@ impl Daemon {
             dash_projects: Mutex::new(HashMap::new()),
             journal_pool: Arc::new(journal_adapters::WorkerPool::new()),
             chrome: chrome::ChromeBridge::new(),
+            monitors: monitors::Monitors::new(data_dir.to_path_buf()),
             wake: Condvar::new(),
             admin,
             view: Mutex::new((view, view_written)),
@@ -613,6 +617,8 @@ impl Daemon {
                 }
             });
         }
+        // Notify sessions of any monitors interrupted by a prior daemon restart (CON-235, option 1).
+        let _ = daemon.monitors.recover_interrupted(&daemon.monitor_sink());
         // Journal todos to their trackers, as the queues fill (ADR 0028).
         {
             let (data, journals, stopping) = (daemon.data_dir.clone(), daemon.clone(), daemon.clone());
@@ -1323,6 +1329,7 @@ impl Daemon {
         for running in self.tunnels.lock().expect("tunnels").values() {
             running.stop();
         }
+        self.monitors.stop_all_for_shutdown();
         self.journal_pool.stop_all();
         journal_adapters::clear_all_registered_overrides(&self.data_dir);
         *self.pasm.lock().expect("pasm") = None;
@@ -1756,7 +1763,7 @@ impl Daemon {
             return (403, json!({"error": "a member may send only a plan approved to the team feed (CON-225)"}));
         }
         // A member's own daemon reads the project's journal for its dashboard (journal#2254 p.6).
-        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/journal/") || path.starts_with("/chrome/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
+        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/journal/") || path.starts_with("/chrome/") || path.starts_with("/monitors/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
         if admin_only && !admin {
             return (403, json!({"error": format!("{path} is an admin's on a shared daemon, and {name} is not one (CON-225)")}));
         }
@@ -1894,6 +1901,27 @@ impl Daemon {
                 },
                 Err(_) => (400, json!({"error": "not JSON"})),
             },
+            ("POST", "/monitors/start") if admin => match serde_json::from_str::<monitors::StartRequest>(&body) {
+                Ok(req) => match self.monitors.start(req, self.monitor_sink()) {
+                    Ok(info) => (200, json!(info)),
+                    Err(e) => (400, json!({"error": e})),
+                },
+                Err(e) => (400, json!({"error": format!("invalid monitor_start request: {e}")})),
+            },
+            ("POST", "/monitors/stop") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => match input["id"].as_str().filter(|s| !s.is_empty()) {
+                    Some(id) => match self.monitors.stop(id, input["session"].as_str().filter(|s| !s.is_empty())) {
+                        Ok(info) => (200, json!(info)),
+                        Err(e) => (400, json!({"error": e})),
+                    },
+                    None => (400, json!({"error": "id is required"})),
+                },
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
+            ("GET", "/monitors/list") if admin => {
+                let session = query.split('&').find_map(|p| p.strip_prefix("session=")).filter(|s| !s.is_empty());
+                (200, self.monitors.list(session))
+            }
             ("POST", "/pasm/interrupted") if admin => match serde_json::from_str::<Value>(&body) {
                 Ok(input) => {
                     if let Some(session) = input["session"].as_str().filter(|s| !s.is_empty()) {
@@ -2223,6 +2251,29 @@ impl Daemon {
             self.trigger_log(&dropped.uuid, "notification", session, "dropped", "more than 500 waited for the session");
         }
         store.save();
+    }
+
+    /// Callback sink for daemon-hosted monitors (CON-235): ensures the session has a callback
+    /// entry and delivers `[callback:monitor:<name>]` via `deliver_to_session` (queued if closed).
+    fn monitor_sink(self: &Arc<Self>) -> monitors::EventSink {
+        let weak = Arc::downgrade(self);
+        Arc::new(move |session: &str, root: &str, label: &str, text: &str| {
+            let Some(daemon) = weak.upgrade() else { return };
+            {
+                let mut store = daemon.sessions.lock().expect("session callbacks");
+                let (_, changed) = store.token_for(session, root);
+                if changed {
+                    store.save();
+                }
+            }
+            let queued = session_callbacks::Queued {
+                at_ms: now_ms(),
+                uuid: format!("mon-{}", uuid::Uuid::new_v4()),
+                label: label.to_string(),
+                text: text.to_string(),
+            };
+            daemon.deliver_to_session(session, queued);
+        })
     }
 
     /// To the session if it is open; otherwise, or while older ones wait, kept in order. True

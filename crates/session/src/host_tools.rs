@@ -102,6 +102,77 @@ impl Tool for SessionExit {
     }
 }
 
+/// Cross-adapter daemon-hosted monitor tools (CON-235, IF-30).
+pub const MONITOR_TOOLS: [&str; 3] = ["monitor_start", "monitor_stop", "monitor_list"];
+
+/// Daemon-hosted watcher tool: `monitor_start`, `monitor_stop`, or `monitor_list` (CON-235).
+pub struct MonitorTool {
+    pub name: &'static str,
+    pub client: harness_daemon::client::Client,
+    pub window: String,
+    pub tab: u64,
+}
+
+impl Tool for MonitorTool {
+    fn spec(&self) -> ToolSpec {
+        let (description, schema) = match self.name {
+            "monitor_start" => (
+                "Start a daemon-hosted background monitor that runs a shell command and streams each stdout line back to this session as `[callback:monitor:<name>]` (CON-235). Works on every adapter and survives window closes and model switches; stops cleanly on daemon restart with a `stopped (daemon restart)` notice. Use it for CI watches (`gh run watch`), log tails, or polling instead of `sleep` loops. Refused in Planning Pipeline; max 8 active monitors per session.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "command": {"type": "string", "description": "Shell command to run in the project directory; stdout lines become callback events."},
+                        "description": {"type": "string", "description": "Short human-readable description shown in the TUI background panel and `/monitors`."},
+                        "name": {"type": "string", "description": "Optional short label (used in `[callback:monitor:<name>]`); defaults to the monitor id."},
+                        "timeout_secs": {"type": "integer", "description": "Timeout in seconds (1..=3600, default 300). Ignored when `persistent` is true."},
+                        "persistent": {"type": "boolean", "description": "Run without a timeout until `monitor_stop`, command exit, or daemon shutdown."}
+                    },
+                    "required": ["command", "description"]
+                }),
+            ),
+            "monitor_stop" => (
+                "Stop one of this session's active daemon-hosted monitors by its `id` (from `monitor_start` or `monitor_list`), terminating its entire process group cleanly with no orphan processes (CON-235).",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "description": "The monitor id returned by `monitor_start` or `monitor_list`."}
+                    },
+                    "required": ["id"]
+                }),
+            ),
+            _ => (
+                "List this session's active and recently finished daemon-hosted monitors (`id`, `name`, `description`, `status`, `lines_sent`, CON-235).",
+                json!({"type": "object", "properties": {}}),
+            ),
+        };
+        ToolSpec { name: self.name.into(), description: description.into(), schema }
+    }
+
+    fn capabilities(&self, input: &Value) -> Result<Vec<Capability>, String> {
+        if self.name == "monitor_start" {
+            let cmd = input["command"].as_str().unwrap_or_default().to_string();
+            Ok(vec![Capability::Command(cmd)])
+        } else {
+            Ok(vec![])
+        }
+    }
+
+    fn execute<'a>(&'a self, input: &'a Value, cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let mut op = json!({"window": self.window, "op": self.name, "tab": self.tab, "root": cx.root});
+        if let Some(obj) = input.as_object() {
+            op.as_object_mut().expect("object").extend(obj.iter().map(|(k, v)| (k.clone(), v.clone())));
+        }
+        let output = match self.client.conversation_op(&op) {
+            Ok(val) => match val["error"].as_str() {
+                Some(e) => ToolOutput::error(e),
+                None => ToolOutput::ok(val.to_string()),
+            },
+            Err(e) => ToolOutput::error(e),
+        };
+        Box::pin(std::future::ready(output))
+    }
+}
+
 /// Lists authorized adapters/providers and models available for `model_switch` (CON-232).
 pub struct ModelList {
     pub client: harness_daemon::client::Client,

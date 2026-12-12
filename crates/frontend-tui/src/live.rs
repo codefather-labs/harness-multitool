@@ -835,6 +835,19 @@ pub fn show_context_window(v: &mut SessionView, window: u64) {
     }
 }
 
+/// Merges active daemon-hosted monitors (`mon-*`) into the session's background-tasks panel
+/// without disturbing delegate/shell background tasks (CON-235, CON-84).
+pub fn sync_monitors(v: &mut SessionView, active: &[(String, String, u64)]) {
+    v.background.retain(|b| !b.id.starts_with("mon-"));
+    for (id, description, started_ms) in active {
+        v.background.push(crate::model::BackgroundView {
+            id: id.clone(),
+            description: description.clone(),
+            started_ms: *started_ms,
+        });
+    }
+}
+
 /// What mode this conversation runs in, first on the status line.
 pub fn show_mode(v: &mut SessionView) {
     let mut modes: Vec<&str> = Vec::new();
@@ -1058,6 +1071,18 @@ mod activity_tests {
         feed.apply(&mut tab.view, &LogEntry { seq: 1, at_ms: 0, event: Event::AgentName { name: "multitool-arch".into(), by: "agent".into() } });
         name_tab(&mut tab);
         assert_eq!(tab.title, "multitool-arch");
+    }
+
+    #[test]
+    fn sync_monitors_merges_without_dropping_delegate_tasks() {
+        let mut v = SessionView::default();
+        v.background.push(crate::model::BackgroundView { id: "bg-1".into(), description: "cargo build".into(), started_ms: 100 });
+        sync_monitors(&mut v, &[("mon-1".into(), "ci: watch run".into(), 200)]);
+        assert_eq!(v.background.len(), 2);
+        assert!(v.background.iter().any(|b| b.id == "bg-1") && v.background.iter().any(|b| b.id == "mon-1"));
+        sync_monitors(&mut v, &[]);
+        assert_eq!(v.background.len(), 1);
+        assert_eq!(v.background[0].id, "bg-1");
     }
 
     /// CON-226 amended (journal#2581): Planning Pipeline and Debug Pipeline are pipelines by design;

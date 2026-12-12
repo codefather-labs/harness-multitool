@@ -2133,6 +2133,33 @@ impl ConversationHost for DaemonHost {
             self.wake.notify_all();
             return Ok(json!({"ok": true}));
         }
+        // CON-235: cross-adapter daemon-hosted monitors.
+        if matches!(name, "monitor_start" | "monitor_stop" | "monitor_list") {
+            let session = window.sessions.session_of(tab).ok_or("this tab has no conversation yet")?.to_string();
+            let client = harness_daemon::client::Client::find(&self.data_dir).ok_or("the daemon is not running")?;
+            return match name {
+                "monitor_start" => {
+                    if self.orchestra.lock().expect("orchestra").planning.contains(&session) {
+                        return Err("Planning Pipeline is on: starting a monitor runs a shell command and comes after the plan is approved.".to_string());
+                    }
+                    let req = json!({
+                        "session": session,
+                        "root": op["root"].as_str().unwrap_or(&window.root),
+                        "command": op["command"],
+                        "description": op["description"],
+                        "name": op["name"],
+                        "timeout_secs": op["timeout_secs"],
+                        "persistent": op["persistent"] == true,
+                    });
+                    client.monitor_start(&req)
+                }
+                "monitor_stop" => {
+                    let id = op["id"].as_str().filter(|s| !s.is_empty()).ok_or("id is required")?;
+                    client.monitor_stop(id, Some(&session))
+                }
+                _ => client.monitor_list(Some(&session)),
+            };
+        }
         if name == "left" {
             let waiting = self.left.lock().expect("left").remove(op["text"].as_str().unwrap_or_default()).unwrap_or_default();
             return Ok(json!({"messages": waiting}));

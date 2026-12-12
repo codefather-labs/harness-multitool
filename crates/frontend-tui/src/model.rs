@@ -141,6 +141,8 @@ pub enum Outgoing {
     Prompt { tab: u64, text: String },
     /// A message that is a task: done only when its checks pass (INV-4).
     Task { tab: u64, text: String, steps: Vec<String> },
+    /// List or stop daemon-hosted monitors for this session (`/monitors [stop <id>]`, CON-235).
+    Monitors { tab: u64, stop: Option<String> },
     /// Fetch this speech model.
     DownloadVoiceModel { model: String },
     /// The Speech to text page saved.

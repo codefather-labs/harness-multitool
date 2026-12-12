@@ -450,6 +450,30 @@ impl Client {
         Ok(reply["result"].clone())
     }
 
+    /// Starts a daemon-hosted monitor for `session` (CON-235, IF-30).
+    pub fn monitor_start(&self, req: &Value) -> Result<Value, String> {
+        self.ok("POST", "/monitors/start", &req.to_string())
+    }
+
+    /// Stops a daemon-hosted monitor `id` (optionally scoped to `session`, CON-235, IF-30).
+    pub fn monitor_stop(&self, id: &str, session: Option<&str>) -> Result<Value, String> {
+        let mut body = json!({"id": id});
+        if let Some(s) = session {
+            body["session"] = json!(s);
+        }
+        self.ok("POST", "/monitors/stop", &body.to_string())
+    }
+
+    /// Lists active and recently finished monitors (optionally scoped to `session`, CON-235, IF-30).
+    pub fn monitor_list(&self, session: Option<&str>) -> Result<Value, String> {
+        let query = session.map(|s| format!("session={s}")).unwrap_or_default();
+        let (status, reply) = self.request("GET", "/monitors/list", &query, "")?;
+        if status != 200 {
+            return Err(reply["error"].as_str().map_or_else(|| format!("the daemon answered {status}"), str::to_string));
+        }
+        Ok(reply)
+    }
+
     /// Registers an active `multitool chrome native-host` bridge with the daemon (IF-29).
     pub fn chrome_hello(&self, host_id: &str, extension_version: Option<&str>, browser: Option<&str>, tabs_count: Option<u64>) -> Result<Value, String> {
         self.ok("POST", "/chrome/hello", &json!({"host_id": host_id, "extension_version": extension_version, "browser": browser, "tabs_count": tabs_count}).to_string())

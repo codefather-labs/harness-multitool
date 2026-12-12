@@ -172,6 +172,9 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
         out.push(Rc::new(Reload { client: client.clone(), window: window.clone(), tab: *tab }));
         out.push(Rc::new(crate::host_tools::ModelList { client: client.clone(), window: window.clone(), tab: *tab }));
         out.push(Rc::new(crate::host_tools::ModelSwitch { client: client.clone(), window: window.clone(), tab: *tab }));
+        for name in crate::host_tools::MONITOR_TOOLS {
+            out.push(Rc::new(crate::host_tools::MonitorTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
+        }
         for &name in crate::chrome_tools::CHROME_TOOLS {
             out.push(Rc::new(crate::chrome_tools::ChromeTool { name, client: client.clone(), data_dir: serving.data_dir.clone(), root: serving.root.clone() }));
         }
@@ -212,6 +215,9 @@ fn is_eager_tool(name: &str, in_mode: bool) -> bool {
                 | "plugins_reload"
                 | "model_list"
                 | "model_switch"
+                | "monitor_start"
+                | "monitor_stop"
+                | "monitor_list"
                 | "session_exit"
         )
 }
@@ -419,7 +425,7 @@ mod tests {
         let expected = harness_tools_memory::NAMES
             .into_iter()
             .chain(harness_tools_memory::MORE)
-            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "model_list", "model_switch", "session_exit", "mode__permission_ask", "mode__ask_user"])
+            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "model_list", "model_switch", "monitor_start", "monitor_stop", "monitor_list", "session_exit", "mode__permission_ask", "mode__ask_user"])
             .chain(crate::chrome_tools::CHROME_TOOLS.iter().copied())
             .chain(crate::skills::WRITE_TOOLS)
             .chain(crate::protocols::READ_TOOLS)
