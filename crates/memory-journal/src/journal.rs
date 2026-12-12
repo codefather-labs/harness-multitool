@@ -585,18 +585,31 @@ pub fn open_at(path: &Path, project: &Path, create: bool) -> Result<Option<Conne
 }
 
 fn open_file(path: &Path) -> Result<Connection> {
+    const SCHEMA_VERSION: i64 = 1;
     crate::ensure_sqlite_vec_registered();
     let fresh = !path.exists();
-    let conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut conn = Connection::open(path).with_context(|| format!("open {}", path.display()))?;
     if fresh {
         restrict(path);
     }
-    conn.busy_timeout(std::time::Duration::from_secs(5))?;
-    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?;
-    conn.execute_batch(SCHEMA).context("apply journal schema")?;
-    conn.execute_batch(crate::mindmap::SCHEMA).context("apply mind-map schema")?;
-    crate::mindmap::migrate(&conn).context("migrate the mind-map tables")?;
-    let mut conn = conn;
+    conn.busy_timeout(std::time::Duration::from_secs(30))?;
+    // Connection-local pragmas: no file lock taken. `synchronous = NORMAL` is SQLite's
+    // recommended setting for WAL mode and avoids excessive NTFS fsync stalls on Windows (journal#1895).
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL;")?;
+    // Read-only fast-path: `PRAGMA journal_mode = WAL` takes an EXCLUSIVE lock even when already
+    // in WAL mode, and re-running DDL on every open() caused Windows SQLITE_BUSY contention under
+    // concurrent opens (journal#1895). Check read-only pragmas first and only initialize once.
+    let mode: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0)).unwrap_or_default();
+    let version: i64 = conn.query_row("PRAGMA user_version;", [], |r| r.get(0)).unwrap_or(0);
+    if !mode.eq_ignore_ascii_case("wal") || version != SCHEMA_VERSION {
+        if !mode.eq_ignore_ascii_case("wal") {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
+        conn.execute_batch(SCHEMA).context("apply journal schema")?;
+        conn.execute_batch(crate::mindmap::SCHEMA).context("apply mind-map schema")?;
+        crate::mindmap::migrate(&conn).context("migrate the mind-map tables")?;
+        conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+    }
     backfill_links(&mut conn).context("journal links backfill")?;
     backfill_subjects(&mut conn).context("journal subjects backfill")?;
     Ok(conn)
@@ -2472,7 +2485,7 @@ pub struct ImportedLink {
 /// already holding the same text gets its flags, tags, links and proofs brought up to date; one
 /// holding other text refuses the whole import, with nothing written. Returns (new, updated).
 pub fn import_exact(conn: &mut Connection, entries: &[ImportedEntry]) -> Result<(usize, usize)> {
-    let t = conn.transaction()?;
+    let t = write_tx(conn)?;
     let (mut new, mut updated) = (0, 0);
     for e in entries {
         let sha = hex(&Sha256::digest(e.body.trim().as_bytes()));
