@@ -73,7 +73,7 @@ fn a_tunnel_opens_by_the_agents_tool_and_relays_only_what_the_launch_data_opens(
     }
 
     let daemon = Daemon::start(data.path(), 0).unwrap();
-    daemon.start_telegram(Config { base_url: "http://127.0.0.1:1".into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None });
+    daemon.start_telegram(Config { base_url: "http://127.0.0.1:1".into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None, shared: None });
     let client = client::Client::find(data.path()).unwrap();
     client.request("POST", "/memory", "", &json!({"root": root, "owner": "t", "call": {"op": "journal_add", "entry": {"body": "x", "category": "finding", "tags": ["t"], "flags": [], "salience": null, "feature": null}}}).to_string()).unwrap();
     let project = project_dash::id_of_folder(data.path(), &root);
@@ -168,7 +168,7 @@ fn through_the_sites_relay() {
     let root = folder.path().to_string_lossy().into_owned();
     unsafe { std::env::set_var("MULTITOOL_RELAY_URL", format!("{ws_scheme}://{site}/relay")) };
     let daemon = Daemon::start(data.path(), 0).unwrap();
-    daemon.start_telegram(Config { base_url: "http://127.0.0.1:1".into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None });
+    daemon.start_telegram(Config { base_url: "http://127.0.0.1:1".into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None, shared: None });
     let client = client::Client::find(data.path()).unwrap();
     client.request("POST", "/memory", "", &json!({"root": root, "owner": "t", "call": {"op": "journal_add", "entry": {"body": "through the relay", "category": "finding", "tags": ["t"], "flags": [], "salience": null, "feature": null}}}).to_string()).unwrap();
     let (status, opened) = daemon.tunnel_op("dashboard_tunnel_open", &root, &json!({"kind": "site"}));

@@ -98,7 +98,7 @@ fn fake_binary(dir: &Path, script: &str) -> PathBuf {
 }
 
 fn config(cloud: &str, server: Option<LocalServer>) -> Config {
-    Config { base_url: cloud.into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: server }
+    Config { base_url: cloud.into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: server, shared: None }
 }
 
 fn until(what: &str, secs: u64, mut done: impl FnMut() -> bool) {

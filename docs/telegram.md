@@ -76,6 +76,7 @@ terminal = "gnome-terminal --"  # optional: the command /open and /new put multi
 |---|---|
 | `/start`, `/agents` | list the open sessions, with a button each (CON-87) |
 | `/switch <number or words>` | bind this chat or topic to a session |
+| `/unbind` | unbind this chat or topic from its session |
 | `/whoami` | say which session this chat is bound to |
 | `/nick <name>` | name the bound session's agent (CON-88) |
 | `/id` | your own user id; answers anyone |
@@ -122,7 +123,7 @@ The chat is told when the window has gone (`✅ Окно закрыто`), or th
 
 ## Specs and decisions
 
-- [Constraints](spec/constraints.md): CON-52, CON-87, CON-88, CON-89, CON-124, CON-156, CON-158, CON-159, CON-160, CON-161, CON-163, CON-167, CON-168, CON-169.
+- [Constraints](spec/constraints.md): CON-52, CON-87, CON-88, CON-89, CON-124, CON-156, CON-158, CON-159, CON-160, CON-161, CON-163, CON-167, CON-168, CON-169, CON-238.
 - [ADR 0026](decisions/0026-profiles.md): Telegram and voice are shared by every profile.
 - [Terminal UI: Telegram](tui.md#telegram), and [The daemon](daemon.md), which carries the channel.
 - [Tools and modes](tools.md): `telegram_send`.
@@ -136,4 +137,25 @@ Telegram's cloud Bot API lets a bot fetch files of at most 20 MB and send files 
 3. Restart the daemon (`multitool daemon restart`). It starts the server on 127.0.0.1, logs the bot out of Telegram's cloud server once, as Telegram asks before a bot runs locally, and polls the local server from then on. Going back to the cloud server is possible only 10 minutes after that log-out.
 
 `multitool telegram server status` says what is built, configured and running. Without the server, or its credentials, everything stays on the cloud server, and a file over 20 MB is answered with what to do.
+
+## Multiple daemons sharing one bot (CON-238)
+
+Several `multitool` daemons on different machines (for example a Linux server and a Windows desktop) can share the same Telegram bot token without competing for updates by enabling `shared_bot = true` in `[telegram]` (`~/.harness/shared.toml`) on **every** participating daemon:
+
+```toml
+[telegram]
+allowed_users = [123456789]
+shared_bot = true
+node = "linux"          # optional, defaults to machine hostname
+poll_interval_secs = 10 # optional, default 10 s (±10% jitter)
+ack_delay_secs = 60     # optional, default 60 s
+```
+
+How it works:
+
+- Each daemon short-polls `getUpdates(timeout=0)` once every `poll_interval_secs` (0.1 req/s per daemon) and retries rare HTTP 409 overlaps silently with jitter.
+- Each daemon keeps `seen_ids` in `telegram.json` so it never processes an update twice, and advances Telegram's `offset` only after updates age past `ack_delay_secs` (60 s by default, with burst protection at 80+ updates), giving every peer daemon multiple poll cycles to observe each update.
+- **Strict non-target filtering:** messages, photos, documents, voice notes, and topic-scoped commands (`/whoami`, `/nick`, `/dashboard`, `/miniapp`, `/unbind`, `🛠 Service`, `/reload`, `/restart`, `/exit`) in topics not bound to a daemon are silently ignored before downloading files, transcribing voice, or mutating `reply_to`.
+- **Cross-daemon discovery & handoff:** `/agents`, `/start`, `/open`, and `/new` answer with a `[<node>]` header and node-scoped `@<tag>:` buttons. Tapping another node's `switch` or `open` button in a bound topic automatically unbinds the previous daemon; `/unbind` explicitly releases a binding.
+- **Trade-offs:** incoming messages have up to `poll_interval_secs` (10 s) latency, and if a peer daemon is offline longer than `ack_delay_secs` (60 s), another daemon will confirm and purge older updates on Telegram's server.
 

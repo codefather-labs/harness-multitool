@@ -65,7 +65,7 @@ fn the_public_listener_opens_only_the_dashboards_and_only_for_the_bots_allowed_u
     let folder = tempfile::tempdir().unwrap();
     let root = folder.path().to_string_lossy().into_owned();
     let daemon = Daemon::start(data.path(), 0).unwrap();
-    daemon.start_telegram(Config { base_url: "http://127.0.0.1:1".into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None });
+    daemon.start_telegram(Config { base_url: "http://127.0.0.1:1".into(), token: Secret::new(TOKEN), allowed_users: vec![42], chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None, shared: None });
     let client = client::Client::find(data.path()).unwrap();
     client.request("POST", "/memory", "", &json!({"root": root, "owner": "t", "call": {"op": "journal_add", "entry": {"body": "x", "category": "finding", "tags": ["t"], "flags": [], "salience": null, "feature": null}}}).to_string()).unwrap();
     let page = format!("/dashboard/project/{}", project_dash::id_of_folder(data.path(), &root));

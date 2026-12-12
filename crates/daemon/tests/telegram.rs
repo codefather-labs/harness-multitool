@@ -116,7 +116,7 @@ fn update(id: i64, user: i64, text: &str) -> Value {
 }
 
 fn config(url: &str, allowed: &[i64]) -> Config {
-    Config { base_url: url.into(), token: Secret::new(TOKEN), allowed_users: allowed.to_vec(), chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None }
+    Config { base_url: url.into(), token: Secret::new(TOKEN), allowed_users: allowed.to_vec(), chat: None, poll_timeout_s: 0, transcriber: None, terminal: None, local_server: None, shared: None }
 }
 
 struct World {
@@ -1021,4 +1021,84 @@ fn the_dashboard_button_opens_the_project_through_its_tunnel() {
     w.fake.lock().unwrap().updates.push(message(40, 42, None, "harness_multitool"));
     until("named by the next word", || said(&w.fake).iter().any(|t| t.contains("Mini App is harness_multitool")));
     assert_eq!(w.host.got.lock().unwrap().len(), got, "the name did not go to the agent");
+}
+
+/// CON-238: two daemons sharing one Telegram bot token with `shared_bot = true` (short-polling +
+/// delayed ACK + strict non-target filtering) route bound topics exclusively to their owning
+/// daemon, ignore foreign/unbound topics, hand off topics cleanly on cross-daemon switch, retry
+/// transient 409 overlaps silently, and advance `offset` once updates age past `ack_delay_s`.
+#[test]
+fn two_daemons_share_one_bot_without_conflicts_and_ignore_foreign_topics() {
+    use harness_daemon::telegram::SharedBot;
+    let (url, fake) = fake_api();
+
+    let start_peer = |node: &str, sess_id: &str, sess_title: &str| {
+        let data = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(data.path(), 0).unwrap();
+        let host = Arc::new(FakeHost { open: Mutex::new(vec![session(sess_id, sess_title)]), ..Default::default() });
+        daemon.host_conversations(host.clone());
+        let mut cfg = config(&url, &[42]);
+        cfg.shared = Some(SharedBot { node: node.into(), poll_interval_ms: 40, ack_delay_s: 1 });
+        daemon.start_telegram(cfg);
+        let client = Client::find(data.path()).unwrap();
+        (data, daemon, host, client)
+    };
+
+    let (_data_l, _daemon_l, host_l, client_l) = start_peer("linux", "s-linux", "Linux Arch");
+    let (_data_w, _daemon_w, host_w, client_w) = start_peer("win", "s-win", "Win Builder");
+
+    // 1. Both daemons answer /agents with [node] headers and node-scoped buttons.
+    fake.lock().unwrap().updates.push(message(1, -100, Some(10), "/agents"));
+    until("both answered /agents", || {
+        let sent = fake.lock().unwrap().sent.clone();
+        sent.iter().any(|b| b["text"].as_str().is_some_and(|t| t.contains("[linux]")) && b["reply_markup"].to_string().contains("@linux:switch:s-linux"))
+            && sent.iter().any(|b| b["text"].as_str().is_some_and(|t| t.contains("[win]")) && b["reply_markup"].to_string().contains("@win:switch:s-win"))
+    });
+
+    // 2. Bind Topic 10 -> linux, Topic 20 -> win via node-scoped buttons.
+    let tap_topic = |id: i64, topic: i64, data: &str| json!({"update_id": id, "callback_query": {"id": format!("q{id}"), "from": {"id": 42}, "data": data, "message": {"chat": {"id": -100}, "message_thread_id": topic, "message_id": id}}});
+    fake.lock().unwrap().updates.push(tap_topic(2, 10, "@linux:switch:s-linux"));
+    fake.lock().unwrap().updates.push(tap_topic(3, 20, "@win:switch:s-win"));
+    until("both bound", || {
+        let texts = said(&fake);
+        texts.iter().any(|t| t.contains("[linux] This chat now goes to Linux Arch."))
+            && texts.iter().any(|t| t.contains("[win] This chat now goes to Win Builder."))
+    });
+
+    // 3. Topic 10 goes ONLY to linux; Topic 20 goes ONLY to win; unbound Topic 30 ignored by both.
+    let sent_before = fake.lock().unwrap().sent.len();
+    fake.lock().unwrap().updates.push(message(4, -100, Some(10), "hello linux"));
+    fake.lock().unwrap().updates.push(message(5, -100, Some(20), "hello windows"));
+    fake.lock().unwrap().updates.push(message(6, -100, Some(30), "nobody owns this topic"));
+    until("routed exclusively", || host_l.got.lock().unwrap().len() == 1 && host_w.got.lock().unwrap().len() == 1);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(*host_l.got.lock().unwrap(), vec![("s-linux".into(), "hello linux".into())]);
+    assert_eq!(*host_w.got.lock().unwrap(), vec![("s-win".into(), "hello windows".into())]);
+    assert_eq!(fake.lock().unwrap().sent.len(), sent_before, "neither daemon should spam replies on foreign/unbound topics");
+    assert_eq!(client_l.stats().unwrap()["telegram"]["held"], 0);
+    assert_eq!(client_w.stats().unwrap()["telegram"]["held"], 0);
+
+    // 4. Cross-daemon topic handoff: switching Topic 10 to @win:switch:s-win binds win AND
+    //    auto-unbinds linux, so subsequent Topic 10 messages go ONLY to win.
+    fake.lock().unwrap().updates.push(tap_topic(7, 10, "@win:switch:s-win"));
+    until("linux auto-unbound Topic 10", || client_l.stats().unwrap()["telegram"]["bound"] == 0);
+    fake.lock().unwrap().updates.push(message(8, -100, Some(10), "now for windows"));
+    until("Topic 10 delivered to win", || host_w.got.lock().unwrap().len() == 2);
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(host_l.got.lock().unwrap().len(), 1, "linux must not receive Topic 10 after handoff");
+    assert_eq!(host_w.got.lock().unwrap()[1], ("s-win".into(), "now for windows".into()));
+
+    // 5. Transient 409 Conflict is retried silently without polluting last_error.
+    fake.lock().unwrap().conflict = true;
+    std::thread::sleep(Duration::from_millis(120));
+    fake.lock().unwrap().conflict = false;
+    fake.lock().unwrap().updates.push(message(9, -100, Some(10), "after 409"));
+    until("recovered after 409", || host_w.got.lock().unwrap().len() == 3);
+    assert_eq!(client_l.stats().unwrap()["telegram"]["last_error"], Value::Null);
+    assert_eq!(client_w.stats().unwrap()["telegram"]["last_error"], Value::Null);
+    assert_eq!(client_l.stats().unwrap()["telegram"]["shared_bot"], true);
+    assert_eq!(client_w.stats().unwrap()["telegram"]["node"], "win");
+
+    // 6. Delayed-ACK advances offset past 9 once aged >= 1 s.
+    until("delayed ack advanced past 9", || fake.lock().unwrap().offsets.iter().any(|&o| o >= 10));
 }

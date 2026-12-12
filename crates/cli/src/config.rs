@@ -111,6 +111,21 @@ pub struct Telegram {
     pub api_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_hash: Option<String>,
+    /// Multi-daemon shared-bot mode (CON-238): short-poll `getUpdates(timeout=0)` with delayed
+    /// `offset` ACK and strict non-target filtering so several daemons share one bot token.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shared_bot: bool,
+    /// Node label shown in discovery menus and encoded in inline button prefixes in `shared_bot`
+    /// mode (default: machine hostname).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<String>,
+    /// Short-poll interval in seconds when `shared_bot = true` (default: 10).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_secs: Option<u64>,
+    /// Seconds an update stays unconfirmed before advancing `offset` in `shared_bot` mode
+    /// (default: 60).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ack_delay_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1078,6 +1093,11 @@ pub fn telegram() -> Option<harness_daemon::telegram::Config> {
     let file = load().map(|c| c.telegram).unwrap_or_default();
     let token = std::env::var("MULTITOOL_TELEGRAM_TOKEN").ok().filter(|t| !t.is_empty()).or(file.token.clone())?;
     let local_server = local_server(&file);
+    let shared = file.shared_bot.then(|| harness_daemon::telegram::SharedBot {
+        node: file.node.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(harness_daemon::telegram::default_node_name),
+        poll_interval_ms: file.poll_interval_secs.unwrap_or(10).max(1) * 1000,
+        ack_delay_s: file.ack_delay_secs.unwrap_or(60),
+    });
     Some(harness_daemon::telegram::Config {
         base_url: file.base_url.unwrap_or_else(|| "https://api.telegram.org".to_string()),
         token: harness_api::Secret::new(token),
@@ -1087,6 +1107,7 @@ pub fn telegram() -> Option<harness_daemon::telegram::Config> {
         transcriber: transcriber(),
         terminal: file.terminal.clone(),
         local_server,
+        shared,
     })
 }
 

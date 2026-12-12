@@ -30,6 +30,95 @@ const MAX_CAPTION: usize = 1024;
 /// How long a file the user sent is kept (CON-160).
 const KEEP_RECEIVED: Duration = Duration::from_secs(30 * 24 * 3600);
 
+/// Multi-daemon shared-bot polling settings (CON-238): short-polling with delayed `offset` ACK
+/// and strict non-target filtering so several daemons can share one Telegram bot token.
+#[derive(Clone, Debug)]
+pub struct SharedBot {
+    /// Human-readable machine/daemon label shown in discovery menus and encoded in button prefixes.
+    pub node: String,
+    /// Interval between short-poll `getUpdates(timeout=0)` calls, in milliseconds (default 10_000).
+    pub poll_interval_ms: u64,
+    /// Seconds an update stays unconfirmed on Telegram before advancing `offset` (default 60).
+    pub ack_delay_s: u64,
+}
+
+/// Default node name for `shared_bot` mode when `[telegram] node` is unset.
+pub fn default_node_name() -> String {
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .or_else(|| std::fs::read_to_string("/etc/hostname").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "node".to_string())
+}
+
+/// Short safe tag derived from a node name for Telegram's 64-byte `callback_data` budget.
+pub fn node_tag(node: &str) -> String {
+    let clean: String = node.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')).take(12).collect::<String>().to_lowercase();
+    if clean.is_empty() { "node".to_string() } else { clean }
+}
+
+/// Prefixes `callback_data` with `@<node_tag>:` in `shared_bot` mode; unchanged in single-daemon mode.
+pub fn scope_callback(shared: Option<&SharedBot>, data: &str) -> String {
+    match shared {
+        Some(s) => format!("@{}:{data}", node_tag(&s.node)),
+        None => data.to_string(),
+    }
+}
+
+/// Result of inspecting a `callback_query`'s `data` field in `shared_bot` mode.
+#[derive(Debug, PartialEq, Eq)]
+pub enum CallbackTarget<'a> {
+    Mine(&'a str),
+    Other { payload: &'a str },
+}
+
+/// Splits a node-scoped `callback_data` (`@<tag>:<payload>`) against this daemon's `SharedBot`.
+pub fn unscope_callback<'a>(shared: Option<&SharedBot>, data: &'a str) -> CallbackTarget<'a> {
+    let Some(s) = shared else { return CallbackTarget::Mine(data) };
+    if let Some(rest) = data.strip_prefix('@')
+        && let Some((tag, payload)) = rest.split_once(':')
+    {
+        if tag == node_tag(&s.node) {
+            return CallbackTarget::Mine(payload);
+        }
+        return CallbackTarget::Other { payload };
+    }
+    CallbackTarget::Mine(data)
+}
+
+/// Computes the next confirmed Telegram `offset` for `shared_bot` mode (CON-238):
+/// advances past the highest contiguous prefix of `seen` whose entries are all at least `delay_ms`
+/// old, or past the oldest half when `batch_len >= 80` (burst protection against Telegram's
+/// 100-update unconfirmed cap). Prunes entries `< new_offset`.
+pub fn advance_delayed_ack(current_offset: i64, seen: &mut Vec<(i64, u64)>, now_ms: u64, delay_ms: u64, batch_len: usize) -> i64 {
+    seen.sort_by_key(|&(id, _)| id);
+    seen.dedup_by_key(|(id, _)| *id);
+    let mut next_offset = current_offset;
+    for &(id, seen_at) in seen.iter() {
+        if now_ms.saturating_sub(seen_at) >= delay_ms {
+            next_offset = next_offset.max(id + 1);
+        } else {
+            break;
+        }
+    }
+    if batch_len >= 80 && seen.len() >= 2 {
+        let half_idx = (seen.len() / 2).saturating_sub(1);
+        next_offset = next_offset.max(seen[half_idx].0 + 1);
+    }
+    seen.retain(|(id, _)| *id >= next_offset);
+    next_offset
+}
+
+/// Deterministic-ish ±10% jitter around `base_ms` so multiple daemons stay out of phase.
+fn jittered_ms(base_ms: u64) -> u64 {
+    let span = (base_ms / 10).max(1);
+    let mix = now_ms() ^ (std::process::id() as u64).wrapping_mul(2654435761);
+    let offset = (mix % (span * 2 + 1)) as i64 - span as i64;
+    (base_ms as i64 + offset).max(10) as u64
+}
+
 pub struct Config {
     pub base_url: String,
     pub token: Secret,
@@ -44,6 +133,8 @@ pub struct Config {
     pub terminal: Option<String>,
     /// A local Bot API server to run and poll instead of the cloud one (CON-207); none: the cloud.
     pub local_server: Option<crate::bot_server::LocalServer>,
+    /// Multi-daemon shared-bot mode (CON-238); none: standard single-daemon long polling.
+    pub shared: Option<SharedBot>,
 }
 
 /// A voice note's bytes to its words.
@@ -76,6 +167,9 @@ struct Kept {
     /// The bot's username, from getMe, for its t.me links.
     #[serde(default)]
     username: Option<String>,
+    /// Updates already observed in `shared_bot` mode: `(update_id, first_seen_ms)` (CON-238).
+    #[serde(default)]
+    seen_ids: Vec<(i64, u64)>,
 }
 
 /// The persistent button's text, and what pressing it sends (CON-169).
@@ -172,6 +266,8 @@ struct PlanMessage {
 pub enum Answer {
     Result(Value),
     Wait(u64),
+    /// HTTP 409: another `getUpdates` poller overlapped on the same bot token.
+    Conflict,
     Failed(String),
 }
 
@@ -188,7 +284,18 @@ impl Channel {
     }
 
     pub(crate) fn status(&self) -> Value {
-        json!({"on": true, "server": if self.server.is_some() { "local" } else { "cloud" }, "delivered": self.delivered, "ignored": self.ignored, "can_reply": self.reply_target().is_some(), "bound": self.kept.bindings.len(), "held": self.kept.held.len(), "last_error": self.last_error.as_ref().or(self.say_error.as_ref())})
+        json!({
+            "on": true,
+            "server": if self.server.is_some() { "local" } else { "cloud" },
+            "shared_bot": self.config.shared.is_some(),
+            "node": self.config.shared.as_ref().map(|s| s.node.as_str()),
+            "delivered": self.delivered,
+            "ignored": self.ignored,
+            "can_reply": self.reply_target().is_some(),
+            "bound": self.kept.bindings.len(),
+            "held": self.kept.held.len(),
+            "last_error": self.last_error.as_ref().or(self.say_error.as_ref())
+        })
     }
 
     fn reply_target(&self) -> Option<Key> {
@@ -207,6 +314,13 @@ impl Channel {
     fn bind(&mut self, key: Key, session: &str) {
         self.kept.bindings.retain(|b| (b.chat, b.topic) != key && b.session != session);
         self.kept.bindings.push(Binding { chat: key.0, topic: key.1, session: session.to_string() });
+    }
+
+    /// Releases any session bound to `key`; returns true if a binding existed.
+    fn unbind(&mut self, key: Key) -> bool {
+        let before = self.kept.bindings.len();
+        self.kept.bindings.retain(|b| (b.chat, b.topic) != key);
+        self.kept.bindings.len() != before
     }
 
     fn hold(&mut self, key: Key, text: &str) -> bool {
@@ -295,11 +409,13 @@ impl Requester {
             return Answer::Wait(wait);
         }
         if parsed["error_code"] == 409 {
-            return Answer::Failed("another program is polling this bot's token: stop it, since two cannot share one".to_string());
+            return Answer::Conflict;
         }
         Answer::Failed(self.clean(&format!("Telegram refused: {}", parsed["description"].as_str().unwrap_or("no reason given"))))
     }
 }
+
+const CONFLICT_MESSAGE: &str = "another program is polling this bot's token: stop it, since two cannot share one";
 
 impl Requester {
     /// Where a message's file is, by its id: a path on this machine from a local server, else a
@@ -308,6 +424,7 @@ impl Requester {
         match self.call("getFile", &json!({"file_id": id})) {
             Answer::Result(file) => file["file_path"].as_str().map(str::to_string).ok_or("Telegram gave no file path".to_string()),
             Answer::Wait(seconds) => Err(format!("Telegram asks to wait {seconds} s")),
+            Answer::Conflict => Err(CONFLICT_MESSAGE.to_string()),
             Answer::Failed(message) => Err(message),
         }
     }
@@ -482,6 +599,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                         Answer::Result(_) => kept.server = Some("local".to_string()),
                         // Already logged out (an earlier start that did not save it): go on.
                         Answer::Failed(why) if why.to_lowercase().contains("logged out") => kept.server = Some("local".to_string()),
+                        Answer::Conflict => daemon.with_channel(|c| c.last_error = Some(CONFLICT_MESSAGE.to_string())),
                         Answer::Failed(why) => daemon.with_channel(|c| c.last_error = Some(format!("logging the bot out of the cloud Bot API server: {why}"))),
                         Answer::Wait(seconds) => daemon.with_channel(|c| c.last_error = Some(format!("the cloud Bot API server asks to wait {seconds} s before the log-out"))),
                     }
@@ -505,17 +623,18 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
     }
     kept.bot = Some(bot);
     let mut offset = kept.offset;
-    let (timeout, allowed) = {
+    let (timeout, allowed, shared) = {
         let mut channel = daemon.telegram.lock().expect("telegram");
         let channel = channel.as_mut().expect("just seen");
         channel.kept = kept;
-        (channel.config.poll_timeout_s, channel.config.allowed_users.clone())
+        (channel.config.poll_timeout_s, channel.config.allowed_users.clone(), channel.config.shared.clone())
     };
     let _ = requester.call(
         "setMyCommands",
         &json!({"commands": [
             {"command": "agents", "description": "The open sessions"},
             {"command": "switch", "description": "Send this chat to another session"},
+            {"command": "unbind", "description": "Unbind this chat from its session"},
             {"command": "whoami", "description": "The session this chat goes to"},
             {"command": "nick", "description": "Name the session of this chat"},
             {"command": "id", "description": "Your Telegram user id"},
@@ -528,6 +647,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         ]}),
     );
     let started = std::time::Instant::now();
+    let mut consecutive_conflicts: u32 = 0;
     while current() && !daemon.channels_stopped.load(Ordering::Relaxed) {
         say_done(&daemon, &requester, started);
         release_held(&daemon, &requester);
@@ -536,15 +656,33 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
-        let answer = requester.call("getUpdates", &json!({"offset": offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]}));
+        let poll_timeout = if shared.is_some() { 0 } else { timeout };
+        let answer = requester.call("getUpdates", &json!({"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "callback_query"]}));
         // Replaced while it waited: what came is the new one's to take.
         if !current() {
             return;
         }
         let updates = match answer {
-            Answer::Result(updates) => updates,
+            Answer::Result(updates) => {
+                consecutive_conflicts = 0;
+                updates
+            }
             Answer::Wait(seconds) => {
                 std::thread::sleep(Duration::from_secs(seconds));
+                continue;
+            }
+            Answer::Conflict => {
+                if shared.is_some() {
+                    consecutive_conflicts = consecutive_conflicts.saturating_add(1);
+                    if consecutive_conflicts > 5 {
+                        daemon.with_channel(|c| c.last_error = Some(CONFLICT_MESSAGE.to_string()));
+                    }
+                    let wait = 250 + (now_ms() ^ (std::process::id() as u64)) % 350;
+                    std::thread::sleep(Duration::from_millis(wait));
+                } else {
+                    daemon.with_channel(|c| c.last_error = Some(CONFLICT_MESSAGE.to_string()));
+                    std::thread::sleep(ERROR_WAIT);
+                }
                 continue;
             }
             Answer::Failed(message) => {
@@ -555,6 +693,41 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         };
         daemon.with_channel(|c| c.last_error = None);
         let list = updates.as_array().cloned().unwrap_or_default();
+        if let Some(s) = &shared {
+            let batch_len = list.len();
+            let now = now_ms();
+            let mut changed = false;
+            for update in list {
+                let Some(id) = update["update_id"].as_i64() else { continue };
+                let already_seen = daemon.telegram.lock().expect("telegram").as_ref().is_some_and(|c| c.kept.seen_ids.iter().any(|&(seen_id, _)| seen_id == id));
+                if already_seen {
+                    continue;
+                }
+                daemon.with_channel(|c| c.kept.seen_ids.push((id, now)));
+                changed = true;
+                let _ = take(&daemon, &requester, &update, id, &allowed);
+            }
+            let delay_ms = s.ack_delay_s.saturating_mul(1000);
+            let mut next_offset = offset;
+            daemon.with_channel(|c| {
+                next_offset = advance_delayed_ack(offset, &mut c.kept.seen_ids, now, delay_ms, batch_len);
+                c.kept.offset = next_offset;
+            });
+            if next_offset != offset {
+                offset = next_offset;
+                changed = true;
+            }
+            if changed {
+                save_kept(&daemon);
+            }
+            // Sleep in small slices so reload/shutdown stays responsive even at 10 s intervals.
+            let target = std::time::Instant::now() + Duration::from_millis(jittered_ms(s.poll_interval_ms));
+            while current() && !daemon.channels_stopped.load(Ordering::Relaxed) && std::time::Instant::now() < target {
+                let rem = target.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(100)));
+            }
+            continue;
+        }
         if list.is_empty() && timeout == 0 {
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -570,12 +743,24 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
     }
 }
 
+fn shared_cfg(daemon: &Daemon) -> Option<SharedBot> {
+    daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.config.shared.clone())
+}
+
+fn node_prefix(shared: Option<&SharedBot>) -> String {
+    match shared {
+        Some(s) => format!("[{}] ", s.node),
+        None => String::new(),
+    }
+}
+
 /// One update. False if it has to wait for a window.
 fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, allowed: &[i64]) -> bool {
     if update["callback_query"].is_object() {
         button(daemon, requester, &update["callback_query"], allowed);
         return true;
     }
+    let shared = shared_cfg(daemon);
     let message = &update["message"];
     // Anyone may ask who they are, to be put on the list: it tells them only their own id, keeps
     // nothing, and reaches no session (CON-87).
@@ -583,7 +768,7 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
         && text.split_whitespace().next().and_then(|word| word.split('@').next()) == Some("/id")
     {
         // Anyone may learn their id, and nothing else: no Service button here (CON-169).
-        send_word(daemon, requester, (chat, message["message_thread_id"].as_i64()), &format!("Your user id: {user}"), None);
+        send_word(daemon, requester, (chat, message["message_thread_id"].as_i64()), &format!("{}Your user id: {user}", node_prefix(shared.as_ref())), None);
         return true;
     }
     let from_allowed = message["from"]["id"].as_i64().is_some_and(|user| allowed.contains(&user));
@@ -595,11 +780,20 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
     }
     let Some(chat) = message["chat"]["id"].as_i64() else { return true };
     let key: Key = (chat, message["message_thread_id"].as_i64());
-    daemon.with_channel(|c| c.reply_to = Some(key));
+    let is_bound = daemon.telegram.lock().expect("telegram").as_ref().is_some_and(|c| c.bound_session(key).is_some());
+    // In single-daemon mode every allowed message sets reply_to; in shared_bot mode only chats
+    // bound to this daemon do, so another daemon's topic never hijacks reply_to (CON-238).
+    if shared.is_none() || is_bound {
+        daemon.with_channel(|c| c.reply_to = Some(key));
+    }
     // A picture or a file, with its caption: fetched and kept, the agent told where (CON-160).
     let photo = message["photo"].as_array().and_then(|sizes| sizes.last()).and_then(|p| p["file_id"].as_str());
     let document = message["document"]["file_id"].as_str();
     if photo.is_some() || document.is_some() {
+        if shared.is_some() && !is_bound {
+            daemon.with_channel(|c| c.ignored += 1);
+            return true;
+        }
         let mut lines = vec![message["caption"].as_str().unwrap_or_default().to_string()];
         if let Some(file) = photo {
             lines.push(receive(daemon, requester, id, file, "photo.jpg", "photo"));
@@ -619,6 +813,10 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
         return route(daemon, requester, key, &format!("telegram-{id}"), TELEGRAM_LABEL, &text);
     }
     let Some(text) = message["text"].as_str() else {
+        if shared.is_some() && !is_bound {
+            daemon.with_channel(|c| c.ignored += 1);
+            return true;
+        }
         match message["voice"]["file_id"].as_str() {
             Some(file) => voice(daemon, requester, key, id, file),
             None => say(daemon, requester, key, "Only text, voice, pictures and files reach an agent here.", None),
@@ -631,6 +829,10 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
         return command(daemon, requester, key, &format!("/miniapp {}", text.trim()));
     }
     if command(daemon, requester, key, text) {
+        return true;
+    }
+    if shared.is_some() && !is_bound {
+        daemon.with_channel(|c| c.ignored += 1);
         return true;
     }
     route(daemon, requester, key, &format!("telegram-{id}"), TELEGRAM_LABEL, text)
@@ -717,19 +919,27 @@ fn delivered(daemon: &Daemon, uuid: &str, to: &str) {
 }
 
 fn hold(daemon: &Daemon, requester: &Requester, key: Key, text: &str, open: &[OpenSession], was_bound: bool) {
+    let shared = shared_cfg(daemon);
     let mut dropped = false;
     daemon.with_channel(|c| dropped = c.hold(key, text));
     save_kept(daemon);
     let why = if was_bound { "The session of this chat is not open." } else { "This chat goes to no session yet." };
     let keep = if dropped { format!(" At most {MAX_HELD} messages wait: the oldest was dropped.") } else { String::new() };
     let what = if open.is_empty() { format!("{why} Your message waits until one is chosen, and none is open now.{keep}") } else { format!("{why} Choose one and your message goes to it.{keep}") };
-    say(daemon, requester, key, &what, keyboard(open));
+    say(daemon, requester, key, &what, keyboard(open, shared.as_ref()));
 }
 
 /// A bot command: never for a session. False if this is not one.
 fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool {
+    let shared = shared_cfg(daemon);
+    let prefix = node_prefix(shared.as_ref());
+    let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
+    let is_bound = bound.is_some();
     // The Service button's own text: never for a session (CON-169).
     if text.trim() == SERVICE {
+        if shared.is_some() && !is_bound {
+            return true;
+        }
         service_menu(daemon, requester, key);
         return true;
     }
@@ -738,20 +948,35 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
     let name = first.split('@').next().unwrap_or(first);
     let rest = words.collect::<Vec<_>>().join(" ");
     let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
-    let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
     let list = || {
         if open.is_empty() {
-            return "No session is open.".to_string();
+            return format!("{prefix}No session is open.");
         }
         let lines: Vec<String> = open.iter().enumerate().map(|(i, s)| format!("{}. {}{}", i + 1, s.title, if bound.as_deref() == Some(s.id.as_str()) { " (current)" } else { "" })).collect();
-        format!("Open sessions:\n{}", lines.join("\n"))
+        format!("{prefix}Open sessions:\n{}", lines.join("\n"))
     };
+    let kb = || keyboard(&open, shared.as_ref());
+    // Topic-scoped commands: in shared_bot mode, only the daemon owning this chat/topic answers.
+    if shared.is_some() && !is_bound && matches!(name, "/dashboard" | "/miniapp" | "/whoami" | "/nick" | "/reload" | "/restart" | "/exit" | "/service" | "/unbind") {
+        return true;
+    }
     match name {
         "/start" => {
-            say(daemon, requester, key, &list(), keyboard(&open));
-            service_button(daemon, requester, key);
+            say(daemon, requester, key, &list(), kb());
+            if shared.is_none() {
+                service_button(daemon, requester, key);
+            }
         }
-        "/agents" => say(daemon, requester, key, &list(), keyboard(&open)),
+        "/agents" => say(daemon, requester, key, &list(), kb()),
+        "/unbind" => {
+            let removed = daemon.telegram.lock().expect("telegram").as_mut().is_some_and(|c| c.unbind(key));
+            if removed {
+                save_kept(daemon);
+                say(daemon, requester, key, &format!("{prefix}Unbound this chat."), None);
+            } else if shared.is_none() {
+                say(daemon, requester, key, "This chat goes to no session.", None);
+            }
+        }
         "/dashboard" => dashboard(daemon, requester, key, bound.as_deref(), &open),
         "/miniapp" => {
             let what = match project_of(daemon, bound.as_deref(), &open) {
@@ -777,7 +1002,7 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
         }
         "/whoami" => {
             let what = match bound.as_deref().map(|id| open.iter().find(|s| s.id == id).map_or(format!("{id}, not open now"), |s| s.title.clone())) {
-                Some(title) => format!("This chat goes to {title}."),
+                Some(title) => format!("{prefix}This chat goes to {title}."),
                 None => "This chat goes to no session.".to_string(),
             };
             say(daemon, requester, key, &what, None);
@@ -786,22 +1011,22 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
             let what = match (bound.as_deref(), rest.is_empty()) {
                 (None, _) => "This chat goes to no session: /switch to one first.".to_string(),
                 (Some(_), true) => "Say the name: /nick name".to_string(),
-                (Some(id), false) if daemon.conversations().is_some_and(|host| host.rename(id, &rest)) => format!("This session goes by {rest} now."),
+                (Some(id), false) if daemon.conversations().is_some_and(|host| host.rename(id, &rest)) => format!("{prefix}This session goes by {rest} now."),
                 (Some(_), false) => "The session of this chat is not open.".to_string(),
             };
             say(daemon, requester, key, &what, None);
         }
         "/reload" => {
             let asked = daemon.conversations().map_or_else(Vec::new, |host| host.reload_all());
-            let what = if asked.is_empty() { "No window is open.".to_string() } else { format!("Reloading {} window(s): each swaps when its run is at a safe point.", asked.len()) };
+            let what = if asked.is_empty() { format!("{prefix}No window is open.") } else { format!("{prefix}Reloading {} window(s): each swaps when its run is at a safe point.", asked.len()) };
             say(daemon, requester, key, &what, None);
             if !asked.is_empty() {
                 daemon.with_channel(|c| c.reloading = Some((key, std::time::Instant::now(), asked)));
             }
         }
         "/restart" => {
-            let buttons = json!({"inline_keyboard": [[{"text": "✅ Restart", "callback_data": "restart:y"}, {"text": "✖ No", "callback_data": "restart:n"}]]});
-            say(daemon, requester, key, "Restart the daemon? The runs going on now stop; the windows reopen their conversations.", Some(buttons));
+            let buttons = json!({"inline_keyboard": [[{"text": "✅ Restart", "callback_data": scope_callback(shared.as_ref(), "restart:y")}, {"text": "✖ No", "callback_data": scope_callback(shared.as_ref(), "restart:n")}]]});
+            say(daemon, requester, key, &format!("{prefix}Restart the daemon? The runs going on now stop; the windows reopen their conversations."), Some(buttons));
         }
         "/open" => open_list(daemon, requester, key),
         "/exit" => exit_list(daemon, requester, key),
@@ -810,11 +1035,28 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
             service_menu(daemon, requester, key);
         }
         "/new" => new_list(daemon, requester, key),
-        "/switch" if rest.is_empty() => say(daemon, requester, key, &list(), keyboard(&open)),
-        "/switch" => match choose(&open, &rest) {
-            Ok(session) => switch(daemon, requester, key, &session),
-            Err(why) => say(daemon, requester, key, &why, keyboard(&open)),
-        },
+        "/switch" if rest.is_empty() => say(daemon, requester, key, &list(), kb()),
+        "/switch" => {
+            // In shared_bot mode, allow optional `<node> <query>` prefix and silently ignore
+            // non-matching queries (which likely target another daemon).
+            let query = if let Some(s) = &shared {
+                let mut parts = rest.splitn(2, char::is_whitespace);
+                let first_word = parts.next().unwrap_or_default();
+                let tail = parts.next().map(str::trim).unwrap_or_default();
+                if !tail.is_empty() && (first_word.eq_ignore_ascii_case(&s.node) || first_word.eq_ignore_ascii_case(&node_tag(&s.node))) {
+                    tail
+                } else {
+                    rest.as_str()
+                }
+            } else {
+                rest.as_str()
+            };
+            match choose(&open, query) {
+                Ok(session) => switch(daemon, requester, key, &session),
+                Err(_) if shared.is_some() => {}
+                Err(why) => say(daemon, requester, key, &why, kb()),
+            }
+        }
         // Anything else is for the agent, as written.
         _ => return false,
     }
@@ -840,9 +1082,12 @@ fn choose(open: &[OpenSession], asked: &str) -> Result<OpenSession, String> {
 }
 
 fn switch(daemon: &Daemon, requester: &Requester, key: Key, session: &OpenSession) {
+    let shared = shared_cfg(daemon);
+    let prefix = node_prefix(shared.as_ref());
     let mut held = Vec::new();
     daemon.with_channel(|c| {
         c.bind(key, &session.id);
+        c.reply_to = Some(key);
         held = c.take_held(key);
     });
     save_kept(daemon);
@@ -851,7 +1096,7 @@ fn switch(daemon: &Daemon, requester: &Requester, key: Key, session: &OpenSessio
     let now = now_ms();
     let (old, fresh): (Vec<Held>, Vec<Held>) = held.into_iter().partition(|h| h.at_ms != 0 && now.saturating_sub(h.at_ms) > HELD_LIVE_MS);
     let first_words = |h: &Held| short(&h.text, 40);
-    let mut told = format!("This chat now goes to {}.", session.title);
+    let mut told = format!("{prefix}This chat now goes to {}.", session.title);
     if !fresh.is_empty() {
         told.push_str(&format!("\n{} waiting message(s) went to it:", fresh.len()));
         for h in &fresh {
@@ -886,9 +1131,22 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
         daemon.with_channel(|c| c.ignored += 1);
         return;
     }
-    let _ = requester.call("answerCallbackQuery", &json!({"callback_query_id": query["id"]}));
-    let (Some(data), Some(chat)) = (query["data"].as_str(), query["message"]["chat"]["id"].as_i64()) else { return };
+    let (Some(raw_data), Some(chat)) = (query["data"].as_str(), query["message"]["chat"]["id"].as_i64()) else { return };
     let key: Key = (chat, query["message"]["message_thread_id"].as_i64());
+    let shared = shared_cfg(daemon);
+    let data = match unscope_callback(shared.as_ref(), raw_data) {
+        CallbackTarget::Mine(payload) => payload,
+        CallbackTarget::Other { payload } => {
+            // Cross-daemon topic handoff (CON-238): when the user binds this topic to a session
+            // on another daemon, release our local binding for `key` silently.
+            if (payload.starts_with("switch:") || payload.starts_with("o:"))
+                && daemon.telegram.lock().expect("telegram").as_mut().is_some_and(|c| c.unbind(key))
+            {
+                save_kept(daemon);
+            }
+            return;
+        }
+    };
     // A plan's buttons (CON-161): 'plan:y:<session>' approves, 'plan:n:<session>' does not; a
     // protocol's ('proto:', 'protodone:', CON-223) the same way.
     if let Some((kind, rest)) = data.split_once(':').filter(|(kind, _)| ASK_KINDS.contains(kind)) {
@@ -897,6 +1155,14 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
             Some(("n", session)) => (false, session),
             _ => return,
         };
+        if shared.is_some() {
+            let owned = daemon.telegram.lock().expect("telegram").as_ref().is_some_and(|c| c.plans.contains_key(&ask_key(kind, session)))
+                || daemon.conversations().is_some_and(|h| h.open_sessions().iter().any(|s| s.id == session));
+            if !owned {
+                return;
+            }
+        }
+        let _ = requester.call("answerCallbackQuery", &json!({"callback_query_id": query["id"]}));
         let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| match kind {
             "plan" => host.approve_plan(session, yes),
             _ => host.approve_protocol(session, kind == "protodone", yes),
@@ -913,6 +1179,7 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
         }
         return;
     }
+    let _ = requester.call("answerCallbackQuery", &json!({"callback_query_id": query["id"]}));
     // A Service menu button: its command, as if typed (CON-169).
     if let Some(name) = data.strip_prefix("svc:")
         && SERVICE_MENU.iter().flat_map(|row| row.iter()).any(|(_, n)| *n == name)
@@ -959,7 +1226,7 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
     let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
     match open.iter().find(|s| s.id == id) {
         Some(session) => switch(daemon, requester, key, session),
-        None => say(daemon, requester, key, "That session is not open any more.", keyboard(&open)),
+        None => say(daemon, requester, key, "That session is not open any more.", keyboard(&open, shared.as_ref())),
     }
 }
 
@@ -1061,12 +1328,13 @@ fn release_held(daemon: &Daemon, requester: &Requester) {
     if keys.is_empty() {
         return;
     }
+    let shared = shared_cfg(daemon);
     let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
     for key in keys {
         let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
         let target = match bound {
             Some(id) => open.iter().find(|s| s.id == id).cloned(),
-            None if open.len() == 1 => Some(open[0].clone()),
+            None if shared.is_none() && open.len() == 1 => Some(open[0].clone()),
             None => None,
         };
         if let Some(session) = target {
@@ -1094,28 +1362,31 @@ pub fn window_label(w: &crate::OpenWindow) -> String {
 
 /// /exit: the open windows, one button each, to close as /exit in it would (CON-192).
 fn exit_list(daemon: &Daemon, requester: &Requester, key: Key) {
+    let shared = shared_cfg(daemon);
+    let prefix = node_prefix(shared.as_ref());
     let windows = daemon.conversations().map_or_else(Vec::new, |h| h.open_windows());
     if windows.is_empty() {
-        say(daemon, requester, key, "Открытых окон нет.", None);
+        say(daemon, requester, key, &format!("{prefix}Открытых окон нет."), None);
         return;
     }
     let picks: Vec<Pick> = windows.iter().map(|w| Pick::Window { id: w.id.clone(), label: window_label(w) }).collect();
-    let rows: Vec<Value> = picks.iter().enumerate().filter_map(|(n, p)| if let Pick::Window { label, .. } = p { Some(json!([{"text": format!("🚪 {}", short(label, 56)), "callback_data": format!("x:{n}")}])) } else { None }).collect();
+    let rows: Vec<Value> = picks.iter().enumerate().filter_map(|(n, p)| if let Pick::Window { label, .. } = p { Some(json!([{"text": format!("🚪 {}", short(label, 56)), "callback_data": scope_callback(shared.as_ref(), &format!("x:{n}"))}])) } else { None }).collect();
     keep_picks(daemon, key, picks);
-    say(daemon, requester, key, "Какое окно закрыть? Оно закроется целиком, как по /exit в нём.", Some(json!({"inline_keyboard": rows})));
+    say(daemon, requester, key, &format!("{prefix}Какое окно закрыть? Оно закроется целиком, как по /exit в нём."), Some(json!({"inline_keyboard": rows})));
 }
 
 /// A window picked to close: how it leaves, as the window's exit dialog asks (CON-181).
 fn exit_ask(daemon: &Daemon, requester: &Requester, key: Key, n: usize) {
+    let shared = shared_cfg(daemon);
     let pick = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.picks.get(&key).filter(|(at, _)| at.elapsed() < PICKS_LIVE).and_then(|(_, picks)| picks.get(n).cloned()));
     let Some(Pick::Window { label, .. }) = pick else {
         say(daemon, requester, key, "That list is old: ask again with /exit.", None);
         return;
     };
     let buttons = json!({"inline_keyboard": [
-        [{"text": "⛔ Закрыть сразу", "callback_data": format!("xm:{n}:stop")}],
-        [{"text": "⏳ Дать закончить работу", "callback_data": format!("xm:{n}:finish-work")}],
-        [{"text": "✖ Отмена", "callback_data": format!("xm:{n}:cancel")}],
+        [{"text": "⛔ Закрыть сразу", "callback_data": scope_callback(shared.as_ref(), &format!("xm:{n}:stop"))}],
+        [{"text": "⏳ Дать закончить работу", "callback_data": scope_callback(shared.as_ref(), &format!("xm:{n}:finish-work"))}],
+        [{"text": "✖ Отмена", "callback_data": scope_callback(shared.as_ref(), &format!("xm:{n}:cancel"))}],
     ]});
     say(daemon, requester, key, &format!("Закрыть окно: {label}?\n⛔ сразу: работа останавливается, процесс делегата завершается.\n⏳ дать закончить: текущая работа доходит до конца в демоне, окно закрывается сейчас."), Some(buttons));
 }
@@ -1155,14 +1426,16 @@ pub fn exits_settled(asked: &[(Key, std::time::Instant, String, String)], open: 
 
 /// /open: the known conversations by project, the one open most lately first (CON-167).
 fn open_list(daemon: &Daemon, requester: &Requester, key: Key) {
+    let shared = shared_cfg(daemon);
+    let prefix = node_prefix(shared.as_ref());
     let open = daemon.note_known();
     let known = crate::known::load(&daemon.data_dir.join("daemon"));
     if known.is_empty() {
-        say(daemon, requester, key, "No conversation is known yet: one is, once it has been open in a window.", None);
+        say(daemon, requester, key, &format!("{prefix}No conversation is known yet: one is, once it has been open in a window."), None);
         return;
     }
     let shown: Vec<&crate::known::Known> = known.iter().take(20).collect();
-    let mut lines = vec!["Conversations (newest first):".to_string()];
+    let mut lines = vec![format!("{prefix}Conversations (newest first):")];
     let mut rows = Vec::new();
     let mut picks = Vec::new();
     for (n, k) in shown.iter().enumerate() {
@@ -1170,16 +1443,17 @@ fn open_list(daemon: &Daemon, requester: &Requester, key: Key) {
         let mark = if is_open { "open" } else { "closed" };
         lines.push(format!("{}. {} · {} · {mark}", n + 1, k.project(), k.title));
         let verb = if is_open { "Switch here" } else { "Open" };
-        rows.push(json!([{"text": format!("{} {}. {}", verb, n + 1, short(&k.title, 28)), "callback_data": format!("o:{n}")}]));
+        rows.push(json!([{"text": format!("{} {}. {}", verb, n + 1, short(&k.title, 28)), "callback_data": scope_callback(shared.as_ref(), &format!("o:{n}"))}]));
         picks.push(Pick::Conversation { session: k.session.clone(), root: k.root.clone(), title: k.title.clone() });
     }
     keep_picks(daemon, key, picks);
-    say(daemon, requester, key, &lines.join("
-"), Some(json!({"inline_keyboard": rows})));
+    say(daemon, requester, key, &lines.join("\n"), Some(json!({"inline_keyboard": rows})));
 }
 
 /// /new: the known projects, for a new session in a new window (CON-167).
 fn new_list(daemon: &Daemon, requester: &Requester, key: Key) {
+    let shared = shared_cfg(daemon);
+    let prefix = node_prefix(shared.as_ref());
     daemon.note_known();
     let mut roots: Vec<String> = Vec::new();
     for k in crate::known::load(&daemon.data_dir.join("daemon")) {
@@ -1188,13 +1462,13 @@ fn new_list(daemon: &Daemon, requester: &Requester, key: Key) {
         }
     }
     if roots.is_empty() {
-        say(daemon, requester, key, "No project is known yet: one is, once a conversation has been open in it.", None);
+        say(daemon, requester, key, &format!("{prefix}No project is known yet: one is, once a conversation has been open in it."), None);
         return;
     }
     roots.truncate(20);
-    let rows: Vec<Value> = roots.iter().enumerate().map(|(n, root)| json!([{"text": short(&project_name(root), 40), "callback_data": format!("n:{n}")}])).collect();
+    let rows: Vec<Value> = roots.iter().enumerate().map(|(n, root)| json!([{"text": short(&project_name(root), 40), "callback_data": scope_callback(shared.as_ref(), &format!("n:{n}"))}])).collect();
     keep_picks(daemon, key, roots.into_iter().map(Pick::Project).collect());
-    say(daemon, requester, key, "A new session in which project?", Some(json!({"inline_keyboard": rows})));
+    say(daemon, requester, key, &format!("{prefix}A new session in which project?"), Some(json!({"inline_keyboard": rows})));
 }
 
 fn project_name(root: &str) -> String {
@@ -1242,8 +1516,14 @@ fn picked(daemon: &Daemon, requester: &Requester, key: Key, kind: &str, n: usize
 }
 
 /// A button for each session. A session whose id is too long for Telegram's 64 bytes has none.
-fn keyboard(open: &[OpenSession]) -> Option<Value> {
-    let rows: Vec<Value> = open.iter().filter(|s| s.id.len() + "switch:".len() <= 64).map(|s| json!([{"text": s.title, "callback_data": format!("switch:{}", s.id)}])).collect();
+fn keyboard(open: &[OpenSession], shared: Option<&SharedBot>) -> Option<Value> {
+    let rows: Vec<Value> = open
+        .iter()
+        .filter_map(|s| {
+            let cb = scope_callback(shared, &format!("switch:{}", s.id));
+            (cb.len() <= 64).then(|| json!([{"text": s.title, "callback_data": cb}]))
+        })
+        .collect();
     (!rows.is_empty()).then(|| json!({"inline_keyboard": rows}))
 }
 
@@ -1332,10 +1612,11 @@ fn dashboard(daemon: &Daemon, requester: &Requester, key: Key, bound: Option<&st
         return say(daemon, requester, key, "This chat goes to no session: /switch to one first, and 📊 Dashboard opens its project's dashboard.", None);
     };
     let Some(tunnel) = daemon.tunnel_of(&project) else {
+        let shared = shared_cfg(daemon);
         // The choice by a button (journal#1888): the site at once, ngrok through the agent.
         let choices = json!({"inline_keyboard": [
-            [{"text": "🌐 Through the site", "callback_data": "tun:site"}, {"text": "🔌 My own ngrok", "callback_data": "tun:ngrok"}],
-            [{"text": "✖ Cancel", "callback_data": "tun:cancel"}]
+            [{"text": "🌐 Through the site", "callback_data": scope_callback(shared.as_ref(), "tun:site")}, {"text": "🔌 My own ngrok", "callback_data": scope_callback(shared.as_ref(), "tun:ngrok")}],
+            [{"text": "✖ Cancel", "callback_data": scope_callback(shared.as_ref(), "tun:cancel")}]
         ]});
         return say(
             daemon,
@@ -1417,8 +1698,10 @@ fn service_button(daemon: &Daemon, requester: &Requester, key: Key) {
 
 /// The Service button's menu.
 fn service_menu(daemon: &Daemon, requester: &Requester, key: Key) {
-    let rows: Vec<Value> = SERVICE_MENU.iter().map(|row| json!(row.iter().map(|(text, name)| json!({"text": text, "callback_data": format!("svc:{name}")})).collect::<Vec<_>>())).collect();
-    send_word(daemon, requester, key, "What should the harness do?", Some(json!({"inline_keyboard": rows})));
+    let shared = shared_cfg(daemon);
+    let prefix = node_prefix(shared.as_ref());
+    let rows: Vec<Value> = SERVICE_MENU.iter().map(|row| json!(row.iter().map(|(text, name)| json!({"text": text, "callback_data": scope_callback(shared.as_ref(), &format!("svc:{name}"))})).collect::<Vec<_>>())).collect();
+    send_word(daemon, requester, key, &format!("{prefix}What should the harness do?"), Some(json!({"inline_keyboard": rows})));
 }
 
 fn send_word(daemon: &Daemon, requester: &Requester, key: Key, text: &str, keyboard: Option<Value>) {
@@ -1576,6 +1859,7 @@ fn waited(mut call: impl FnMut() -> Answer) -> Result<Value, String> {
     match answer {
         Answer::Result(value) => Ok(value),
         Answer::Wait(seconds) => Err(format!("Telegram asks to wait {seconds} s before sending")),
+        Answer::Conflict => Err(CONFLICT_MESSAGE.to_string()),
         Answer::Failed(message) => Err(message),
     }
 }
@@ -1591,5 +1875,39 @@ mod done_tests {
         let (back, missing) = reloaded(&asked, &["conv-100-9".to_string(), "conv-200-1".to_string()]);
         assert_eq!((back, missing), (vec!["conv-100-1".to_string()], vec!["conv-200-1".to_string()]), "the same id is not back yet");
         assert_eq!(reloaded(&asked, &[]).1.len(), 2);
+    }
+
+    #[test]
+    fn delayed_ack_watermark_waits_advances_contiguously_and_protects_bursts() {
+        let mut seen = vec![(10, 1_000), (11, 25_000), (12, 50_000)];
+        // At t=35_000 with delay=30_000: only 10 is aged (>=30s), 11 is 10s old -> offset advances to 11.
+        let off = advance_delayed_ack(10, &mut seen, 35_000, 30_000, 3);
+        assert_eq!(off, 11);
+        assert_eq!(seen, vec![(11, 25_000), (12, 50_000)]);
+
+        // At t=60_000: 11 is 35s old, 12 is 10s old -> offset advances to 12.
+        let off = advance_delayed_ack(off, &mut seen, 60_000, 30_000, 2);
+        assert_eq!(off, 12);
+        assert_eq!(seen, vec![(12, 50_000)]);
+
+        // Burst protection: 80 updates all young -> advances past oldest half so queue never stalls.
+        let mut burst: Vec<(i64, u64)> = (100..180).map(|id| (id, 99_000)).collect();
+        let off = advance_delayed_ack(100, &mut burst, 100_000, 60_000, 80);
+        assert_eq!(off, 140);
+        assert_eq!(burst.len(), 40);
+        assert_eq!(burst[0].0, 140);
+    }
+
+    #[test]
+    fn node_scoped_callbacks_route_to_owner_and_detect_other_nodes() {
+        let linux = SharedBot { node: "codefather-server".into(), poll_interval_ms: 10_000, ack_delay_s: 60 };
+        let win = SharedBot { node: "vlad".into(), poll_interval_ms: 10_000, ack_delay_s: 60 };
+        let cb = scope_callback(Some(&win), "switch:sess-w");
+        assert_eq!(cb, "@vlad:switch:sess-w");
+        assert_eq!(unscope_callback(Some(&win), &cb), CallbackTarget::Mine("switch:sess-w"));
+        assert_eq!(unscope_callback(Some(&linux), &cb), CallbackTarget::Other { payload: "switch:sess-w" });
+        // Single-daemon mode leaves callbacks unscoped.
+        assert_eq!(scope_callback(None, "switch:sess-w"), "switch:sess-w");
+        assert_eq!(unscope_callback(None, "switch:sess-w"), CallbackTarget::Mine("switch:sess-w"));
     }
 }
