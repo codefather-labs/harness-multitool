@@ -1,0 +1,46 @@
+{
+  "protocols": [
+    {
+      "name": "creator-one-page-site",
+      "title": "Your own one-page site with a payment button",
+      "description": "A page about you, your links and a way to pay you, published under your own accounts; nobody else holds your keys, and nothing to pay monthly to a middleman.",
+      "url": "https://harness-multitool.dev/protocols/creator-one-page-site",
+      "file_url": "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/creator-one-page-site/PROTOCOL.md"
+    },
+    {
+      "name": "event-landing-rsvp",
+      "title": "Event page with schedule, map link, calendar file and RSVP",
+      "description": "An invitation and landing page for a meetup, workshop, webinar or celebration, with a one-tap calendar `.ics` download and RSVP link.",
+      "url": "https://harness-multitool.dev/protocols/event-landing-rsvp",
+      "file_url": "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/event-landing-rsvp/PROTOCOL.md"
+    },
+    {
+      "name": "personal-cv-portfolio",
+      "title": "Personal CV and printable portfolio page",
+      "description": "A clean CV and portfolio site that reads well on phones and prints cleanly to PDF, published under your own hosting account.",
+      "url": "https://harness-multitool.dev/protocols/personal-cv-portfolio",
+      "file_url": "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/personal-cv-portfolio/PROTOCOL.md"
+    },
+    {
+      "name": "reverse-engineering",
+      "title": "Reverse engineering with REA in Multitool",
+      "description": "Install REA and its open-source dependencies (Node.js, OpenJDK 21, Ghidra PUBLIC) into Multitool for every adapter, then run an evidence-backed reverse-engineering workflow.",
+      "url": "https://harness-multitool.dev/protocols/reverse-engineering",
+      "file_url": "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/reverse-engineering/PROTOCOL.md"
+    },
+    {
+      "name": "service-price-list",
+      "title": "Service menu, price list and booking page",
+      "description": "A clear list of your services, prices, common questions and a direct booking button for a tutor, studio, consultant or craftsperson.",
+      "url": "https://harness-multitool.dev/protocols/service-price-list",
+      "file_url": "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/service-price-list/PROTOCOL.md"
+    },
+    {
+      "name": "telegram-faq-intake-bot",
+      "title": "Telegram FAQ and client intake bot under your own token",
+      "description": "A small Telegram bot that answers common questions with buttons and forwards new client requests straight to you, reading its token only from your local `.env`.",
+      "url": "https://harness-multitool.dev/protocols/telegram-faq-intake-bot",
+      "file_url": "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/telegram-faq-intake-bot/PROTOCOL.md"
+    }
+  ]
+}

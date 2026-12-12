@@ -59,6 +59,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
     ("creator-one-page-site", include_str!("../../../protocols/creator-one-page-site/PROTOCOL.md")),
     ("event-landing-rsvp", include_str!("../../../protocols/event-landing-rsvp/PROTOCOL.md")),
     ("personal-cv-portfolio", include_str!("../../../protocols/personal-cv-portfolio/PROTOCOL.md")),
+    ("reverse-engineering", include_str!("../../../protocols/reverse-engineering/PROTOCOL.md")),
     ("service-price-list", include_str!("../../../protocols/service-price-list/PROTOCOL.md")),
     ("telegram-faq-intake-bot", include_str!("../../../protocols/telegram-faq-intake-bot/PROTOCOL.md")),
 ];
@@ -111,9 +112,66 @@ pub fn find(root: &str, users: Option<&Path>, wanted: &str) -> Result<Found, Str
     })
 }
 
+/// Default live catalogue URL pointing directly to `protocols/index.json` in the public
+/// `harness-multitool` repository so protocol updates reach users without upgrading the binary
+/// (CON-223 amended, journal#2659).
+pub const SITE_CATALOGUE_URL: &str = "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/index.json";
+const MAX_CATALOGUE_BYTES: usize = 256 * 1024;
+
+/// One protocol summary returned by the live site catalogue (`GET /protocols/index.json`).
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct RemoteEntry {
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default, alias = "raw_url")]
+    pub file_url: String,
+}
+
+/// Resolve the live catalogue URL from `MULTITOOL_PROTOCOLS_URL` (default `SITE_CATALOGUE_URL`;
+/// `"off"`, `"0"`, or `"none"` disables remote fetching).
+pub fn catalogue_url_from_env() -> Option<String> {
+    match std::env::var("MULTITOOL_PROTOCOLS_URL") {
+        Ok(v) => {
+            let v = v.trim();
+            if v.is_empty() {
+                Some(SITE_CATALOGUE_URL.to_string())
+            } else if matches!(v.to_ascii_lowercase().as_str(), "off" | "0" | "none") {
+                None
+            } else {
+                Some(v.to_string())
+            }
+        }
+        Err(_) => Some(SITE_CATALOGUE_URL.to_string()),
+    }
+}
+
+/// Rewrite browser blob URLs (GitHub and GitLab) for `.md` files to their raw Markdown URLs.
+fn rewrite_browser_md_url(link: &str) -> String {
+    if let Some(rest) = link.strip_prefix("https://github.com/") {
+        let mut parts = rest.splitn(4, '/');
+        if let (Some(owner), Some(repo), Some("blob"), Some(tail)) = (parts.next(), parts.next(), parts.next(), parts.next())
+            && !owner.is_empty()
+            && !repo.is_empty()
+            && !tail.is_empty()
+        {
+            return format!("https://raw.githubusercontent.com/{owner}/{repo}/{tail}");
+        }
+    }
+    if link.starts_with("https://") && link.contains("/-/blob/") {
+        return link.replacen("/-/blob/", "/-/raw/", 1);
+    }
+    link.to_string()
+}
+
 /// The file a link names: a deep link (https://harness-multitool.dev/protocols/<name>) is its folder,
-/// whose file is `<link>/PROTOCOL.md`; a link to a .md file is itself. https only, but for this machine
-/// (http://127.0.0.1, http://localhost), which tests serve.
+/// whose file is `<link>/PROTOCOL.md`; a link to a .md file is itself (with GitHub/GitLab browser
+/// `blob` URLs rewritten to raw Markdown). https only, but for this machine (http://127.0.0.1,
+/// http://localhost), which tests serve.
 pub fn file_url(link: &str) -> Result<String, String> {
     let link = link.trim();
     let local = link.starts_with("http://127.0.0.1") || link.starts_with("http://localhost");
@@ -121,7 +179,99 @@ pub fn file_url(link: &str) -> Result<String, String> {
         return Err(format!("a protocol's link is https: {link:?}"));
     }
     let link = link.split(['?', '#']).next().unwrap_or(link).trim_end_matches('/');
-    Ok(if link.ends_with(".md") { link.to_string() } else { format!("{link}/{FILE}") })
+    Ok(if link.to_ascii_lowercase().ends_with(".md") { rewrite_browser_md_url(link) } else { format!("{link}/{FILE}") })
+}
+
+/// Fetch the live public protocol catalogue from `url` (default `SITE_CATALOGUE_URL`, 5s timeout,
+/// bounded size). Accepts either `{"protocols": [...]}` or a top-level JSON array `[...]`.
+pub fn fetch_remote_catalogue(url: &str) -> Result<Vec<RemoteEntry>, String> {
+    use std::io::Read;
+    let url = url.trim();
+    let local = url.starts_with("http://127.0.0.1") || url.starts_with("http://localhost");
+    if !url.starts_with("https://") && !local {
+        return Err(format!("a protocol catalogue url is https: {url:?}"));
+    }
+    let agent: ureq::Agent = ureq::Agent::config_builder().timeout_global(Some(std::time::Duration::from_secs(5))).http_status_as_error(false).build().into();
+    let mut response = agent.get(url).call().map_err(|e| format!("fetching {url}: {e}"))?;
+    let status = response.status().as_u16();
+    if status != 200 {
+        return Err(format!("{url} answered {status}"));
+    }
+    let mut bytes = Vec::new();
+    response.body_mut().as_reader().take(MAX_CATALOGUE_BYTES as u64 + 1).read_to_end(&mut bytes).map_err(|e| format!("reading {url}: {e}"))?;
+    if bytes.len() > MAX_CATALOGUE_BYTES {
+        return Err(format!("{url} is over {} KB", MAX_CATALOGUE_BYTES / 1024));
+    }
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| format!("parsing {url}: {e}"))?;
+    let raw_items = if let Some(arr) = parsed.as_array() {
+        arr.clone()
+    } else if let Some(arr) = parsed.get("protocols").and_then(Value::as_array) {
+        arr.clone()
+    } else {
+        return Err(format!("{url}: expected JSON array or {{\"protocols\": [...]}}"));
+    };
+    let mut out = Vec::new();
+    for item in raw_items {
+        if let Ok(entry) = serde_json::from_value::<RemoteEntry>(item)
+            && valid_name(&entry.name).is_ok()
+        {
+            out.push(entry);
+        }
+    }
+    Ok(out)
+}
+
+/// Build the merged protocol list for `protocol_list` with precedence:
+/// `project > user > site > multitool` (offline fallback).
+pub fn list_with_remote(root: &str, users: Option<&Path>, catalogue_url: Option<&str>) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    for found in read_dir(&project_dir(root), "project").into_iter().chain(users.map(|u| read_dir(u, "user")).unwrap_or_default()) {
+        if seen.insert(found.protocol.name.clone()) {
+            out.push(json!({
+                "name": found.protocol.name,
+                "title": found.protocol.title,
+                "description": found.protocol.description,
+                "from": found.from,
+            }));
+        }
+    }
+
+    if let Some(url) = catalogue_url
+        && let Ok(remote) = fetch_remote_catalogue(url)
+    {
+        for entry in remote {
+            if seen.insert(entry.name.clone()) {
+                let mut obj = json!({
+                    "name": entry.name,
+                    "title": if entry.title.is_empty() { entry.name.clone() } else { entry.title },
+                    "description": entry.description,
+                    "from": "site",
+                });
+                if !entry.url.is_empty() {
+                    obj["url"] = Value::String(entry.url);
+                }
+                if !entry.file_url.is_empty() {
+                    obj["file_url"] = Value::String(entry.file_url);
+                }
+                out.push(obj);
+            }
+        }
+    }
+
+    for found in built_in() {
+        if seen.insert(found.protocol.name.clone()) {
+            out.push(json!({
+                "name": found.protocol.name,
+                "title": found.protocol.title,
+                "description": found.protocol.description,
+                "from": found.from,
+            }));
+        }
+    }
+
+    out
 }
 
 /// A protocol fetched by its link: at most 64 KB, and a protocol by the parser, or refused.
@@ -214,7 +364,7 @@ impl Tool for ProtocolList {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "protocol_list".into(),
-            description: "The protocols here (CON-223), each by name, title and description: the project's (.harness/protocols) and the user's (~/.harness/protocols). A protocol is a file of rules and a result a person hands you for one action; it runs only when the person asks for it and approves it (mode__protocol).".into(),
+            description: "The protocols available (CON-223), each by name, title, description and source: the project's (.harness/protocols), the user's (~/.harness/protocols), the live public catalogue from harness-multitool.dev, and built-in fallbacks. A protocol is a file of rules and a result a person hands you for one action; it runs only when the person asks for it and approves it (mode__protocol).".into(),
             schema: json!({"type": "object", "properties": {}}),
         }
     }
@@ -224,11 +374,12 @@ impl Tool for ProtocolList {
     }
 
     fn execute<'a>(&'a self, _input: &'a Value, cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
-        let list: Vec<Value> = library(&cx.root, self.places.users.as_deref())
-            .iter()
-            .map(|f| json!({"name": f.protocol.name, "title": f.protocol.title, "description": f.protocol.description, "from": f.from}))
-            .collect();
-        let text = if list.is_empty() { "No protocols here: none in .harness/protocols of the project or of the user.".to_string() } else { json!({"protocols": list}).to_string() };
+        let list = list_with_remote(&cx.root, self.places.users.as_deref(), catalogue_url_from_env().as_deref());
+        let text = if list.is_empty() {
+            "No protocols here: none in .harness/protocols of the project or of the user.".to_string()
+        } else {
+            json!({"protocols": list}).to_string()
+        };
         Box::pin(std::future::ready(ToolOutput::ok(text)))
     }
 }
@@ -333,7 +484,7 @@ impl Tool for ProtocolWrite {
                 json!({"type": "object", "properties": {"name": {"type": "string"}, "scope": scope, "title": {"type": "string"}, "description": {"type": "string"}, "body": {"type": "string"}}, "required": ["name", "scope"]}),
             ),
             "protocol_get" => (
-                "Download a protocol a person gave you by its link (https://harness-multitool.dev/protocols/<name>, or a link to its PROTOCOL.md) into this project's .harness/protocols/<name>/PROTOCOL.md, and read it. At most 64 KB, and only a valid protocol; a different one of that name already there is kept. It binds nothing: the person approves it first. Asks the user.",
+                "Download a protocol a person gave you by its link (https://harness-multitool.dev/protocols/<name>, a raw .md URL, or a GitHub/GitLab browser blob .md URL) into this project's .harness/protocols/<name>/PROTOCOL.md, and read it. At most 64 KB, and only a valid protocol; a different one of that name already there is kept. It binds nothing: the person approves it first. Asks the user.",
                 json!({"type": "object", "properties": {"link": {"type": "string"}}, "required": ["link"]}),
             ),
             _ => ("Remove a protocol from the library, the project's or the user's by scope: its file goes. A session it binds now keeps its text until it ends. Asks the user.", json!({"type": "object", "properties": {"name": {"type": "string"}, "scope": scope}, "required": ["name", "scope"]})),
@@ -423,14 +574,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    /// A link's file: a deep link's is its PROTOCOL.md; http only for this machine.
+    /// A link's file: a deep link's is its PROTOCOL.md; GitHub/GitLab browser blob .md URLs rewrite to raw; http only for this machine.
     #[test]
     fn a_link_names_its_file() {
         assert_eq!(file_url("https://harness-multitool.dev/protocols/one-page").unwrap(), "https://harness-multitool.dev/protocols/one-page/PROTOCOL.md");
         assert_eq!(file_url("https://harness-multitool.dev/protocols/one-page/?from=ig#x").unwrap(), "https://harness-multitool.dev/protocols/one-page/PROTOCOL.md");
         assert_eq!(file_url("https://x.dev/p/one/PROTOCOL.md").unwrap(), "https://x.dev/p/one/PROTOCOL.md");
+        assert_eq!(
+            file_url("https://github.com/codefather-labs/harness-multitool/blob/main/protocols/reverse-engineering/PROTOCOL.md").unwrap(),
+            "https://raw.githubusercontent.com/codefather-labs/harness-multitool/main/protocols/reverse-engineering/PROTOCOL.md"
+        );
+        assert_eq!(
+            file_url("https://github.com/org/repo/blob/v1.0/custom.md?plain=1#L1").unwrap(),
+            "https://raw.githubusercontent.com/org/repo/v1.0/custom.md"
+        );
+        assert_eq!(
+            file_url("https://gitlab.com/group/sub/project/-/blob/main/protocols/demo/PROTOCOL.md").unwrap(),
+            "https://gitlab.com/group/sub/project/-/raw/main/protocols/demo/PROTOCOL.md"
+        );
         assert!(file_url("http://example.com/p").is_err() && file_url("ftp://x/p").is_err() && file_url("/etc/passwd").is_err());
         assert!(file_url("http://127.0.0.1:9/p").is_ok());
+    }
+
+    /// CON-223 amended (journal#2659): live site catalogue merges with local and built-in protocols
+    /// with precedence project > user > site > multitool, and falls back to built-in when offline.
+    #[test]
+    fn remote_catalogue_fetches_merges_and_falls_back_offline() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let payload = json!({
+            "protocols": [
+                {
+                    "name": "one-page",
+                    "title": "Remote One Page",
+                    "description": "Shadowed by project.",
+                    "url": "https://harness-multitool.dev/protocols/one-page",
+                    "file_url": "https://harness-multitool.dev/protocols/one-page/PROTOCOL.md"
+                },
+                {
+                    "name": "reverse-engineering",
+                    "title": "Live Reverse Engineering",
+                    "description": "From live site.",
+                    "url": "https://harness-multitool.dev/protocols/reverse-engineering",
+                    "file_url": "https://harness-multitool.dev/protocols/reverse-engineering/PROTOCOL.md"
+                },
+                {
+                    "name": "fresh-community-proto",
+                    "title": "Fresh Community Protocol",
+                    "description": "Only on the live site.",
+                    "url": "https://harness-multitool.dev/protocols/fresh-community-proto",
+                    "raw_url": "https://harness-multitool.dev/protocols/fresh-community-proto/PROTOCOL.md"
+                }
+            ]
+        })
+        .to_string();
+        let served = std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap();
+                let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                let (status, body) = match path.as_str() {
+                    "/protocols/index.json" => ("200 OK", payload.clone()),
+                    _ => ("500 Internal Server Error", String::new()),
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            }
+        });
+
+        let root = temp("remote-list");
+        let root_s = root.to_string_lossy().into_owned();
+        let proj = project_dir(&root_s).join("one-page");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::write(proj.join(FILE), GOOD).unwrap();
+
+        let live_url = format!("http://127.0.0.1:{port}/protocols/index.json");
+        let merged = list_with_remote(&root_s, None, Some(&live_url));
+        let find_entry = |n: &str| merged.iter().find(|v| v["name"] == n).cloned().expect(n);
+
+        // Precedence: project wins over site
+        assert_eq!(find_entry("one-page")["from"], "project");
+        assert_eq!(find_entry("one-page")["title"], "A page");
+        // Site wins over multitool built-in and carries url/file_url
+        assert_eq!(find_entry("reverse-engineering")["from"], "site");
+        assert_eq!(find_entry("reverse-engineering")["title"], "Live Reverse Engineering");
+        assert_eq!(find_entry("reverse-engineering")["url"], "https://harness-multitool.dev/protocols/reverse-engineering");
+        // Site-only protocol appears with raw_url aliased into file_url
+        assert_eq!(find_entry("fresh-community-proto")["from"], "site");
+        assert_eq!(find_entry("fresh-community-proto")["file_url"], "https://harness-multitool.dev/protocols/fresh-community-proto/PROTOCOL.md");
+        // Built-in protocols not on the mock site still appear as multitool fallback
+        assert_eq!(find_entry("creator-one-page-site")["from"], "multitool");
+
+        // Offline / 500 fallback: still returns local + built-in cleanly without failing
+        let broken_url = format!("http://127.0.0.1:{port}/broken");
+        let fallback = list_with_remote(&root_s, None, Some(&broken_url));
+        assert!(fallback.iter().any(|v| v["name"] == "one-page" && v["from"] == "project"));
+        assert!(fallback.iter().any(|v| v["name"] == "reverse-engineering" && v["from"] == "multitool"));
+        assert!(!fallback.iter().any(|v| v["name"] == "fresh-community-proto"));
+
+        served.join().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// journal#2096, journal#2097: a deep link from a server is fetched, checked and put into the
@@ -484,6 +729,16 @@ mod tests {
         names.sort();
         assert_eq!(names, folders, "add the new folder to BUILT_IN");
         assert_eq!(built_in().len(), BUILT_IN.len(), "each one reads");
+        let index_text = std::fs::read_to_string(dir.join("index.json")).expect("protocols/index.json exists");
+        let index_val: Value = serde_json::from_str(&index_text).expect("protocols/index.json is valid JSON");
+        let mut index_names: Vec<String> = index_val["protocols"]
+            .as_array()
+            .expect("protocols array")
+            .iter()
+            .filter_map(|v| v["name"].as_str().map(str::to_string))
+            .collect();
+        index_names.sort();
+        assert_eq!(index_names, folders, "keep protocols/index.json in sync with protocols/");
         let root = temp("built-in");
         let all = library(&root.to_string_lossy(), None);
         assert!(all.iter().any(|f| f.protocol.name == "creator-one-page-site" && f.from == "multitool"));
