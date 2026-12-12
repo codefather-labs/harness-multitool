@@ -3814,7 +3814,19 @@ impl Live {
                         if !on {
                             c.session.mcp_off.push(name.clone());
                         }
-                        config::save(&c)
+                        config::save(&c)?;
+                        if self.real {
+                            let note = {
+                                let urls = self.urls.clone();
+                                std::sync::Arc::new(move |tab: u64| callback_note(&urls, tab))
+                            };
+                            let host = host_for(note, self.reload_asked.clone(), selection_summary(&c.session));
+                            let (root, data) = (self.root.clone(), config::data_dir()?);
+                            let for_link = c.session.clone();
+                            let session = c.session.clone();
+                            let _ = self.sessions.configure(&root, &for_link, || harness_session::with_host(session, root.clone(), data, host));
+                        }
+                        Ok(())
                     });
                     if let Err(error) = saved && let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
                         s.tools.status = format!("Could not save: {error}");
@@ -3828,10 +3840,21 @@ impl Live {
                             &|name| std::env::var(name).ok(),
                         );
                         config::save(&c)?;
+                        if self.real {
+                            let note = {
+                                let urls = self.urls.clone();
+                                std::sync::Arc::new(move |tab: u64| callback_note(&urls, tab))
+                            };
+                            let host = host_for(note, self.reload_asked.clone(), selection_summary(&c.session));
+                            let (root, data) = (self.root.clone(), config::data_dir()?);
+                            let for_link = c.session.clone();
+                            let session = c.session.clone();
+                            let _ = self.sessions.configure(&root, &for_link, || harness_session::with_host(session, root.clone(), data, host));
+                        }
                         Ok((added, refreshed, c.session.mcp_servers.len()))
                     }) {
                         Ok((added, refreshed, total)) => format!(
-                            "Updated: {added} added, {refreshed} refreshed ({total} in multitool). Applies on session restart."
+                            "Updated: {added} added, {refreshed} refreshed ({total} in multitool). Applies on new tab / restart."
                         ),
                         Err(error) => format!("Could not update MCP servers: {error}"),
                     };

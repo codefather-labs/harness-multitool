@@ -85,7 +85,9 @@ pub fn tool_safe(name: &str) -> String {
 }
 
 fn json_file(path: &Path) -> Option<Value> {
-    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+    let raw = std::fs::read_to_string(path).ok()?;
+    // Strip UTF-8 BOM (common on Windows when files are written by PowerShell 5.1 / Notepad).
+    serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()
 }
 
 /// `${NAME}` and `${NAME:-default}` in `text`, from `vars`; a name it does not know is left.
@@ -573,6 +575,11 @@ mod tests {
         assert_eq!(tool_safe("plugin:a b:c"), "plugin_a_b_c");
         let vars = |n: &str| (n == "A").then(|| "1".to_string());
         assert_eq!(expand("x${A}y${B}z${B:-2}${", &vars), "x1y${B}z2${");
+        // Windows PowerShell / Notepad UTF-8 BOM must not break JSON discovery (CON-237).
+        let t = tempfile::tempdir().unwrap();
+        let p = t.path().join("bom.json");
+        std::fs::write(&p, "\u{feff}{\"mcpServers\":{\"rea\":{\"command\":\"npx.cmd\"}}}").unwrap();
+        assert_eq!(json_file(&p).unwrap()["mcpServers"]["rea"]["command"], "npx.cmd");
     }
 
     #[test]
