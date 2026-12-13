@@ -126,6 +126,14 @@ pub struct Telegram {
     /// (default: 60).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ack_delay_secs: Option<u64>,
+    /// Master Hub WebSocket listen address (CON-239, e.g. `"0.0.0.0:40726"`): instant long-poll
+    /// with fan-out to connected Slave peer daemons.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_listen: Option<String>,
+    /// Slave Peer WebSocket URL (CON-239, e.g. `"ws://192.168.0.102:40726/telegram/hub"`):
+    /// receives Telegram updates from the Master Hub instead of calling `getUpdates`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1093,11 +1101,22 @@ pub fn telegram() -> Option<harness_daemon::telegram::Config> {
     let file = load().map(|c| c.telegram).unwrap_or_default();
     let token = std::env::var("MULTITOOL_TELEGRAM_TOKEN").ok().filter(|t| !t.is_empty()).or(file.token.clone())?;
     let local_server = local_server(&file);
-    let shared = file.shared_bot.then(|| harness_daemon::telegram::SharedBot {
-        node: file.node.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(harness_daemon::telegram::default_node_name),
-        poll_interval_ms: file.poll_interval_secs.unwrap_or(10).max(1) * 1000,
-        ack_delay_s: file.ack_delay_secs.unwrap_or(60),
-    });
+    let node_name = || file.node.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(harness_daemon::telegram::default_node_name);
+    let shared = if let Some(url) = file.hub_url.clone().filter(|u| !u.trim().is_empty()) {
+        Some(harness_daemon::telegram::SharedBot { node: node_name(), role: harness_daemon::telegram::HubRole::Peer { url } })
+    } else if let Some(listen) = file.hub_listen.clone().filter(|l| !l.trim().is_empty()) {
+        Some(harness_daemon::telegram::SharedBot { node: node_name(), role: harness_daemon::telegram::HubRole::Hub { listen } })
+    } else if file.shared_bot {
+        Some(harness_daemon::telegram::SharedBot {
+            node: node_name(),
+            role: harness_daemon::telegram::HubRole::ShortPoll {
+                poll_interval_ms: file.poll_interval_secs.unwrap_or(10).max(1) * 1000,
+                ack_delay_s: file.ack_delay_secs.unwrap_or(60),
+            },
+        })
+    } else {
+        None
+    };
     Some(harness_daemon::telegram::Config {
         base_url: file.base_url.unwrap_or_else(|| "https://api.telegram.org".to_string()),
         token: harness_api::Secret::new(token),

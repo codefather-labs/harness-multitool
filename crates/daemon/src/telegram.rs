@@ -30,16 +30,25 @@ const MAX_CAPTION: usize = 1024;
 /// How long a file the user sent is kept (CON-160).
 const KEEP_RECEIVED: Duration = Duration::from_secs(30 * 24 * 3600);
 
-/// Multi-daemon shared-bot polling settings (CON-238): short-polling with delayed `offset` ACK
-/// and strict non-target filtering so several daemons can share one Telegram bot token.
+/// Multi-daemon coordination transport (CON-238 / CON-239).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HubRole {
+    /// CON-238: independent short-polling with delayed `offset` ACK.
+    ShortPoll { poll_interval_ms: u64, ack_delay_s: u64 },
+    /// CON-239: Master Hub — instant long-poll (`getUpdates`) + WebSocket fan-out to Slave peers.
+    Hub { listen: String },
+    /// CON-239: Slave Peer — receives raw Telegram updates over WebSocket from Master Hub,
+    /// never calls `getUpdates`.
+    Peer { url: String },
+}
+
+/// Multi-daemon shared-bot settings (CON-238 / CON-239).
 #[derive(Clone, Debug)]
 pub struct SharedBot {
     /// Human-readable machine/daemon label shown in discovery menus and encoded in button prefixes.
     pub node: String,
-    /// Interval between short-poll `getUpdates(timeout=0)` calls, in milliseconds (default 10_000).
-    pub poll_interval_ms: u64,
-    /// Seconds an update stays unconfirmed on Telegram before advancing `offset` (default 60).
-    pub ack_delay_s: u64,
+    /// Coordination role (`ShortPoll`, `Hub`, or `Peer`).
+    pub role: HubRole,
 }
 
 /// Default node name for `shared_bot` mode when `[telegram] node` is unset.
@@ -239,6 +248,12 @@ pub(crate) struct Channel {
     naming_mini_app: Option<Key>,
     /// The local Bot API server it runs and polls (CON-207); stopped with the channel.
     server: Option<crate::bot_server::Running>,
+    /// Master Hub WebSocket server (CON-239/CON-240), active only in `HubRole::Hub`.
+    hub: Option<Arc<crate::telegram_hub::HubServer>>,
+    /// Slave Peer mesh state (CON-240), active only in `HubRole::Peer`.
+    peer_mesh: Option<Arc<crate::telegram_hub::PeerMesh>>,
+    /// Whether the Slave Peer WebSocket is currently connected to Master Hub (CON-239).
+    hub_connected: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// One thing a button of /open or /new stands for.
@@ -246,6 +261,8 @@ pub(crate) struct Channel {
 enum Pick {
     /// A known conversation: its id, root and title.
     Conversation { session: String, root: String, title: String },
+    /// A closed conversation on a remote Slave peer (CON-240).
+    RemoteConversation { node: String, root: String, title: String },
     /// A project to start a new session in.
     Project(String),
     /// An open window to close (CON-192): its id, and its agents and project as said.
@@ -280,15 +297,69 @@ impl Channel {
     pub(crate) fn new(config: Config) -> Channel {
         let timeout = Duration::from_secs(config.poll_timeout_s + 10);
         let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout)).build().into();
-        Channel { config, agent, kept: Kept::default(), reply_to: None, delivered: 0, ignored: 0, last_error: None, say_error: None, plans: Default::default(), picks: Default::default(), reloading: None, exiting: Vec::new(), naming_mini_app: None, server: None }
+        Channel {
+            config,
+            agent,
+            kept: Kept::default(),
+            reply_to: None,
+            delivered: 0,
+            ignored: 0,
+            last_error: None,
+            say_error: None,
+            plans: Default::default(),
+            picks: Default::default(),
+            reloading: None,
+            exiting: Vec::new(),
+            naming_mini_app: None,
+            server: None,
+            hub: None,
+            peer_mesh: None,
+            hub_connected: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        }
+    }
+
+    pub(crate) fn local_node(&self) -> Option<String> {
+        self.config.shared.as_ref().map(|s| s.node.clone())
+    }
+
+    pub(crate) fn hub_handle(&self) -> Option<Arc<crate::telegram_hub::HubServer>> {
+        self.hub.clone()
+    }
+
+    pub(crate) fn peer_mesh_handle(&self) -> Option<Arc<crate::telegram_hub::PeerMesh>> {
+        self.peer_mesh.clone()
+    }
+
+    pub(crate) fn remote_agents(&self) -> Vec<Value> {
+        if let Some(h) = &self.hub {
+            h.remote_agents()
+        } else if let Some(p) = &self.peer_mesh {
+            p.remote_agents()
+        } else {
+            Vec::new()
+        }
+    }
+
+    pub(crate) fn remote_known(&self) -> Vec<(String, crate::known::Known)> {
+        self.hub.as_ref().map_or_else(Vec::new, |h| h.remote_known())
     }
 
     pub(crate) fn status(&self) -> Value {
+        let role = match self.config.shared.as_ref().map(|s| &s.role) {
+            None => "single",
+            Some(HubRole::ShortPoll { .. }) => "short_poll",
+            Some(HubRole::Hub { .. }) => "hub",
+            Some(HubRole::Peer { .. }) => "peer",
+        };
         json!({
             "on": true,
             "server": if self.server.is_some() { "local" } else { "cloud" },
+            "role": role,
             "shared_bot": self.config.shared.is_some(),
             "node": self.config.shared.as_ref().map(|s| s.node.as_str()),
+            "hub_port": self.hub.as_ref().map(|h| h.port()),
+            "peers": self.hub.as_ref().map(|h| h.peer_count()),
+            "hub_connected": matches!(self.config.shared.as_ref().map(|s| &s.role), Some(HubRole::Peer { .. })).then(|| self.hub_connected.load(Ordering::SeqCst)),
             "delivered": self.delivered,
             "ignored": self.ignored,
             "can_reply": self.reply_target().is_some(),
@@ -348,6 +419,9 @@ impl Channel {
 
     /// Stops the local Bot API server, if one runs (CON-207).
     pub(crate) fn stop_server(&mut self) {
+        if let Some(hub) = self.hub.take() {
+            hub.stop();
+        }
         self.server = None;
     }
 
@@ -623,43 +697,124 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
     }
     kept.bot = Some(bot);
     let mut offset = kept.offset;
-    let (timeout, allowed, shared) = {
+    let (timeout, allowed, shared, hub_connected) = {
         let mut channel = daemon.telegram.lock().expect("telegram");
         let channel = channel.as_mut().expect("just seen");
         channel.kept = kept;
-        (channel.config.poll_timeout_s, channel.config.allowed_users.clone(), channel.config.shared.clone())
+        (channel.config.poll_timeout_s, channel.config.allowed_users.clone(), channel.config.shared.clone(), channel.hub_connected.clone())
     };
-    let _ = requester.call(
-        "setMyCommands",
-        &json!({"commands": [
-            {"command": "agents", "description": "The open sessions"},
-            {"command": "switch", "description": "Send this chat to another session"},
-            {"command": "unbind", "description": "Unbind this chat from its session"},
-            {"command": "whoami", "description": "The session this chat goes to"},
-            {"command": "nick", "description": "Name the session of this chat"},
-            {"command": "id", "description": "Your Telegram user id"},
-            {"command": "open", "description": "Known conversations: switch, or open a closed one"},
-            {"command": "new", "description": "A new session in a project, in a new window"},
-            {"command": "reload", "description": "Reload every open window"},
-            {"command": "exit", "description": "Close a multitool window, as /exit in it does"},
-            {"command": "restart", "description": "Restart the daemon"},
-            {"command": "service", "description": "The harness's controls, as buttons"},
-        ]}),
-    );
+    let is_peer = matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Peer { .. }));
+    if !is_peer {
+        let _ = requester.call(
+            "setMyCommands",
+            &json!({"commands": [
+                {"command": "agents", "description": "The open sessions"},
+                {"command": "switch", "description": "Send this chat to another session"},
+                {"command": "unbind", "description": "Unbind this chat from its session"},
+                {"command": "whoami", "description": "The session this chat goes to"},
+                {"command": "nick", "description": "Name the session of this chat"},
+                {"command": "id", "description": "Your Telegram user id"},
+                {"command": "open", "description": "Known conversations: switch, or open a closed one"},
+                {"command": "new", "description": "A new session in a project, in a new window"},
+                {"command": "reload", "description": "Reload every open window"},
+                {"command": "exit", "description": "Close a multitool window, as /exit in it does"},
+                {"command": "restart", "description": "Restart the daemon"},
+                {"command": "service", "description": "The harness's controls, as buttons"},
+            ]}),
+        );
+    }
     let started = std::time::Instant::now();
+
+    // Shared callbacks for CON-240 cross-machine agent mesh (list local agents + deliver remote agent_send).
+    let list_agents: crate::telegram_hub::ListAgentsFn = {
+        let daemon = daemon.clone();
+        Arc::new(move || daemon.conversations().map_or_else(Vec::new, |h| h.list_agents()))
+    };
+    let list_known: crate::telegram_hub::ListKnownFn = {
+        let daemon = daemon.clone();
+        Arc::new(move || {
+            daemon.note_known();
+            crate::known::load(&daemon.data_dir.join("daemon")).into_iter().take(20).collect()
+        })
+    };
+    let deliver_agent: crate::telegram_hub::DeliverFn = {
+        let daemon = daemon.clone();
+        Arc::new(move |to, from, text| {
+            let host = daemon.conversations().ok_or_else(|| "no conversations are hosted here".to_string())?;
+            host.deliver_agent_message(to, from, text)
+        })
+    };
+
+    // CON-239/CON-240 Slave Peer mode: never calls getUpdates; receives updates & agent RPCs over WS from Master Hub.
+    if let Some(SharedBot { node, role: HubRole::Peer { url } }) = &shared {
+        let mesh = Arc::new(crate::telegram_hub::PeerMesh::new(node.clone()));
+        daemon.with_channel(|c| c.peer_mesh = Some(mesh.clone()));
+        let daemon_idle = daemon.clone();
+        let req_idle = requester.clone();
+        let daemon_upd = daemon.clone();
+        let req_upd = requester.clone();
+        let daemon_err = daemon.clone();
+        crate::telegram_hub::run_peer_loop(
+            url,
+            &requester.token,
+            &hub_connected,
+            &mesh,
+            list_agents,
+            list_known,
+            deliver_agent,
+            || current() && !daemon.channels_stopped.load(Ordering::Relaxed),
+            move || {
+                say_done(&daemon_idle, &req_idle, started);
+                release_held(&daemon_idle, &req_idle);
+            },
+            move |update| {
+                if let Some(id) = update["update_id"].as_i64() {
+                    let _ = take(&daemon_upd, &req_upd, &update, id, &allowed);
+                }
+            },
+            move |err| {
+                daemon_err.with_channel(|c| c.last_error = err);
+            },
+        );
+        return;
+    }
+
+    // CON-239/CON-240 Master Hub mode: start WebSocket fan-out & agent mesh server alongside instant long-polling.
+    let hub: Option<Arc<crate::telegram_hub::HubServer>> = if let Some(SharedBot { node, role: HubRole::Hub { listen } }) = &shared {
+        match crate::telegram_hub::HubServer::start(listen, &requester.token, node.clone(), list_agents, deliver_agent) {
+            Ok(server) => {
+                let server = Arc::new(server);
+                daemon.with_channel(|c| c.hub = Some(server.clone()));
+                Some(server)
+            }
+            Err(why) => {
+                daemon.with_channel(|c| c.last_error = Some(why));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let is_short_poll = matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::ShortPoll { .. }));
     let mut consecutive_conflicts: u32 = 0;
     while current() && !daemon.channels_stopped.load(Ordering::Relaxed) {
         say_done(&daemon, &requester, started);
         release_held(&daemon, &requester);
         // With nothing to deliver to, nothing is taken, so nothing is confirmed and lost.
-        if daemon.listening_window().is_none() && daemon.conversations().is_none_or(|host| host.open_sessions().is_empty()) {
+        // In Hub mode, keep polling whenever any Slave peer is connected even if Master has 0 local sessions.
+        let has_peers = hub.as_ref().is_some_and(|h| h.peer_count() > 0);
+        if !has_peers && daemon.listening_window().is_none() && daemon.conversations().is_none_or(|host| host.open_sessions().is_empty()) {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
-        let poll_timeout = if shared.is_some() { 0 } else { timeout };
+        let poll_timeout = if is_short_poll { 0 } else { timeout };
         let answer = requester.call("getUpdates", &json!({"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "callback_query"]}));
         // Replaced while it waited: what came is the new one's to take.
         if !current() {
+            if let Some(h) = &hub {
+                h.stop();
+            }
             return;
         }
         let updates = match answer {
@@ -672,7 +827,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                 continue;
             }
             Answer::Conflict => {
-                if shared.is_some() {
+                if is_short_poll {
                     consecutive_conflicts = consecutive_conflicts.saturating_add(1);
                     if consecutive_conflicts > 5 {
                         daemon.with_channel(|c| c.last_error = Some(CONFLICT_MESSAGE.to_string()));
@@ -693,7 +848,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         };
         daemon.with_channel(|c| c.last_error = None);
         let list = updates.as_array().cloned().unwrap_or_default();
-        if let Some(s) = &shared {
+        if let Some(SharedBot { role: HubRole::ShortPoll { poll_interval_ms, ack_delay_s }, .. }) = &shared {
             let batch_len = list.len();
             let now = now_ms();
             let mut changed = false;
@@ -707,7 +862,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                 changed = true;
                 let _ = take(&daemon, &requester, &update, id, &allowed);
             }
-            let delay_ms = s.ack_delay_s.saturating_mul(1000);
+            let delay_ms = ack_delay_s.saturating_mul(1000);
             let mut next_offset = offset;
             daemon.with_channel(|c| {
                 next_offset = advance_delayed_ack(offset, &mut c.kept.seen_ids, now, delay_ms, batch_len);
@@ -721,7 +876,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                 save_kept(&daemon);
             }
             // Sleep in small slices so reload/shutdown stays responsive even at 10 s intervals.
-            let target = std::time::Instant::now() + Duration::from_millis(jittered_ms(s.poll_interval_ms));
+            let target = std::time::Instant::now() + Duration::from_millis(jittered_ms(*poll_interval_ms));
             while current() && !daemon.channels_stopped.load(Ordering::Relaxed) && std::time::Instant::now() < target {
                 let rem = target.saturating_duration_since(std::time::Instant::now());
                 std::thread::sleep(rem.min(Duration::from_millis(100)));
@@ -733,13 +888,19 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         }
         for update in list {
             let Some(id) = update["update_id"].as_i64() else { continue };
-            if !take(&daemon, &requester, &update, id, &allowed) {
+            if let Some(h) = &hub {
+                h.broadcast(&update);
+                let _ = take(&daemon, &requester, &update, id, &allowed);
+            } else if !take(&daemon, &requester, &update, id, &allowed) {
                 break; // Nothing to deliver to: this one stays unconfirmed.
             }
             offset = id + 1;
             daemon.with_channel(|c| c.kept.offset = offset);
             save_kept(&daemon);
         }
+    }
+    if let Some(h) = &hub {
+        h.stop();
     }
 }
 
@@ -935,12 +1096,19 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
     let prefix = node_prefix(shared.as_ref());
     let bound = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| c.bound_session(key));
     let is_bound = bound.is_some();
-    // The Service button's own text: never for a session (CON-169).
+    // The Service button's own text: never for a session (CON-169, CON-239).
+    // In Hub+Peer mode, the Master Hub answers once in every topic (bound or unbound) with
+    // universal unscoped svc:* buttons, while Peers stay silent so there is never a duplicate menu.
     if text.trim() == SERVICE {
-        if shared.is_some() && !is_bound {
-            return true;
+        let should_answer = match shared.as_ref().map(|s| &s.role) {
+            None => true,
+            Some(HubRole::Hub { .. }) => true,
+            Some(HubRole::Peer { .. }) => false,
+            Some(HubRole::ShortPoll { .. }) => is_bound,
+        };
+        if should_answer {
+            service_menu(daemon, requester, key);
         }
-        service_menu(daemon, requester, key);
         return true;
     }
     let mut words = text.split_whitespace();
@@ -948,26 +1116,84 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
     let name = first.split('@').next().unwrap_or(first);
     let rest = words.collect::<Vec<_>>().join(" ");
     let open = daemon.conversations().map_or_else(Vec::new, |h| h.open_sessions());
+    let is_hub = matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Hub { .. }));
+    let is_peer = matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Peer { .. }));
+    let remote_agents = if is_hub {
+        daemon.telegram.lock().expect("telegram").as_ref().map_or_else(Vec::new, |c| c.remote_agents())
+    } else {
+        Vec::new()
+    };
     let list = || {
+        if is_hub {
+            let mut lines = Vec::new();
+            let mut n = 0usize;
+            let local_tag = shared.as_ref().map(|s| s.node.as_str()).unwrap_or("hub");
+            for s in &open {
+                n += 1;
+                let cur = if bound.as_deref() == Some(s.id.as_str()) { " (current)" } else { "" };
+                lines.push(format!("{n}. [{local_tag}] {}{cur}", s.title));
+            }
+            for a in &remote_agents {
+                let Some(id) = a["id"].as_str() else { continue };
+                let node = a["node"].as_str().unwrap_or("peer");
+                let title = a["nick"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| a["title"].as_str().filter(|s| !s.is_empty()))
+                    .or_else(|| a["folder"].as_str().and_then(|f| Path::new(f).file_name().and_then(|n| n.to_str())))
+                    .unwrap_or(id);
+                n += 1;
+                lines.push(format!("{n}. [{node}] {title}"));
+            }
+            if lines.is_empty() {
+                return "No session is open.".to_string();
+            }
+            return format!("Open sessions:\n{}", lines.join("\n"));
+        }
         if open.is_empty() {
             return format!("{prefix}No session is open.");
         }
         let lines: Vec<String> = open.iter().enumerate().map(|(i, s)| format!("{}. {}{}", i + 1, s.title, if bound.as_deref() == Some(s.id.as_str()) { " (current)" } else { "" })).collect();
         format!("{prefix}Open sessions:\n{}", lines.join("\n"))
     };
-    let kb = || keyboard(&open, shared.as_ref());
-    // Topic-scoped commands: in shared_bot mode, only the daemon owning this chat/topic answers.
-    if shared.is_some() && !is_bound && matches!(name, "/dashboard" | "/miniapp" | "/whoami" | "/nick" | "/reload" | "/restart" | "/exit" | "/service" | "/unbind") {
+    let kb = || {
+        if is_hub {
+            return unified_keyboard(&open, shared.as_ref(), &remote_agents);
+        }
+        keyboard(&open, shared.as_ref())
+    };
+    // Topic-scoped commands: in multi-daemon mode, only the daemon owning this chat/topic answers
+    // (except /service, where Master Hub answers once in any topic per CON-239).
+    if name == "/service" {
+        let should_answer = match shared.as_ref().map(|s| &s.role) {
+            None => true,
+            Some(HubRole::Hub { .. }) => true,
+            Some(HubRole::Peer { .. }) => false,
+            Some(HubRole::ShortPoll { .. }) => is_bound,
+        };
+        if should_answer {
+            service_button(daemon, requester, key);
+            service_menu(daemon, requester, key);
+        }
+        return true;
+    }
+    if shared.is_some() && !is_bound && matches!(name, "/dashboard" | "/miniapp" | "/whoami" | "/nick" | "/reload" | "/restart" | "/exit" | "/unbind") {
         return true;
     }
     match name {
         "/start" => {
-            say(daemon, requester, key, &list(), kb());
-            if shared.is_none() {
-                service_button(daemon, requester, key);
+            if !is_peer {
+                say(daemon, requester, key, &list(), kb());
+                if shared.is_none() {
+                    service_button(daemon, requester, key);
+                }
             }
         }
-        "/agents" => say(daemon, requester, key, &list(), kb()),
+        "/agents" => {
+            if !is_peer {
+                say(daemon, requester, key, &list(), kb());
+            }
+        }
         "/unbind" => {
             let removed = daemon.telegram.lock().expect("telegram").as_mut().is_some_and(|c| c.unbind(key));
             if removed {
@@ -1035,7 +1261,11 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
             service_menu(daemon, requester, key);
         }
         "/new" => new_list(daemon, requester, key),
-        "/switch" if rest.is_empty() => say(daemon, requester, key, &list(), kb()),
+        "/switch" if rest.is_empty() => {
+            if !is_peer {
+                say(daemon, requester, key, &list(), kb());
+            }
+        }
         "/switch" => {
             // In shared_bot mode, allow optional `<node> <query>` prefix and silently ignore
             // non-matching queries (which likely target another daemon).
@@ -1425,11 +1655,61 @@ pub fn exits_settled(asked: &[(Key, std::time::Instant, String, String)], open: 
 }
 
 /// /open: the known conversations by project, the one open most lately first (CON-167).
+/// In Hub+Peer mode (CON-240), Master merges local and connected Slave histories into ONE message
+/// while Peers stay silent so Telegram never gets separate lists per machine.
 fn open_list(daemon: &Daemon, requester: &Requester, key: Key) {
     let shared = shared_cfg(daemon);
-    let prefix = node_prefix(shared.as_ref());
+    if matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Peer { .. })) {
+        return;
+    }
+    let is_hub = matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Hub { .. }));
     let open = daemon.note_known();
     let known = crate::known::load(&daemon.data_dir.join("daemon"));
+    if is_hub {
+        let local_node = shared.as_ref().map(|s| s.node.clone()).unwrap_or_else(|| "hub".into());
+        let (remote_agents, remote_known) = daemon.telegram.lock().expect("telegram").as_ref().map_or_else(|| (Vec::new(), Vec::new()), |c| (c.remote_agents(), c.remote_known()));
+        let mut combined: Vec<(String, bool, crate::known::Known)> = Vec::new();
+        for k in known {
+            let is_open = open.iter().any(|s| s.id == k.session);
+            combined.push((local_node.clone(), is_open, k));
+        }
+        for (node, k) in remote_known {
+            let is_open = remote_agents.iter().any(|a| a["node"].as_str() == Some(node.as_str()) && a["id"].as_str() == Some(k.session.as_str()));
+            combined.push((node, is_open, k));
+        }
+        combined.sort_by_key(|(_, is_open, k)| (std::cmp::Reverse(*is_open), std::cmp::Reverse(k.last_open_ms)));
+        combined.truncate(20);
+        if combined.is_empty() {
+            say(daemon, requester, key, "No conversation is known yet: one is, once it has been open in a window.", None);
+            return;
+        }
+        let mut lines = vec!["Conversations (newest first):".to_string()];
+        let mut rows = Vec::new();
+        let mut picks = Vec::new();
+        for (n, (node, is_open, k)) in combined.into_iter().enumerate() {
+            let mark = if is_open { "open" } else { "closed" };
+            let is_local = node == local_node;
+            lines.push(format!("{}. [{node}] {} · {} · {mark}", n + 1, k.project(), k.title));
+            let verb = if is_open { "Switch" } else { "Open" };
+            let label = format!("{verb} {}. [{node}] {}", n + 1, short(&k.title, 22));
+            let cb = if !is_local && is_open {
+                let direct = format!("@{}:switch:{}", node_tag(&node), k.session);
+                if direct.len() <= 64 { direct } else { scope_callback(shared.as_ref(), &format!("o:{n}")) }
+            } else {
+                scope_callback(shared.as_ref(), &format!("o:{n}"))
+            };
+            rows.push(json!([{"text": label, "callback_data": cb}]));
+            if is_local {
+                picks.push(Pick::Conversation { session: k.session, root: k.root, title: k.title });
+            } else {
+                picks.push(Pick::RemoteConversation { node, root: k.root, title: k.title });
+            }
+        }
+        keep_picks(daemon, key, picks);
+        say(daemon, requester, key, &lines.join("\n"), Some(json!({"inline_keyboard": rows})));
+        return;
+    }
+    let prefix = node_prefix(shared.as_ref());
     if known.is_empty() {
         say(daemon, requester, key, &format!("{prefix}No conversation is known yet: one is, once it has been open in a window."), None);
         return;
@@ -1453,7 +1733,14 @@ fn open_list(daemon: &Daemon, requester: &Requester, key: Key) {
 /// /new: the known projects, for a new session in a new window (CON-167).
 fn new_list(daemon: &Daemon, requester: &Requester, key: Key) {
     let shared = shared_cfg(daemon);
-    let prefix = node_prefix(shared.as_ref());
+    if matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Peer { .. })) {
+        return;
+    }
+    let prefix = if matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Hub { .. })) {
+        String::new()
+    } else {
+        node_prefix(shared.as_ref())
+    };
     daemon.note_known();
     let mut roots: Vec<String> = Vec::new();
     for k in crate::known::load(&daemon.data_dir.join("daemon")) {
@@ -1504,6 +1791,9 @@ fn picked(daemon: &Daemon, requester: &Requester, key: Key, kind: &str, n: usize
             };
             say(daemon, requester, key, &what, None);
         }
+        ("o", Pick::RemoteConversation { node, root, title }) => {
+            say(daemon, requester, key, &format!("[{node}] {title} is closed: open multitool in {root} on {node}."), None);
+        }
         ("n", Pick::Project(root)) => {
             let what = match crate::terminal::open(terminal.as_deref(), &root, &["--new"]) {
                 Ok(how) => format!("Opening a new session in {} ({how}).", project_name(&root)),
@@ -1527,9 +1817,43 @@ fn keyboard(open: &[OpenSession], shared: Option<&SharedBot>) -> Option<Value> {
     (!rows.is_empty()).then(|| json!({"inline_keyboard": rows}))
 }
 
+/// Unified Master Hub keyboard (CON-240): combines Master's own open sessions and all connected
+/// Slave peers' sessions into ONE inline keyboard with `@<node_tag>:switch:<id>` callbacks so
+/// `/agents` and `💬 Sessions` never duplicate messages.
+fn unified_keyboard(open: &[OpenSession], shared: Option<&SharedBot>, remote_agents: &[Value]) -> Option<Value> {
+    let local_node = shared.map(|s| s.node.as_str()).unwrap_or("hub");
+    let mut rows: Vec<Value> = Vec::new();
+    for s in open {
+        let cb = scope_callback(shared, &format!("switch:{}", s.id));
+        if cb.len() <= 64 {
+            rows.push(json!([{"text": format!("[{local_node}] {}", s.title), "callback_data": cb}]));
+        }
+    }
+    for a in remote_agents {
+        let Some(id) = a["id"].as_str() else { continue };
+        let node = a["node"].as_str().unwrap_or("peer");
+        let title = a["nick"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .or_else(|| a["title"].as_str().filter(|s| !s.is_empty()))
+            .or_else(|| a["folder"].as_str().and_then(|f| Path::new(f).file_name().and_then(|n| n.to_str())))
+            .unwrap_or(id);
+        let cb = format!("@{}:switch:{id}", node_tag(node));
+        if cb.len() <= 64 {
+            rows.push(json!([{"text": format!("[{node}] {title}"), "callback_data": cb}]));
+        }
+    }
+    (!rows.is_empty()).then(|| json!({"inline_keyboard": rows}))
+}
+
 /// The channel's own word to a chat. A failure loses no message of the user's; it shows in the status.
 fn say(daemon: &Daemon, requester: &Requester, key: Key, text: &str, keyboard: Option<Value>) {
     send_word(daemon, requester, key, text, keyboard);
+    // In Slave Peer mode, only the Master Hub manages the persistent Service button (CON-239/240).
+    let is_peer = matches!(shared_cfg(daemon).as_ref().map(|s| &s.role), Some(HubRole::Peer { .. }));
+    if is_peer {
+        return;
+    }
     // A chat's first word from the bot brings the Service button (CON-169).
     let first = daemon.telegram.lock().expect("telegram").as_mut().is_some_and(|c| {
         let first = !c.kept.shown_keyboard.contains(&key);
@@ -1697,11 +2021,36 @@ fn service_button(daemon: &Daemon, requester: &Requester, key: Key) {
 }
 
 /// The Service button's menu.
+/// In Hub mode (CON-239), all `svc:*` callbacks are unscoped so `svc:agents`/`svc:open`/`svc:new`
+/// reach every connected daemon and topic-scoped actions (`dashboard`, `whoami`, `reload`,
+/// `restart`, `exit`) are handled automatically by whichever daemon owns the topic.
+/// In ShortPoll mode, discovery actions (`agents`, `open`, `new`) are also unscoped.
 fn service_menu(daemon: &Daemon, requester: &Requester, key: Key) {
     let shared = shared_cfg(daemon);
-    let prefix = node_prefix(shared.as_ref());
-    let rows: Vec<Value> = SERVICE_MENU.iter().map(|row| json!(row.iter().map(|(text, name)| json!({"text": text, "callback_data": scope_callback(shared.as_ref(), &format!("svc:{name}"))})).collect::<Vec<_>>())).collect();
-    send_word(daemon, requester, key, &format!("{prefix}What should the harness do?"), Some(json!({"inline_keyboard": rows})));
+    let is_hub = matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::Hub { .. }));
+    let header = if is_hub {
+        "What should the harness do?".to_string()
+    } else {
+        format!("{}What should the harness do?", node_prefix(shared.as_ref()))
+    };
+    let rows: Vec<Value> = SERVICE_MENU
+        .iter()
+        .map(|row| {
+            json!(row
+                .iter()
+                .map(|(text, name)| {
+                    let raw = format!("svc:{name}");
+                    let cb = if is_hub || matches!(*name, "agents" | "open" | "new") {
+                        raw
+                    } else {
+                        scope_callback(shared.as_ref(), &raw)
+                    };
+                    json!({"text": text, "callback_data": cb})
+                })
+                .collect::<Vec<_>>())
+        })
+        .collect();
+    send_word(daemon, requester, key, &header, Some(json!({"inline_keyboard": rows})));
 }
 
 fn send_word(daemon: &Daemon, requester: &Requester, key: Key, text: &str, keyboard: Option<Value>) {
@@ -1900,8 +2249,8 @@ mod done_tests {
 
     #[test]
     fn node_scoped_callbacks_route_to_owner_and_detect_other_nodes() {
-        let linux = SharedBot { node: "codefather-server".into(), poll_interval_ms: 10_000, ack_delay_s: 60 };
-        let win = SharedBot { node: "vlad".into(), poll_interval_ms: 10_000, ack_delay_s: 60 };
+        let linux = SharedBot { node: "codefather-server".into(), role: HubRole::ShortPoll { poll_interval_ms: 10_000, ack_delay_s: 60 } };
+        let win = SharedBot { node: "vlad".into(), role: HubRole::ShortPoll { poll_interval_ms: 10_000, ack_delay_s: 60 } };
         let cb = scope_callback(Some(&win), "switch:sess-w");
         assert_eq!(cb, "@vlad:switch:sess-w");
         assert_eq!(unscope_callback(Some(&win), &cb), CallbackTarget::Mine("switch:sess-w"));

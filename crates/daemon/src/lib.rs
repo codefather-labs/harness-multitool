@@ -29,6 +29,7 @@ pub mod memory;
 pub mod socket;
 pub mod stepdebug;
 pub mod telegram;
+pub mod telegram_hub;
 pub mod trackers;
 pub mod games;
 pub mod hand_db;
@@ -196,6 +197,49 @@ pub trait ConversationHost: Send + Sync {
     /// back to normal mode. False if it is not open.
     fn pipeline_end(&self, _session: &str) -> bool {
         false
+    }
+    /// Local open agents (nick, id, adapter, model, folder, running) for Master-Slave mesh sync (CON-240).
+    fn list_agents(&self) -> Vec<Value> {
+        Vec::new()
+    }
+    /// Delivers a cross-machine `agent_send` message (CON-240) to a local session resolved by id or
+    /// nick, framed as external data (`agent:<from>`, INV-12).
+    fn deliver_agent_message(&self, _to: &str, _from: &str, _text: &str) -> Result<Value, String> {
+        Err("no conversations are hosted here".to_string())
+    }
+}
+
+/// Cross-machine agent mesh bridge implemented by `Daemon` and consumed by `DaemonHost` (CON-240).
+pub trait MeshBridge: Send + Sync {
+    fn local_node(&self) -> Option<String>;
+    fn remote_agents(&self) -> Vec<Value>;
+    fn send_to_remote(&self, to_node: &str, to: &str, from_name: &str, text: &str) -> Result<Value, String>;
+}
+
+impl MeshBridge for Daemon {
+    fn local_node(&self) -> Option<String> {
+        self.telegram.lock().expect("telegram").as_ref().and_then(|c| c.local_node())
+    }
+
+    fn remote_agents(&self) -> Vec<Value> {
+        self.telegram.lock().expect("telegram").as_ref().map_or_else(Vec::new, |c| c.remote_agents())
+    }
+
+    fn send_to_remote(&self, to_node: &str, to: &str, from_name: &str, text: &str) -> Result<Value, String> {
+        let (hub, peer) = {
+            let guard = self.telegram.lock().expect("telegram");
+            match guard.as_ref() {
+                Some(c) => (c.hub_handle(), c.peer_mesh_handle()),
+                None => (None, None),
+            }
+        };
+        if let Some(hub) = hub {
+            hub.send_to_remote(to_node, to, from_name, text)
+        } else if let Some(peer) = peer {
+            peer.send_to_remote(to_node, to, from_name, text)
+        } else {
+            Err("cross-machine agent mesh requires Master Hub or Slave Peer mode (CON-239/CON-240)".to_string())
+        }
     }
 }
 
@@ -1320,6 +1364,7 @@ impl Daemon {
         if let Some(remote) = self.remote.lock().expect("remote").take() {
             remote.stop();
         }
+        self.stop_channels();
         // The public listener's thread waits for a request: woken, it sees the stop and leaves,
         // and its port is free for the next daemon (CON-215).
         if let Some(public) = self.public_server.upgrade() {

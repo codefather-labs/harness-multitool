@@ -408,6 +408,8 @@ pub struct DaemonHost {
     pending_switches: Mutex<HashMap<(String, u64), PendingModelSwitch>>,
     /// Model switches currently rebinding, awaiting `FromSession::Synced` for wakeup or rollback (CON-232).
     active_switches: Mutex<HashMap<(String, u64), ActiveModelSwitch>>,
+    /// Cross-machine agent mesh bridge (CON-240), wired by the CLI daemon startup.
+    mesh: Mutex<Option<Arc<dyn harness_daemon::MeshBridge>>>,
     wake: Condvar,
     data_dir: PathBuf,
     make_host: MakeHost,
@@ -1196,12 +1198,15 @@ impl DaemonHost {
         self.nicks.lock().expect("nicks").get(session).cloned().unwrap_or_else(|| crate::title_of(&self.data_dir.to_string_lossy(), &window.root, session))
     }
 
-    /// Each open conversation on this machine (CON-99).
+    /// Each open conversation on this machine (CON-99) and connected mesh nodes (CON-240).
     fn agent_list(&self, windows: &HashMap<String, Window>, asking: Option<&str>) -> Value {
         // A slave has one contact (CON-100).
         let only = asking.and_then(|session| self.orchestra.lock().expect("orchestra").slaves.get(session).cloned());
+        let mesh = self.mesh.lock().expect("mesh").clone();
+        let local_node = mesh.as_ref().and_then(|m| m.local_node());
         let stored = self.conversations.lock().expect("conversations");
         let nicks = self.nicks.lock().expect("nicks");
+        let data = self.data_dir.to_string_lossy();
         let mut agents = Vec::new();
         for window in windows.values().filter(|w| w.reachable()) {
             for (_, session) in window.sessions.open() {
@@ -1209,15 +1214,30 @@ impl DaemonHost {
                     continue;
                 }
                 let choice = stored.get(&session);
-                agents.push(json!({
-                    "nick": nicks.get(&session),
+                let nick = nicks.get(&session);
+                let title = nick.cloned().unwrap_or_else(|| crate::title_of(&data, &window.root, &session));
+                let mut entry = json!({
+                    "nick": nick,
+                    "title": title,
                     "id": session,
                     "adapter": choice.map(|c| c.provider.as_str()),
                     "model": choice.map(|c| c.model.as_str()),
                     "folder": window.root,
                     "running": window.sessions.runs(&session),
-                }));
+                });
+                if let Some(node) = &local_node
+                    && let Some(obj) = entry.as_object_mut()
+                {
+                    obj.insert("node".into(), json!(node));
+                }
+                agents.push(entry);
             }
+        }
+        // Orchestra slaves (CON-100) only see their own orchestrator, never remote mesh nodes.
+        if only.is_none()
+            && let Some(mesh) = mesh
+        {
+            agents.extend(mesh.remote_agents());
         }
         json!({"agents": agents})
     }
@@ -1314,22 +1334,61 @@ impl DaemonHost {
             let from = self.name_of(window, &session);
             (session, from)
         };
-        let target = self.resolve_agent(windows, to)?;
-        if target == sender {
-            return Err("that is you: an agent does not message itself".to_string());
-        }
-        let (sender_is_slave, to_own_slave) = {
-            let mut orchestra = self.orchestra.lock().expect("orchestra");
-            let master = orchestra.slaves.get(&sender).cloned();
-            if let Some(master) = &master {
-                if *master != target {
-                    return Err(format!("you answer to {} alone: an agent of an orchestra messages only its orchestrator", master));
-                }
-                orchestra.told.insert(sender.clone());
+        let local_target = self.resolve_agent(windows, to);
+        if let Ok(target) = local_target {
+            if target == sender {
+                return Err("that is you: an agent does not message itself".to_string());
             }
-            (master.is_some(), orchestra.slaves.get(&target) == Some(&sender))
+            let (sender_is_slave, to_own_slave) = {
+                let mut orchestra = self.orchestra.lock().expect("orchestra");
+                let master = orchestra.slaves.get(&sender).cloned();
+                if let Some(master) = &master {
+                    if *master != target {
+                        return Err(format!("you answer to {} alone: an agent of an orchestra messages only its orchestrator", master));
+                    }
+                    orchestra.told.insert(sender.clone());
+                }
+                (master.is_some(), orchestra.slaves.get(&target) == Some(&sender))
+            };
+            let _ = sender_is_slave;
+            {
+                let mut sent = self.a2a_sent.lock().expect("a2a");
+                let times = sent.entry(sender).or_default();
+                while times.front().is_some_and(|at| at.elapsed() > SEND_WINDOW) {
+                    times.pop_front();
+                }
+                if times.len() >= MAX_SENDS {
+                    return Err(format!("{MAX_SENDS} messages to other agents in 10 minutes is the limit: wait, or say so to the user"));
+                }
+                times.push_back(Instant::now());
+            }
+            for window in windows.values_mut().filter(|w| w.reachable()) {
+                if let Some((their_tab, _)) = window.sessions.open().into_iter().find(|(_, s)| *s == target) {
+                    let queued = window.sessions.runs(&target);
+                    if to_own_slave {
+                        // The orchestrator stands for the user there.
+                        window.sessions.prompt(their_tab, text.to_string());
+                    } else {
+                        window.sessions.inbound(their_tab, format!("agent:{from}"), text.to_string());
+                    }
+                    return Ok(json!({"delivered_to": target, "queued": queued}));
+                }
+            }
+            return Err(format!("no open conversation {to}"));
+        }
+        // Not found locally: try cross-machine Master-Slave mesh (CON-240).
+        let local_err = local_target.unwrap_err();
+        if let Some(master) = self.orchestra.lock().expect("orchestra").slaves.get(&sender).cloned() {
+            return Err(format!("you answer to {} alone: an agent of an orchestra messages only its orchestrator", master));
+        }
+        let Some(mesh) = self.mesh.lock().expect("mesh").clone() else {
+            return Err(local_err);
         };
-        let _ = sender_is_slave;
+        let remote = mesh.remote_agents();
+        if remote.is_empty() {
+            return Err(local_err);
+        }
+        let (to_node, remote_target) = harness_daemon::telegram_hub::resolve_remote_target(to, &remote)?;
         {
             let mut sent = self.a2a_sent.lock().expect("a2a");
             let times = sent.entry(sender).or_default();
@@ -1341,19 +1400,7 @@ impl DaemonHost {
             }
             times.push_back(Instant::now());
         }
-        for window in windows.values_mut().filter(|w| w.reachable()) {
-            if let Some((their_tab, _)) = window.sessions.open().into_iter().find(|(_, s)| *s == target) {
-                let queued = window.sessions.runs(&target);
-                if to_own_slave {
-                    // The orchestrator stands for the user there.
-                    window.sessions.prompt(their_tab, text.to_string());
-                } else {
-                    window.sessions.inbound(their_tab, format!("agent:{from}"), text.to_string());
-                }
-                return Ok(json!({"delivered_to": target, "queued": queued}));
-            }
-        }
-        Err(format!("no open conversation {to}"))
+        mesh.send_to_remote(&to_node, &remote_target, &from, text)
     }
 
     /// A nick, any case, or an id, among what is open.
@@ -1385,7 +1432,7 @@ impl DaemonHost {
     }
 
     pub fn new(data_dir: &Path, make_host: MakeHost) -> Arc<DaemonHost> {
-        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), pending_switches: Mutex::new(HashMap::new()), active_switches: Mutex::new(HashMap::new()), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host });
+        let host = Arc::new(DaemonHost { last_pump: Mutex::new(Instant::now()), ended_seq: Mutex::new(HashMap::new()), agent_checks: Mutex::new(HashMap::new()), agent_check_every: agent_check_every(std::env::var("MULTITOOL_AGENT_CHECK_SECS").ok()), program_words: Mutex::new(Vec::new()), next_ask: Default::default(), windows: Mutex::new(HashMap::new()), left: Mutex::new(HashMap::new()), nicks: Mutex::new(read_nicks(data_dir)), conversations: Mutex::new(read_conversations(data_dir)), a2a_sent: Mutex::default(), orchestra: Mutex::new(read_orchestra(data_dir)), rooms: Mutex::new(crate::rooms::Rooms::new(Some(&data_dir.join("rooms")))), pending_switches: Mutex::new(HashMap::new()), active_switches: Mutex::new(HashMap::new()), mesh: Mutex::new(None), wake: Condvar::new(), data_dir: data_dir.to_path_buf(), make_host });
         let pump = host.clone();
         std::thread::spawn(move || {
             loop {
@@ -1394,6 +1441,11 @@ impl DaemonHost {
             }
         });
         host
+    }
+
+    /// Attaches the daemon's cross-machine Master-Slave mesh bridge (CON-240).
+    pub fn set_mesh(&self, mesh: Arc<dyn harness_daemon::MeshBridge>) {
+        *self.mesh.lock().expect("mesh") = Some(mesh);
     }
 
     /// Takes what the sessions said and queues it for their windows.
@@ -1906,6 +1958,45 @@ impl ConversationHost for DaemonHost {
             }
         }
         false
+    }
+
+    fn list_agents(&self) -> Vec<Value> {
+        let windows = self.windows.lock().expect("windows");
+        let stored = self.conversations.lock().expect("conversations");
+        let nicks = self.nicks.lock().expect("nicks");
+        let data = self.data_dir.to_string_lossy();
+        let mut agents = Vec::new();
+        for window in windows.values().filter(|w| w.reachable()) {
+            for (_, session) in window.sessions.open() {
+                let choice = stored.get(&session);
+                let nick = nicks.get(&session);
+                let title = nick.cloned().unwrap_or_else(|| crate::title_of(&data, &window.root, &session));
+                agents.push(json!({
+                    "nick": nick,
+                    "title": title,
+                    "id": session,
+                    "adapter": choice.map(|c| c.provider.as_str()),
+                    "model": choice.map(|c| c.model.as_str()),
+                    "folder": window.root,
+                    "running": window.sessions.runs(&session),
+                }));
+            }
+        }
+        agents
+    }
+
+    fn deliver_agent_message(&self, to: &str, from: &str, text: &str) -> Result<Value, String> {
+        let mut windows = self.windows.lock().expect("windows");
+        let target = self.resolve_agent(&windows, to)?;
+        for window in windows.values_mut().filter(|w| w.reachable()) {
+            if let Some((their_tab, _)) = window.sessions.open().into_iter().find(|(_, s)| *s == target) {
+                let queued = window.sessions.runs(&target);
+                window.sessions.inbound(their_tab, format!("agent:{from}"), text.to_string());
+                self.wake.notify_all();
+                return Ok(json!({"delivered_to": target, "queued": queued}));
+            }
+        }
+        Err(format!("no open conversation {to}"))
     }
 
     fn notify(&self, session: &str, label: &str, text: &str) -> bool {

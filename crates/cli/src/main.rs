@@ -1080,6 +1080,7 @@ fn main() -> Result<()> {
             // The conversations run here, whichever window asks (ADR 0024).
             let make_host: harness_session::remote::MakeHost = std::sync::Arc::new(|settings, note, reload| host_for(note, reload, selection_summary(settings)));
             let host = harness_session::remote::DaemonHost::new(&dir, make_host);
+            host.set_mesh(daemon.clone());
             // A member's sessions run on their own server profile, made here if it is missing
             // (CON-225 as amended, journal#2216 p.1).
             daemon.host_conversations(host);

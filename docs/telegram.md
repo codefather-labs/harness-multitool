@@ -123,7 +123,7 @@ The chat is told when the window has gone (`✅ Окно закрыто`), or th
 
 ## Specs and decisions
 
-- [Constraints](spec/constraints.md): CON-52, CON-87, CON-88, CON-89, CON-124, CON-156, CON-158, CON-159, CON-160, CON-161, CON-163, CON-167, CON-168, CON-169, CON-238.
+- [Constraints](spec/constraints.md): CON-52, CON-87, CON-88, CON-89, CON-124, CON-156, CON-158, CON-159, CON-160, CON-161, CON-163, CON-167, CON-168, CON-169, CON-238, CON-239, CON-240.
 - [ADR 0026](decisions/0026-profiles.md): Telegram and voice are shared by every profile.
 - [Terminal UI: Telegram](tui.md#telegram), and [The daemon](daemon.md), which carries the channel.
 - [Tools and modes](tools.md): `telegram_send`.
@@ -138,9 +138,40 @@ Telegram's cloud Bot API lets a bot fetch files of at most 20 MB and send files 
 
 `multitool telegram server status` says what is built, configured and running. Without the server, or its credentials, everything stays on the cloud server, and a file over 20 MB is answered with what to do.
 
-## Multiple daemons sharing one bot (CON-238)
+## Multiple daemons sharing one bot (CON-238, CON-239)
 
-Several `multitool` daemons on different machines (for example a Linux server and a Windows desktop) can share the same Telegram bot token without competing for updates by enabling `shared_bot = true` in `[telegram]` (`~/.harness/shared.toml`) on **every** participating daemon:
+Several `multitool` daemons on different machines (for example a Linux server and a Windows desktop) can share the same Telegram bot token without competing for updates. Two modes are supported:
+
+### Master-Slave Fan-Out Hub (CON-239, recommended — instant <200 ms latency)
+
+One **Master** daemon runs instant Telegram long-polling (`getUpdates`, `timeout = 25`, immediate `offset` ACK) and broadcasts every incoming `Update` over an authenticated WebSocket (`/telegram/hub`) to any number of **Slave** peer daemons on your LAN/VPN. Slaves never call `getUpdates` (zero HTTP 409 conflicts) and send outbound replies directly to the Telegram Bot API.
+
+Master (`~/.harness/shared.toml` on Linux `192.168.0.102`):
+
+```toml
+[telegram]
+allowed_users = [123456789]
+node = "linux"
+hub_listen = "0.0.0.0:40726"
+```
+
+Slave (`~/.harness/shared.toml` on Windows `192.168.0.106`):
+
+```toml
+[telegram]
+allowed_users = [123456789]
+node = "windows"
+hub_url = "ws://192.168.0.102:40726/telegram/hub"
+```
+
+- **Authentication:** the WebSocket handshake uses `Authorization: Bearer <sha256("multitool-telegram-hub:" + bot_token)>` — derived automatically on both sides from the shared bot token, without sending the raw bot token over the LAN.
+- **Universal `🛠 Service` & unified `💬 Sessions`:** in Hub+Peer mode, the Master answers `🛠 Service` / `/service` once in every topic (including brand-new unbound topics), and answers `/agents` / `💬 Sessions` with **one** unified message combining local and connected Slave sessions (`[linux]`, `[windows]`, …) so replies never duplicate. Topic-scoped actions (`📊 Dashboard`, `❓ Which session`, `🔄 Reload`, `♻️ Restart`, `🚪 Exit`) are handled strictly by whichever daemon owns that topic.
+- **Cross-machine agent mesh (CON-240):** the same `/telegram/hub` WebSocket syncs open agents across connected machines so `agent_list` and `agent_send` work seamlessly between Linux, Windows, and any other peer daemon ([Agents](agents.md#talking-across-machines-con-240)).
+- **Strict non-target filtering & handoff:** messages, files, and voice notes in topics not bound to a daemon are silently ignored before downloading or transcribing. Tapping another node's `switch` or `open` button in a bound topic automatically unbinds the previous daemon; `/unbind` explicitly releases a binding.
+
+### Network-free fallback: Short-Polling with Delayed ACK (CON-238)
+
+When daemons cannot reach each other over LAN/VPN, set `shared_bot = true` in `[telegram]` (`~/.harness/shared.toml`) on **every** participating daemon:
 
 ```toml
 [telegram]

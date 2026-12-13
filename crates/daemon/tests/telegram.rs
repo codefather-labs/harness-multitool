@@ -289,6 +289,8 @@ struct FakeHost {
     /// The windows with their sessions, for Exit (CON-192), and the exits asked.
     open_windows: Mutex<Vec<OpenWindow>>,
     exits: Mutex<Vec<(String, String)>>,
+    /// Cross-machine `agent_send` deliveries: `(session_id, label, text)` (CON-240).
+    a2a: Mutex<Vec<(String, String, String)>>,
 }
 
 impl ConversationHost for FakeHost {
@@ -336,6 +338,34 @@ impl ConversationHost for FakeHost {
             self.got.lock().unwrap().push((session.to_string(), text.to_string()));
         }
         open
+    }
+    fn list_agents(&self) -> Vec<Value> {
+        self.open
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| {
+                json!({
+                    "nick": s.nick.clone().or_else(|| Some(s.title.clone())),
+                    "title": s.title,
+                    "id": s.id,
+                    "adapter": "claude-code",
+                    "model": "test",
+                    "folder": s.root,
+                    "running": false,
+                })
+            })
+            .collect()
+    }
+    fn deliver_agent_message(&self, to: &str, from: &str, text: &str) -> Result<Value, String> {
+        let open = self.open.lock().unwrap();
+        let found = open
+            .iter()
+            .find(|s| s.id == to || s.nick.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(to)) || s.title.eq_ignore_ascii_case(to))
+            .ok_or_else(|| format!("no open conversation goes by {to}"))?;
+        let id = found.id.clone();
+        self.a2a.lock().unwrap().push((id.clone(), format!("agent:{from}"), text.to_string()));
+        Ok(json!({"delivered_to": id, "queued": false}))
     }
     fn notify(&self, session: &str, _: &str, text: &str) -> bool {
         self.notices.lock().unwrap().push((session.to_string(), text.to_string()));
@@ -1029,7 +1059,7 @@ fn the_dashboard_button_opens_the_project_through_its_tunnel() {
 /// transient 409 overlaps silently, and advance `offset` once updates age past `ack_delay_s`.
 #[test]
 fn two_daemons_share_one_bot_without_conflicts_and_ignore_foreign_topics() {
-    use harness_daemon::telegram::SharedBot;
+    use harness_daemon::telegram::{HubRole, SharedBot};
     let (url, fake) = fake_api();
 
     let start_peer = |node: &str, sess_id: &str, sess_title: &str| {
@@ -1038,7 +1068,7 @@ fn two_daemons_share_one_bot_without_conflicts_and_ignore_foreign_topics() {
         let host = Arc::new(FakeHost { open: Mutex::new(vec![session(sess_id, sess_title)]), ..Default::default() });
         daemon.host_conversations(host.clone());
         let mut cfg = config(&url, &[42]);
-        cfg.shared = Some(SharedBot { node: node.into(), poll_interval_ms: 40, ack_delay_s: 1 });
+        cfg.shared = Some(SharedBot { node: node.into(), role: HubRole::ShortPoll { poll_interval_ms: 40, ack_delay_s: 1 } });
         daemon.start_telegram(cfg);
         let client = Client::find(data.path()).unwrap();
         (data, daemon, host, client)
@@ -1101,4 +1131,191 @@ fn two_daemons_share_one_bot_without_conflicts_and_ignore_foreign_topics() {
 
     // 6. Delayed-ACK advances offset past 9 once aged >= 1 s.
     until("delayed ack advanced past 9", || fake.lock().unwrap().offsets.iter().any(|&o| o >= 10));
+}
+
+/// CON-239: Master Hub runs instant long-poll and fans out raw Telegram updates over WS
+/// `/telegram/hub` to connected Slave peers; Slaves never call `getUpdates`, `🛠 Service` works
+/// in unbound and bound topics alike with universal `svc:agents`/`svc:open`/`svc:new` discovery,
+/// and topic-scoped commands/messages route strictly to the owning daemon.
+#[test]
+fn master_hub_fans_out_updates_to_slave_peer_instantly() {
+    use harness_daemon::telegram::{HubRole, SERVICE, SharedBot};
+    let (url, fake) = fake_api();
+
+    // Start Master Hub ("linux") on an ephemeral loopback port.
+    let data_m = tempfile::tempdir().unwrap();
+    let daemon_m = Daemon::start(data_m.path(), 0).unwrap();
+    let host_m = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { root: "/linux/proj".into(), ..session("s-linux", "Linux Arch") }]), ..Default::default() });
+    daemon_m.host_conversations(host_m.clone());
+    let mut cfg_m = config(&url, &[42]);
+    cfg_m.shared = Some(SharedBot { node: "linux".into(), role: HubRole::Hub { listen: "127.0.0.1:0".into() } });
+    daemon_m.start_telegram(cfg_m);
+    let client_m = Client::find(data_m.path()).unwrap();
+
+    until("master hub bound port", || client_m.stats().unwrap()["telegram"]["hub_port"].as_u64().is_some());
+    let hub_port = client_m.stats().unwrap()["telegram"]["hub_port"].as_u64().unwrap() as u16;
+    let hub_ws_url = format!("ws://127.0.0.1:{hub_port}{}", harness_daemon::telegram_hub::PATH);
+
+    // Start Slave Peer ("win") pointing at the Master Hub — and give it an unreachable Bot API
+    // ONLY for getUpdates? No, Slave still uses Bot API for sendMessage, so give it the same mock
+    // API and verify Master's immediate offset ACK means getUpdates is never called by Slave
+    // (we also verify Slave's role == "peer" and hub_connected == true).
+    let data_s = tempfile::tempdir().unwrap();
+    let daemon_s = Daemon::start(data_s.path(), 0).unwrap();
+    let host_s = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { root: "C:\\win\\skyrim".into(), ..session("s-win", "Skyrim Agent") }]), ..Default::default() });
+    daemon_s.host_conversations(host_s.clone());
+    let mut cfg_s = config(&url, &[42]);
+    cfg_s.shared = Some(SharedBot { node: "win".into(), role: HubRole::Peer { url: hub_ws_url.clone() } });
+    daemon_s.start_telegram(cfg_s);
+    let client_s = Client::find(data_s.path()).unwrap();
+
+    until("slave connected to master hub", || {
+        client_m.stats().unwrap()["telegram"]["peers"] == 1
+            && client_s.stats().unwrap()["telegram"]["hub_connected"] == true
+            && client_m.stats().unwrap()["telegram"]["role"] == "hub"
+            && client_s.stats().unwrap()["telegram"]["role"] == "peer"
+    });
+
+    // 1. Unbound Topic 50 (e.g. brand-new "Skyrim" topic): tapping 🛠 Service makes Master reply
+    //    ONCE with the menu containing unscoped svc:agents / svc:open / svc:new.
+    fake.lock().unwrap().updates.push(message(1, -100, Some(50), SERVICE));
+    until("master answered Service in unbound topic", || {
+        fake.lock().unwrap().sent.iter().any(|b| b["message_thread_id"] == 50 && b["text"] == "What should the harness do?")
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    let svc_menus: Vec<Value> = fake.lock().unwrap().sent.iter().filter(|b| b["message_thread_id"] == 50 && b["text"] == "What should the harness do?").cloned().collect();
+    assert_eq!(svc_menus.len(), 1, "only Master should send the Service menu");
+    let kb = svc_menus[0]["reply_markup"]["inline_keyboard"].to_string();
+    assert!(kb.contains("\"svc:agents\""), "svc:agents must be unscoped: {kb}");
+    assert!(kb.contains("\"svc:open\""), "svc:open must be unscoped: {kb}");
+    assert!(kb.contains("\"svc:new\""), "svc:new must be unscoped: {kb}");
+
+    // Wait until Master has received Slave's agents_sync so the unified Sessions menu includes both.
+    until("master synced slave agents", || daemon_m.remote_agents().iter().any(|a| a["id"] == "s-win"));
+
+    // 2. Tapping unscoped svc:agents makes Master send ONE unified message listing BOTH [linux] and [win] (no duplicates!).
+    let tap_topic = |id: i64, topic: i64, data: &str| json!({"update_id": id, "callback_query": {"id": format!("q{id}"), "from": {"id": 42}, "data": data, "message": {"chat": {"id": -100}, "message_thread_id": topic, "message_id": id}}});
+    fake.lock().unwrap().updates.push(tap_topic(2, 50, "svc:agents"));
+    until("unified sessions message sent", || {
+        fake.lock().unwrap().sent.iter().any(|b| {
+            b["message_thread_id"] == 50
+                && b["text"].as_str().is_some_and(|t| t.contains("[linux]") && t.contains("[win]"))
+                && b["reply_markup"].to_string().contains("@linux:switch:s-linux")
+                && b["reply_markup"].to_string().contains("@win:switch:s-win")
+        })
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    let session_replies: Vec<Value> = fake.lock().unwrap().sent.iter().filter(|b| b["message_thread_id"] == 50 && b["text"].as_str().is_some_and(|t| t.contains("Open sessions:"))).cloned().collect();
+    assert_eq!(session_replies.len(), 1, "Sessions must send ONE unified message, not duplicates: {session_replies:?}");
+
+    // 3. Bind Topic 50 -> win and Topic 10 -> linux.
+    fake.lock().unwrap().updates.push(tap_topic(3, 50, "@win:switch:s-win"));
+    fake.lock().unwrap().updates.push(tap_topic(4, 10, "@linux:switch:s-linux"));
+    until("both bound", || {
+        let texts = said(&fake);
+        texts.iter().any(|t| t.contains("[win] This chat now goes to Skyrim Agent."))
+            && texts.iter().any(|t| t.contains("[linux] This chat now goes to Linux Arch."))
+    });
+
+    // 4. Messages route exclusively to the owning daemon; Master ACKed offset immediately (>=5).
+    fake.lock().unwrap().updates.push(message(5, -100, Some(50), "mod skyrim"));
+    fake.lock().unwrap().updates.push(message(6, -100, Some(10), "build linux"));
+    until("routed exclusively", || host_s.got.lock().unwrap().len() == 1 && host_m.got.lock().unwrap().len() == 1);
+    std::thread::sleep(Duration::from_millis(120));
+    assert_eq!(*host_s.got.lock().unwrap(), vec![("s-win".into(), "mod skyrim".into())]);
+    assert_eq!(*host_m.got.lock().unwrap(), vec![("s-linux".into(), "build linux".into())]);
+    assert!(fake.lock().unwrap().offsets.iter().any(|&o| o >= 7), "Master must ACK offsets immediately");
+
+    // 5. Topic-scoped button (svc:whoami) in Topic 50 (owned by win) is answered ONLY by [win].
+    fake.lock().unwrap().updates.push(tap_topic(7, 50, "svc:whoami"));
+    until("win answered whoami", || said(&fake).iter().any(|t| t.contains("[win] This chat goes to Skyrim Agent.")));
+    std::thread::sleep(Duration::from_millis(120));
+    assert!(!said(&fake).iter().any(|t| t.contains("[linux] This chat goes to")), "linux must not answer whoami for win's topic");
+
+    // 6. Tapping svc:open sends ONE unified Conversations list merging [linux] and [win] (no duplicates).
+    fake.lock().unwrap().updates.push(tap_topic(8, 50, "svc:open"));
+    until("unified open list sent", || {
+        fake.lock().unwrap().sent.iter().any(|b| {
+            b["message_thread_id"] == 50
+                && b["text"].as_str().is_some_and(|t| t.contains("Conversations (newest first):") && t.contains("[linux]") && t.contains("[win]"))
+        })
+    });
+    std::thread::sleep(Duration::from_millis(120));
+    let open_replies: Vec<Value> = fake.lock().unwrap().sent.iter().filter(|b| b["message_thread_id"] == 50 && b["text"].as_str().is_some_and(|t| t.contains("Conversations (newest first):"))).cloned().collect();
+    assert_eq!(open_replies.len(), 1, "Open must send ONE unified message, not duplicates: {open_replies:?}");
+    assert_eq!(client_m.stats().unwrap()["telegram"]["last_error"], Value::Null);
+    assert_eq!(client_s.stats().unwrap()["telegram"]["last_error"], Value::Null);
+}
+
+/// CON-240: Master and Slave daemons sync their open agent rosters over `/telegram/hub` and
+/// exchange cross-machine `agent_send` messages (Master -> Slave and Slave -> Master) framed as
+/// external data (`agent:<from>@<node>`), cleaning up disconnected peers immediately.
+#[test]
+fn master_and_slave_agents_list_and_message_across_machines() {
+    use harness_daemon::telegram::{HubRole, SharedBot};
+    use harness_daemon::telegram_hub::resolve_remote_target;
+    let (url, _fake) = fake_api();
+
+    let data_m = tempfile::tempdir().unwrap();
+    let daemon_m = Daemon::start(data_m.path(), 0).unwrap();
+    let host_m = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { nick: Some("linux-arch".into()), ..session("s-linux", "linux-arch") }]), ..Default::default() });
+    daemon_m.host_conversations(host_m.clone());
+    let mut cfg_m = config(&url, &[42]);
+    cfg_m.shared = Some(SharedBot { node: "linux".into(), role: HubRole::Hub { listen: "127.0.0.1:0".into() } });
+    daemon_m.start_telegram(cfg_m);
+    let client_m = Client::find(data_m.path()).unwrap();
+
+    until("master hub bound", || client_m.stats().unwrap()["telegram"]["hub_port"].as_u64().is_some());
+    let hub_port = client_m.stats().unwrap()["telegram"]["hub_port"].as_u64().unwrap() as u16;
+    let hub_ws_url = format!("ws://127.0.0.1:{hub_port}{}", harness_daemon::telegram_hub::PATH);
+
+    let data_s = tempfile::tempdir().unwrap();
+    let daemon_s = Daemon::start(data_s.path(), 0).unwrap();
+    let host_s = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { nick: Some("skyrim-dev".into()), ..session("s-win", "skyrim-dev") }]), ..Default::default() });
+    daemon_s.host_conversations(host_s.clone());
+    let mut cfg_s = config(&url, &[42]);
+    cfg_s.shared = Some(SharedBot { node: "win".into(), role: HubRole::Peer { url: hub_ws_url } });
+    daemon_s.start_telegram(cfg_s);
+
+    // 1. Both Master and Slave see each other's agents with node tags.
+    until("both see each other's remote agents", || {
+        daemon_m.remote_agents().iter().any(|a| a["node"] == "win" && a["nick"] == "skyrim-dev" && a["id"] == "s-win")
+            && daemon_s.remote_agents().iter().any(|a| a["node"] == "linux" && a["nick"] == "linux-arch" && a["id"] == "s-linux")
+    });
+
+    // 2. Master -> Slave (`win:skyrim-dev` and bare `skyrim-dev`).
+    let (to_node, to_target) = resolve_remote_target("win:skyrim-dev", &daemon_m.remote_agents()).unwrap();
+    let res1 = daemon_m.send_to_remote(&to_node, &to_target, "linux-arch", "hello from linux").unwrap();
+    assert_eq!(res1["delivered_to"], "s-win");
+    assert_eq!(res1["node"], "win");
+    let (to_node2, to_target2) = resolve_remote_target("skyrim-dev", &daemon_m.remote_agents()).unwrap();
+    daemon_m.send_to_remote(&to_node2, &to_target2, "linux-arch", "second ping").unwrap();
+    assert_eq!(
+        *host_s.a2a.lock().unwrap(),
+        vec![
+            ("s-win".into(), "agent:linux-arch@linux".into(), "hello from linux".into()),
+            ("s-win".into(), "agent:linux-arch@linux".into(), "second ping".into()),
+        ]
+    );
+
+    // 3. Slave -> Master (`linux-arch@linux` and bare `linux-arch`).
+    let (m_node, m_target) = resolve_remote_target("linux-arch@linux", &daemon_s.remote_agents()).unwrap();
+    let res2 = daemon_s.send_to_remote(&m_node, &m_target, "skyrim-dev", "pong from windows").unwrap();
+    assert_eq!(res2["delivered_to"], "s-linux");
+    assert_eq!(res2["node"], "linux");
+    let (m_node2, m_target2) = resolve_remote_target("linux-arch", &daemon_s.remote_agents()).unwrap();
+    daemon_s.send_to_remote(&m_node2, &m_target2, "skyrim-dev", "second pong").unwrap();
+    assert_eq!(
+        *host_m.a2a.lock().unwrap(),
+        vec![
+            ("s-linux".into(), "agent:skyrim-dev@win".into(), "pong from windows".into()),
+            ("s-linux".into(), "agent:skyrim-dev@win".into(), "second pong".into()),
+        ]
+    );
+
+    // 4. Disconnecting Slave immediately removes its agents from Master and fails subsequent sends.
+    daemon_s.shut_down();
+    until("disconnected slave removed from master roster", || daemon_m.remote_agents().is_empty());
+    let err = daemon_m.send_to_remote("win", "skyrim-dev", "linux-arch", "after drop").unwrap_err();
+    assert!(err.contains("not connected"), "{err}");
 }
