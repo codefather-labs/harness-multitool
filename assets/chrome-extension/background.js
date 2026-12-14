@@ -14,13 +14,13 @@ let lastError = null;
 let reconnectTimer = null;
 const groupLocks = new Map(); // windowId -> Promise chain
 
-// Per-tab CDP observation buffers (console & network).
-const observed = new Map(); // tabId -> { attached: boolean, console: [], network: [] }
+// Per-tab CDP observation buffers (console & network) and one-shot file chooser waiter.
+const observed = new Map(); // tabId -> { attached: boolean, console: [], network: [], fileChooserWaiter: null }
 
 function getObserveState(tabId) {
   let state = observed.get(tabId);
   if (!state) {
-    state = { attached: false, console: [], network: [] };
+    state = { attached: false, console: [], network: [], fileChooserWaiter: null };
     observed.set(tabId, state);
   }
   return state;
@@ -66,17 +66,36 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
       type: params.type,
       ts: Date.now(),
     });
+  } else if (method === "Page.fileChooserOpened") {
+    if (state.fileChooserWaiter) {
+      const waiter = state.fileChooserWaiter;
+      state.fileChooserWaiter = null;
+      waiter.resolve(params || {});
+    }
   }
 });
 
 chrome.debugger.onDetach.addListener((source) => {
   if (source.tabId != null) {
     const state = observed.get(source.tabId);
-    if (state) state.attached = false;
+    if (state) {
+      state.attached = false;
+      if (state.fileChooserWaiter) {
+        const waiter = state.fileChooserWaiter;
+        state.fileChooserWaiter = null;
+        waiter.reject(new Error("Debugger detached while waiting for file chooser"));
+      }
+    }
   }
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  const state = observed.get(tabId);
+  if (state && state.fileChooserWaiter) {
+    const waiter = state.fileChooserWaiter;
+    state.fileChooserWaiter = null;
+    waiter.reject(new Error("Tab closed while waiting for file chooser"));
+  }
   observed.delete(tabId);
 });
 
@@ -384,6 +403,126 @@ async function handleRead(params) {
   return result;
 }
 
+const CDP_SPECIAL_KEYS = {
+  Enter: { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13, nativeVirtualKeyCode: 13, text: "\r" },
+  Tab: { key: "Tab", code: "Tab", windowsVirtualKeyCode: 9, nativeVirtualKeyCode: 9 },
+  Backspace: { key: "Backspace", code: "Backspace", windowsVirtualKeyCode: 8, nativeVirtualKeyCode: 8 },
+  Delete: { key: "Delete", code: "Delete", windowsVirtualKeyCode: 46, nativeVirtualKeyCode: 46 },
+  Escape: { key: "Escape", code: "Escape", windowsVirtualKeyCode: 27, nativeVirtualKeyCode: 27 },
+  ArrowLeft: { key: "ArrowLeft", code: "ArrowLeft", windowsVirtualKeyCode: 37, nativeVirtualKeyCode: 37 },
+  ArrowUp: { key: "ArrowUp", code: "ArrowUp", windowsVirtualKeyCode: 38, nativeVirtualKeyCode: 38 },
+  ArrowRight: { key: "ArrowRight", code: "ArrowRight", windowsVirtualKeyCode: 39, nativeVirtualKeyCode: 39 },
+  ArrowDown: { key: "ArrowDown", code: "ArrowDown", windowsVirtualKeyCode: 40, nativeVirtualKeyCode: 40 },
+  Home: { key: "Home", code: "Home", windowsVirtualKeyCode: 36, nativeVirtualKeyCode: 36 },
+  End: { key: "End", code: "End", windowsVirtualKeyCode: 35, nativeVirtualKeyCode: 35 },
+  PageUp: { key: "PageUp", code: "PageUp", windowsVirtualKeyCode: 33, nativeVirtualKeyCode: 33 },
+  PageDown: { key: "PageDown", code: "PageDown", windowsVirtualKeyCode: 34, nativeVirtualKeyCode: 34 },
+  Space: { key: " ", code: "Space", windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32, text: " " },
+  " ": { key: " ", code: "Space", windowsVirtualKeyCode: 32, nativeVirtualKeyCode: 32, text: " " },
+};
+
+function resolveCdpKey(rawKey) {
+  const key = String(rawKey || "Enter");
+  if (CDP_SPECIAL_KEYS[key]) return CDP_SPECIAL_KEYS[key];
+  if (key.length === 1) {
+    const vk = key.toUpperCase().charCodeAt(0);
+    return { key, code: "", windowsVirtualKeyCode: vk, nativeVirtualKeyCode: vk, text: key };
+  }
+  return { key, code: key, windowsVirtualKeyCode: 0, nativeVirtualKeyCode: 0 };
+}
+
+async function dispatchCdpKey(tabId, rawKey) {
+  await ensureDebugger(tabId);
+  const spec = resolveCdpKey(rawKey);
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+    type: "rawKeyDown",
+    key: spec.key,
+    code: spec.code,
+    windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+    nativeVirtualKeyCode: spec.nativeVirtualKeyCode,
+  });
+  if (spec.text) {
+    await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+      type: "char",
+      text: spec.text,
+      key: spec.key,
+      code: spec.code,
+      windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+      nativeVirtualKeyCode: spec.nativeVirtualKeyCode,
+    });
+  }
+  await chrome.debugger.sendCommand({ tabId }, "Input.dispatchKeyEvent", {
+    type: "keyUp",
+    key: spec.key,
+    code: spec.code,
+    windowsVirtualKeyCode: spec.windowsVirtualKeyCode,
+    nativeVirtualKeyCode: spec.nativeVirtualKeyCode,
+  });
+}
+
+async function uploadViaFileChooser(tabId, triggerInfo, files, timeoutMs = 10000) {
+  await ensureDebugger(tabId);
+  await chrome.debugger.sendCommand({ tabId }, "Page.enable");
+  await chrome.debugger.sendCommand({ tabId }, "DOM.enable");
+  await chrome.debugger.sendCommand({ tabId }, "Page.setInterceptFileChooserDialog", { enabled: true });
+
+  const state = getObserveState(tabId);
+  let timer = null;
+  const chooserPromise = new Promise((resolve, reject) => {
+    state.fileChooserWaiter = {
+      resolve: (ev) => {
+        if (timer) clearTimeout(timer);
+        resolve(ev);
+      },
+      reject: (err) => {
+        if (timer) clearTimeout(timer);
+        reject(err);
+      },
+    };
+    timer = setTimeout(() => {
+      if (state.fileChooserWaiter) {
+        state.fileChooserWaiter = null;
+        reject(new Error(`Timed out after ${timeoutMs} ms waiting for Page.fileChooserOpened`));
+      }
+    }, timeoutMs);
+  });
+
+  try {
+    if (triggerInfo && triggerInfo.rect && triggerInfo.rect.width > 0 && triggerInfo.rect.height > 0) {
+      const cx = triggerInfo.rect.x + triggerInfo.rect.width / 2;
+      const cy = triggerInfo.rect.y + triggerInfo.rect.height / 2;
+      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", { type: "mouseMoved", x: cx, y: cy });
+      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", { type: "mousePressed", x: cx, y: cy, button: "left", clickCount: 1 });
+      await chrome.debugger.sendCommand({ tabId }, "Input.dispatchMouseEvent", { type: "mouseReleased", x: cx, y: cy, button: "left", clickCount: 1 });
+    } else {
+      await chrome.scripting.executeScript({
+        target: { tabId },
+        func: (refArg, selArg) => {
+          const el = (refArg && window.__multitoolRefs && window.__multitoolRefs[refArg]) || (selArg ? document.querySelector(selArg) : null);
+          if (el) el.click();
+        },
+        args: [triggerInfo ? triggerInfo.ref : null, triggerInfo ? triggerInfo.selector : null],
+      });
+    }
+
+    const chooser = await chooserPromise;
+    if (!chooser || chooser.backendNodeId == null) {
+      throw new Error("Page.fileChooserOpened did not include backendNodeId");
+    }
+    await chrome.debugger.sendCommand({ tabId }, "DOM.setFileInputFiles", {
+      backendNodeId: chooser.backendNodeId,
+      files,
+    });
+    return { ok: true, action: "upload_file", mode: "file_chooser", files, count: files.length };
+  } finally {
+    if (timer) clearTimeout(timer);
+    state.fileChooserWaiter = null;
+    try {
+      await chrome.debugger.sendCommand({ tabId }, "Page.setInterceptFileChooserDialog", { enabled: false });
+    } catch (_) {}
+  }
+}
+
 async function handleAct(params) {
   const tab = await resolveTab(params.tab_id);
   await ensureMultitoolTabGroup(tab);
@@ -396,8 +535,8 @@ async function handleAct(params) {
     return { waited_ms: ms };
   }
 
-  // Native local file upload via CDP DOM.setFileInputFiles (works under strict CSP and on hidden
-  // <input type="file"> without opening a system file picker, CON-233).
+  // Native local file upload via CDP DOM.setFileInputFiles (for mounted <input type="file">)
+  // or CDP Page.setInterceptFileChooserDialog (for dynamic SDUI/React trigger buttons, CON-233).
   if (action === "upload_file") {
     const rawFiles = Array.isArray(params.paths)
       ? params.paths
@@ -408,6 +547,55 @@ async function handleAct(params) {
     if (files.length === 0) {
       throw new Error("paths (or file_path) is required for upload_file");
     }
+
+    const markerToken = `mt-upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    const [{ result: probed }] = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: (refArg, selArg, token) => {
+        const deepQuery = (root, sel) => {
+          const direct = root.querySelector(sel);
+          if (direct) return direct;
+          for (const node of root.querySelectorAll("*")) {
+            if (node.shadowRoot) {
+              const inside = deepQuery(node.shadowRoot, sel);
+              if (inside) return inside;
+            }
+          }
+          return null;
+        };
+        let el = null;
+        if (refArg && window.__multitoolRefs && window.__multitoolRefs[refArg]) {
+          el = window.__multitoolRefs[refArg];
+        }
+        if (!el && selArg) el = deepQuery(document, selArg);
+        if (!el && !refArg && !selArg) el = deepQuery(document, 'input[type="file"]');
+        if (!el) return { found: false };
+        const isFileInput = el.tagName === "INPUT" && (el.type || "").toLowerCase() === "file";
+        if (isFileInput) {
+          el.setAttribute("data-multitool-upload-target", token);
+          return { found: true, isFileInput: true, tag: el.tagName };
+        }
+        try { el.scrollIntoView({ block: "center", inline: "center" }); } catch (_) {}
+        const r = el.getBoundingClientRect ? el.getBoundingClientRect() : { x: 0, y: 0, width: 0, height: 0 };
+        return {
+          found: true,
+          isFileInput: false,
+          tag: el.tagName,
+          rect: { x: r.left, y: r.top, width: r.width, height: r.height },
+        };
+      },
+      args: [params.ref || null, params.selector || null, markerToken],
+    });
+
+    if (probed && probed.found && !probed.isFileInput) {
+      return await uploadViaFileChooser(
+        tab.id,
+        { ref: params.ref || null, selector: params.selector || null, rect: probed.rect },
+        files,
+        Math.min(Number(params.timeout_ms || 10000), 30000)
+      );
+    }
+
     await ensureDebugger(tab.id);
     await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.enable");
     const doc = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.getDocument", {
@@ -416,9 +604,15 @@ async function handleAct(params) {
     });
     const rootNodeId = doc && doc.root ? doc.root.nodeId : 0;
     let nodeId = 0;
-    let markerToken = null;
     try {
-      if (!params.ref && params.selector && rootNodeId) {
+      if (probed && probed.found && probed.isFileInput && rootNodeId) {
+        const found = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.querySelector", {
+          nodeId: rootNodeId,
+          selector: `[data-multitool-upload-target="${markerToken}"]`,
+        });
+        nodeId = found && found.nodeId ? found.nodeId : 0;
+      }
+      if (!nodeId && !params.ref && params.selector && rootNodeId) {
         try {
           const found = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.querySelector", {
             nodeId: rootNodeId,
@@ -440,58 +634,18 @@ async function handleAct(params) {
           nodeId = 0;
         }
       }
-      if (!nodeId && rootNodeId) {
-        markerToken = `mt-upload-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-        const [{ result: tagged }] = await chrome.scripting.executeScript({
-          target: { tabId: tab.id },
-          func: (refArg, selArg, token) => {
-            const deepQuery = (root, sel) => {
-              const direct = root.querySelector(sel);
-              if (direct) return direct;
-              for (const node of root.querySelectorAll("*")) {
-                if (node.shadowRoot) {
-                  const inside = deepQuery(node.shadowRoot, sel);
-                  if (inside) return inside;
-                }
-              }
-              return null;
-            };
-            let el = null;
-            if (refArg && window.__multitoolRefs && window.__multitoolRefs[refArg]) {
-              el = window.__multitoolRefs[refArg];
-            }
-            if (!el && selArg) el = deepQuery(document, selArg);
-            if (!el) el = deepQuery(document, 'input[type="file"]');
-            if (!el) return { found: false };
-            el.setAttribute("data-multitool-upload-target", token);
-            return { found: true, tag: el.tagName, type: el.type || "" };
-          },
-          args: [params.ref || null, params.selector || null, markerToken],
-        });
-        if (tagged && tagged.found) {
-          const doc2 = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.getDocument", {
-            depth: -1,
-            pierce: true,
-          });
-          const found = await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.querySelector", {
-            nodeId: doc2 && doc2.root ? doc2.root.nodeId : rootNodeId,
-            selector: `[data-multitool-upload-target="${markerToken}"]`,
-          });
-          nodeId = found && found.nodeId ? found.nodeId : 0;
-        }
-      }
       if (!nodeId) {
         throw new Error(
-          `File input element not found (ref=${params.ref || ""}, selector=${params.selector || 'input[type="file"]'})`
+          `File input element not found (ref=${params.ref || ""}, selector=${params.selector || 'input[type="file"]'}). Pass the trigger button's ref/selector to intercept a dynamic file chooser.`
         );
       }
       await chrome.debugger.sendCommand({ tabId: tab.id }, "DOM.setFileInputFiles", {
         nodeId,
         files,
       });
-      return { ok: true, action: "upload_file", files, count: files.length };
+      return { ok: true, action: "upload_file", mode: "file_input", files, count: files.length };
     } finally {
-      if (markerToken) {
+      if (probed && probed.isFileInput) {
         try {
           await chrome.scripting.executeScript({
             target: { tabId: tab.id },
@@ -559,9 +713,20 @@ async function handleAct(params) {
             el.value = p.action === "fill" ? text : (el.value || "") + text;
             el.dispatchEvent(new Event("input", { bubbles: true }));
             el.dispatchEvent(new Event("change", { bubbles: true }));
+            return { ok: true, action: p.action, length: text.length };
           } else if (el.isContentEditable) {
-            el.textContent = p.action === "fill" ? text : (el.textContent || "") + text;
-            el.dispatchEvent(new Event("input", { bubbles: true }));
+            // Prepare selection for trusted CDP Input.insertText / Enter dispatch (ProseMirror, Tiptap, Lexical, CON-233).
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            if (p.action === "type") {
+              range.collapse(false);
+            }
+            const sel = window.getSelection();
+            if (sel) {
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+            return { needsCdpInput: true, clearFirst: p.action === "fill", text };
           }
           return { ok: true, action: p.action, length: text.length };
         }
@@ -572,14 +737,9 @@ async function handleAct(params) {
           return { ok: true, action: "select", value: el.value };
         }
         case "press_key": {
-          const key = String(p.key || "Enter");
           const target = el || document.activeElement || document.body;
-          target.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }));
-          target.dispatchEvent(new KeyboardEvent("keyup", { key, bubbles: true, cancelable: true }));
-          if (key === "Enter" && target.form) {
-            try { target.form.requestSubmit(); } catch (_) {}
-          }
-          return { ok: true, action: "press_key", key };
+          target.focus && target.focus();
+          return { needsCdpKey: true, key: String(p.key || "Enter") };
         }
         case "scroll": {
           const dy = Number(p.delta_y ?? 500);
@@ -594,6 +754,27 @@ async function handleAct(params) {
     args: [params],
   });
   if (result && result.error) throw new Error(result.error);
+  if (result && result.needsCdpInput) {
+    await ensureDebugger(tab.id);
+    if (result.clearFirst) {
+      await dispatchCdpKey(tab.id, "Backspace");
+    }
+    const text = String(result.text || "");
+    const lines = text.split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      if (i > 0) {
+        await dispatchCdpKey(tab.id, "Enter");
+      }
+      if (lines[i].length > 0) {
+        await chrome.debugger.sendCommand({ tabId: tab.id }, "Input.insertText", { text: lines[i] });
+      }
+    }
+    return { ok: true, action, mode: "cdp_contenteditable", length: text.length };
+  }
+  if (result && result.needsCdpKey) {
+    await dispatchCdpKey(tab.id, result.key);
+    return { ok: true, action: "press_key", key: result.key, mode: "cdp" };
+  }
   return result;
 }
 
@@ -688,10 +869,37 @@ async function handleScreenshot(params) {
     return { png_base64: shot.data, tab_id: tab.id, url: tab.url || "", full_page: true };
   }
   await chrome.tabs.update(tab.id, { active: true });
-  const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" });
-  const prefix = "data:image/png;base64,";
-  const pngBase64 = dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : dataUrl;
-  return { png_base64: pngBase64, tab_id: tab.id, url: tab.url || "", full_page: false };
+  if (tab.windowId != null && chrome.windows && typeof chrome.windows.update === "function") {
+    try {
+      await chrome.windows.update(tab.windowId, { focused: true });
+    } catch (_) {}
+  }
+  const guardMs = Math.min(Number(params.capture_timeout_ms || 5000), 15000);
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("captureVisibleTab timed out")), guardMs);
+      Promise.resolve(chrome.tabs.captureVisibleTab(tab.windowId, { format: "png" }))
+        .then((url) => {
+          clearTimeout(timer);
+          resolve(url);
+        })
+        .catch((err) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+    });
+    const prefix = "data:image/png;base64,";
+    const pngBase64 = dataUrl.startsWith(prefix) ? dataUrl.slice(prefix.length) : dataUrl;
+    return { png_base64: pngBase64, tab_id: tab.id, url: tab.url || "", full_page: false };
+  } catch (_) {
+    // Transparently fall back to CDP Page.captureScreenshot when captureVisibleTab stalls or fails (CON-233).
+    await ensureDebugger(tab.id);
+    const shot = await chrome.debugger.sendCommand({ tabId: tab.id }, "Page.captureScreenshot", {
+      format: "png",
+      captureBeyondViewport: false,
+    });
+    return { png_base64: shot.data, tab_id: tab.id, url: tab.url || "", full_page: false, fallback: "cdp" };
+  }
 }
 
 async function handleObserve(params) {

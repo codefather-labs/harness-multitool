@@ -383,12 +383,18 @@ mod tests {
     #[test]
     fn embedded_extension_declares_tab_groups_and_multitool_grouper() {
         let manifest: Value = serde_json::from_str(EXT_MANIFEST).expect("valid manifest.json");
+        assert_eq!(manifest["version"].as_str(), Some("0.2.0"), "extension version must be 0.2.0");
         let perms = manifest["permissions"].as_array().expect("permissions array");
         assert!(perms.iter().any(|p| p.as_str() == Some("tabGroups")), "manifest must declare tabGroups permission");
         assert!(manifest["key"].as_str().is_some_and(|k| !k.is_empty()), "deterministic key must be preserved");
         assert!(EXT_BACKGROUND.contains("MULTITOOL_GROUP_TITLE = \"Multitool\""));
         assert!(EXT_BACKGROUND.contains("async function ensureMultitoolTabGroup("));
         assert!(EXT_BACKGROUND.contains("DOM.setFileInputFiles"));
+        assert!(EXT_BACKGROUND.contains("Page.setInterceptFileChooserDialog"));
+        assert!(EXT_BACKGROUND.contains("Page.fileChooserOpened"));
+        assert!(EXT_BACKGROUND.contains("Input.insertText"));
+        assert!(EXT_BACKGROUND.contains("Input.dispatchKeyEvent"));
+        assert!(EXT_BACKGROUND.contains("Page.captureScreenshot"));
         assert!(EXT_BACKGROUND.contains("Runtime.evaluate"));
     }
 }
