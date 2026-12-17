@@ -158,7 +158,16 @@ pub enum Outgoing {
     /// The Memory page saved: the most nodes a map may hold, 0 for none (CON-114).
     SaveMapLimit { limit: u64 },
     /// The project's tracker settings, from the Journal page (ADR 0028).
-    SaveJournalIssues { tracker: String, gh_dir: String, enabled: bool, public_ok: bool },
+    SaveJournalIssues {
+        tracker: String,
+        gh_dir: String,
+        place: String,
+        site_url: String,
+        email: String,
+        token: String,
+        enabled: bool,
+        public_ok: bool,
+    },
     /// The project's storage adapter settings, from Settings > Journal (CON-231).
     SaveJournalAdapter { adapter: String, url: String, database: String, user: String, password: String },
     /// Pins a compiled journal storage adapter's SHA-256 in `<data_dir>/daemon/journal_adapters.json` (CON-231).
@@ -1387,7 +1396,7 @@ pub struct ChatsPage {
 }
 
 /// The trackers the Journal page offers, and whether each is built (ADR 0028, CON-143).
-pub const TRACKERS: [(&str, bool); 4] = [("github", true), ("gitlab", false), ("asana", false), ("clickup", false)];
+pub const TRACKERS: [(&str, bool); 5] = [("github", true), ("clickup", true), ("asana", true), ("jira", true), ("gitlab", false)];
 
 /// One storage backend offered in Settings > Journal (CON-231): built-in `sqlite` or a compiled
 /// Rust adapter in `~/.harness/journal-adapters/<name>/`.
@@ -1419,8 +1428,18 @@ pub struct JournalPage {
     pub gh_dir_used: String,
     /// As whom gh is signed in, or why not.
     pub account: String,
-    /// owner/repo, or empty when the project has no GitHub remote.
+    /// owner/repo (GitHub), list_id (ClickUp), project_gid (Asana), or project_key (Jira).
     pub place: String,
+    /// Jira Cloud site URL (e.g. https://acme.atlassian.net).
+    pub site_url: String,
+    /// Jira Cloud account email.
+    pub email: String,
+    /// Masked API token typed in TUI (saved 0600 in `<data_dir>/journal-trackers/<project>/token`).
+    pub token: String,
+    /// True when a token is already stored (file or env) for token-based trackers.
+    pub has_token: bool,
+    /// Where the token comes from (`"file"` or `"env:VAR"`), never the secret itself.
+    pub token_source: String,
     /// "PUBLIC WRITE", "PRIVATE ADMIN" and the like, or empty when unknown.
     pub visibility: String,
     pub enabled: bool,

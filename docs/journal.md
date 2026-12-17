@@ -131,19 +131,23 @@ A `#N` ref on a mind map or flowchart opens the entry as a ticket beside the map
 
 ## Settings
 
-**Settings > Journal** sends the window's project's todos to its GitHub issues, through the daemon ([ADR 0028](decisions/0028-journal-todos-as-tracker-issues.md)):
+**Settings > Journal** sends the window's project's todos to an external issue tracker through the daemon ([ADR 0028](decisions/0028-journal-todos-as-tracker-issues.md), CON-139 to CON-143):
 
-- a todo opens an issue, titled by its first line;
-- an entry linked to it comments on that issue;
-- closing the todo closes the issue; abandoning closes it as not planned; reopening reopens it.
+- a todo opens an issue (`pending`), titled by its first line;
+- an entry linked to it comments on that issue, and an `Implements` / `unverified` entry also transitions it to `in_progress`;
+- marking a todo `problem`/`disputed` or `blocked_by` transitions it to `blocked`;
+- closing the todo closes the issue (`done`); abandoning closes it as not planned (`failed`); reopening reopens it (`pending`).
 
-It is per project and off until turned on (CON-139, CON-142). Three things are needed: a GitHub account connected through gh on the tab, the option on, and a GitHub remote. When one is missing, the tab says which.
+It is per project and off until turned on (CON-139, CON-142). Four trackers are implemented behind one daemon interface (`IssueTracker`), while GitLab remains stubbed as not available yet:
 
-gh is connected only by its own `gh auth login`. The harness never reads or stores a GitHub token, never runs `gh auth switch`, and names `GH_CONFIG_DIR` on every call (CON-141). On a public repository, turning the option on asks once.
+- **GitHub (`gh` CLI, CON-141):** connected only via unmodified `gh auth login` with `GH_CONFIG_DIR` named on every call (`multitool journal issues connect` or `gh-dir <path>`). On a public repository, turning sending on asks once (`on --public`).
+- **ClickUp (API v2):** `multitool journal issues tracker clickup`, `place <list_id>`, `token <API_TOKEN>` (or `token --env CLICKUP_TOKEN`), `on`.
+- **Asana (API 1.0):** `multitool journal issues tracker asana`, `place <project_gid>`, `token <PAT>` (or `token --env ASANA_TOKEN`), `on`.
+- **Atlassian Jira Cloud (API v3):** `multitool journal issues tracker jira`, `url <https://site.atlassian.net>`, `email <you@example.com>`, `place <PROJECT_KEY>`, `token <API_TOKEN>` (or `token --env JIRA_TOKEN`), `on`.
 
-A journal write never waits on GitHub: the daemon queues the work and retries it, and keeps a todo-to-issue map so nothing is sent twice. `multitool journal issues` does the same from the command line.
+API tokens are stored with `0600` permissions in `<data dir>/journal-trackers/<project>/token` (never in `settings.json` or the git repository) and are masked in **Settings > Journal** and CLI output. Explicit status transitions can also be queued with `multitool journal issues set-status <id> <pending|in_progress|blocked|done|failed> [note]`.
 
-The tab lists GitLab, Asana and ClickUp as trackers that are not available yet: they exist behind the same interface with empty bodies (CON-143).
+A journal write never waits on the tracker: the daemon queues the work and retries it with backoff, and keeps a todo-to-issue map (`issues.json`) so nothing is sent twice. `multitool journal issues status` shows the current state from the command line.
 
 ### Storage backends (CON-231)
 

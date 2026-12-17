@@ -1134,7 +1134,38 @@ fn journal_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) 
             val.to_string()
         }
     };
-    let pw_shown = if p.cursor == 7 && p.editing {
+    let token_shown = if tracker == "github" {
+        "(gh CLI — press `c` to sign in)".to_string()
+    } else if p.cursor == 2 && p.editing {
+        "•".repeat(p.typed.chars().count())
+    } else if !p.token.is_empty() {
+        "•".repeat(p.token.chars().count())
+    } else if p.has_token {
+        let src = if p.token_source.is_empty() { "file" } else { p.token_source.as_str() };
+        format!("(saved •••••••• ({src}) — Enter to replace)")
+    } else {
+        "(empty — stored 0600 locally, never in git)".to_string()
+    };
+    let row1_label = match tracker {
+        "github" => " gh folder            ",
+        "clickup" => " ClickUp list ID      ",
+        "asana" => " Asana project GID    ",
+        "jira" => " Jira project key     ",
+        _ => " Destination (place)  ",
+    };
+    let row1_val = if tracker == "github" {
+        if p.cursor == 1 && p.editing {
+            p.typed.clone()
+        } else if p.gh_dir.is_empty() {
+            format!("the project's own: {}", p.gh_dir_used)
+        } else {
+            p.gh_dir.clone()
+        }
+    } else {
+        field_or(1, &p.place, "(Enter to set)")
+    };
+    let jira_na = "(Jira only)";
+    let pw_shown = if p.cursor == 10 && p.editing {
         "•".repeat(p.typed.chars().count())
     } else if !p.adapter_password.is_empty() {
         "•".repeat(p.adapter_password.chars().count())
@@ -1148,12 +1179,15 @@ fn journal_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) 
     let na = if selected.name == "sqlite" { "(not used for sqlite)" } else { "(default)" };
     let rows = [
         (" Tracker              ", format!("{tracker}{}", if built { "" } else { "  (not built yet)" })),
-        (" gh folder            ", if p.cursor == 1 && p.editing { p.typed.clone() } else if p.gh_dir.is_empty() { format!("the project's own: {}", p.gh_dir_used) } else { p.gh_dir.clone() }),
+        (row1_label, row1_val),
+        (" API token            ", token_shown),
+        (" Jira site URL        ", if tracker == "jira" { field_or(3, &p.site_url, "https://your-site.atlassian.net") } else { jira_na.to_string() }),
+        (" Jira email           ", if tracker == "jira" { field_or(4, &p.email, "you@example.com") } else { jira_na.to_string() }),
         (" Send todos to issues ", format!("[{}]", if p.enabled { "x" } else { " " })),
         (" Storage adapter      ", format!("{}  ({standing_badge}{active_tag})", selected.name)),
-        (" Adapter URL          ", field_or(4, &p.adapter_url, if selected.default_url.is_empty() { na } else { &selected.default_url })),
-        (" Database             ", field_or(5, &p.adapter_database, if selected.default_database.is_empty() { na } else { &selected.default_database })),
-        (" User                 ", field_or(6, &p.adapter_user, if selected.default_user.is_empty() { na } else { &selected.default_user })),
+        (" Adapter URL          ", field_or(7, &p.adapter_url, if selected.default_url.is_empty() { na } else { &selected.default_url })),
+        (" Database             ", field_or(8, &p.adapter_database, if selected.default_database.is_empty() { na } else { &selected.default_database })),
+        (" User                 ", field_or(9, &p.adapter_user, if selected.default_user.is_empty() { na } else { &selected.default_user })),
         (" Password             ", pw_shown),
         (" Migrate & switch     ", format!("[ Migrate all data & switch to {} ]  (m)", selected.name)),
     ];
@@ -1163,10 +1197,16 @@ fn journal_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) 
         }
         let under = focus && p.cursor == row;
         let cursor = if under && p.editing { "█" } else { "" };
-        let val_style = if row == 8 { Style::default().fg(t.accent) } else { strong };
+        let val_style = if row == 11 { Style::default().fg(t.accent) } else { strong };
         text(f, r.x, r.y + 1 + row as u16, r.width, vec![Span::styled(label, muted), Span::styled(value, val_style), Span::styled(cursor.to_string(), Style::default().fg(t.accent_line))], if under { t.surface_raised } else { bg });
     }
-    let place = if p.place.is_empty() { "none: the project has no GitHub remote".to_string() } else if p.visibility.is_empty() { p.place.clone() } else { format!("{} ({})", p.place, p.visibility.to_lowercase()) };
+    let place = if p.place.is_empty() {
+        if tracker == "github" { "none: the project has no GitHub remote".to_string() } else { "not configured".to_string() }
+    } else if p.visibility.is_empty() {
+        p.place.clone()
+    } else {
+        format!("{} ({})", p.place, p.visibility.to_lowercase())
+    };
     let sending = if p.why.is_empty() { "on: todos go to issues as they are written".to_string() } else { p.why.clone() };
     let storage_line = if !p.env_override.is_empty() {
         format!("Storage   {} (runtime override MULTITOOL_JOURNAL_ADAPTER={})", p.active_adapter, p.env_override)
@@ -1182,10 +1222,10 @@ fn journal_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) 
         String::new(),
         if p.confirming { format!("{} is public: its issues are seen by everyone. y sends to it anyway, n does not.", p.place) } else { p.status.clone() },
         String::new(),
-        "Enter cycles Tracker / Storage adapter or edits fields; `a` approves adapter SHA-256; `m` migrates all entries & maps and switches.".to_string(),
-        "Passwords stay in 0600 local journal_secrets.json (never in .harness/journal.toml). `c` connects gh, `r` refreshes, Ctrl+S saves.".to_string(),
+        "Enter cycles Tracker / Storage adapter or edits fields; `a` approves adapter SHA-256; `m` migrates & switches.".to_string(),
+        "Tokens & passwords stay in 0600 local files (never in git). `c` connects gh, `r` refreshes, Ctrl+S saves.".to_string(),
     ];
-    let base_y = r.y + 11;
+    let base_y = r.y + 14;
     for (i, note) in notes.iter().enumerate() {
         if base_y + (i as u16) >= r.y + r.height {
             break;
@@ -2700,16 +2740,27 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
         }
         Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == JOURNAL_SECTION) && !matches!(k, Key::Esc) && (s.focus == SettingsPane::Page || matches!(k, Key::Ctrl('s'))) => {
             let p = &mut s.journal;
+            let current_tracker = |p: &crate::model::JournalPage| crate::model::TRACKERS.get(p.tracker).copied().unwrap_or(("github", true)).0;
             let commit_edit = |p: &mut crate::model::JournalPage| {
                 if p.editing {
                     p.editing = false;
-                    let val = if p.cursor == 7 { p.typed.clone() } else { p.typed.trim().to_string() };
+                    let is_secret = matches!(p.cursor, 2 | 10);
+                    let val = if is_secret { p.typed.clone() } else { p.typed.trim().to_string() };
                     match p.cursor {
-                        1 => p.gh_dir = val,
-                        4 => p.adapter_url = val,
-                        5 => p.adapter_database = val,
-                        6 => p.adapter_user = val,
-                        7 => p.adapter_password = val,
+                        1 => {
+                            if current_tracker(p) == "github" {
+                                p.gh_dir = val;
+                            } else {
+                                p.place = val;
+                            }
+                        }
+                        2 => p.token = val,
+                        3 => p.site_url = val,
+                        4 => p.email = val,
+                        7 => p.adapter_url = val,
+                        8 => p.adapter_database = val,
+                        9 => p.adapter_user = val,
+                        10 => p.adapter_password = val,
                         _ => {}
                     }
                 }
@@ -2753,29 +2804,40 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                 }
                 _ if p.confirming => {}
                 Key::Tab | Key::Left if !p.editing => s.focus = SettingsPane::Sections,
-                Key::Right if !p.editing && p.cursor != 3 => s.focus = SettingsPane::Sections,
+                Key::Right if !p.editing && p.cursor != 6 => s.focus = SettingsPane::Sections,
                 Key::Up if !p.editing => p.cursor = p.cursor.saturating_sub(1),
-                Key::Down if !p.editing => p.cursor = (p.cursor + 1).min(8),
+                Key::Down if !p.editing => p.cursor = (p.cursor + 1).min(11),
                 Key::Enter if !p.editing && p.cursor == 0 => p.tracker = (p.tracker + 1) % crate::model::TRACKERS.len(),
-                Key::Enter | Key::Char(' ') | Key::Right if !p.editing && p.cursor == 3 => cycle_adapter(p),
-                Key::Enter | Key::Char('e') if !p.editing && matches!(p.cursor, 1 | 4 | 5 | 6 | 7) => {
-                    p.editing = true;
-                    p.typed = match p.cursor {
-                        1 => p.gh_dir.clone(),
-                        4 => p.adapter_url.clone(),
-                        5 => p.adapter_database.clone(),
-                        6 => p.adapter_user.clone(),
-                        7 => p.adapter_password.clone(),
-                        _ => String::new(),
+                Key::Enter | Key::Char(' ') | Key::Right if !p.editing && p.cursor == 6 => cycle_adapter(p),
+                Key::Enter | Key::Char('e') if !p.editing && matches!(p.cursor, 1 | 2 | 3 | 4 | 7 | 8 | 9 | 10) => {
+                    let tr = current_tracker(p);
+                    let editable = match p.cursor {
+                        2 => tr != "github",
+                        3 | 4 => tr == "jira",
+                        _ => true,
                     };
+                    if editable {
+                        p.editing = true;
+                        p.typed = match p.cursor {
+                            1 => if tr == "github" { p.gh_dir.clone() } else { p.place.clone() },
+                            2 => p.token.clone(),
+                            3 => p.site_url.clone(),
+                            4 => p.email.clone(),
+                            7 => p.adapter_url.clone(),
+                            8 => p.adapter_database.clone(),
+                            9 => p.adapter_user.clone(),
+                            10 => p.adapter_password.clone(),
+                            _ => String::new(),
+                        };
+                    }
                 }
                 Key::Enter if p.editing => commit_edit(p),
                 Key::Backspace if p.editing => {
                     p.typed.pop();
                 }
                 Key::Char(c) if p.editing => p.typed.push(c),
-                Key::Char(' ') | Key::Enter if p.cursor == 2 => {
-                    if !p.enabled && p.visibility.starts_with("PUBLIC") && !p.public_ok {
+                Key::Char(' ') | Key::Enter if p.cursor == 5 => {
+                    if !p.enabled && current_tracker(p) == "github" && p.visibility.starts_with("PUBLIC") && !p.public_ok {
                         p.confirming = true;
                     } else {
                         p.enabled = !p.enabled;
@@ -2801,7 +2863,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                         password: p.adapter_password.clone(),
                     });
                 }
-                Key::Char(' ') | Key::Enter if !p.editing && p.cursor == 8 => {
+                Key::Char(' ') | Key::Enter if !p.editing && p.cursor == 11 => {
                     let adapter = p.selected_adapter_name();
                     p.status = format!("Migrating journal, mind maps & flowcharts to `{adapter}`...");
                     w.outbox.push(Outgoing::MigrateJournalAdapter {
@@ -2817,14 +2879,23 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     w.outbox.push(Outgoing::JournalConnect);
                 }
                 Key::Char('r') if !p.editing => {
-                    p.status = "Checking gh & journal adapters...".to_string();
+                    p.status = "Checking tracker & journal adapters...".to_string();
                     w.outbox.push(Outgoing::JournalCheck);
                 }
                 Key::Ctrl('s') => {
                     commit_edit(p);
                     let (tracker, _) = crate::model::TRACKERS.get(p.tracker).copied().unwrap_or(("github", true));
                     p.status = "Saved for this project.".to_string();
-                    w.outbox.push(Outgoing::SaveJournalIssues { tracker: tracker.to_string(), gh_dir: p.gh_dir.clone(), enabled: p.enabled, public_ok: p.public_ok });
+                    w.outbox.push(Outgoing::SaveJournalIssues {
+                        tracker: tracker.to_string(),
+                        gh_dir: p.gh_dir.clone(),
+                        place: p.place.clone(),
+                        site_url: p.site_url.clone(),
+                        email: p.email.clone(),
+                        token: p.token.clone(),
+                        enabled: p.enabled,
+                        public_ok: p.public_ok,
+                    });
                     w.outbox.push(Outgoing::SaveJournalAdapter {
                         adapter: p.selected_adapter_name(),
                         url: p.adapter_url.clone(),
@@ -4523,8 +4594,8 @@ mod tests {
             _ => panic!("no settings"),
         };
         key(&mut w, Key::Enter);
-        assert_eq!(crate::model::TRACKERS[page(&w).tracker].0, "gitlab", "Enter on the tracker goes to the next");
-        for _ in 0..3 {
+        assert_eq!(crate::model::TRACKERS[page(&w).tracker].0, "clickup", "Enter on the tracker goes to the next");
+        for _ in 0..4 {
             key(&mut w, Key::Enter);
         }
         assert_eq!(page(&w).tracker, 0, "and round to github");
@@ -4533,7 +4604,9 @@ mod tests {
             key(&mut w, k);
         }
         assert_eq!(page(&w).gh_dir, "/g");
-        key(&mut w, Key::Down);
+        for _ in 0..4 {
+            key(&mut w, Key::Down);
+        }
         key(&mut w, Key::Char(' '));
         assert!(page(&w).confirming && !page(&w).enabled, "a public repository asks first");
         key(&mut w, Key::Char('y'));
@@ -4543,10 +4616,80 @@ mod tests {
         key(&mut w, Key::Ctrl('s'));
         assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::JournalConnect)));
         assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::JournalCheck)));
-        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::SaveJournalIssues { tracker, gh_dir, enabled: true, public_ok: true } if tracker == "github" && gh_dir == "/g")), "{:?}", w.outbox);
+        assert!(w.outbox.iter().any(|o| matches!(o, Outgoing::SaveJournalIssues { tracker, gh_dir, enabled: true, public_ok: true, .. } if tracker == "github" && gh_dir == "/g")), "{:?}", w.outbox);
         // Space again turns it off, with no question.
         key(&mut w, Key::Char(' '));
         assert!(!page(&w).enabled && !page(&w).confirming);
+    }
+
+    /// CON-143 amended: Settings > Journal configures Jira (place, masked token, site URL, email)
+    /// without ever rendering the raw token on screen, and sends all fields on Ctrl+S.
+    #[test]
+    fn the_journal_page_configures_jira_with_masked_token() {
+        let mut w = Workspace::one(Default::default(), "t");
+        let mut s = sample_settings();
+        s.section = s.sections.iter().position(|n| n == JOURNAL_SECTION).unwrap();
+        s.focus = SettingsPane::Page;
+        w.overlay = Some(Overlay::Settings(s));
+
+        // Cycle Tracker to jira (index 3: github -> clickup -> asana -> jira)
+        for _ in 0..3 {
+            key(&mut w, Key::Enter);
+        }
+        // Row 1: Jira project key
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Enter);
+        for ch in "PROJ".chars() {
+            key(&mut w, Key::Char(ch));
+        }
+        key(&mut w, Key::Enter);
+        // Row 2: API token (masked)
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Enter);
+        for ch in "jira_secret_tok".chars() {
+            key(&mut w, Key::Char(ch));
+        }
+        key(&mut w, Key::Enter);
+        // Row 3: Jira site URL
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Enter);
+        for ch in "https://acme.atlassian.net".chars() {
+            key(&mut w, Key::Char(ch));
+        }
+        key(&mut w, Key::Enter);
+        // Row 4: Jira email
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Enter);
+        for ch in "dev@acme.com".chars() {
+            key(&mut w, Key::Char(ch));
+        }
+        key(&mut w, Key::Enter);
+        // Row 5: enable
+        key(&mut w, Key::Down);
+        key(&mut w, Key::Char(' '));
+
+        // Render and verify raw token never appears on screen
+        let theme = crate::theme::Theme::builtin("dark").unwrap();
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(130, 36)).unwrap();
+        let mut drawn = Drawn::default();
+        term.draw(|f| draw(f, f.area(), w.overlay.as_ref().unwrap(), &theme, &mut drawn)).unwrap();
+        let screen: String = term.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(!screen.contains("jira_secret_tok"), "API token must be masked on screen: {screen}");
+
+        key(&mut w, Key::Ctrl('s'));
+        assert!(
+            w.outbox.iter().any(|o| matches!(
+                o,
+                Outgoing::SaveJournalIssues { tracker, place, site_url, email, token, enabled: true, .. }
+                if tracker == "jira"
+                    && place == "PROJ"
+                    && site_url == "https://acme.atlassian.net"
+                    && email == "dev@acme.com"
+                    && token == "jira_secret_tok"
+            )),
+            "{:?}",
+            w.outbox
+        );
     }
 
     /// CON-231: Settings > Journal cycles compiled storage adapters, fills defaults, masks the
@@ -4581,13 +4724,13 @@ mod tests {
         };
         w.overlay = Some(Overlay::Settings(s));
 
-        // Move down to row 3 (Storage adapter) and cycle to neo4j.
-        for _ in 0..3 {
+        // Move down to row 6 (Storage adapter) and cycle to neo4j.
+        for _ in 0..6 {
             key(&mut w, Key::Down);
         }
         key(&mut w, Key::Enter);
 
-        // Move down to row 7 (Password) and type a secret.
+        // Move down to row 10 (Password) and type a secret.
         for _ in 0..4 {
             key(&mut w, Key::Down);
         }

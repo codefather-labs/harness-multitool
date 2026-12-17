@@ -424,8 +424,28 @@ enum IssuesAction {
     Connect,
     /// Run gh with this configuration folder, one you already have (an account's); `-` for the project's own.
     GhDir { path: String },
-    /// The tracker: github, gitlab, asana or clickup (only github is built).
+    /// The tracker: github, clickup, asana, jira, or gitlab (gitlab is not implemented yet).
     Tracker { name: String },
+    /// Tracker destination: ClickUp list_id, Asana project_gid, Jira project_key, or GitHub owner/repo override (`-` clears).
+    Place { value: String },
+    /// Jira Cloud site base URL (e.g. https://acme.atlassian.net; `-` clears).
+    Url { site_url: String },
+    /// Jira Cloud account email for Basic auth (`-` clears).
+    Email { addr: String },
+    /// Set or clear API token for ClickUp / Asana / Jira (stored 0600 locally, or `--env VAR`; `-` clears).
+    Token {
+        /// Environment variable name holding the token (instead of storing a token file).
+        #[arg(long)]
+        env: Option<String>,
+        /// Raw API token (stored 0600 in `<data_dir>/journal-trackers/<project>/token`), or `-` to clear.
+        value: Option<String>,
+    },
+    /// Queue an explicit status transition for a journal todo (`pending`, `in_progress`, `blocked`, `done`, `failed`).
+    SetStatus {
+        id: u64,
+        status: String,
+        note: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2387,8 +2407,19 @@ impl Live {
         changed
     }
 
-    /// Saves the Journal page for this project; turning sending on queues its open todos (ADR 0028).
-    fn save_journal_issues(&self, tracker: &str, gh_dir: &str, enabled: bool, public_ok: bool) -> Result<String, String> {
+    /// Saves the Journal page for this project; turning sending on queues its open todos (ADR 0028, CON-143).
+    #[allow(clippy::too_many_arguments)]
+    fn save_journal_issues(
+        &self,
+        tracker: &str,
+        gh_dir: &str,
+        place: &str,
+        site_url: &str,
+        email: &str,
+        token: &str,
+        enabled: bool,
+        public_ok: bool,
+    ) -> Result<String, String> {
         use harness_daemon::trackers;
         let data = config::data_dir().map_err(|e| e.to_string())?.to_string_lossy().into_owned();
         let folder = harness_session::tracker_folder(&data, &self.root);
@@ -2396,6 +2427,16 @@ impl Live {
         let was = settings.enabled;
         settings.tracker = Some(tracker.to_string());
         settings.gh_config_dir = (!gh_dir.trim().is_empty()).then(|| std::path::PathBuf::from(gh_dir.trim()));
+        if tracker != "github" {
+            settings.place = (!place.trim().is_empty()).then(|| place.trim().to_string());
+        }
+        if tracker == "jira" {
+            settings.site_url = (!site_url.trim().is_empty()).then(|| site_url.trim().to_string());
+            settings.email = (!email.trim().is_empty()).then(|| email.trim().to_string());
+        }
+        if !token.trim().is_empty() {
+            trackers::write_token(&folder, token).map_err(|e| e.to_string())?;
+        }
         settings.enabled = enabled;
         settings.public_ok = public_ok;
         trackers::write_settings(&folder, &settings).map_err(|e| e.to_string())?;
@@ -3452,8 +3493,8 @@ impl Live {
                         self.terminal_wanted = Some((dir.to_string_lossy().into_owned(), ClaudeStep::GhLogin));
                     }
                 }
-                Outgoing::SaveJournalIssues { tracker, gh_dir, enabled, public_ok } => {
-                    let said = self.save_journal_issues(&tracker, &gh_dir, enabled, public_ok).unwrap_or_else(|e| format!("Not saved: {e}"));
+                Outgoing::SaveJournalIssues { tracker, gh_dir, place, site_url, email, token, enabled, public_ok } => {
+                    let said = self.save_journal_issues(&tracker, &gh_dir, &place, &site_url, &email, &token, enabled, public_ok).unwrap_or_else(|e| format!("Not saved: {e}"));
                     let has_adapter_save = w.outbox.iter().any(|o| matches!(o, Outgoing::SaveJournalAdapter { .. }));
                     if !has_adapter_save {
                         self.check_journal_issues(said.clone());
@@ -5009,8 +5050,9 @@ fn journal_page_for(root: &str, status: String, check: bool) -> frontend_tui::mo
     let Ok(data) = config::data_dir() else { return Default::default() };
     let folder = harness_session::tracker_folder(&data.to_string_lossy(), root);
     let settings = trackers::read_settings(&folder);
-    let place = harness_daemon::git_origin(root).as_deref().and_then(trackers::github_place);
+    let place = trackers::effective_place(root, &settings);
     let tracker = trackers::tracker(&folder, &settings);
+    let token_src = trackers::token_source(&folder, &settings);
     let (account, visibility, why) = if check {
         (
             tracker.connected().unwrap_or_else(|e| format!("not connected: {e}")),
@@ -5019,7 +5061,7 @@ fn journal_page_for(root: &str, status: String, check: bool) -> frontend_tui::mo
         )
     } else {
         let why = if settings.enabled { String::new() } else { "off: 'Send todos to issues' is not turned on".to_string() };
-        ("not checked yet: r checks gh".to_string(), String::new(), why)
+        ("not checked yet: r checks tracker".to_string(), String::new(), why)
     };
     let adapter_view = if check
         && let Some(client) = harness_daemon::client::Client::find(&data)
@@ -5066,6 +5108,11 @@ fn journal_page_for(root: &str, status: String, check: bool) -> frontend_tui::mo
         gh_dir_used: folder.join("gh").to_string_lossy().into_owned(),
         account,
         place: place.unwrap_or_default(),
+        site_url: settings.site_url.unwrap_or_default(),
+        email: settings.email.unwrap_or_default(),
+        token: String::new(),
+        has_token: token_src.is_some(),
+        token_source: token_src.unwrap_or_default(),
         visibility,
         enabled: settings.enabled,
         public_ok: settings.public_ok,
@@ -5087,12 +5134,11 @@ fn journal_page_for(root: &str, status: String, check: bool) -> frontend_tui::mo
     }
 }
 
-/// `multitool journal issues` (ADR 0028): a project's tracker settings, per project (CON-142).
+/// `multitool journal issues` (ADR 0028, CON-143): a project's tracker settings, per project (CON-142).
 fn journal_issues(data: &str, root: &str, action: IssuesAction) -> Result<()> {
     use harness_daemon::trackers;
     let folder = harness_session::tracker_folder(data, root);
     let mut settings = trackers::read_settings(&folder);
-    let place = harness_daemon::git_origin(root).as_deref().and_then(trackers::github_place);
     match action {
         IssuesAction::Status => {}
         IssuesAction::Tracker { name } => {
@@ -5105,6 +5151,47 @@ fn journal_issues(data: &str, root: &str, action: IssuesAction) -> Result<()> {
         IssuesAction::GhDir { path } => {
             settings.gh_config_dir = (path != "-").then(|| std::path::PathBuf::from(path));
             trackers::write_settings(&folder, &settings)?;
+        }
+        IssuesAction::Place { value } => {
+            settings.place = (value.trim() != "-" && !value.trim().is_empty()).then(|| value.trim().to_string());
+            trackers::write_settings(&folder, &settings)?;
+        }
+        IssuesAction::Url { site_url } => {
+            settings.site_url = (site_url.trim() != "-" && !site_url.trim().is_empty()).then(|| site_url.trim().to_string());
+            trackers::write_settings(&folder, &settings)?;
+        }
+        IssuesAction::Email { addr } => {
+            settings.email = (addr.trim() != "-" && !addr.trim().is_empty()).then(|| addr.trim().to_string());
+            trackers::write_settings(&folder, &settings)?;
+        }
+        IssuesAction::Token { env, value } => {
+            if let Some(var) = env {
+                settings.token_env = (var.trim() != "-" && !var.trim().is_empty()).then(|| var.trim().to_string());
+                trackers::write_settings(&folder, &settings)?;
+            } else if let Some(val) = value {
+                if val.trim() == "-" {
+                    trackers::write_token(&folder, "")?;
+                    settings.token_env = None;
+                    trackers::write_settings(&folder, &settings)?;
+                } else {
+                    trackers::write_token(&folder, &val)?;
+                }
+            } else {
+                bail!("provide a token (`multitool journal issues token <TOKEN>`), `--env <VAR>`, or `-` to clear");
+            }
+        }
+        IssuesAction::SetStatus { id, status, note } => {
+            let parsed = trackers::IssueStatus::parse(&status).ok_or_else(|| {
+                anyhow!("unknown status {status:?}; expected one of: pending, in_progress, blocked, done, failed")
+            })?;
+            trackers::enqueue(
+                &folder,
+                &trackers::Item {
+                    root: root.to_string(),
+                    action: trackers::Action::SetStatus { id, status: parsed, note },
+                },
+            )?;
+            println!("queued status `{}` for journal#{id}", parsed.as_str());
         }
         IssuesAction::Connect => {
             let dir = trackers::gh_dir(&folder, &settings);
@@ -5122,10 +5209,22 @@ fn journal_issues(data: &str, root: &str, action: IssuesAction) -> Result<()> {
         }
         IssuesAction::On { public } => {
             let tracker = trackers::tracker(&folder, &settings);
-            let place = place.clone().ok_or_else(|| anyhow!("this project has no GitHub remote: git remote get-url origin"))?;
-            tracker.connected().map_err(|e| anyhow!("not connected: {e}. Run `multitool journal issues connect`, or `gh-dir` with an account's gh folder"))?;
+            let place = trackers::effective_place(root, &settings).ok_or_else(|| {
+                if tracker.name() == "github" {
+                    anyhow!("this project has no GitHub remote (git remote get-url origin) and no place configured")
+                } else {
+                    anyhow!("no destination configured for {} — set one with `multitool journal issues place <id>`", tracker.name())
+                }
+            })?;
+            tracker.connected().map_err(|e| {
+                if tracker.name() == "github" {
+                    anyhow!("not connected: {e}. Run `multitool journal issues connect`, or `gh-dir` with an account's gh folder")
+                } else {
+                    anyhow!("not connected: {e}. Configure token with `multitool journal issues token <TOKEN>` (or `--env VAR`)")
+                }
+            })?;
             let visibility = tracker.visibility(&place).map_err(|e| anyhow!("{place}: {e}"))?;
-            if visibility.starts_with("PUBLIC") && !public && !settings.public_ok {
+            if tracker.name() == "github" && visibility.starts_with("PUBLIC") && !public && !settings.public_ok {
                 bail!("{place} is public: its issues are seen by everyone. Run `multitool journal issues on --public` to send its todos there anyway");
             }
             let was = settings.enabled;
@@ -5141,12 +5240,25 @@ fn journal_issues(data: &str, root: &str, action: IssuesAction) -> Result<()> {
             }
         }
     }
+    let place = trackers::effective_place(root, &settings);
     let tracker = trackers::tracker(&folder, &settings);
     println!("project:  {root}");
-    println!("tracker:  {}{}", tracker.name(), if tracker.name() == "github" { String::new() } else { " (not implemented yet)".to_string() });
-    println!("gh:       {}", trackers::gh_dir(&folder, &settings).display());
+    println!("tracker:  {}{}", tracker.name(), if trackers::is_implemented(tracker.name()) { String::new() } else { " (not implemented yet)".to_string() });
+    if tracker.name() == "github" {
+        println!("gh:       {}", trackers::gh_dir(&folder, &settings).display());
+    } else {
+        let token_desc = match trackers::token_source(&folder, &settings) {
+            Some(src) => format!("set ({src})"),
+            None => "missing".to_string(),
+        };
+        println!("token:    {token_desc}");
+        if tracker.name() == "jira" {
+            println!("url:      {}", settings.site_url.as_deref().unwrap_or("none"));
+            println!("email:    {}", settings.email.as_deref().unwrap_or("none"));
+        }
+    }
     println!("as:       {}", tracker.connected().unwrap_or_else(|e| format!("not connected ({e})")));
-    println!("place:    {}", place.as_deref().unwrap_or("none: no GitHub remote"));
+    println!("place:    {}", place.as_deref().unwrap_or("none"));
     println!("sending:  {}", match trackers::why_not(&settings, place.as_deref(), tracker.as_ref()) {
         None => "on".to_string(),
         Some(why) => why,
@@ -5945,5 +6057,40 @@ mod withdraw_tests {
         ])
         .expect("chrome native-host accepts Chrome's caller origin and --parent-window");
         assert!(matches!(parsed.command, Some(Command::Chrome { action: ChromeAction::NativeHost { .. } })));
+    }
+
+    /// CON-143 amended: CLI configures ClickUp/Asana/Jira settings, stores token 0600 locally,
+    /// and queues explicit SetStatus actions without leaking the secret into settings.json.
+    #[test]
+    fn journal_issues_cli_configures_clickup_jira_and_set_status() {
+        let data = tempfile::tempdir().unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let data_s = data.path().to_string_lossy().into_owned();
+        let root_s = root.path().to_string_lossy().into_owned();
+
+        journal_issues(&data_s, &root_s, IssuesAction::Tracker { name: "jira".into() }).unwrap();
+        journal_issues(&data_s, &root_s, IssuesAction::Place { value: "PROJ".into() }).unwrap();
+        journal_issues(&data_s, &root_s, IssuesAction::Url { site_url: "https://acme.atlassian.net".into() }).unwrap();
+        journal_issues(&data_s, &root_s, IssuesAction::Email { addr: "dev@acme.com".into() }).unwrap();
+        journal_issues(&data_s, &root_s, IssuesAction::Token { env: None, value: Some("super_secret_jira_tok".into()) }).unwrap();
+        journal_issues(&data_s, &root_s, IssuesAction::SetStatus { id: 12, status: "blocked".into(), note: Some("waiting on API".into()) }).unwrap();
+
+        let folder = harness_session::tracker_folder(&data_s, &root_s);
+        let settings_text = std::fs::read_to_string(folder.join("settings.json")).unwrap();
+        assert!(!settings_text.contains("super_secret_jira_tok"), "secret must never be written to settings.json");
+        let settings = harness_daemon::trackers::read_settings(&folder);
+        assert_eq!(settings.tracker.as_deref(), Some("jira"));
+        assert_eq!(settings.place.as_deref(), Some("PROJ"));
+        assert_eq!(settings.site_url.as_deref(), Some("https://acme.atlassian.net"));
+        assert_eq!(settings.email.as_deref(), Some("dev@acme.com"));
+        assert_eq!(harness_daemon::trackers::token_source(&folder, &settings).as_deref(), Some("file"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(folder.join("token")).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "token file must have 0600 permissions");
+        }
+        let queued = std::fs::read_to_string(folder.join("queue.jsonl")).unwrap();
+        assert!(queued.contains(r#""do":"set_status""#) && queued.contains(r#""status":"blocked""#), "{queued}");
     }
 }

@@ -90,3 +90,10 @@ The settings are the daemon's, in `<data dir>/journal-trackers/<project>/setting
 - **A window sends.** Windows come and go, and two windows would send twice.
 - **The GitHub API with a token the harness keeps.** That would break CON-141 and the owner's two-account setup, where gh is per config directory.
 - **One tracker hard-wired.** The owner asked for an interface (CON-143).
+
+## Amendment (2026-12-17, journal#2713)
+
+- **Implemented adapters beyond GitHub:** ClickUp (REST API v2, `place = list_id`), Asana (REST API 1.0, `place = project_gid`), and Atlassian Jira Cloud (REST API v3 with ADF bodies, Basic auth `email:api_token`, `place = project_key`, and workflow transitions). GitLab remains `NotYet("gitlab")`.
+- **String issue IDs:** `issues.json` and `IssueTracker` use string issue IDs (`"7"`, `"cu_task_1"`, `"1205..."`, `"PROJ-42"`) while backwards-compatibly reading legacy numeric JSON values (`{"1": 7}`).
+- **Todo status lifecycle (`IssueStatus`):** `Pending`, `InProgress`, `Blocked`, `Done`, `Failed`. `Implements` / `unverified` comments transition the todo's issue to `InProgress`; `journal_mark` (`problem` / `disputed`) and `journal_block` transition it to `Blocked`; `journal_close` transitions to `Done`, `journal_abandon` to `Failed`, and `journal_reopen` to `Pending`. Explicit transitions can also be queued via `multitool journal issues set-status <id> <status> [note]`.
+- **Secret hygiene (CON-142):** API tokens for ClickUp, Asana, and Jira live in `0600` `<data dir>/journal-trackers/<project>/token` (or env var via `token_env`), never in `settings.json` or the git repository, and are redacted from HTTP error strings. GitHub stays strictly on the unmodified `gh` CLI (CON-141).
