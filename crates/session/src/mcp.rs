@@ -219,6 +219,10 @@ fn is_eager_tool(name: &str, in_mode: bool) -> bool {
                 | "monitor_stop"
                 | "monitor_list"
                 | "session_exit"
+                | "room_post"
+                | "room_read"
+                | "debug_contract"
+                | "debug_runs"
         )
 }
 

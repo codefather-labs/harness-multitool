@@ -24,6 +24,31 @@ use serde_json::{Value, json};
 
 pub const NAME: &str = "agy";
 
+/// Built-in Antigravity model IDs surfaced by `mode__agent_models` and `model_list` when
+/// `config.toml` has no explicit `models` array for the `agy` provider (CON-229).
+pub const DEFAULT_MODELS: &[&str] = &[
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "gemini-4-carbon-low",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-low",
+    "gemini-pro-orchestrator-neon",
+    "gemini-pro-orchestrator",
+    "gemini-pro-orchestrator-argon",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high",
+];
+
 /// Optional environment variable pointing at a profile's isolated Gemini directory (must be absolute).
 pub const GEMINI_DIR_VAR: &str = "MULTITOOL_AGY_GEMINI_DIR";
 
@@ -38,14 +63,17 @@ const SERVER_VARS: [&str; 7] = [
     GEMINI_DIR_VAR,
 ];
 
-/// One stdio MCP server discovered by `harness-tools-mcp` (Claude Code, Codex, Antigravity, or the
-/// harness's own `[session.mcp_servers]`, filtered by `Settings > Tools` `mcp_off`, CON-201, CON-229).
+/// One MCP server (stdio or HTTP/SSE) discovered by `harness-tools-mcp` (Claude Code, Codex,
+/// Antigravity, or the harness's own `[session.mcp_servers]`, filtered by `Settings > Tools`
+/// `mcp_off`, CON-201, CON-229).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredMcp {
     pub name: String,
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    pub url: Option<String>,
+    pub headers: BTreeMap<String, String>,
 }
 
 /// Environment variables from an outer Antigravity session that must never leak into a child delegate.
@@ -552,8 +580,13 @@ impl Agy {
                     if srv.name == "harness" || srv.name == "mode" || !seen.insert(srv.name.clone()) {
                         continue;
                     }
-                    let env_arr: Vec<Value> = srv.env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
-                    list.push(json!({"name": srv.name, "command": srv.command, "args": srv.args, "env": env_arr}));
+                    if let Some(url) = srv.url.as_deref().filter(|u| !u.trim().is_empty()) {
+                        let headers_arr: Vec<Value> = srv.headers.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
+                        list.push(json!({"name": srv.name, "type": "http", "url": url, "headers": headers_arr}));
+                    } else if !srv.command.trim().is_empty() {
+                        let env_arr: Vec<Value> = srv.env.iter().map(|(k, v)| json!({"name": k, "value": v})).collect();
+                        list.push(json!({"name": srv.name, "command": srv.command, "args": srv.args, "env": env_arr}));
+                    }
                 }
             } else {
                 let gemini_root = self
@@ -758,12 +791,20 @@ impl Agy {
 
         // Native `ask_question` cannot draw in the harness TUI or Telegram: tell the model through denial
         // so it calls `ask_user` on the `mode` MCP server instead (CON-200).
-        if raw_name == "ask_question" {
+        // Native `invoke_subagent` / `define_subagent` / `manage_subagents` / `swarm` spawn hidden
+        // internal workers invisible to Multitool tabs/Telegram/orchestration: deny them so `agy` uses
+        // Multitool sibling-tab orchestration (`mcp_mode_orchestrate` + `mcp_mode_agent_spawn`, CON-229).
+        if matches!(raw_name, "ask_question" | "invoke_subagent" | "define_subagent" | "manage_subagents" | "swarm") {
             return select(deny_id);
         }
 
         let (norm_name, norm_args) = harness_api::tool_names::normalize_agy_mcp(raw_name, raw_args);
-        if self.is_slave && norm_name == "mcp__harness__telegram_send" {
+        if self.is_slave
+            && matches!(
+                norm_name.as_str(),
+                "mcp__harness__telegram_send" | "mcp__mode__orchestrate" | "mcp__mode__agent_spawn" | "send_message"
+            )
+        {
             return select(deny_id);
         }
         let read_only = matches!(raw_name, "read_file" | "grep_search" | "find_by_name" | "list_dir" | "update_steps");
@@ -1301,14 +1342,41 @@ mod tests {
                 command: "npx".into(),
                 args: vec!["-y".into(), "rea-agents@6.7.0".into(), "mcp".into()],
                 env: [("GHIDRA_INSTALL_DIR".into(), "/opt/ghidra".into())].into_iter().collect(),
+                url: None,
+                headers: BTreeMap::new(),
             },
             DiscoveredMcp {
                 name: "plugin_chrome-devtools-mcp_chrome-devtools".into(),
                 command: "npx".into(),
                 args: vec!["chrome-devtools-mcp".into()],
                 env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
             },
-            DiscoveredMcp { name: "harness".into(), command: "hijack".into(), args: vec![], env: BTreeMap::new() },
+            DiscoveredMcp {
+                name: "remote-http".into(),
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                url: Some("https://mcp.example.com/rpc".into()),
+                headers: [("Authorization".into(), "Bearer tok".into())].into_iter().collect(),
+            },
+            DiscoveredMcp {
+                name: "empty-broken".into(),
+                command: String::new(),
+                args: vec![],
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+            },
+            DiscoveredMcp {
+                name: "harness".into(),
+                command: "hijack".into(),
+                args: vec![],
+                env: BTreeMap::new(),
+                url: None,
+                headers: BTreeMap::new(),
+            },
         ];
         let bridged = Agy::new("claude-sonnet-5-5-medium", "/r", &json!({"environment": "user"}))
             .with_environment(env_with_profile.clone())
@@ -1316,11 +1384,15 @@ mod tests {
             .with_discovered_mcp(discovered.clone());
         let bridged_servers = bridged.acp_mcp_servers();
         let bridged_names: Vec<&str> = bridged_servers.iter().filter_map(|s| s["name"].as_str()).collect();
-        assert_eq!(bridged_names, vec!["harness", "mode", "rea", "plugin_chrome-devtools-mcp_chrome-devtools"]);
+        assert_eq!(bridged_names, vec!["harness", "mode", "rea", "plugin_chrome-devtools-mcp_chrome-devtools", "remote-http"]);
         let rea_srv = bridged_servers.iter().find(|s| s["name"] == "rea").unwrap();
         assert_eq!(rea_srv["command"], "npx");
         assert_eq!(rea_srv["env"], json!([{"name": "GHIDRA_INSTALL_DIR", "value": "/opt/ghidra"}]));
         assert!(rea_srv.get("_meta").is_none(), "discovered external servers remain lazy: {rea_srv}");
+        let http_srv = bridged_servers.iter().find(|s| s["name"] == "remote-http").unwrap();
+        assert_eq!(http_srv["type"], "http");
+        assert_eq!(http_srv["url"], "https://mcp.example.com/rpc");
+        assert_eq!(http_srv["headers"], json!([{"name": "Authorization", "value": "Bearer tok"}]));
         let harness_env = bridged_servers[0]["env"].as_array().unwrap();
         assert!(harness_env.iter().any(|e| e["name"] == "MULTITOOL_USERS_CLAUDE_JSON" && e["value"] == "/home/u/.claude.json"));
         assert!(harness_env.iter().any(|e| e["name"] == "CLAUDE_CONFIG_DIR"));
@@ -1596,5 +1668,39 @@ for line in sys.stdin:
             events.iter().any(|e| matches!(e, Event::TextDelta { text } if text.contains("MID_BG_REPLY:are tests ok?"))),
             "expected concurrent prompt #2 reply: {events:?}"
         );
+    }
+
+    #[test]
+    fn handle_permission_request_redirects_subagents_and_guards_slaves() {
+        let perm_msg = |tool: &str| {
+            json!({
+                "id": "p1",
+                "params": {
+                    "toolCall": {"name": tool, "args": {}},
+                    "options": [
+                        {"optionId": "allow", "kind": "allow_once"},
+                        {"optionId": "deny", "kind": "reject_once"}
+                    ]
+                }
+            })
+        };
+        let chosen = |reply: &Value| reply["result"]["outcome"]["optionId"].as_str().unwrap_or_default().to_string();
+        let never = || false;
+
+        // Even with skip_permissions (default), native subagent/swarm/ask_question tools are denied
+        // so agy uses Multitool sibling-tab orchestration and mode__ask_user.
+        let master = Agy::new("gemini-4-neon-medium", "/r", &json!({}));
+        for blocked in ["ask_question", "invoke_subagent", "define_subagent", "manage_subagents", "swarm"] {
+            assert_eq!(chosen(&master.handle_permission_request(&perm_msg(blocked), false, &never)), "deny", "{blocked} must be denied");
+        }
+        assert_eq!(chosen(&master.handle_permission_request(&perm_msg("mcp_mode_orchestrate"), false, &never)), "allow");
+        assert_eq!(chosen(&master.handle_permission_request(&perm_msg("mcp_mode_agent_spawn"), false, &never)), "allow");
+
+        // Orchestra slaves cannot enter orchestration, spawn nested slaves, or send Telegram messages.
+        let slave = Agy::new("gemini-4-neon-medium", "/r", &json!({"slave": true}));
+        for blocked in ["mcp_mode_orchestrate", "mcp_mode_agent_spawn", "mcp_harness_telegram_send", "send_message"] {
+            assert_eq!(chosen(&slave.handle_permission_request(&perm_msg(blocked), false, &never)), "deny", "slave {blocked} must be denied");
+        }
+        assert_eq!(chosen(&slave.handle_permission_request(&perm_msg("mcp_harness_journal_add"), false, &never)), "allow");
     }
 }

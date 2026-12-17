@@ -1089,6 +1089,8 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                         command: s.command,
                         args: s.args,
                         env: s.env,
+                        url: s.url,
+                        headers: s.headers,
                     })
                     .collect::<Vec<_>>()
             });
@@ -1181,6 +1183,7 @@ fn delegate(
         if let Some(discovered) = discovered_mcp {
             let mapped = discovered
                 .into_iter()
+                .filter(|s| !s.command.trim().is_empty())
                 .map(|s| harness_backend_opencode::DiscoveredMcp {
                     name: s.name,
                     command: s.command,

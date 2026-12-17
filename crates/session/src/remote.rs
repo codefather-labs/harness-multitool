@@ -3224,6 +3224,8 @@ fn authorized_adapters(settings: &Settings, data_dir: &Path, environment: Option
         let mut models: Vec<String> = row.and_then(|r| r["models"].as_array()).map_or_else(Vec::new, |list| list.iter().filter_map(|m| m.as_str().map(str::to_string)).collect());
         if models.is_empty() && row.and_then(|r| r["kind"].as_str()) == Some(harness_backend_opencode::NAME) {
             models.extend(harness_backend_opencode::FREE_MODELS.iter().map(|(id, _)| (*id).to_string()));
+        } else if models.is_empty() && row.and_then(|r| r["kind"].as_str()) == Some(harness_backend_agy::NAME) {
+            models.extend(harness_backend_agy::DEFAULT_MODELS.iter().map(|id| (*id).to_string()));
         }
         if name == settings.provider && !models.contains(&settings.model) {
             models.push(settings.model.clone());
@@ -3386,6 +3388,11 @@ mod read_agent_tests {
         assert!(!may("run_command", json!({"CommandLine": "cargo test -p x"}), true));
         assert!(may("run_command", json!({"CommandLine": "git status"}), true));
         assert!(!may("read_url_content", json!({"Url": "https://x"}), false));
+        assert!(may("mcp_harness_room_post", json!({}), false));
+        assert!(may("mcp_harness_room_read", json!({}), false));
+        assert!(!may("invoke_subagent", json!({}), false));
+        assert!(!may("swarm", json!({}), false));
+        assert!(!may("send_message", json!({}), false));
     }
 
     /// W-3, W-42: what comes after a long field still shows, so a master can check it.
@@ -3421,7 +3428,7 @@ mod wire_tests {
             ..Default::default()
         };
         settings.providers.insert("claude-code".into(), json!({"kind": "claude-code", "models": ["claude-sonnet-4-6"]}));
-        settings.providers.insert("agy".into(), json!({"kind": "agy", "models": ["gemini-4-neon-medium"]}));
+        settings.providers.insert("agy".into(), json!({"kind": "agy"}));
         settings.providers.insert("opencode".into(), json!({"kind": "opencode"}));
         settings.providers.insert("ollama".into(), json!({"kind": "ollama", "base_url": "http://127.0.0.1:11434", "models": ["qwen2.5-coder:14b"]}));
         settings.providers.insert("anthropic".into(), json!({"kind": "anthropic", "models": ["claude-opus-4-6"]}));
@@ -3431,6 +3438,11 @@ mod wire_tests {
         let names: Vec<&str> = rows.iter().filter_map(|r| r["adapter"].as_str()).collect();
         assert!(names.contains(&"claude-code"), "{names:?}");
         assert!(names.contains(&"agy"), "{names:?}");
+        let agy_row = rows.iter().find(|r| r["adapter"] == "agy").unwrap();
+        assert!(
+            agy_row["models"].as_array().is_some_and(|m| m.iter().any(|v| v == "gemini-4-neon-medium") && m.iter().any(|v| v == "claude-sonnet-5-5-medium")),
+            "agy without explicit config models must fall back to DEFAULT_MODELS: {agy_row}"
+        );
         assert!(names.contains(&"opencode"), "{names:?}");
         let oc_row = rows.iter().find(|r| r["adapter"] == "opencode").unwrap();
         assert!(oc_row["models"].as_array().is_some_and(|m| m.iter().any(|v| v == "opencode/big-pickle")), "{oc_row}");
