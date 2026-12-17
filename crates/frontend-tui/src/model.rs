@@ -220,6 +220,8 @@ pub enum Outgoing {
     SaveMcpServer { name: String, on: bool },
     /// Scan all delegate configs and sync discovered stdio MCP servers into `[session.mcp_servers]` (CON-237).
     SyncMcpServers,
+    /// Install or reinstall the Multitool Chrome extension & Native Messaging host (journal#2657).
+    InstallChromeBridge,
     /// The Profiles tab (CON-125): a new clean profile, one deleted, this window moved onto one, and
     /// Claude Code signed in or out of one, which hands the terminal to `claude auth`.
     ProfileAdd { name: String },
@@ -1502,9 +1504,20 @@ pub struct McpServerRow {
     pub tools: Option<usize>,
 }
 
-/// Settings > Tools: the MCP servers the own loop finds, each on or off for this profile (CON-201).
+/// Chrome extension bridge installation & live daemon status shown in Settings > Tools (journal#2657).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChromeBridgeView {
+    pub installed: bool,
+    pub connected: bool,
+    pub extension_version: String,
+    pub tabs_count: Option<u64>,
+    pub ext_dir: String,
+}
+
+/// Settings > Tools: the Chrome bridge status/installer and the MCP servers the own loop finds (CON-201, CON-233, CON-237).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolsPage {
+    pub chrome: ChromeBridgeView,
     pub servers: Vec<McpServerRow>,
     pub cursor: usize,
     pub status: String,

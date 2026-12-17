@@ -312,7 +312,9 @@ Ctrl+S saves the choice, and the open sessions go on under it with their history
 
 ### Tools
 
-Settings > Tools lists the MCP servers the harness finds here (CON-201, CON-229): `[session.mcp_servers]`, Claude Code's local and user scope, its enabled plugins, the project's approved `.mcp.json`, Codex's `config.toml`, and Antigravity's `mcp_config.json` and enabled plugins. Each row shows on or off, the server's name, how many tools it listed when it last ran (or 'not listed yet') and where it came from. Enter or Space turns the row under the cursor on or off and saves it for the profile (`[session] mcp_off`); a server off is neither started nor offered on the own loop or on `agy` (`environment = "user"`). A session already running keeps its tools until it restarts. Claude Code and Codex run their own servers directly.
+Settings > Tools shows two sections:
+- **CHROME BRIDGE** (CON-233, journal#2657): live installation & daemon bridge status (`installed`/`missing`, `connected`/`disconnected`, extension folder path) with `[ Install (i) ]` / `[ Reinstall (i) ]` to unpack the embedded Chrome extension and register the Native Messaging Host directly from the TUI.
+- **MCP SERVERS** (CON-201, CON-229, CON-237, journal#1660): both stdio and HTTP/SSE MCP servers found here across `[session.mcp_servers]`, Claude Code's local and user scope, its enabled plugins, the project's approved `.mcp.json`, Codex's `config.toml`, OpenCode's `opencode.json`, and Antigravity's `mcp_config.json` and enabled plugins. Each row shows on or off, the server's name, how many tools it listed when it last ran (or 'not listed yet') and where it came from. Press `u` (or click `[ Update (u) ]`) to sync discovered servers into `[session.mcp_servers]`; Enter or Space turns the row under the cursor on or off and saves it for the profile (`[session] mcp_off`); a server off is neither started nor offered on the own loop or on `agy` (`environment = "user"`). A session already running keeps its tools until it restarts. Claude Code and Codex run their own servers directly.
 
 ### Memory
 

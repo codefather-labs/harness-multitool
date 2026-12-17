@@ -1,17 +1,24 @@
-//! A hook that runs a shell command (IF-6). The command sees `HOOK_EVENT`, and for a tool event
-//! `HOOK_CALL` (the call as JSON). Exit 0: its stdout lines join the agent's context. Exit 2: a
-//! veto, with stderr as the reason. Anything else: failed, and it blocks nothing.
+//! A hook that runs a shell command (IF-6, CON-201, journal#1607, journal#1660).
+//!
+//! The command sees `HOOK_EVENT`, `HOOK_INPUT` (Claude Code-compatible JSON, also piped on stdin
+//! on Unix), and for tool/prompt events `HOOK_CALL` / `HOOK_PROMPT`.
+//! - Exit 0: if stdout is Claude Code JSON (`decision: "block"` / `continue: false` -> veto;
+//!   `hookSpecificOutput.additionalContext` / `additionalContext` / `systemMessage` -> context),
+//!   otherwise its stdout lines join the agent's context.
+//! - Exit 2: a veto, with stderr as the reason.
+//! - Anything else: failed, and it blocks nothing.
 
 use std::rc::Rc;
 
 use harness_api::event::{HookOutcome, HookPointKind};
 use harness_api::platform::Process;
 use harness_api::*;
-use serde_json::json;
+use serde_json::{Value, json};
 
 pub struct ShellHook {
     name: String,
     on: Option<HookPointKind>,
+    matcher: Option<String>,
     command: String,
     root: String,
     process: Option<Rc<dyn Process>>,
@@ -33,11 +40,65 @@ pub fn point_kind(name: &str) -> Option<HookPointKind> {
     })
 }
 
+/// Matches a tool name against a Claude Code-style matcher (`""` / `"*"` = any, `"Edit|Write"` = any alternative).
+pub fn matcher_matches(matcher: &str, tool_name: &str) -> bool {
+    let m = matcher.trim();
+    if m.is_empty() || m == "*" || m == ".*" {
+        return true;
+    }
+    m.split('|').any(|part| {
+        let p = part.trim();
+        !p.is_empty() && (p == "*" || tool_name.eq_ignore_ascii_case(p) || tool_name.contains(p))
+    })
+}
+
 impl ShellHook {
     /// `event: None` runs on every event.
     pub fn new(name: &str, event: Option<HookPointKind>, command: &str, root: &str, process: Option<Rc<dyn Process>>) -> Self {
-        ShellHook { name: name.to_string(), on: event, command: command.to_string(), root: root.to_string(), process }
+        ShellHook {
+            name: name.to_string(),
+            on: event,
+            matcher: None,
+            command: command.to_string(),
+            root: root.to_string(),
+            process,
+        }
     }
+
+    pub fn with_matcher(mut self, matcher: Option<String>) -> Self {
+        self.matcher = matcher.filter(|m| !m.trim().is_empty());
+        self
+    }
+}
+
+fn parse_stdout(stdout: &str) -> HookOutcome {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        return HookOutcome::Ok;
+    }
+    if trimmed.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && v.is_object()
+    {
+        if v["decision"].as_str().is_some_and(|d| d.eq_ignore_ascii_case("block")) || v["continue"] == false {
+            let reason = v["reason"]
+                .as_str()
+                .or_else(|| v["stopReason"].as_str())
+                .unwrap_or("blocked by hook")
+                .to_string();
+            return HookOutcome::Blocked { reason };
+        }
+        let ctx = v["hookSpecificOutput"]["additionalContext"]
+            .as_str()
+            .or_else(|| v["additionalContext"].as_str())
+            .or_else(|| v["systemMessage"].as_str());
+        if let Some(text) = ctx.filter(|s| !s.trim().is_empty()) {
+            return HookOutcome::Context { lines: text.lines().map(str::to_string).collect() };
+        }
+        return HookOutcome::Ok;
+    }
+    let lines: Vec<String> = stdout.lines().map(str::to_string).collect();
+    if lines.is_empty() { HookOutcome::Ok } else { HookOutcome::Context { lines } }
 }
 
 impl Hook for ShellHook {
@@ -46,7 +107,18 @@ impl Hook for ShellHook {
     }
 
     fn applies(&self, point: &HookPoint<'_>) -> bool {
-        self.on.is_none_or(|on| on == point.kind())
+        if !self.on.is_none_or(|on| on == point.kind()) {
+            return false;
+        }
+        if let Some(matcher) = &self.matcher {
+            match point {
+                HookPoint::PreToolUse { call } | HookPoint::PostToolUse { call, .. } => {
+                    return matcher_matches(matcher, &call.name);
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     fn run<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, HookOutcome> {
@@ -54,25 +126,76 @@ impl Hook for ShellHook {
             let Some(process) = &self.process else {
                 return HookOutcome::Failed { message: "this platform has no processes".into() };
             };
-            let mut env = vec![("HOOK_EVENT".to_string(), format!("{:?}", point.kind()))];
-            match point {
+            let event_name = format!("{:?}", point.kind());
+            let mut env = vec![("HOOK_EVENT".to_string(), event_name.clone())];
+            let payload = match point {
                 HookPoint::PreToolUse { call } | HookPoint::PostToolUse { call, .. } => {
                     env.push(("HOOK_CALL".to_string(), json!({"name": call.name, "input": call.input}).to_string()));
+                    json!({
+                        "hook_event_name": event_name,
+                        "cwd": self.root,
+                        "tool_name": call.name,
+                        "tool_input": call.input,
+                    })
                 }
-                HookPoint::UserPromptSubmit { text } => env.push(("HOOK_PROMPT".to_string(), text.to_string())),
-                _ => {}
-            }
-            match process.run(&self.command, Some(&self.root), &env).await {
+                HookPoint::UserPromptSubmit { text } => {
+                    env.push(("HOOK_PROMPT".to_string(), text.to_string()));
+                    json!({
+                        "hook_event_name": event_name,
+                        "cwd": self.root,
+                        "prompt": text,
+                    })
+                }
+                _ => json!({
+                    "hook_event_name": event_name,
+                    "cwd": self.root,
+                }),
+            };
+            env.push(("HOOK_INPUT".to_string(), payload.to_string()));
+            #[cfg(unix)]
+            let result = {
+                env.push(("HOOK_CMD".to_string(), self.command.clone()));
+                process.run(r#"printf '%s' "$HOOK_INPUT" | sh -c "$HOOK_CMD""#, Some(&self.root), &env).await
+            };
+            #[cfg(not(unix))]
+            let result = process.run(&self.command, Some(&self.root), &env).await;
+            match result {
                 Ok(out) => match out.code {
-                    Some(0) => {
-                        let lines: Vec<String> = out.stdout.lines().map(str::to_string).collect();
-                        if lines.is_empty() { HookOutcome::Ok } else { HookOutcome::Context { lines } }
-                    }
+                    Some(0) => parse_stdout(&out.stdout),
                     Some(2) => HookOutcome::Blocked { reason: out.stderr.trim().to_string() },
                     code => HookOutcome::Failed { message: format!("exit {}: {}", code.map_or("none".to_string(), |c| c.to_string()), out.stderr.trim()) },
                 },
                 Err(e) => HookOutcome::Failed { message: e.to_string() },
             }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matcher_handles_wildcards_and_alternatives() {
+        assert!(matcher_matches("*", "Bash"));
+        assert!(matcher_matches("", "Edit"));
+        assert!(matcher_matches("Edit|Write", "Edit"));
+        assert!(matcher_matches("Edit|Write", "Write"));
+        assert!(!matcher_matches("Edit|Write", "Read"));
+        assert!(matcher_matches("bash", "Bash"));
+    }
+
+    #[test]
+    fn stdout_parses_plain_lines_and_claude_code_json() {
+        assert_eq!(parse_stdout("hello\nworld\n"), HookOutcome::Context { lines: vec!["hello".into(), "world".into()] });
+        assert_eq!(
+            parse_stdout(r#"{"hookSpecificOutput":{"additionalContext":"remember CON-100"}}"#),
+            HookOutcome::Context { lines: vec!["remember CON-100".into()] }
+        );
+        assert_eq!(
+            parse_stdout(r#"{"decision":"block","reason":"forbidden tool"}"#),
+            HookOutcome::Blocked { reason: "forbidden tool".into() }
+        );
+        assert_eq!(parse_stdout("{}"), HookOutcome::Ok);
     }
 }

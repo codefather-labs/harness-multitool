@@ -260,7 +260,7 @@ fn a_resumed_log_ends_the_background_tasks_of_a_gone_process() {
 /// IF-6: shell hooks add context, veto and fail, each as specified.
 #[test]
 fn shell_hooks_add_context_veto_and_fail() {
-    let hook = |event: &str, command: &str| HookSetting { event: Some(event.into()), command: command.into(), name: Some(format!("{event}.sh")) };
+    let hook = |event: &str, command: &str| HookSetting { event: Some(event.into()), command: command.into(), name: Some(format!("{event}.sh")), matcher: None };
     let root = temp_dir("hooks");
     let data = temp_dir("hooks-data");
     std::fs::write(format!("{root}/a.txt"), "x\n").unwrap();
@@ -426,7 +426,7 @@ fn context_comes_from_memory_and_survives_compaction() {
     // schemas were about 3.8k tokens, more since pipeline mode's tool and arguments (CON-226), so
     // about 1500 for the messages on top of them.
     s.compact_at_tokens = Some(6000);
-    s.hooks = vec![HookSetting { event: Some("PostCompact".into()), command: "echo Re-read the specifications.".into(), name: Some("after-compact".into()) }];
+    s.hooks = vec![HookSetting { event: Some("PostCompact".into()), command: "echo Re-read the specifications.".into(), name: Some("after-compact".into()), matcher: None }];
     let mut sessions = Sessions::new(hermetic_factory(s, root.clone(), data.clone().into()), root.clone());
     let mut prompts: Vec<String> = vec!["remember these".to_string()];
     prompts.extend((0..6).map(|i| format!("ask number {i}")));
@@ -646,7 +646,7 @@ fn plan_mode_refuses_changes_and_only_the_user_ends_it() {
     ]);
     let mut s = settings(&url, "k");
     s.plan_first = Some("off".into());
-    s.hooks = vec![HookSetting { event: Some("PlanEnter".into()), command: "echo planning".into(), name: Some("on-plan".into()) }];
+    s.hooks = vec![HookSetting { event: Some("PlanEnter".into()), command: "echo planning".into(), name: Some("on-plan".into()), matcher: None }];
     let mut sessions = Sessions::new(hermetic_factory(s, root.clone(), data.clone().into()), root.clone());
     // Everything is answered yes: the refusals cannot be approved, and mode__plan_exit can.
     let (entries, _, asked) = drive(&mut sessions, &["plan the change"], Answer::AlwaysAllow);
@@ -806,7 +806,7 @@ fn step_debug_is_switched_logged_and_replayed() {
     std::fs::write(format!("{root}/a.txt"), "a").unwrap();
     let mut s = settings(&url, "k");
     s.plan_first = Some("off".into());
-    s.hooks = vec![HookSetting { event: Some("StepDebugEnter".into()), command: "echo debugging".into(), name: Some("on-debug".into()) }];
+    s.hooks = vec![HookSetting { event: Some("StepDebugEnter".into()), command: "echo debugging".into(), name: Some("on-debug".into()), matcher: None }];
     let mut sessions = Sessions::new(hermetic_factory(s, root.clone(), data.clone().into()), root.clone());
     let (entries, _, _) = drive(&mut sessions, &["debug the pipeline"], Answer::AllowOnce);
     let result = |id: &str| entries.iter().find_map(|e| if let Event::ToolResult { id: i, output, is_error } = &e.event { (i == id).then(|| (output.clone(), *is_error)) } else { None }).unwrap();

@@ -459,6 +459,9 @@ struct Orchestra {
     /// Conversations of a delegate in plan mode.
     #[serde(default)]
     planning: std::collections::HashSet<String>,
+    /// Sessions with per-session Always plan approval enabled (journal#1240).
+    #[serde(default)]
+    plan_always: std::collections::HashSet<String>,
     /// Slave to the journal entry that is its task (CON-109).
     #[serde(default)]
     tasks: HashMap<String, u64>,
@@ -651,11 +654,13 @@ impl DaemonHost {
                     orchestra.pipeline.insert(session.clone(), PipelinePlan { flowchart: Some(flowchart), exit_at_end: op["exit_at_end"] == true });
                     self.save_orchestra(&orchestra);
                 }
-                if !approved {
+                let slave = self.orchestra.lock().expect("orchestra").slaves.contains_key(&session);
+                let plan_text = op["plan"].as_str().unwrap_or_default();
+                let auto_always = !approved && !slave && self.orchestra.lock().expect("orchestra").plan_always.contains(&session);
+                if !approved && !auto_always {
                     // A plan that holds up goes to the user's Telegram as well, with a button to
                     // approve it (CON-161). A slave's plan is its master's, not the user's.
-                    let slave = self.orchestra.lock().expect("orchestra").slaves.contains_key(&session);
-                    let plan = op["plan"].as_str().unwrap_or_default();
+                    let plan = plan_text;
                     let title = self.name_of(window, &session);
                     if !slave && !plan.trim().is_empty() {
                         // A card in the window as well (CON-163), once while one is waiting.
@@ -681,10 +686,19 @@ impl DaemonHost {
                     self.save_orchestra(&orchestra);
                 }
                 window.sessions.plan(tab, false);
-                // Approved by the user's own words: the colleagues' agents hear of it (CON-225 T4).
-                self.team_plan(window, &session, op["plan"].as_str().unwrap_or_default());
-                if self.pipeline_approved(window, tab, &session) {
-                    return Ok(json!({"text": harness_core::engine::APPROVED_PIPELINE}));
+                // Approved by the user's own words or Always: the colleagues' agents hear of it (CON-225 T4).
+                self.team_plan(window, &session, plan_text);
+                if auto_always {
+                    let (data, s_id, title, plan_owned) = (self.data_dir.clone(), session.clone(), self.name_of(window, &session), plan_text.to_string());
+                    std::thread::spawn(move || {
+                        if let Some(client) = harness_daemon::client::Client::find(&data) {
+                            let _ = client.telegram_plan_auto(&s_id, &title, &plan_owned);
+                        }
+                    });
+                }
+                let _ = self.pipeline_approved(window, tab, &session);
+                if auto_always {
+                    return Ok(json!({"text": format!("✅ План одобрен автоматически (Always для этой сессии). {}", harness_core::engine::APPROVED_PIPELINE)}));
                 }
                 Ok(json!({"text": harness_core::engine::APPROVED_PIPELINE}))
             }
@@ -1044,6 +1058,39 @@ impl DaemonHost {
         } else {
             window.sessions.prompt(tab, text);
         }
+    }
+
+    fn approve_plan_inner(&self, session: &str, yes: bool, always: bool) -> Result<String, String> {
+        let mut windows = self.windows.lock().expect("windows");
+        let window = windows.values_mut().find(|w| w.sessions.open().iter().any(|(_, s)| s == session)).ok_or("that session is not open any more")?;
+        let tab = window.sessions.open().into_iter().find(|(_, s)| s == session).map(|(tab, _)| tab).ok_or("that session is not open any more")?;
+        // A delegate's card (CON-163): the press decides, and the card goes from the window.
+        if let Some(ask) = window.plan_asks.get(&tab).filter(|ask| ask.session == session).cloned() {
+            window.plan_asks.remove(&tab);
+            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": ask.call_id, "approved": yes}));
+            self.decide_plan(window, tab, session, yes, true, &ask.plan);
+        // The native loop's own card: its plan_exit gets the answer, and the card goes.
+        } else if let Some(asked) = window.asking.get(&tab).filter(|asked| is_plan_ask(asked)).cloned() {
+            window.asking.remove(&tab);
+            if yes {
+                self.team_plan(window, session, asked["call"]["input"]["plan"].as_str().unwrap_or_default());
+            }
+            window.sessions.answer(tab, if always { Answer::AlwaysAllow } else if yes { Answer::AllowOnce } else { Answer::Deny });
+            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": asked["call"]["id"], "approved": yes}));
+        // Planning with no card (a daemon restarted since it asked): as CON-161 did.
+        } else if self.orchestra.lock().expect("orchestra").planning.contains(session) {
+            self.decide_plan(window, tab, session, yes, true, "");
+        } else {
+            return Err("уже решено: этот план больше не ждёт одобрения".to_string());
+        }
+        self.wake.notify_all();
+        Ok(if always {
+            "✅ Одобрено в Telegram (Always для этой сессии): агент выходит из режима плана.".to_string()
+        } else if yes {
+            "✅ Одобрено в Telegram: агент выходит из режима плана.".to_string()
+        } else {
+            "✏️ Не одобрено в Telegram: агент спросит, что изменить.".to_string()
+        })
     }
 
     /// The protocol this tab's conversation is bound to now (CON-223), from its log and what its
@@ -1533,16 +1580,27 @@ impl DaemonHost {
                             waiting_word.push((slave, format!("asks your permission: {} {}\nAnswer with mode__agent_answer: once, always or deny.", call.name, call.input)));
                         } else {
                             window.asking.insert(*tab, to_wire(message));
-                            // The native loop's plan is asked on Telegram too (CON-163).
+                            // The native loop's plan is asked on Telegram too (CON-163), unless Always is on (journal#1240).
                             if call.name.ends_with("plan_exit")
                                 && let Some(session) = window.sessions.session_of(*tab).map(str::to_string)
                             {
                                 let (data, title, plan) = (self.data_dir.clone(), self.name_of(window, &session), call.input["plan"].as_str().unwrap_or_default().to_string());
-                                std::thread::spawn(move || {
-                                    if let Some(client) = harness_daemon::client::Client::find(&data) {
-                                        let _ = client.telegram_plan(&session, &title, &plan);
-                                    }
-                                });
+                                if self.orchestra.lock().expect("orchestra").plan_always.contains(&session) {
+                                    window.asking.remove(tab);
+                                    self.team_plan(window, &session, &plan);
+                                    window.sessions.answer(*tab, Answer::AlwaysAllow);
+                                    std::thread::spawn(move || {
+                                        if let Some(client) = harness_daemon::client::Client::find(&data) {
+                                            let _ = client.telegram_plan_auto(&session, &title, &plan);
+                                        }
+                                    });
+                                } else {
+                                    std::thread::spawn(move || {
+                                        if let Some(client) = harness_daemon::client::Client::find(&data) {
+                                            let _ = client.telegram_plan(&session, &title, &plan);
+                                        }
+                                    });
+                                }
                             }
                         }
                     }
@@ -2030,30 +2088,40 @@ impl ConversationHost for DaemonHost {
     }
 
     fn approve_plan(&self, session: &str, yes: bool) -> Result<String, String> {
-        let mut windows = self.windows.lock().expect("windows");
-        let window = windows.values_mut().find(|w| w.sessions.open().iter().any(|(_, s)| s == session)).ok_or("that session is not open any more")?;
-        let tab = window.sessions.open().into_iter().find(|(_, s)| s == session).map(|(tab, _)| tab).ok_or("that session is not open any more")?;
-        // A delegate's card (CON-163): the press decides, and the card goes from the window.
-        if let Some(ask) = window.plan_asks.get(&tab).filter(|ask| ask.session == session).cloned() {
-            window.plan_asks.remove(&tab);
-            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": ask.call_id, "approved": yes}));
-            self.decide_plan(window, tab, session, yes, true, &ask.plan);
-        // The native loop's own card: its plan_exit gets the answer, and the card goes.
-        } else if let Some(asked) = window.asking.get(&tab).filter(|asked| is_plan_ask(asked)).cloned() {
-            window.asking.remove(&tab);
-            if yes {
-                self.team_plan(window, session, asked["call"]["input"]["plan"].as_str().unwrap_or_default());
-            }
-            window.sessions.answer(tab, if yes { Answer::AllowOnce } else { Answer::Deny });
-            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": asked["call"]["id"], "approved": yes}));
-        // Planning with no card (a daemon restarted since it asked): as CON-161 did.
-        } else if self.orchestra.lock().expect("orchestra").planning.contains(session) {
-            self.decide_plan(window, tab, session, yes, true, "");
-        } else {
-            return Err("уже решено: этот план больше не ждёт одобрения".to_string());
+        self.approve_plan_inner(session, yes, false)
+    }
+
+    fn approve_plan_always(&self, session: &str) -> Result<String, String> {
+        {
+            let mut orchestra = self.orchestra.lock().expect("orchestra");
+            orchestra.plan_always.insert(session.to_string());
+            self.save_orchestra(&orchestra);
         }
-        self.wake.notify_all();
-        Ok(if yes { "✅ Одобрено в Telegram: агент выходит из режима плана.".to_string() } else { "✏️ Не одобрено в Telegram: агент спросит, что изменить.".to_string() })
+        self.approve_plan_inner(session, true, true)
+    }
+
+    fn plan_always_list(&self) -> Vec<(String, String)> {
+        let ids: Vec<String> = self.orchestra.lock().expect("orchestra").plan_always.iter().cloned().collect();
+        let windows = self.windows.lock().expect("windows");
+        ids.into_iter()
+            .map(|id| {
+                let title = windows
+                    .values()
+                    .find(|w| w.sessions.open().iter().any(|(_, s)| s == &id))
+                    .map(|w| self.name_of(w, &id))
+                    .unwrap_or_else(|| id.clone());
+                (id, title)
+            })
+            .collect()
+    }
+
+    fn plan_always_clear(&self, session: &str) -> bool {
+        let mut orchestra = self.orchestra.lock().expect("orchestra");
+        let removed = orchestra.plan_always.remove(session);
+        if removed {
+            self.save_orchestra(&orchestra);
+        }
+        removed
     }
 
     fn remind(&self, session: &str, hook: &str, text: &str) -> bool {
@@ -2427,11 +2495,17 @@ impl ConversationHost for DaemonHost {
             self.wake.notify_all();
             return Ok(json!({"ok": true}));
         }
-        // The answer to a plan's card (CON-163): it decides here, and Telegram's message follows.
+        // The answer to a plan's card (CON-163, journal#1240): it decides here, and Telegram's message follows.
         if name == "answer"
             && let Some(ask) = window.plan_asks.remove(&tab)
         {
-            let yes = !matches!(answer_from_json(&op["answer"]), Answer::Deny);
+            let ans = answer_from_json(&op["answer"]);
+            let yes = !matches!(ans, Answer::Deny);
+            if matches!(ans, Answer::AlwaysAllow) {
+                let mut orchestra = self.orchestra.lock().expect("orchestra");
+                orchestra.plan_always.insert(ask.session.clone());
+                self.save_orchestra(&orchestra);
+            }
             self.decide_plan(window, tab, &ask.session, yes, false, &ask.plan);
             self.plan_done(&ask.session, yes);
             self.wake.notify_all();
@@ -2443,7 +2517,13 @@ impl ConversationHost for DaemonHost {
             && window.asking.get(&tab).is_some_and(is_plan_ask)
             && let Some(session) = window.sessions.session_of(tab).map(str::to_string)
         {
-            let yes = !matches!(answer_from_json(&op["answer"]), Answer::Deny);
+            let ans = answer_from_json(&op["answer"]);
+            let yes = !matches!(ans, Answer::Deny);
+            if matches!(ans, Answer::AlwaysAllow) {
+                let mut orchestra = self.orchestra.lock().expect("orchestra");
+                orchestra.plan_always.insert(session.clone());
+                self.save_orchestra(&orchestra);
+            }
             if yes {
                 let plan = window.asking.get(&tab).and_then(|a| a["call"]["input"]["plan"].as_str()).unwrap_or_default().to_string();
                 self.team_plan(window, &session, &plan);

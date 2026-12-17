@@ -41,7 +41,19 @@ pub fn key(server: &Server, root: &str) -> String {
         hash.update(part.as_bytes());
         hash.update([0]);
     }
+    if let Some(url) = &server.url {
+        hash.update(b"url:");
+        hash.update(url.as_bytes());
+        hash.update([0]);
+    }
     for (k, v) in &server.env {
+        hash.update(k.as_bytes());
+        hash.update([1]);
+        hash.update(v.as_bytes());
+        hash.update([0]);
+    }
+    for (k, v) in &server.headers {
+        hash.update(b"hdr:");
         hash.update(k.as_bytes());
         hash.update([1]);
         hash.update(v.as_bytes());
@@ -86,8 +98,12 @@ fn running<'a>(held: &'a mut Option<Client>, server: &Server, start: &Start) -> 
         *held = None;
     }
     if held.is_none() {
-        let log = start.dir.join(format!("{}.log", key(server, &start.root)));
-        let mut client = Client::start(&server.command, &server.args, &server.env, start.base.as_deref(), &start.root, Some(&log), START_TIMEOUT)?;
+        let mut client = if let Some(url) = &server.url {
+            Client::start_http(url, &server.headers, START_TIMEOUT)?
+        } else {
+            let log = start.dir.join(format!("{}.log", key(server, &start.root)));
+            Client::start(&server.command, &server.args, &server.env, start.base.as_deref(), &start.root, Some(&log), START_TIMEOUT)?
+        };
         let tools = client.list(START_TIMEOUT).map_err(|e| format!("listing the tools of {}: {e}", server.name))?;
         keep(server, start, &tools);
         *held = Some(client);

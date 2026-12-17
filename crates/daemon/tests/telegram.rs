@@ -284,6 +284,7 @@ struct FakeHost {
     got: Mutex<Vec<(String, String)>>,
     notices: Mutex<Vec<(String, String)>>,
     plans: Mutex<Vec<(String, bool)>>,
+    plan_always: Mutex<std::collections::HashSet<String>>,
     reloads: Mutex<u32>,
     windows: Mutex<Vec<String>>,
     /// The windows with their sessions, for Exit (CON-192), and the exits asked.
@@ -302,6 +303,25 @@ impl ConversationHost for FakeHost {
         }
         plans.push((session.to_string(), yes));
         Ok(if yes { "approved".to_string() } else { "not approved".to_string() })
+    }
+    fn approve_plan_always(&self, session: &str) -> Result<String, String> {
+        self.plan_always.lock().unwrap().insert(session.to_string());
+        self.approve_plan(session, true)
+    }
+    fn plan_always_list(&self) -> Vec<(String, String)> {
+        let open = self.open.lock().unwrap();
+        self.plan_always
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|id| {
+                let title = open.iter().find(|s| s.id == *id).map_or_else(|| id.clone(), |s| s.title.clone());
+                (id.clone(), title)
+            })
+            .collect()
+    }
+    fn plan_always_clear(&self, session: &str) -> bool {
+        self.plan_always.lock().unwrap().remove(session)
     }
     fn op(&self, _: &str, _: &Value) -> Result<Value, String> {
         Ok(Value::Null)
@@ -692,7 +712,10 @@ fn a_plan_is_approved_with_a_press() {
     assert_eq!((plan["chat_id"].as_i64(), plan["message_thread_id"].as_i64()), (Some(-100), Some(7)), "into the session's topic");
     assert!(plan["text"].as_str().unwrap().contains("alpha"));
     let buttons = &plan["reply_markup"]["inline_keyboard"][0];
-    assert_eq!((buttons[0]["callback_data"].as_str(), buttons[1]["callback_data"].as_str()), (Some("plan:y:s1"), Some("plan:n:s1")));
+    assert_eq!(
+        (buttons[0]["callback_data"].as_str(), buttons[1]["callback_data"].as_str(), buttons[2]["callback_data"].as_str()),
+        (Some("plan:y:s1"), Some("plan:a:s1"), Some("plan:n:s1"))
+    );
     w.fake.lock().unwrap().updates.extend([tap(2, 666, -100, "plan:y:s1"), tap(3, 42, -100, "plan:y:s1")]);
     until("the press is answered", || !w.host.plans.lock().unwrap().is_empty());
     assert_eq!(*w.host.plans.lock().unwrap(), [("s1".to_string(), true)], "the stranger's press did nothing");
@@ -721,6 +744,43 @@ fn a_plan_answered_in_the_window_is_said_on_telegram() {
     let before = w.fake.lock().unwrap().edits.len();
     w.client.telegram_plan_done("s1", false).unwrap();
     assert_eq!(w.fake.lock().unwrap().edits.len(), before);
+}
+
+/// journal#1240: pressing `✅ Always` (`plan:a:<session>`) enables per-session Always,
+/// `telegram_plan_auto` sends an auto-approved notice with a Reset button (`plan:r:<session>`),
+/// `/plans` lists active sessions, and tapping Reset disables Always.
+#[test]
+fn a_plan_always_button_enables_auto_approve_and_plans_resets_it() {
+    let w = bound_world(vec![session("s1", "alpha")], vec![message(1, -100, Some(7), "hi")]);
+    until("bound", || !w.host.got.lock().unwrap().is_empty());
+    w.client.telegram_plan("s1", "alpha", "step 1").unwrap();
+    w.fake.lock().unwrap().updates.push(tap(2, 42, -100, "plan:a:s1"));
+    until("always enabled", || w.host.plan_always.lock().unwrap().contains("s1"));
+    until("message edited with Always", || {
+        w.fake.lock().unwrap().edits.iter().any(|e| e["text"].as_str().unwrap_or_default().contains("Always для этой сессии"))
+    });
+
+    // Auto-approved notice carries a Reset button (`plan:r:s1`).
+    w.client.telegram_plan_auto("s1", "alpha", "step 2 auto").unwrap();
+    let notice = w
+        .fake
+        .lock()
+        .unwrap()
+        .sent
+        .iter()
+        .find(|b| b["text"].as_str().unwrap_or_default().contains("step 2 auto"))
+        .cloned()
+        .expect("auto-approved notice sent");
+    assert_eq!(notice["reply_markup"]["inline_keyboard"][0][0]["callback_data"].as_str(), Some("plan:r:s1"));
+
+    // `/plans` lists `alpha` with a Reset button.
+    w.fake.lock().unwrap().updates.push(message(3, -100, Some(7), "/plans"));
+    until("/plans lists alpha", || said(&w.fake).iter().any(|t| t.contains("Авто-одобрение планов (Always) включено") && t.contains("alpha")));
+
+    // Tapping `plan:r:s1` clears Always.
+    w.fake.lock().unwrap().updates.push(tap(4, 42, -100, "plan:r:s1"));
+    until("always cleared", || !w.host.plan_always.lock().unwrap().contains("s1"));
+    until("cleared confirmation", || said(&w.fake).iter().any(|t| t.contains("отключено для этой сессии")));
 }
 
 /// CON-167: /reload, /open, /new and /restart from Telegram. A closed conversation opens in a new

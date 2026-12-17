@@ -26,13 +26,85 @@ pub mod chat_archive;
 pub mod chat_edit;
 pub mod chrome_tools;
 
-/// One `[[session.hooks]]`: a command run on a loop event (every event when it names none).
+/// One `[[session.hooks]]` or `.harness/hooks.toml` / Claude Code `settings.json` hook:
+/// a command run on a loop event (every event when it names none).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HookSetting {
     pub event: Option<String>,
     pub command: String,
     /// What its card shows; the command by default.
     pub name: Option<String>,
+    /// Optional Claude Code-style tool matcher (e.g. `"Bash"`, `"Edit|Write"`, `"*"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
+}
+
+/// Discovers custom hooks from `~/.harness/hooks.toml`, `<root>/.harness/hooks.toml`, and
+/// (when `include_claude` is true, never for isolated slaves) Claude Code's `settings.json` hooks
+/// (`<claude_dir>/settings.json`, `<root>/.claude/settings.json`, `<root>/.claude/settings.local.json`)
+/// (journal#1607, journal#1660, CON-201).
+pub fn discover_hooks(root: &str, home: Option<&Path>, claude_dir: Option<&Path>, include_claude: bool) -> Vec<HookSetting> {
+    #[derive(Deserialize)]
+    struct HooksFile {
+        #[serde(default)]
+        hooks: Vec<HookSetting>,
+    }
+    let mut out = Vec::new();
+    let mut read_toml = |path: PathBuf, prefix: &str| {
+        let Ok(raw) = std::fs::read_to_string(&path) else { return };
+        let Ok(parsed) = toml::from_str::<HooksFile>(&raw) else { return };
+        for mut h in parsed.hooks {
+            if h.command.trim().is_empty() {
+                continue;
+            }
+            if h.name.is_none() {
+                h.name = Some(format!("{prefix}: {}", h.command));
+            }
+            out.push(h);
+        }
+    };
+    if let Some(h) = home {
+        read_toml(h.join(".harness").join("hooks.toml"), "user-hook");
+    }
+    read_toml(Path::new(root).join(".harness").join("hooks.toml"), "project-hook");
+
+    if include_claude {
+        let mut settings_files = Vec::new();
+        if let Some(cd) = claude_dir {
+            settings_files.push((cd.join("settings.json"), "claude-user"));
+        }
+        settings_files.push((Path::new(root).join(".claude").join("settings.json"), "claude-project"));
+        settings_files.push((Path::new(root).join(".claude").join("settings.local.json"), "claude-local"));
+        for (path, label) in settings_files {
+            let Ok(raw) = std::fs::read_to_string(&path) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else { continue };
+            let Some(hooks_obj) = v["hooks"].as_object() else { continue };
+            for (event_name, entries) in hooks_obj {
+                if harness_hooks_shell::point_kind(event_name).is_none() {
+                    continue;
+                }
+                let Some(arr) = entries.as_array() else { continue };
+                for group in arr {
+                    let matcher = group["matcher"].as_str().map(str::to_string).filter(|m| !m.trim().is_empty());
+                    let Some(inner) = group["hooks"].as_array() else { continue };
+                    for item in inner {
+                        let kind = item["type"].as_str().unwrap_or("command");
+                        if kind != "command" {
+                            continue;
+                        }
+                        let Some(cmd) = item["command"].as_str().map(str::trim).filter(|c| !c.is_empty()) else { continue };
+                        out.push(HookSetting {
+                            event: Some(event_name.clone()),
+                            command: cmd.to_string(),
+                            name: Some(format!("{label}:{event_name}")),
+                            matcher: matcher.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// The `[session]` part of the user's configuration. Everything has a default; a provider's
@@ -326,12 +398,20 @@ pub fn sync_delegate_mcp_servers(
     let mut refreshed = 0;
     for s in discovered {
         let mut entry = serde_json::Map::new();
-        entry.insert("command".to_string(), json!(s.command));
-        if !s.args.is_empty() {
-            entry.insert("args".to_string(), json!(s.args));
-        }
-        if !s.env.is_empty() {
-            entry.insert("env".to_string(), json!(s.env));
+        if let Some(url) = &s.url {
+            entry.insert("type".to_string(), json!("http"));
+            entry.insert("url".to_string(), json!(url));
+            if !s.headers.is_empty() {
+                entry.insert("headers".to_string(), json!(s.headers));
+            }
+        } else {
+            entry.insert("command".to_string(), json!(s.command));
+            if !s.args.is_empty() {
+                entry.insert("args".to_string(), json!(s.args));
+            }
+            if !s.env.is_empty() {
+                entry.insert("env".to_string(), json!(s.env));
+            }
         }
         let val = serde_json::Value::Object(entry);
         match settings.mcp_servers.get(&s.name) {
@@ -457,7 +537,10 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
                 None => None,
             };
             let name = hook.name.clone().unwrap_or_else(|| hook.command.clone());
-            Ok(Rc::new(harness_hooks_shell::ShellHook::new(&name, event, &hook.command, &root, cx.platform.process.clone())))
+            Ok(Rc::new(
+                harness_hooks_shell::ShellHook::new(&name, event, &hook.command, &root, cx.platform.process.clone())
+                    .with_matcher(hook.matcher.clone()),
+            ))
         });
     }
     for name in std::iter::once(settings.provider.as_str()).chain(settings.providers.keys().map(String::as_str)) {
@@ -819,6 +902,29 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         let (plugins, reload) = (host.plugins.clone(), host.reload.clone());
         registry.tool("plugins_list", move |_| Ok(Rc::new(host_tools::PluginsList(plugins.clone()))));
         registry.tool("plugins_reload", move |_| Ok(Rc::new(host_tools::PluginsReload(reload.clone()))));
+        // Custom hooks (.harness/hooks.toml, ~/.harness/hooks.toml) & Claude Code settings.json
+        // hooks on the own loop (journal#1607, journal#1660, CON-201). Isolated slaves get none.
+        if !settings.runs_delegate() {
+            let home_dir = read("HOME").or_else(|| read("USERPROFILE")).filter(|s| !s.is_empty()).map(PathBuf::from);
+            let claude_dir = places.as_ref().and_then(|p| p.claude_dir.clone());
+            let discovered = discover_hooks(&root, home_dir.as_deref(), claude_dir.as_deref(), user_scope);
+            for (i, hook) in discovered.into_iter().enumerate() {
+                let id = format!("discovered-hook-{i}");
+                let root_h = root.clone();
+                selection.hooks.push(id.clone());
+                registry.hook(&id, move |cx| {
+                    let event = match &hook.event {
+                        Some(name) => Some(harness_hooks_shell::point_kind(name).ok_or_else(|| format!("no loop event named {name}"))?),
+                        None => None,
+                    };
+                    let name = hook.name.clone().unwrap_or_else(|| hook.command.clone());
+                    Ok(Rc::new(
+                        harness_hooks_shell::ShellHook::new(&name, event, &hook.command, &root_h, cx.platform.process.clone())
+                            .with_matcher(hook.matcher.clone()),
+                    ))
+                });
+            }
+        }
         let exit_daemon = harness_daemon::client::Client::find(&data_dir).zip(host.window.clone());
         registry.tool("session_exit", move |_| {
             let target = match &exit_daemon {
@@ -2191,6 +2297,106 @@ mod recent_title_tests {
         let (added2, refreshed2) = sync_delegate_mcp_servers(&mut sync_settings, &root_s, &env);
         assert_eq!((added2, refreshed2), (0, 1));
         assert_eq!(sync_settings.mcp_servers["rea"]["args"][1], "rea-agents@7.1.0");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// journal#1607 & journal#1660: discover custom `.harness/hooks.toml` and Claude Code `settings.json`
+    /// hooks, respect slave isolation, and execute them on own-loop hook points.
+    #[test]
+    fn custom_and_claude_code_hooks_discover_and_run_on_own_loop() {
+        let dir = std::env::temp_dir().join(format!("multitool-hooks-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("proj");
+        let home = dir.join("home");
+        let claude = home.join(".claude");
+        std::fs::create_dir_all(root.join(".harness")).unwrap();
+        std::fs::create_dir_all(&claude).unwrap();
+
+        std::fs::write(
+            root.join(".harness/hooks.toml"),
+            r#"
+[[hooks]]
+event = "UserPromptSubmit"
+name = "proj-prompt"
+command = "echo project-hook-context"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            claude.join("settings.json"),
+            json!({
+                "hooks": {
+                    "UserPromptSubmit": [{
+                        "hooks": [{ "type": "command", "command": "echo claude-prompt-context" }]
+                    }],
+                    "PreToolUse": [{
+                        "matcher": "Bash",
+                        "hooks": [{ "type": "command", "command": "echo 'blocked bash' >&2; exit 2" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let root_s = root.to_string_lossy().into_owned();
+        let all = discover_hooks(&root_s, Some(&home), Some(&claude), true);
+        assert_eq!(all.len(), 3, "{all:?}");
+        let proj_h = all.iter().find(|h| h.name.as_deref() == Some("proj-prompt")).expect("project hook");
+        let claude_prompt = all.iter().find(|h| h.name.as_deref() == Some("claude-user:UserPromptSubmit")).expect("claude prompt hook");
+        let claude_pre = all.iter().find(|h| h.name.as_deref() == Some("claude-user:PreToolUse")).expect("claude pre-tool hook");
+        assert_eq!(claude_pre.matcher.as_deref(), Some("Bash"));
+
+        // Isolated slave: Claude Code hooks are excluded.
+        let isolated = discover_hooks(&root_s, Some(&home), Some(&claude), false);
+        assert_eq!(isolated.len(), 1, "isolated slave gets no Claude Code hooks: {isolated:?}");
+
+        // Actually run the discovered hooks on a NativeProcess (Unix).
+        #[cfg(unix)]
+        {
+            use harness_api::event::HookOutcome;
+            let proc: Rc<dyn harness_api::platform::Process> = Rc::new(harness_platform_native::NativeProcess::default());
+            let run_hook = |h: &HookSetting, point: &HookPoint<'_>| {
+                let sh = harness_hooks_shell::ShellHook::new(
+                    h.name.as_deref().unwrap_or("h"),
+                    h.event.as_deref().and_then(harness_hooks_shell::point_kind),
+                    &h.command,
+                    &root_s,
+                    Some(proc.clone()),
+                )
+                .with_matcher(h.matcher.clone());
+                if !sh.applies(point) {
+                    return None;
+                }
+                let mut fut = sh.run(point);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                loop {
+                    if let std::task::Poll::Ready(res) = fut.as_mut().poll(&mut cx) {
+                        return Some(res);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+            };
+
+            let prompt_pt = HookPoint::UserPromptSubmit { text: "hello" };
+            assert_eq!(
+                run_hook(proj_h, &prompt_pt),
+                Some(HookOutcome::Context { lines: vec!["project-hook-context".into()] })
+            );
+            assert_eq!(
+                run_hook(claude_prompt, &prompt_pt),
+                Some(HookOutcome::Context { lines: vec!["claude-prompt-context".into()] })
+            );
+
+            let bash_call = ToolCall { id: "c1".into(), name: "Bash".into(), input: json!({"command": "ls"}) };
+            let read_call = ToolCall { id: "c2".into(), name: "Read".into(), input: json!({}) };
+            assert_eq!(
+                run_hook(claude_pre, &HookPoint::PreToolUse { call: &bash_call }),
+                Some(HookOutcome::Blocked { reason: "blocked bash".into() })
+            );
+            assert_eq!(run_hook(claude_pre, &HookPoint::PreToolUse { call: &read_call }), None);
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

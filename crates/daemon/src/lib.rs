@@ -171,6 +171,18 @@ pub trait ConversationHost: Send + Sync {
     fn approve_plan(&self, _session: &str, _yes: bool) -> Result<String, String> {
         Err("no conversations are hosted here".to_string())
     }
+    /// Approves the current plan and enables per-session Always auto-approval (journal#1240).
+    fn approve_plan_always(&self, _session: &str) -> Result<String, String> {
+        Err("no conversations are hosted here".to_string())
+    }
+    /// Sessions currently having per-session Always plan approval enabled: `(session_id, title)` (journal#1240).
+    fn plan_always_list(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
+    /// Disables per-session Always plan approval for `session`. Returns true if it was enabled.
+    fn plan_always_clear(&self, _session: &str) -> bool {
+        false
+    }
     /// The user's answer on Telegram to a protocol (CON-223): to take it into work, or, `done`, to
     /// accept its result. What the chat is told.
     fn approve_protocol(&self, _session: &str, _done: bool, _yes: bool) -> Result<String, String> {
@@ -1193,6 +1205,19 @@ impl Daemon {
         }
     }
 
+    /// A plan auto-approved by per-session Always: notifies Telegram with a Reset button (journal#1240).
+    fn telegram_plan_auto(&self, body: &str) -> (u16, Value) {
+        let input = serde_json::from_str::<Value>(body).unwrap_or(Value::Null);
+        let (Some(session), Some(plan)) = (input["session"].as_str(), input["plan"].as_str()) else {
+            return (400, json!({"error": "session and plan are required"}));
+        };
+        let title = input["title"].as_str().unwrap_or(session);
+        match telegram::notify_plan_auto(self, session, title, plan) {
+            Ok(()) => (200, json!({"ok": true})),
+            Err(error) => (500, json!({"error": error})),
+        }
+    }
+
     /// The game tables (ADR 0029).
     pub fn games(&self) -> &games::Games {
         &self.games
@@ -1891,6 +1916,7 @@ impl Daemon {
             ("POST", "/telegram/send") if admin => self.telegram_send(&body),
             ("POST", "/telegram/plan") if admin => self.telegram_plan(&body),
             ("POST", "/telegram/plan_done") if admin => self.telegram_plan_done(&body),
+            ("POST", "/telegram/plan_auto") if admin => self.telegram_plan_auto(&body),
             ("POST", "/session/callback") if admin => match serde_json::from_str::<Value>(&body) {
                 Ok(input) => match (input["session"].as_str().filter(|s| !s.is_empty()), input["root"].as_str().filter(|r| !r.is_empty())) {
                     (Some(session), Some(root)) => (200, json!({"url": self.session_url(session, root), "session": session})),

@@ -10,13 +10,13 @@
 //! 6. Codex's `config.toml`, `[mcp_servers]`;
 //! 7. Antigravity's `<gemini_dir>/config/mcp_config.json` and enabled Antigravity plugins.
 //!
-//! Only stdio servers (a `command`) are taken; one over HTTP or SSE is not (journal#1660).
+//! Both stdio servers (`command`) and HTTP/SSE servers (`url`, `headers`) are supported (CON-201, journal#1660).
 
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-/// One MCP server, as it would be started.
+/// One MCP server, as it would be started (stdio command or HTTP/SSE URL, CON-201, journal#1660).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Server {
     /// Its name in tool names, `mcp__<name>__<tool>`: only `[A-Za-z0-9_-]`.
@@ -27,6 +27,16 @@ pub struct Server {
     pub args: Vec<String>,
     /// What it gets over the environment it starts in.
     pub env: BTreeMap<String, String>,
+    /// For HTTP/SSE MCP servers (`type: "http" | "streamable-http" | "sse" | "remote"` or `url`): endpoint URL.
+    pub url: Option<String>,
+    /// HTTP headers sent with every JSON-RPC request for HTTP/SSE MCP servers.
+    pub headers: BTreeMap<String, String>,
+}
+
+impl Server {
+    pub fn is_http(&self) -> bool {
+        self.url.is_some()
+    }
 }
 
 /// The files the servers are read from.
@@ -116,15 +126,38 @@ pub fn expand(text: &str, vars: &dyn Fn(&str) -> Option<String>) -> String {
     out
 }
 
-/// A server from its configuration, `{command, args, env}`, or None when it has no command (HTTP).
+/// A server from its configuration: stdio (`{command, args, env}`) or HTTP/SSE (`{url, headers}`, journal#1660).
 fn stdio(name: &str, source: &str, config: &Value, vars: &dyn Fn(&str) -> Option<String>) -> Option<Server> {
-    if config.get("type").and_then(Value::as_str).is_some_and(|t| t != "stdio") {
+    let kind = config.get("type").and_then(Value::as_str);
+    let is_http = matches!(kind, Some("http" | "streamable-http" | "sse" | "remote"))
+        || (kind.is_none() && config.get("command").is_none() && config.get("url").and_then(Value::as_str).is_some());
+    if is_http {
+        let url = expand(config.get("url")?.as_str()?.trim(), vars);
+        if url.is_empty() {
+            return None;
+        }
+        let headers = config
+            .get("headers")
+            .and_then(Value::as_object)
+            .map(|h| h.iter().filter_map(|(k, v)| Some((k.clone(), expand(v.as_str()?, vars)))).collect())
+            .unwrap_or_default();
+        return Some(Server {
+            name: tool_safe(name),
+            source: source.to_string(),
+            command: String::new(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            url: Some(url),
+            headers,
+        });
+    }
+    if kind.is_some_and(|t| t != "stdio") {
         return None;
     }
     let command = config.get("command")?.as_str()?;
     let args = config.get("args").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(|s| expand(s, vars)).collect()).unwrap_or_default();
     let env = config.get("env").and_then(Value::as_object).map(|e| e.iter().filter_map(|(k, v)| Some((k.clone(), expand(v.as_str()?, vars)))).collect()).unwrap_or_default();
-    Some(Server { name: tool_safe(name), source: source.to_string(), command: expand(command, vars), args, env })
+    Some(Server { name: tool_safe(name), source: source.to_string(), command: expand(command, vars), args, env, url: None, headers: BTreeMap::new() })
 }
 
 /// The servers of a `.mcp.json`-shaped file: `{mcpServers: {…}}`, or the map itself.
@@ -458,6 +491,28 @@ fn opencode_servers(file: &Path, source: &str, vars: &dyn Fn(&str) -> Option<Str
             if cfg.get("enabled").and_then(Value::as_bool) == Some(false) {
                 return None;
             }
+            if cfg.get("type").and_then(Value::as_str).is_some_and(|t| matches!(t, "remote" | "http" | "sse" | "streamable-http"))
+                || (cfg.get("command").is_none() && cfg.get("url").and_then(Value::as_str).is_some())
+            {
+                let url = expand(cfg.get("url")?.as_str()?.trim(), vars);
+                if url.is_empty() {
+                    return None;
+                }
+                let headers = cfg
+                    .get("headers")
+                    .and_then(Value::as_object)
+                    .map(|h| h.iter().filter_map(|(k, val)| Some((k.clone(), expand(val.as_str()?, vars)))).collect())
+                    .unwrap_or_default();
+                return Some(Server {
+                    name: tool_safe(name),
+                    source: source.to_string(),
+                    command: String::new(),
+                    args: Vec::new(),
+                    env: BTreeMap::new(),
+                    url: Some(url),
+                    headers,
+                });
+            }
             if cfg.get("type").and_then(Value::as_str).is_some_and(|t| t != "local" && t != "stdio") {
                 return None;
             }
@@ -480,7 +535,7 @@ fn opencode_servers(file: &Path, source: &str, vars: &dyn Fn(&str) -> Option<Str
                 .and_then(Value::as_object)
                 .map(|e| e.iter().filter_map(|(k, val)| Some((k.clone(), expand(val.as_str()?, vars)))).collect())
                 .unwrap_or_default();
-            Some(Server { name: tool_safe(name), source: source.to_string(), command, args, env })
+            Some(Server { name: tool_safe(name), source: source.to_string(), command, args, env, url: None, headers: BTreeMap::new() })
         })
         .collect()
 }
@@ -542,6 +597,7 @@ mod tests {
                 ("dup", "claude: local", "local-dup"),
                 ("ok", "claude: project .mcp.json", "proj"),
                 ("rea", "claude: user", "npx"),
+                ("web", "claude: user", ""),
                 ("plugin_cd_chrome-devtools", "plugin cd", "npx"),
                 ("plugin_uv_browser-use", "plugin uv", "uvx"),
                 ("cx", "codex", "codex-srv"),
@@ -551,6 +607,7 @@ mod tests {
         );
         let get = |n: &str| found.iter().find(|s| s.name == n).unwrap().clone();
         assert_eq!(get("rea").env["K"], "dflt", "a default of an unset variable");
+        assert_eq!(get("web").url.as_deref(), Some("https://x"), "HTTP MCP server discovered");
         assert_eq!(get("ok").args, [format!("{root_s}/x")]);
         assert_eq!(get("plugin_cd_chrome-devtools").args, [format!("{}/s.js", installed("cd").display())]);
         assert_eq!(get("plugin_uv_browser-use").args, [claude.join("plugins").join("data").join("uv-m").to_string_lossy().into_owned()]);
@@ -628,7 +685,9 @@ mod tests {
         assert_eq!(oc_srv.command, "npx");
         assert_eq!(oc_srv.args, ["-y", "oc-mcp"]);
         assert_eq!(oc_srv.env.get("K").map(String::as_str), Some("V"));
-        assert!(!all.iter().any(|s| s.name == "oc-remote" || s.name == "oc-off"));
+        let oc_remote = all.iter().find(|s| s.name == "oc-remote").expect("opencode remote HTTP MCP discovered");
+        assert_eq!(oc_remote.url.as_deref(), Some("https://example.com"));
+        assert!(!all.iter().any(|s| s.name == "oc-off"));
 
         let names_for = |delegate: &str| -> Vec<String> {
             servers_for_delegate(&places, delegate, &|_| None).into_iter().map(|s| s.name).collect()

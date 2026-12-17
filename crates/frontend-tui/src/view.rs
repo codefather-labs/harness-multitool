@@ -89,6 +89,8 @@ pub enum Target {
     CloseOverlay,
     /// The `[ Update (u) ]` button on Settings > Tools (CON-237).
     ToolsUpdate,
+    /// The `[ Install Chrome bridge (i) ]` / `[ Reinstall (i) ]` button on Settings > Tools (journal#2657).
+    ToolsChromeInstall,
     /// A clickable part of a map in the transcript: item index, the attached item inside a
     /// turn, the part.
     MapPart { item: usize, sub: Option<usize>, element: crate::model::MapElement },

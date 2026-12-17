@@ -46,12 +46,12 @@ A delegate (Claude Code, Codex) gets `telegram_send` over the harness's MCP serv
 
 ### Plan approval
 
-A plan waiting for approval is asked in two places at once, for a delegate and the harness's own loop alike (CON-161, CON-163):
+A plan waiting for approval is asked in two places at once, for a delegate and the harness's own loop alike (CON-161, CON-163, journal#1240):
 
-- a card in the window, with approve and reject;
-- the plan in the session's chat, with ✅ approve and ✏️ change buttons.
+- a card in the window, with approve, always for this session, and reject;
+- the plan in the session's chat, with ✅ approve, ✅ Always (per-session auto-approval), and ✏️ change buttons.
 
-The first answer decides, and the other place follows. Answered in the window, the Telegram message loses its buttons and says where it was decided. Answered on Telegram, the window's card is withdrawn and a toast says so. A press from someone not allowed does nothing.
+The first answer decides, and the other place follows. Answered in the window, the Telegram message loses its buttons and says where it was decided. Answered on Telegram, the window's card is withdrawn and a toast says so. Choosing **Always** (in either the window or Telegram) approves this plan and auto-approves subsequent plans for that session (while still running all CON-117 / flowchart checks), posting a notice on Telegram with a `🔄 Сбросить Always` button; `/plans` lists active sessions and `/plans off` disables it. A press from someone not allowed does nothing.
 
 ## Using it
 

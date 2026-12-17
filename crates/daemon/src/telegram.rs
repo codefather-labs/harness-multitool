@@ -1177,7 +1177,7 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
         }
         return true;
     }
-    if shared.is_some() && !is_bound && matches!(name, "/dashboard" | "/miniapp" | "/whoami" | "/nick" | "/reload" | "/restart" | "/exit" | "/unbind") {
+    if shared.is_some() && !is_bound && matches!(name, "/dashboard" | "/miniapp" | "/whoami" | "/nick" | "/reload" | "/restart" | "/exit" | "/unbind" | "/plans") {
         return true;
     }
     match name {
@@ -1192,6 +1192,38 @@ fn command(daemon: &Daemon, requester: &Requester, key: Key, text: &str) -> bool
         "/agents" => {
             if !is_peer {
                 say(daemon, requester, key, &list(), kb());
+            }
+        }
+        "/plans" => {
+            let sub = rest.trim().to_ascii_lowercase();
+            if sub == "off" || sub == "reset" {
+                let cleared = daemon.conversations().map_or(0, |h| {
+                    if let Some(id) = bound.as_deref() {
+                        usize::from(h.plan_always_clear(id))
+                    } else {
+                        h.plan_always_list().into_iter().filter(|(id, _)| h.plan_always_clear(id)).count()
+                    }
+                });
+                let msg = if cleared > 0 {
+                    format!("{prefix}🔄 Авто-одобрение планов (Always) отключено ({cleared}).")
+                } else {
+                    format!("{prefix}Авто-одобрение планов (Always) не было включено.")
+                };
+                say(daemon, requester, key, &msg, None);
+            } else {
+                let active = daemon.conversations().map_or_else(Vec::new, |h| h.plan_always_list());
+                if active.is_empty() {
+                    say(daemon, requester, key, &format!("{prefix}Нет сессий с авто-одобрением планов (Always)."), None);
+                } else {
+                    let lines: Vec<String> = active.iter().enumerate().map(|(i, (_, title))| format!("{}. {title}", i + 1)).collect();
+                    let buttons: Vec<Value> = active
+                        .iter()
+                        .filter(|(id, _)| format!("plan:r:{id}").len() <= 64)
+                        .map(|(id, title)| json!([{"text": format!("🔄 Сбросить {title}"), "callback_data": format!("plan:r:{id}")}]))
+                        .collect();
+                    let markup = (!buttons.is_empty()).then(|| json!({"inline_keyboard": buttons}));
+                    say(daemon, requester, key, &format!("{prefix}Авто-одобрение планов (Always) включено для:\n{}", lines.join("\n")), markup);
+                }
             }
         }
         "/unbind" => {
@@ -1377,12 +1409,12 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
             return;
         }
     };
-    // A plan's buttons (CON-161): 'plan:y:<session>' approves, 'plan:n:<session>' does not; a
-    // protocol's ('proto:', 'protodone:', CON-223) the same way.
+    // A plan's buttons (CON-161, journal#1240): 'plan:y:<session>' approves once, 'plan:a:<session>'
+    // approves & enables Always for this session, 'plan:n:<session>' rejects, 'plan:r:<session>'
+    // resets Always; a protocol's ('proto:', 'protodone:', CON-223) uses y/n.
     if let Some((kind, rest)) = data.split_once(':').filter(|(kind, _)| ASK_KINDS.contains(kind)) {
-        let (yes, session) = match rest.split_once(':') {
-            Some(("y", session)) => (true, session),
-            Some(("n", session)) => (false, session),
+        let (action, session) = match rest.split_once(':') {
+            Some((a @ ("y" | "n" | "a" | "r"), session)) if kind == "plan" || matches!(a, "y" | "n") => (a, session),
             _ => return,
         };
         if shared.is_some() {
@@ -1393,15 +1425,35 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
             }
         }
         let _ = requester.call("answerCallbackQuery", &json!({"callback_query_id": query["id"]}));
-        let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| match kind {
-            "plan" => host.approve_plan(session, yes),
-            _ => host.approve_protocol(session, kind == "protodone", yes),
+        if kind == "plan" && action == "r" {
+            let cleared = daemon.conversations().is_some_and(|host| host.plan_always_clear(session));
+            let _ = requester.call("editMessageReplyMarkup", &json!({"chat_id": chat, "message_id": query["message"]["message_id"], "reply_markup": {"inline_keyboard": []}}));
+            let msg = if cleared {
+                "🔄 Авто-одобрение планов (Always) отключено для этой сессии."
+            } else {
+                "Авто-одобрение планов (Always) уже отключено для этой сессии."
+            };
+            say(daemon, requester, key, msg, None);
+            return;
+        }
+        let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| match (kind, action) {
+            ("plan", "a") => host.approve_plan_always(session),
+            ("plan", _) => host.approve_plan(session, action == "y"),
+            _ => host.approve_protocol(session, kind == "protodone", action == "y"),
         });
         // The message says how it was decided and loses its buttons: decided now, or before.
         let kept = daemon.telegram.lock().expect("telegram").as_mut().and_then(|c| c.plans.remove(&ask_key(kind, session)));
         let plan = kept.unwrap_or(PlanMessage { chat, message_id: query["message"]["message_id"].as_i64().unwrap_or_default(), text: query["message"]["text"].as_str().unwrap_or_default().to_string() });
         match outcome {
-            Ok(_) => close_plan(requester, &plan, if yes { "✅ Одобрено в Telegram" } else { "✏️ Не одобрено в Telegram" }),
+            Ok(_) => close_plan(
+                requester,
+                &plan,
+                match action {
+                    "a" => "✅ Одобрено в Telegram (Always для этой сессии)",
+                    "y" => "✅ Одобрено в Telegram",
+                    _ => "✏️ Не одобрено в Telegram",
+                },
+            ),
             Err(why) => {
                 let _ = requester.call("editMessageReplyMarkup", &json!({"chat_id": chat, "message_id": query["message"]["message_id"], "reply_markup": {"inline_keyboard": []}}));
                 say(daemon, requester, key, &format!("Ничего не изменилось: {why}"), None);
@@ -2098,7 +2150,12 @@ pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan:
         say(daemon, &requester, key, &format!("{text}\n\n(Кнопок нет: у этой сессии слишком длинный id. Ответь словами.)"), None);
         return Ok(());
     }
-    let keyboard = json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": no_label, "callback_data": no}]]});
+    let keyboard = if kind == "plan" {
+        let always = format!("plan:a:{session}");
+        json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": "✅ Always", "callback_data": always}, {"text": no_label, "callback_data": no}]]})
+    } else {
+        json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": no_label, "callback_data": no}]]})
+    };
     let mut body = json!({"chat_id": key.0, "text": text, "reply_markup": keyboard});
     if let Some(topic) = key.1 {
         body["message_thread_id"] = json!(topic);
@@ -2128,6 +2185,22 @@ pub(crate) fn ask_done(daemon: &Daemon, kind: &str, session: &str, approved: boo
     };
     let Some(plan) = plan else { return Ok(()) };
     close_plan(&requester, &plan, if approved { "✅ Одобрено в терминале" } else { "✏️ Не одобрено в терминале" });
+    Ok(())
+}
+
+/// Notifies Telegram that a plan was auto-approved by per-session Always, with a Reset button (journal#1240).
+pub(crate) fn notify_plan_auto(daemon: &Daemon, session: &str, title: &str, plan: &str) -> Result<(), String> {
+    let (requester, target) = {
+        let channel = daemon.telegram.lock().expect("telegram");
+        let channel = channel.as_ref().ok_or("the Telegram channel is off")?;
+        (channel.request(), channel.key_of(session).or(channel.reply_target()))
+    };
+    let key = target.ok_or("no chat to send the plan notice to yet")?;
+    let plan: String = plan.chars().take(3500).collect();
+    let text = format!("✅ План агента {title} одобрен автоматически (Always для этой сессии):\n\n{plan}");
+    let reset_cb = format!("plan:r:{session}");
+    let markup = (reset_cb.len() <= 64).then(|| json!({"inline_keyboard": [[{"text": "🔄 Сбросить Always", "callback_data": reset_cb}]]}));
+    say(daemon, &requester, key, &text, markup);
     Ok(())
 }
 

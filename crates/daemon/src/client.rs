@@ -599,6 +599,11 @@ impl Client {
         self.request("POST", "/telegram/plan_done", "", &json!({"session": session, "approved": approved}).to_string()).map(|_| ())
     }
 
+    /// A plan auto-approved via per-session Always: notifies Telegram with a Reset button (journal#1240).
+    pub fn telegram_plan_auto(&self, session: &str, title: &str, plan: &str) -> Result<(), String> {
+        self.request("POST", "/telegram/plan_auto", "", &json!({"session": session, "title": title, "plan": plan}).to_string()).map(|_| ())
+    }
+
     /// The session's own callback URL (CON-164), made the first time it is asked for.
     pub fn session_callback(&self, session: &str, root: &str) -> Result<String, String> {
         let (_, body) = self.request("POST", "/session/callback", "", &json!({"session": session, "root": root}).to_string())?;

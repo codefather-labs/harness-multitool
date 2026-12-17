@@ -300,6 +300,48 @@ pub fn install_into(data_dir: &Path, home: &Path, exe: &Path, extra_extension_id
     Ok(InstallReport { ext_dir, wrapper, manifests })
 }
 
+/// Snapshot of Chrome extension installation and live daemon bridge status for `Settings > Tools` (journal#2657).
+#[derive(Debug, Clone, Default)]
+pub struct ChromeBridgeStatus {
+    pub installed: bool,
+    pub connected: bool,
+    pub extension_version: String,
+    pub tabs_count: Option<u64>,
+    pub ext_dir: String,
+}
+
+/// Reads local Chrome extension installation state and queries the local daemon for live bridge connectivity.
+pub fn status_snapshot(data_dir: &Path) -> ChromeBridgeStatus {
+    let ext_dir = data_dir.join("chrome-extension");
+    let installed = ext_dir.join("manifest.json").is_file();
+    let mut connected = false;
+    let mut extension_version = String::new();
+    let mut tabs_count = None;
+    if let Some(client) = Client::find(data_dir)
+        && let Ok(st) = client.chrome_status()
+    {
+        connected = st["connected"] == true;
+        if let Some(v) = st["extension_version"].as_str() {
+            extension_version = v.to_string();
+        }
+        tabs_count = st["tabs_count"].as_u64();
+    }
+    ChromeBridgeStatus {
+        installed,
+        connected,
+        extension_version,
+        tabs_count,
+        ext_dir: ext_dir.to_string_lossy().into_owned(),
+    }
+}
+
+/// Installs/reinstalls the unpacked Chrome extension and Native Messaging Host manifests (same as `multitool chrome install`).
+pub fn install_default(data_dir: &Path) -> Result<InstallReport, String> {
+    let home = dirs::home_dir().ok_or("cannot locate home directory")?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {e}"))?;
+    install_into(data_dir, &home, &exe, &[])
+}
+
 /// Prints Chrome extension installation and live daemon bridge status.
 pub fn run_status(data_dir: &Path) -> Result<(), String> {
     let ext_dir = data_dir.join("chrome-extension");

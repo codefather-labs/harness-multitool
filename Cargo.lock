@@ -1470,7 +1470,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "tiny_http",
  "toml",
+ "ureq",
 ]
 
 [[package]]

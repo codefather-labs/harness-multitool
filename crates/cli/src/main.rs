@@ -2450,14 +2450,21 @@ impl Live {
         Ok(format!("Saved for this project: {}.", if enabled { "on" } else { "off" }))
     }
 
-    /// Settings > Tools: the MCP servers found for the own loop, as this window's environment and
-    /// profile find them (CON-201).
+    /// Settings > Tools: the Chrome bridge status and MCP servers found for the own loop (CON-201, CON-233, CON-237).
     fn tools_page(&self, status: String) -> frontend_tui::model::ToolsPage {
         let settings = config::load().map(|c| c.session).unwrap_or_default();
         let data = config::data_dir().unwrap_or_default();
         let rows = harness_session::mcp_rows(&settings, &self.root, &data, &|name| std::env::var(name).ok());
         let servers = rows.into_iter().map(|r| frontend_tui::model::McpServerRow { name: r.name, source: r.source, on: r.on, tools: r.tools }).collect();
-        frontend_tui::model::ToolsPage { servers, status, cursor: 0 }
+        let snap = chrome::status_snapshot(&data);
+        let chrome = frontend_tui::model::ChromeBridgeView {
+            installed: snap.installed,
+            connected: snap.connected,
+            extension_version: snap.extension_version,
+            tabs_count: snap.tabs_count,
+            ext_dir: snap.ext_dir,
+        };
+        frontend_tui::model::ToolsPage { chrome, servers, status, cursor: 0 }
     }
 
     /// What the daemon says of a room of the orchestrator in `master` (CON-203): opened, a
@@ -3903,6 +3910,25 @@ impl Live {
                     let page = self.tools_page(status);
                     if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
                         s.tools = page.clone();
+                    }
+                    w.tools = Some(page);
+                }
+                Outgoing::InstallChromeBridge => {
+                    let status = match config::data_dir()
+                        .map_err(|e| e.to_string())
+                        .and_then(|data| chrome::install_default(&data))
+                    {
+                        Ok(report) => format!(
+                            "Chrome bridge installed ({} manifest(s)). Load unpacked in chrome://extensions: {}",
+                            report.manifests.len(),
+                            report.ext_dir.display()
+                        ),
+                        Err(error) => format!("Chrome bridge install failed: {error}"),
+                    };
+                    let page = self.tools_page(status);
+                    if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
+                        let cursor = s.tools.cursor;
+                        s.tools = frontend_tui::model::ToolsPage { cursor, ..page.clone() };
                     }
                     w.tools = Some(page);
                 }
