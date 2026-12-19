@@ -2,6 +2,7 @@
 
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg-app: #090c12;
   --bg-surface: #0d1117;
   --bg-elevated: #131822;
@@ -34,6 +35,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg-app: #f4f6fa;
   --bg-surface: #ffffff;
   --bg-elevated: #f8fafc;
@@ -139,13 +141,50 @@ input,
 textarea,
 select {
   font-family: inherit;
-  background: var(--bg-input);
+  background-color: var(--bg-input);
   color: var(--text-primary);
   border: 1px solid var(--border-subtle);
   border-radius: 7px;
   padding: 7px 10px;
   font-size: 13px;
   outline: none;
+}
+
+select option {
+  background-color: var(--bg-surface);
+  color: var(--text-primary);
+}
+
+.chat-column {
+  width: 100%;
+  max-width: 780px;
+  margin: 0 auto;
+}
+
+.empty-state {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 36px 24px;
+  gap: 12px;
+}
+
+.composer-box {
+  border: 1px solid var(--border-strong);
+  background: var(--bg-card);
+  border-radius: 14px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.14);
+}
+
+.composer-box:focus-within {
+  border-color: var(--accent-amber);
 }
 
 input:focus,
@@ -160,6 +199,46 @@ select:focus {
   height: 100vh;
   overflow: hidden;
   background: var(--bg-app);
+}
+
+.main-area {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.rail {
+  width: 52px;
+  min-width: 52px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  padding: 10px 0;
+  border-right: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+}
+
+.rail button {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  justify-content: center;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-secondary);
+}
+
+.rail button:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.rail button.active {
+  background: var(--accent-amber-soft);
+  border-color: var(--accent-amber-border);
+  color: var(--accent-amber);
 }
 
 .titlebar {

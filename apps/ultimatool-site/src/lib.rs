@@ -9,6 +9,15 @@ const JS: &str = include_str!("../static/app.js");
 const LOGO_SVG: &str = include_str!("../static/logo.svg");
 const OG_JPG: &[u8] = include_bytes!("../static/og.jpg");
 
+fn asset_hash(bytes: &[u8]) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{hash:016x}")
+}
+
 fn dl_button(asset: &Option<DownloadAsset>, fallback_url: &str, short_label: &str) -> String {
     match asset {
         Some(a) => format!(
@@ -27,6 +36,8 @@ pub fn render_index(rel: &LatestRelease) -> String {
     let win_exe = dl_button(&rel.windows_exe, &rel.release_url, "-setup.exe");
     let lin_app = dl_button(&rel.linux_appimage, &rel.release_url, ".AppImage");
     let lin_deb = dl_button(&rel.linux_deb, &rel.release_url, ".deb");
+    let css_v = asset_hash(CSS.as_bytes());
+    let js_v = asset_hash(JS.as_bytes());
 
     format!(
         r##"<!doctype html>
@@ -47,7 +58,7 @@ pub fn render_index(rel: &LatestRelease) -> String {
   <meta name="twitter:description" content="Terminal TUI · Native Desktop · Multi-Agent Knowledge Graph · Verifier-Subagent Gates">
   <meta name="twitter:image" content="https://ultimatool.dev/static/og.jpg">
   <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v={css_v}">
 </head>
 <body>
   <div class="nav-shell">
@@ -91,21 +102,21 @@ pub fn render_index(rel: &LatestRelease) -> String {
       <div class="win">
         <div class="win-bar">
           <div class="win-dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
-          <div class="win-title">Harness Ultimatool · Master (linux)</div>
+          <div class="win-title">Harness Ultimatool · Local Workspace</div>
           <div></div>
         </div>
         <div class="win-grid">
           <aside class="win-side" aria-label="Active sessions">
             <button class="sess-btn active" data-sess="arch" type="button">
-              <span>multitool-arch</span>
+              <span>workspace</span>
               <span class="badge emerald">LIVE</span>
             </button>
             <button class="sess-btn" data-sess="verifier" type="button">
-              <span>verifier-f314</span>
+              <span>verifier-gate</span>
               <span class="badge amber">VERIFIER</span>
             </button>
             <button class="sess-btn" data-sess="mesh" type="button">
-              <span>skyrim-builder</span>
+              <span>remote-node</span>
               <span class="badge cyan">MESH</span>
             </button>
           </aside>
@@ -166,12 +177,12 @@ pub fn render_index(rel: &LatestRelease) -> String {
               </div>
             </div>
 
-            <!-- Pane 2: Verifier-Subagent Gate (CON-244) -->
+            <!-- Pane 2: Verifier-Subagent Gate -->
             <div class="win-pane" data-pane="verifier">
               <div class="pane-cards">
                 <div class="pane-card" style="border-color:var(--border-amber)">
-                  <h4><span>Verifier-Subagent Gate (CON-244)</span><span class="badge amber">ROUND 2</span></h4>
-                  <p>Independent sibling tab <code>verifier-f314</code> inspects diffs, tests, and protocol criteria. Implementer self-close returns <strong>HTTP 403</strong>.</p>
+                  <h4><span>Verifier-Subagent Gate</span><span class="badge amber">A2A GATE</span></h4>
+                  <p>Independent sibling tab <code>verifier-gate</code> inspects diffs, tests, and protocol criteria. Implementer self-close returns <strong>HTTP 403</strong>.</p>
                 </div>
                 <div class="pane-card" style="border-color:rgba(52,211,153,0.4)">
                   <h4><span>Exclusive Approval Handle</span><span class="badge emerald">VERIFIER ONLY</span></h4>
@@ -182,7 +193,7 @@ pub fn render_index(rel: &LatestRelease) -> String {
                 <div class="gate-pass"><span class="gate-dot"></span>A2A REWORK LOOP · VERIFIED</div>
                 <div class="mini-cards">
                   <div class="mini-card"><small>SELF-CLOSE</small><strong class="mono" style="color:var(--rose)">403</strong></div>
-                  <div class="mini-card"><small>ROUNDS</small><strong class="mono">2</strong></div>
+                  <div class="mini-card"><small>CONTRACT</small><strong class="mono">.harness</strong></div>
                 </div>
               </div>
             </div>
@@ -191,19 +202,19 @@ pub fn render_index(rel: &LatestRelease) -> String {
             <div class="win-pane" data-pane="mesh">
               <div class="pane-cards">
                 <div class="pane-card" style="border-color:var(--border-cyan)">
-                  <h4><span>Self-Healing Failover Mesh</span><span class="badge cyan">3 NODES</span></h4>
-                  <p><code>linux</code> (Master) ↔ <code>windows</code> (Candidate #1) ↔ <code>macos</code> (Candidate #2). Cross-machine <code>agent_send</code> + Telegram fan-out.</p>
+                  <h4><span>Self-Healing Failover Mesh</span><span class="badge cyan">MULTI-NODE</span></h4>
+                  <p><code>primary-node</code> ↔ <code>standby-1</code> ↔ <code>standby-2</code>. Cross-machine <code>agent_send</code> + Telegram fan-out.</p>
                 </div>
                 <div class="pane-card">
-                  <h4><span>Built-In Native Dashboard</span><span class="badge emerald">NO BROWSER</span></h4>
-                  <p>Live Journal Kanban, Mind Maps, Flowcharts, and daemon monitors rendered natively inside the desktop shell.</p>
+                  <h4><span>Built-In Native Dashboard</span><span class="badge emerald">ON DEMAND</span></h4>
+                  <p>Click <strong>Open Project</strong> on any folder with a <code>.harness</code> contract to inspect live Journal Kanban, Mind Maps, and Flowcharts.</p>
                 </div>
               </div>
               <div class="win-footer-row">
-                <div class="gate-pass"><span class="gate-dot"></span>MESH HEALTHY · 3 PEERS</div>
+                <div class="gate-pass"><span class="gate-dot"></span>MESH READY · LOCAL DAEMON</div>
                 <div class="mini-cards">
-                  <div class="mini-card"><small>MAPS</small><strong class="mono">316</strong></div>
-                  <div class="mini-card"><small>PROOFS</small><strong class="mono">2.8k</strong></div>
+                  <div class="mini-card"><small>PROJECT</small><strong class="mono">Open</strong></div>
+                  <div class="mini-card"><small>CONTRACT</small><strong class="mono">.harness</strong></div>
                 </div>
               </div>
             </div>
@@ -311,7 +322,7 @@ pub fn render_index(rel: &LatestRelease) -> String {
     </div>
   </footer>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v={js_v}"></script>
 </body>
 </html>"##,
         tag = rel.tag,
@@ -321,6 +332,8 @@ pub fn render_index(rel: &LatestRelease) -> String {
         win_exe = win_exe,
         lin_app = lin_app,
         lin_deb = lin_deb,
+        css_v = css_v,
+        js_v = js_v,
     )
 }
 
@@ -425,6 +438,11 @@ mod tests {
         assert!(body.contains("ultimatool-v0.1.2"));
         assert!(body.contains("https://ultimatool.dev/static/og.jpg"));
         assert!(body.contains("https://harness-multitool.dev/#install"));
+        assert!(body.contains("/static/app.css?v="));
+        assert!(body.contains("/static/app.js?v="));
+        for forbidden in ["vladcraft", "skyrim", "multitool-arch", "verifier-f314"] {
+            assert!(!body.contains(forbidden), "forbidden internal mock found: {forbidden}");
+        }
 
         let health_resp = test::call_service(&app, test::TestRequest::get().uri("/health").to_request()).await;
         assert_eq!(health_resp.status(), 200);

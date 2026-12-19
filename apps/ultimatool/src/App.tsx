@@ -1,231 +1,346 @@
-import { useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  FolderOpen,
   GitBranch,
-  Home,
   LayoutDashboard,
   MessageSquare,
   Monitor,
   Moon,
-  Radio,
   Settings,
   Sun,
 } from "lucide-react";
 import { useTheme } from "./lib/theme";
 import {
-  INITIAL_HOOKS,
-  INITIAL_JOURNAL,
-  INITIAL_MESH,
-  INITIAL_TABS,
-  INITIAL_VERIFIER_GATE,
-  RECENT_SESSIONS,
+  ADAPTER_MODELS,
+  createEmptyChat,
+  createHookBridge,
+  deleteHookBridge,
+  fetchDaemonStatus,
+  fetchDashboardSnapshot,
+  fetchGraphMaps,
+  fetchHooks,
+  getDefaultDataDir,
+  inspectProject,
+  isTauriRuntime,
+  pickProjectFolder,
   type ActiveMode,
   type AdapterKind,
+  type ChatSession,
+  type DaemonStatus,
+  type GraphMapSummary,
   type HookScope,
+  type JournalItem,
   type MessageHookItem,
-  type TabSession,
+  type OpenedProject,
   type ToastItem,
+  type VerifierGateStatus,
 } from "./lib/ipc";
 import { UltimatoolLogo } from "./components/UltimatoolLogo";
-import { SplashStartup } from "./components/SplashStartup";
 import { Workspace } from "./components/Workspace";
 import { NativeDashboard } from "./components/NativeDashboard";
 import { KnowledgeGraph } from "./components/KnowledgeGraph";
-import { Overlays, type OverlayKind } from "./components/Overlays";
-import { Notifications, SAMPLE_TOASTS } from "./components/Notifications";
 import { SettingsCenter } from "./components/SettingsCenter";
+import { Notifications } from "./components/Notifications";
 
-export type AppView = "startup" | "workspace" | "dashboard" | "graph" | "settings";
+export type AppView = "chat" | "dashboard" | "graph" | "settings";
+
+const PROJECTS_KEY = "ultimatool-opened-projects";
+
+function loadSavedProjects(): OpenedProject[] {
+  try {
+    const raw = localStorage.getItem(PROJECTS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
 
 export default function App() {
   const { preference, resolved, setPreference, cycleTheme } = useTheme();
-  const [view, setView] = useState<AppView>("startup");
-  const [tabs, setTabs] = useState<TabSession[]>(INITIAL_TABS);
-  const [activeTabId, setActiveTabId] = useState<string>(INITIAL_TABS[0].id);
-  const [hooks, setHooks] = useState<MessageHookItem[]>(INITIAL_HOOKS);
-  const [mesh] = useState(INITIAL_MESH);
-  const [journal] = useState(INITIAL_JOURNAL);
-  const [verifierGate] = useState(INITIAL_VERIFIER_GATE);
-  const [overlay, setOverlay] = useState<OverlayKind>("none");
+  const [view, setView] = useState<AppView>("chat");
+  const [dataDir, setDataDir] = useState<string>("");
+  const [daemon, setDaemon] = useState<DaemonStatus>({ connected: false });
+
+  const [projects, setProjects] = useState<OpenedProject[]>(loadSavedProjects);
+  const [activeProjectRoot, setActiveProjectRoot] = useState<string | null>(null);
+  const [showOpenModal, setShowOpenModal] = useState(false);
+  const [projectPathInput, setProjectPathInput] = useState("");
+
+  const [chats, setChats] = useState<ChatSession[]>(() => [createEmptyChat()]);
+  const [activeChatId, setActiveChatId] = useState<string>(() => chats[0]?.id ?? "");
+
+  const [hooks, setHooks] = useState<MessageHookItem[]>([]);
+  const [journal, setJournal] = useState<JournalItem[]>([]);
+  const [maps, setMaps] = useState<GraphMapSummary[]>([]);
+  const [mapsCount, setMapsCount] = useState(0);
+  const [monitorsCount, setMonitorsCount] = useState(0);
+  const [verifierGate, setVerifierGate] = useState<VerifierGateStatus | undefined>(undefined);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
-  const master = mesh.find((m) => m.role === "master");
-  const meshSummary = master
-    ? `Master (${master.node}) · ${mesh.length} nodes`
-    : "Standalone Daemon";
+  const activeProject = projects.find((p) => p.root === activeProjectRoot) ?? null;
 
-  const handleOpenWorkspace = (sessionId?: string) => {
-    if (sessionId && tabs.some((t) => t.id === sessionId)) {
-      setActiveTabId(sessionId);
+  useEffect(() => {
+    try {
+      localStorage.setItem(PROJECTS_KEY, JSON.stringify(projects));
+    } catch {
+      // ignore storage errors
     }
-    setView("workspace");
-  };
+  }, [projects]);
 
-  const handleNewTab = () => {
-    const idx = tabs.length + 1;
-    const next: TabSession = {
-      id: `tab-${idx}`,
-      title: `session-${idx}`,
-      project: "vladcraft-multitool",
-      adapter: "Antigravity",
-      model: "Gemini Pro",
-      mode: "normal",
-      node: "linux",
-      items: [],
+  useEffect(() => {
+    let alive = true;
+    (async () => {
+      const dir = await getDefaultDataDir();
+      if (!alive || !dir) return;
+      setDataDir(dir);
+      const st = await fetchDaemonStatus(dir);
+      if (alive) setDaemon(st);
+    })();
+    return () => {
+      alive = false;
     };
-    setTabs((prev) => [...prev, next]);
-    setActiveTabId(next.id);
-    setView("workspace");
+  }, []);
+
+  const refreshProjectData = useCallback(async () => {
+    if (!activeProject || !dataDir) {
+      setJournal([]);
+      setMaps([]);
+      setMapsCount(0);
+      setMonitorsCount(0);
+      setVerifierGate(undefined);
+      return;
+    }
+    const ctx = { data_dir: dataDir, root: activeProject.root };
+    const [dash, graphMaps, loadedHooks] = await Promise.all([
+      fetchDashboardSnapshot(ctx),
+      fetchGraphMaps(ctx),
+      fetchHooks(ctx),
+    ]);
+    setDaemon((prev) => ({ ...prev, connected: dash.connected }));
+    setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
+    setMaps(graphMaps);
+    setMapsCount(dash.mapsCount || graphMaps.length);
+    setMonitorsCount(dash.monitorsCount);
+    setVerifierGate(dash.verifierGate);
+    setHooks(loadedHooks);
+  }, [activeProject, dataDir]);
+
+  useEffect(() => {
+    void refreshProjectData();
+  }, [refreshProjectData]);
+
+  const attachProject = (proj: OpenedProject) => {
+    setProjects((prev) => [proj, ...prev.filter((p) => p.root !== proj.root)]);
+    setActiveProjectRoot(proj.root);
+    setToasts((prev) => [
+      ...prev,
+      {
+        id: `proj-${Date.now()}`,
+        kind: "system",
+        title: `Opened ${proj.name}`,
+        text: proj.has_harness
+          ? "Connected via shared .harness project contract."
+          : "Opened folder (no .harness directory yet).",
+      },
+    ]);
   };
 
-  const handleSendPrompt = (tabId: string, text: string) => {
+  const handleOpenProject = async () => {
+    if (isTauriRuntime()) {
+      const picked = await pickProjectFolder();
+      if (picked) {
+        attachProject(picked);
+        return;
+      }
+    }
+    setShowOpenModal(true);
+  };
+
+  const handleOpenProjectSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const trimmed = projectPathInput.trim();
+    if (!trimmed) return;
+    const inspected = await inspectProject(trimmed);
+    attachProject(inspected);
+    setProjectPathInput("");
+    setShowOpenModal(false);
+  };
+
+  const handleCloseProject = (root: string) => {
+    setProjects((prev) => prev.filter((p) => p.root !== root));
+    if (activeProjectRoot === root) {
+      setActiveProjectRoot(null);
+    }
+  };
+
+  const handleNewChat = () => {
+    const next = createEmptyChat(activeProject?.root);
+    setChats((prev) => [next, ...prev]);
+    setActiveChatId(next.id);
+    setView("chat");
+  };
+
+  const handleDeleteChat = (id: string) => {
+    setChats((prev) => {
+      const next = prev.filter((c) => c.id !== id);
+      if (next.length === 0) {
+        const fresh = createEmptyChat(activeProject?.root);
+        setActiveChatId(fresh.id);
+        return [fresh];
+      }
+      if (activeChatId === id) {
+        setActiveChatId(next[0].id);
+      }
+      return next;
+    });
+  };
+
+  const handleSendMessage = (chatId: string, text: string) => {
     const now = new Date().toTimeString().slice(0, 5);
-    setTabs((prev) =>
-      prev.map((tab) =>
-        tab.id !== tabId
-          ? tab
-          : {
-              ...tab,
-              items: [
-                ...tab.items,
-                { id: `u-${Date.now()}`, kind: "user", time: now, text },
-              ],
-            }
-      )
+    setChats((prev) =>
+      prev.map((c) => {
+        if (c.id !== chatId) return c;
+        const title = c.messages.length === 0 ? text.slice(0, 42) : c.title;
+        return {
+          ...c,
+          title,
+          messages: [...c.messages, { id: `m-${Date.now()}`, role: "user", time: now, text }],
+        };
+      })
     );
   };
 
-  const handleModeChange = (tabId: string, mode: ActiveMode) => {
-    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, mode } : t)));
-  };
-
-  const handleAdapterChange = (tabId: string, adapter: AdapterKind) => {
-    setTabs((prev) => prev.map((t) => (t.id === tabId ? { ...t, adapter } : t)));
-  };
-
-  const handleProtocolAction = (tabId: string, itemId: string, approved: boolean) => {
-    setTabs((prev) =>
-      prev.map((t) =>
-        t.id !== tabId
-          ? t
-          : {
-              ...t,
-              items: t.items.map((it) =>
-                it.id === itemId ? { ...it, status: approved ? "BOUND" : "DENIED" } : it
-              ),
-            }
-      )
+  const handleAdapterChange = (chatId: string, adapter: AdapterKind) => {
+    setChats((prev) =>
+      prev.map((c) => (c.id !== chatId ? c : { ...c, adapter, model: ADAPTER_MODELS[adapter] }))
     );
   };
 
-  const ThemeIcon = preference === "system" ? Monitor : resolved === "dark" ? Moon : Sun;
+  const handleModeChange = (chatId: string, mode: ActiveMode) => {
+    setChats((prev) => prev.map((c) => (c.id !== chatId ? c : { ...c, mode })));
+  };
+
+  const handleCreateHook = async (hook: MessageHookItem) => {
+    if (activeProject && dataDir) {
+      await createHookBridge({ data_dir: dataDir, root: activeProject.root }, hook);
+    }
+    setHooks((prev) => [...prev.filter((h) => !(h.name === hook.name && h.scope === hook.scope)), hook]);
+  };
+
+  const handleDeleteHook = async (name: string, scope: HookScope) => {
+    if (activeProject && dataDir) {
+      await deleteHookBridge({ data_dir: dataDir, root: activeProject.root }, name, scope);
+    }
+    setHooks((prev) => prev.filter((h) => !(h.name === name && h.scope === scope)));
+  };
 
   return (
     <div className="app-shell">
-      {/* Native Top Titlebar */}
+      {/* Minimal Classic Titlebar */}
       <header className="titlebar">
         <div className="titlebar-group">
           <UltimatoolLogo size={24} />
           <strong style={{ letterSpacing: "-0.01em" }}>Harness Ultimatool</strong>
-          <span className="pill">vladcraft-multitool</span>
+          {activeProject ? (
+            <span className="pill">
+              <FolderOpen size={11} /> {activeProject.name}
+            </span>
+          ) : (
+            <button onClick={handleOpenProject} style={{ padding: "3px 9px", fontSize: 12 }}>
+              <FolderOpen size={12} /> Open Project
+            </button>
+          )}
         </div>
-
         <div className="titlebar-group">
-          <span className="pill emerald">
-            <Radio size={11} /> {meshSummary}
+          <span className={`pill ${daemon.connected ? "emerald" : ""}`}>
+            {daemon.connected ? "Daemon connected" : "Standalone"}
           </span>
           <button
             aria-label="Switch theme"
             onClick={cycleTheme}
             title={`Theme: ${preference} (${resolved})`}
+            style={{ padding: "4px 9px" }}
           >
-            <ThemeIcon size={13} />
+            {preference === "system" ? <Monitor size={13} /> : resolved === "dark" ? <Moon size={13} /> : <Sun size={13} />}
             <span style={{ textTransform: "capitalize" }}>{preference}</span>
           </button>
         </div>
       </header>
 
-      {/* Navigation Rail + Active Screen */}
-      <div className="main-body">
-        <nav className="nav-rail" aria-label="Primary navigation">
+      <div className="main-area">
+        {/* Slim Navigation Rail */}
+        <nav className="rail" aria-label="Primary navigation">
           <button
-            aria-label="Startup Home"
-            className={view === "startup" ? "active" : ""}
-            onClick={() => setView("startup")}
-            title="Startup Home"
+            aria-label="Chat"
+            className={view === "chat" ? "active" : ""}
+            onClick={() => setView("chat")}
+            title="Chat"
           >
-            <Home size={17} />
+            <MessageSquare size={18} />
           </button>
           <button
-            aria-label="Sessions Workspace"
-            className={view === "workspace" ? "active" : ""}
-            onClick={() => setView("workspace")}
-            title="Sessions Workspace"
-          >
-            <MessageSquare size={17} />
-          </button>
-          <button
-            aria-label="Native Project Dashboard"
+            aria-label="Project Dashboard"
             className={view === "dashboard" ? "active" : ""}
             onClick={() => setView("dashboard")}
-            title="Native Project Dashboard"
+            title="Project Dashboard (.harness)"
           >
-            <LayoutDashboard size={17} />
+            <LayoutDashboard size={18} />
           </button>
           <button
             aria-label="Knowledge Graph"
             className={view === "graph" ? "active" : ""}
             onClick={() => setView("graph")}
-            title="Knowledge Graph"
+            title="Knowledge Graph (.harness)"
           >
-            <GitBranch size={17} />
+            <GitBranch size={18} />
           </button>
           <button
-            aria-label="Settings Control Center"
+            aria-label="Settings"
             className={view === "settings" ? "active" : ""}
             onClick={() => setView("settings")}
             title="Settings"
             style={{ marginTop: "auto" }}
           >
-            <Settings size={17} />
+            <Settings size={18} />
           </button>
         </nav>
 
-        {view === "startup" && (
-          <SplashStartup
-            sessions={RECENT_SESSIONS}
-            meshSummary={meshSummary}
-            onOpenWorkspace={handleOpenWorkspace}
-            onOpenSettings={() => setView("settings")}
-          />
-        )}
-
-        {view === "workspace" && (
+        {view === "chat" && (
           <Workspace
-            tabs={tabs}
-            activeTabId={activeTabId}
-            mesh={mesh}
+            chats={chats}
+            activeChatId={activeChatId}
+            projects={projects}
+            activeProject={activeProject}
             hooks={hooks}
             journal={journal}
             verifierGate={verifierGate}
-            onSelectTab={setActiveTabId}
-            onNewTab={handleNewTab}
-            onSendPrompt={handleSendPrompt}
-            onModeChange={handleModeChange}
+            onSelectChat={setActiveChatId}
+            onNewChat={handleNewChat}
+            onDeleteChat={handleDeleteChat}
+            onOpenProject={handleOpenProject}
+            onSelectProject={setActiveProjectRoot}
+            onCloseProject={handleCloseProject}
+            onSendMessage={handleSendMessage}
             onAdapterChange={handleAdapterChange}
-            onProtocolAction={handleProtocolAction}
-            onOpenHooksSettings={() => setView("settings")}
+            onModeChange={handleModeChange}
           />
         )}
 
         {view === "dashboard" && (
           <NativeDashboard
-            project="vladcraft-multitool"
+            project={activeProject}
             journal={journal}
-            mesh={mesh}
+            mapsCount={mapsCount}
+            monitorsCount={monitorsCount}
+            daemonConnected={daemon.connected}
             verifierGate={verifierGate}
-            onOpenInSession={(entry) => {
-              handleSendPrompt(activeTabId, `Inspect journal#${entry.id}: ${entry.title}`);
-              setView("workspace");
+            onOpenProject={handleOpenProject}
+            onRefresh={() => void refreshProjectData()}
+            onOpenInChat={(entry) => {
+              handleSendMessage(activeChatId, `Inspect journal#${entry.id}: ${entry.title}`);
+              setView("chat");
             }}
             onOpenGraph={() => setView("graph")}
           />
@@ -233,10 +348,13 @@ export default function App() {
 
         {view === "graph" && (
           <KnowledgeGraph
+            project={activeProject}
+            maps={maps}
             journal={journal}
-            onOpenInSession={(entry) => {
-              handleSendPrompt(activeTabId, `Work on journal#${entry.id}: ${entry.title}`);
-              setView("workspace");
+            onOpenProject={handleOpenProject}
+            onOpenInChat={(entry) => {
+              handleSendMessage(activeChatId, `Work on journal#${entry.id}: ${entry.title}`);
+              setView("chat");
             }}
           />
         )}
@@ -245,34 +363,54 @@ export default function App() {
           <SettingsCenter
             themePreference={preference}
             onThemeChange={setPreference}
-            mesh={mesh}
+            daemon={daemon}
+            activeProject={activeProject}
             hooks={hooks}
-            onCreateHook={(hook) => {
-              setHooks((prev) => [...prev.filter((h) => !(h.name === hook.name && h.scope === hook.scope)), hook]);
-              setToasts((prev) => [
-                ...prev,
-                { id: `hk-${Date.now()}`, kind: "hook", title: `HOOK · ${hook.name} [${hook.scope}]`, text: `Saved ${hook.event} hook` },
-              ]);
-            }}
-            onDeleteHook={(name: string, scope: HookScope) => {
-              setHooks((prev) => prev.filter((h) => !(h.name === name && h.scope === scope)));
-            }}
-            onTriggerOverlay={(kind) => setOverlay(kind)}
-            onShowAllToasts={() => setToasts(SAMPLE_TOASTS)}
+            onCreateHook={(h) => void handleCreateHook(h)}
+            onDeleteHook={(n, s) => void handleDeleteHook(n, s)}
+            onOpenProject={handleOpenProject}
           />
         )}
       </div>
 
-      <Overlays
-        active={overlay}
-        onClose={() => setOverlay("none")}
-        onDecision={(summary) =>
-          setToasts((prev) => [
-            ...prev,
-            { id: `sys-${Date.now()}`, kind: "system", title: "SYSTEM", text: summary },
-          ])
-        }
-      />
+      {/* Explicit Open Project Modal (fallback when native OS picker is unavailable) */}
+      {showOpenModal && (
+        <div
+          role="dialog"
+          aria-label="Open Project"
+          style={{
+            position: "fixed",
+            inset: 0,
+            background: "rgba(0,0,0,0.6)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            zIndex: 80,
+          }}
+        >
+          <form
+            onSubmit={handleOpenProjectSubmit}
+            className="card"
+            style={{ width: 460, padding: 20, display: "flex", flexDirection: "column", gap: 12, boxShadow: "var(--shadow-modal)" }}
+          >
+            <h3 style={{ margin: 0 }}>Open Project Folder</h3>
+            <p style={{ margin: 0, fontSize: 12.5, color: "var(--text-secondary)" }}>
+              Enter the path to any local folder. If it contains a <code>.harness</code> directory, Ultimatool connects its journal, maps, hooks, and pipelines automatically.
+            </p>
+            <input
+              aria-label="Project folder path"
+              placeholder="/path/to/your/project"
+              value={projectPathInput}
+              onChange={(e) => setProjectPathInput(e.target.value)}
+              autoFocus
+            />
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+              <button type="button" onClick={() => setShowOpenModal(false)}>Cancel</button>
+              <button type="submit" className="primary">Open Folder</button>
+            </div>
+          </form>
+        </div>
+      )}
 
       <Notifications
         toasts={toasts}

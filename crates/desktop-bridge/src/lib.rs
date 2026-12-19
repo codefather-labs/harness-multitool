@@ -293,6 +293,66 @@ pub fn monitors_list(data_dir: &Path) -> Value {
     client.monitor_list(None).unwrap_or_else(|e| json!({ "monitors": [], "error": e }))
 }
 
+/// Returns the standard `harness-multitool` data directory for the current OS so the desktop
+/// shell connects to the user's live daemon without hardcoding paths (CON-246).
+pub fn default_data_dir() -> PathBuf {
+    if let Ok(explicit) = std::env::var("MULTITOOL_DATA_DIR")
+        && !explicit.trim().is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            return PathBuf::from(local).join("harness-multitool");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join("Library/Application Support/harness-multitool");
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
+        && !xdg.trim().is_empty()
+    {
+        return PathBuf::from(xdg).join("harness-multitool");
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        return PathBuf::from(home).join(".local/share/harness-multitool");
+    }
+    PathBuf::from(".harness-multitool")
+}
+
+/// Inspects a user-selected directory for the shared `.harness` project contract (CON-246).
+/// Never auto-scans or opens any directory the user did not explicitly select.
+pub fn inspect_project(root: &Path) -> Value {
+    let exists = root.is_dir();
+    let name = root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| root.to_string_lossy().into_owned());
+    let harness_dir = root.join(".harness");
+    let has_harness = harness_dir.is_dir();
+    let has_journal = harness_dir.join("journal.sqlite").is_file()
+        || harness_dir.join("journal.db").is_file()
+        || root.join("project-journal.md").is_file();
+    let has_maps = harness_dir.join("maps").is_dir() || has_journal;
+    let has_hooks = harness_dir.join("hooks.toml").is_file() || harness_dir.join("hooks.json").is_file();
+    let has_protocols = harness_dir.join("protocols").is_dir() || root.join("protocols").is_dir();
+    json!({
+        "root": root.to_string_lossy(),
+        "name": name,
+        "exists": exists,
+        "has_harness": has_harness,
+        "has_journal": has_journal,
+        "has_maps": has_maps,
+        "has_hooks": has_hooks,
+        "has_protocols": has_protocols,
+    })
+}
+
 /// Live terminal Verifier-Subagent Gate status for the project (CON-244), queried directly from
 /// `multitool-daemon`'s `plan_pipeline_status` (`all_project: true`).
 pub fn verifier_gate_status(ctx: &BridgeContext) -> Value {
@@ -603,5 +663,32 @@ mod tests {
         assert_eq!(vg2["defects"], "Contrast too low in Light theme", "{vg2}");
 
         drop(daemon);
+    }
+
+    #[test]
+    fn inspect_project_detects_harness_contract_and_plain_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain-app");
+        let harnessed = dir.path().join("my-harness-app");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(harnessed.join(".harness/protocols")).unwrap();
+        std::fs::write(harnessed.join(".harness/journal.sqlite"), b"").unwrap();
+        std::fs::write(harnessed.join(".harness/hooks.toml"), b"").unwrap();
+
+        let p = inspect_project(&plain);
+        assert_eq!(p["exists"], true);
+        assert_eq!(p["name"], "plain-app");
+        assert_eq!(p["has_harness"], false);
+        assert_eq!(p["has_journal"], false);
+
+        let h = inspect_project(&harnessed);
+        assert_eq!(h["exists"], true);
+        assert_eq!(h["name"], "my-harness-app");
+        assert_eq!(h["has_harness"], true);
+        assert_eq!(h["has_journal"], true);
+        assert_eq!(h["has_hooks"], true);
+        assert_eq!(h["has_protocols"], true);
+
+        assert!(!default_data_dir().to_string_lossy().is_empty());
     }
 }

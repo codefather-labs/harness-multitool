@@ -50,4 +50,10 @@ Harness Ultimatool surfaces live CON-244 Verifier Gate state directly from `mult
 ## Unified Releases & `ultimatool.dev` (CON-245)
 
 - **Unified Atomic Releases (`.github/workflows/release.yml`):** Every `v<version>` GitHub Release (`--latest`) atomically ships CLI bundles, Chrome Extension, and Harness Ultimatool Desktop installers (`.dmg`, `.msi`, `-setup.exe`, `.AppImage`, `.deb`) with per-file `.sha256` checksums.
-- **Official Rust Website (`apps/ultimatool-site/`):** Standalone `actix-web` server for `ultimatool.dev` featuring Obsidian Starlight (Dark) + Daylight Alabaster (Light) themes, interactive 4-tab Desktop Showcase, and OS-aware downloads hydrated live from `/api/latest`.
+- **Official Rust Website (`apps/ultimatool-site/`):** Standalone `actix-web` server for `ultimatool.dev` featuring Obsidian Starlight (Dark) + Daylight Alabaster (Light) themes, interactive Desktop Showcase, cache-busted static assets (`/static/app.css?v=<hash>`, `/static/app.js?v=<hash>`), and OS-aware downloads hydrated live from `/api/latest`.
+
+## Classic LLM Chat UX & Explicit `.harness` Project Attachment (CON-246)
+
+- **Zero Mocks:** Harness Ultimatool launches directly into a clean classic LLM chat workspace (left Projects/Chats sidebar, adapter selector, `Chat | Plan | Debug` mode bar, centered empty state, bottom-pinned composer) with no splash screen and no hardcoded demo data.
+- **Explicit `Open Project`:** Ultimatool never auto-scans or auto-loads `multitool` projects on startup. Clicking **Open Project** opens the native folder picker (`pick_project_folder` via `rfd`) and inspects the selected directory with `harness_desktop_bridge::inspect_project`, automatically activating its `.harness` contract (`journal`, `maps`, `hooks`, `protocols`) shared seamlessly with `multitool` CLI.
+- **Honest Empty States:** Project Dashboard and Knowledge Graph display clean empty states with an **Open Project** CTA until a `.harness` project is explicitly attached.

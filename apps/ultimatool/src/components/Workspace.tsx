@@ -1,454 +1,515 @@
-import { useState } from "react";
+import { useState, type FormEvent } from "react";
 import {
-  CheckCircle2,
-  Cpu,
-  GitBranch,
+  FolderOpen,
+  MessageSquare,
+  PanelRight,
   Plus,
   Send,
   Shield,
-  SlidersHorizontal,
-  Sparkles,
-  Terminal,
-  Webhook,
-  XCircle,
+  Trash2,
+  X,
 } from "lucide-react";
-import type {
-  ActiveMode,
-  AdapterKind,
-  JournalItem,
-  MeshNode,
-  MessageHookItem,
-  TabSession,
-  VerifierGateStatus,
+import {
+  ADAPTER_MODELS,
+  type ActiveMode,
+  type AdapterKind,
+  type ChatSession,
+  type JournalItem,
+  type MessageHookItem,
+  type OpenedProject,
+  type VerifierGateStatus,
 } from "../lib/ipc";
+import { UltimatoolLogo } from "./UltimatoolLogo";
 
 const ADAPTERS: AdapterKind[] = ["Antigravity", "Claude Code", "Codex", "OpenCode", "Ollama"];
 
 interface Props {
-  tabs: TabSession[];
-  activeTabId: string;
-  mesh: MeshNode[];
+  chats: ChatSession[];
+  activeChatId: string;
+  projects: OpenedProject[];
+  activeProject: OpenedProject | null;
   hooks: MessageHookItem[];
   journal: JournalItem[];
   verifierGate?: VerifierGateStatus;
-  onSelectTab: (id: string) => void;
-  onNewTab: () => void;
-  onSendPrompt: (tabId: string, text: string) => void;
-  onModeChange: (tabId: string, mode: ActiveMode) => void;
-  onAdapterChange: (tabId: string, adapter: AdapterKind) => void;
-  onProtocolAction: (tabId: string, itemId: string, approved: boolean) => void;
-  onOpenHooksSettings: () => void;
+  onSelectChat: (id: string) => void;
+  onNewChat: () => void;
+  onDeleteChat: (id: string) => void;
+  onOpenProject: () => void;
+  onSelectProject: (root: string | null) => void;
+  onCloseProject: (root: string) => void;
+  onSendMessage: (chatId: string, text: string) => void;
+  onAdapterChange: (chatId: string, adapter: AdapterKind) => void;
+  onModeChange: (chatId: string, mode: ActiveMode) => void;
 }
 
 export function Workspace({
-  tabs,
-  activeTabId,
-  mesh,
+  chats,
+  activeChatId,
+  projects,
+  activeProject,
   hooks,
   journal,
   verifierGate,
-  onSelectTab,
-  onNewTab,
-  onSendPrompt,
-  onModeChange,
+  onSelectChat,
+  onNewChat,
+  onDeleteChat,
+  onOpenProject,
+  onSelectProject,
+  onCloseProject,
+  onSendMessage,
   onAdapterChange,
-  onProtocolAction,
-  onOpenHooksSettings,
+  onModeChange,
 }: Props) {
   const [draft, setDraft] = useState("");
-  const [showInspector, setShowInspector] = useState(true);
-  const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0];
+  const [showInspector, setShowInspector] = useState(false);
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const activeChat = chats.find((c) => c.id === activeChatId) ?? chats[0];
+
+  const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     const trimmed = draft.trim();
-    if (!trimmed || !activeTab) return;
-    onSendPrompt(activeTab.id, trimmed);
+    if (!trimmed || !activeChat) return;
+    onSendMessage(activeChat.id, trimmed);
     setDraft("");
   };
 
   return (
     <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden" }}>
-      {/* Left Sessions & Mesh Sidebar */}
-      <aside className="sidebar">
-        <div className="section-label">
-          <span>Open Sessions</span>
-          <button aria-label="New tab" onClick={onNewTab} style={{ padding: "2px 6px" }}>
-            <Plus size={12} />
+      {/* Clean Classic LLM Left Sidebar */}
+      <aside
+        style={{
+          width: 256,
+          minWidth: 256,
+          borderRight: "1px solid var(--border-subtle)",
+          background: "var(--bg-surface)",
+          display: "flex",
+          flexDirection: "column",
+          padding: 12,
+          gap: 14,
+          overflowY: "auto",
+        }}
+      >
+        <div style={{ display: "flex", gap: 6 }}>
+          <button
+            className="primary"
+            style={{ flex: 1, justifyContent: "center" }}
+            onClick={onNewChat}
+          >
+            <Plus size={14} /> New Chat
+          </button>
+          <button
+            onClick={onOpenProject}
+            title="Open a local project folder (.harness or any directory)"
+            aria-label="Open Project"
+          >
+            <FolderOpen size={14} />
           </button>
         </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-          {tabs.map((tab) => {
-            const active = tab.id === activeTab?.id;
-            return (
-              <button
-                key={tab.id}
-                onClick={() => onSelectTab(tab.id)}
-                style={{
-                  justifyContent: "space-between",
-                  width: "100%",
-                  padding: "8px 10px",
-                  background: active ? "var(--accent-amber-soft)" : "var(--bg-elevated)",
-                  borderColor: active ? "var(--accent-amber-border)" : "var(--border-subtle)",
-                  textAlign: "left",
-                }}
-              >
-                <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, color: "var(--text-primary)", display: "flex", alignItems: "center", gap: 5 }}>
-                    <span>{tab.title}</span>
-                    {tab.isVerifier && (
-                      <span className="pill amber" data-testid="verifier-tab-badge" style={{ fontSize: 9.5, padding: "1px 5px" }}>
-                        VERIFIER
-                      </span>
-                    )}
-                  </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                    {tab.adapter} · {tab.node}
-                  </div>
-                </div>
-                <span className={`pill ${tab.mode === "debug" ? "emerald" : tab.mode === "plan" ? "amber" : ""}`}>
-                  {tab.mode.toUpperCase()}
-                </span>
-              </button>
-            );
-          })}
-        </div>
 
-        <div className="section-label" style={{ marginTop: 6 }}>
-          <span>Active Hooks ({hooks.length})</span>
-          <button onClick={onOpenHooksSettings} style={{ padding: "2px 6px", fontSize: 11 }}>
-            Manage
-          </button>
-        </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-          {hooks.map((h) => (
-            <div
-              key={`${h.scope}-${h.name}`}
-              style={{
-                padding: "6px 8px",
-                borderRadius: 7,
-                background: "var(--bg-elevated)",
-                border: "1px solid var(--border-subtle)",
-                fontSize: 11.5,
-              }}
-            >
-              <div style={{ fontWeight: 600, display: "flex", justifyContent: "space-between" }}>
-                <span>{h.name}</span>
-                <span className="mono" style={{ color: "var(--accent-amber)" }}>[{h.scope}]</span>
-              </div>
-              <div style={{ color: "var(--text-muted)", fontSize: 11 }}>{h.event}</div>
-            </div>
-          ))}
-        </div>
-
-        <div className="section-label" style={{ marginTop: 6 }}>
-          <span>Agents Mesh</span>
-        </div>
-        <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
-          {mesh.map((m) => (
-            <div
-              key={m.node}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                justifyContent: "space-between",
-                padding: "6px 8px",
-                borderRadius: 7,
-                background: "var(--bg-elevated)",
-                border: "1px solid var(--border-subtle)",
-                fontSize: 12,
-              }}
-            >
-              <span className="mono">{m.node}</span>
-              <span className={`pill ${m.role === "master" ? "emerald" : "cyan"}`}>
-                {m.role === "master" ? "Master" : `Slave #${m.failoverRank ?? 1}`}
-              </span>
-            </div>
-          ))}
-        </div>
-      </aside>
-
-      {/* Center Conversation Stream & Docked Composer */}
-      <section style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-        {/* Active Tab Control Bar */}
-        {activeTab && (
+        {/* Opened Projects (.harness contract) */}
+        <div>
           <div
             style={{
-              padding: "8px 14px",
-              borderBottom: "1px solid var(--border-subtle)",
-              background: "var(--bg-elevated)",
               display: "flex",
               alignItems: "center",
               justifyContent: "space-between",
-              gap: 10,
-              flexWrap: "wrap",
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: "0.06em",
+              color: "var(--text-muted)",
+              textTransform: "uppercase",
+              marginBottom: 6,
+              padding: "0 4px",
             }}
           >
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Terminal size={14} color="var(--accent-amber)" />
-              <strong>{activeTab.title}</strong>
-              <span className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                {activeTab.project}
-              </span>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <select
-                aria-label="Select adapter"
-                value={activeTab.adapter}
-                onChange={(e) => onAdapterChange(activeTab.id, e.target.value as AdapterKind)}
-              >
-                {ADAPTERS.map((a) => (
-                  <option key={a} value={a}>
-                    {a}
-                  </option>
-                ))}
-              </select>
-              {(["plan", "debug", "protocol"] as ActiveMode[]).map((m) => (
-                <button
-                  key={m}
-                  onClick={() => onModeChange(activeTab.id, activeTab.mode === m ? "normal" : m)}
-                  className={activeTab.mode === m ? "primary" : ""}
-                  style={{ padding: "4px 9px", fontSize: 11.5 }}
-                >
-                  {m.toUpperCase()}
-                </button>
-              ))}
-              <button
-                aria-label="Toggle inspector"
-                onClick={() => setShowInspector((s) => !s)}
-                style={{ padding: "4px 8px" }}
-              >
-                <SlidersHorizontal size={13} />
-              </button>
-            </div>
+            <span>Projects</span>
+            <button
+              onClick={onOpenProject}
+              style={{ padding: "2px 6px", fontSize: 11 }}
+            >
+              Open…
+            </button>
           </div>
-        )}
+          {projects.length === 0 ? (
+            <div
+              style={{
+                padding: "10px",
+                borderRadius: 8,
+                border: "1px dashed var(--border-strong)",
+                fontSize: 12,
+                color: "var(--text-muted)",
+                lineHeight: 1.45,
+              }}
+            >
+              No project attached. Click <strong>Open…</strong> to connect any folder or <code>.harness</code> workspace.
+            </div>
+          ) : (
+            <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+              {projects.map((p) => {
+                const isActive = activeProject?.root === p.root;
+                return (
+                  <div
+                    key={p.root}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      gap: 4,
+                      padding: "6px 8px",
+                      borderRadius: 8,
+                      border: `1px solid ${isActive ? "var(--accent-amber-border)" : "transparent"}`,
+                      background: isActive ? "var(--accent-amber-soft)" : "transparent",
+                    }}
+                  >
+                    <button
+                      onClick={() => onSelectProject(isActive ? null : p.root)}
+                      style={{
+                        flex: 1,
+                        border: "none",
+                        background: "transparent",
+                        padding: 0,
+                        justifyContent: "flex-start",
+                        minWidth: 0,
+                        textAlign: "left",
+                      }}
+                    >
+                      <FolderOpen size={13} style={{ flexShrink: 0 }} />
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          fontWeight: isActive ? 600 : 500,
+                        }}
+                      >
+                        {p.name}
+                      </span>
+                      {p.has_harness && (
+                        <span className="pill emerald" style={{ fontSize: 9.5, padding: "1px 5px", marginLeft: "auto" }}>
+                          .harness
+                        </span>
+                      )}
+                    </button>
+                    <button
+                      aria-label={`Close project ${p.name}`}
+                      onClick={() => onCloseProject(p.root)}
+                      style={{ border: "none", background: "transparent", padding: 2, color: "var(--text-muted)" }}
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
 
-        {/* Transcript Items */}
+        {/* Chats List */}
+        <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+          <div
+            style={{
+              fontSize: 11,
+              fontWeight: 700,
+              letterSpacing: "0.06em",
+              color: "var(--text-muted)",
+              textTransform: "uppercase",
+              marginBottom: 6,
+              padding: "0 4px",
+            }}
+          >
+            Chats
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, overflowY: "auto" }}>
+            {chats.map((chat) => {
+              const selected = chat.id === activeChat?.id;
+              return (
+                <div
+                  key={chat.id}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 4,
+                    padding: "6px 8px",
+                    borderRadius: 8,
+                    border: `1px solid ${selected ? "var(--border-strong)" : "transparent"}`,
+                    background: selected ? "var(--bg-elevated)" : "transparent",
+                  }}
+                >
+                  <button
+                    onClick={() => onSelectChat(chat.id)}
+                    style={{
+                      flex: 1,
+                      border: "none",
+                      background: "transparent",
+                      padding: 0,
+                      justifyContent: "flex-start",
+                      minWidth: 0,
+                      textAlign: "left",
+                    }}
+                  >
+                    <MessageSquare size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                    <span
+                      style={{
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                        fontWeight: selected ? 600 : 400,
+                      }}
+                    >
+                      {chat.title}
+                    </span>
+                  </button>
+                  {chats.length > 1 && (
+                    <button
+                      aria-label={`Delete chat ${chat.title}`}
+                      onClick={() => onDeleteChat(chat.id)}
+                      style={{ border: "none", background: "transparent", padding: 2, color: "var(--text-muted)" }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </aside>
+
+      {/* Main Classic LLM Chat Column */}
+      <section style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
+        {/* Minimal Top Controls */}
         <div
           style={{
-            flex: 1,
-            overflowY: "auto",
-            padding: 16,
+            height: 46,
+            padding: "0 18px",
+            borderBottom: "1px solid var(--border-subtle)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 10,
+            background: "var(--bg-app)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <select
+              aria-label="Select adapter"
+              value={activeChat?.adapter ?? "Antigravity"}
+              onChange={(e) => activeChat && onAdapterChange(activeChat.id, e.target.value as AdapterKind)}
+              style={{ padding: "5px 10px", fontSize: 12.5, fontWeight: 600 }}
+            >
+              {ADAPTERS.map((a) => (
+                <option key={a} value={a}>
+                  {a} · {ADAPTER_MODELS[a]}
+                </option>
+              ))}
+            </select>
+            {activeProject && (
+              <span className="pill" title={activeProject.root}>
+                <FolderOpen size={11} /> {activeProject.name}
+                {activeProject.has_harness ? " (.harness)" : ""}
+              </span>
+            )}
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            {(["chat", "plan", "debug"] as ActiveMode[]).map((m) => (
+              <button
+                key={m}
+                className={activeChat?.mode === m ? "primary" : ""}
+                onClick={() => activeChat && onModeChange(activeChat.id, m)}
+                style={{ padding: "4px 10px", fontSize: 12, textTransform: "capitalize" }}
+              >
+                {m}
+              </button>
+            ))}
+            <button
+              aria-label="Toggle project inspector"
+              onClick={() => setShowInspector((v) => !v)}
+              title="Toggle .harness inspector"
+              style={{ padding: "5px 8px" }}
+            >
+              <PanelRight size={14} />
+            </button>
+          </div>
+        </div>
+
+        {/* Messages or Classic Empty State */}
+        <div style={{ flex: 1, overflowY: "auto", padding: "24px 20px", display: "flex", flexDirection: "column" }}>
+          {!activeChat || activeChat.messages.length === 0 ? (
+            <div className="empty-state chat-column">
+              <UltimatoolLogo size={44} />
+              <h2 style={{ margin: "6px 0 0", fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em" }}>
+                What would you like to build?
+              </h2>
+              <p style={{ margin: 0, maxWidth: 480, color: "var(--text-secondary)", fontSize: 13.5 }}>
+                {activeProject
+                  ? `Connected to ${activeProject.name}${activeProject.has_harness ? " with .harness context" : ""}. Start chatting with ${activeChat?.adapter}.`
+                  : "Start a conversation right away, or click Open Project to connect any local folder or .harness workspace."}
+              </p>
+              <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 8, marginTop: 10 }}>
+                <button type="button" onClick={() => setDraft("Explain the architecture of this project")}>
+                  Explain architecture
+                </button>
+                <button type="button" onClick={() => setDraft("Plan a new feature step by step")}>
+                  Plan a feature
+                </button>
+                {!activeProject && (
+                  <button type="button" onClick={onOpenProject}>
+                    <FolderOpen size={13} /> Open Project…
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="chat-column" style={{ display: "flex", flexDirection: "column", gap: 18 }}>
+              {activeChat.messages.map((msg) => (
+                <div
+                  key={msg.id}
+                  style={{
+                    display: "flex",
+                    flexDirection: "column",
+                    alignItems: msg.role === "user" ? "flex-end" : "flex-start",
+                  }}
+                >
+                  <div
+                    style={{
+                      maxWidth: msg.role === "user" ? "82%" : "100%",
+                      padding: msg.role === "user" ? "10px 14px" : "12px 16px",
+                      borderRadius: 12,
+                      background: msg.role === "user" ? "var(--bg-elevated)" : "var(--bg-card)",
+                      border: `1px solid ${msg.role === "user" ? "var(--border-strong)" : "var(--border-subtle)"}`,
+                      whiteSpace: "pre-wrap",
+                      lineHeight: 1.55,
+                    }}
+                  >
+                    <div
+                      style={{
+                        fontSize: 11,
+                        color: "var(--text-muted)",
+                        marginBottom: 4,
+                        display: "flex",
+                        justifyContent: "space-between",
+                        gap: 12,
+                      }}
+                    >
+                      <strong>{msg.role === "user" ? "You" : msg.meta ?? activeChat.adapter}</strong>
+                      <span>{msg.time}</span>
+                    </div>
+                    <div>{msg.text}</div>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Classic Bottom Composer */}
+        <div style={{ padding: "0 20px 18px" }}>
+          <form onSubmit={handleSubmit} className="chat-column composer-box">
+            <input
+              aria-label="Message composer"
+              placeholder={
+                activeProject
+                  ? `Message ${activeChat?.adapter ?? "assistant"} in ${activeProject.name}…`
+                  : `Message ${activeChat?.adapter ?? "assistant"}…`
+              }
+              value={draft}
+              onChange={(e) => setDraft(e.target.value)}
+              style={{
+                border: "none",
+                background: "transparent",
+                padding: "4px 2px",
+                fontSize: 14,
+              }}
+            />
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+                {activeChat?.adapter} · {activeChat?.model}
+                {activeProject ? ` · ${activeProject.name}` : ""}
+              </div>
+              <button type="submit" className="primary" style={{ padding: "6px 14px" }}>
+                <Send size={13} /> Send
+              </button>
+            </div>
+          </form>
+        </div>
+      </section>
+
+      {/* Optional Right Inspector (Collapsed by default, 100% real data) */}
+      {showInspector && (
+        <aside
+          data-testid="project-inspector"
+          style={{
+            width: 280,
+            minWidth: 280,
+            borderLeft: "1px solid var(--border-subtle)",
+            background: "var(--bg-surface)",
+            padding: 14,
             display: "flex",
             flexDirection: "column",
             gap: 12,
+            overflowY: "auto",
           }}
         >
-          {activeTab?.items.map((item) => {
-            if (item.kind === "hook") {
-              return (
-                <article key={item.id} className="hook-card" data-testid="hook-card">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
-                    <span style={{ fontWeight: 700, color: "var(--accent-amber)", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Webhook size={13} /> HOOK · {item.eventName} · {item.title} [{item.scope}]
-                    </span>
-                    <span className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.time}</span>
-                  </div>
-                  <div style={{ fontSize: 13 }}>{item.text}</div>
-                </article>
-              );
-            }
-            if (item.kind === "callback") {
-              return (
-                <article key={item.id} className="callback-card" data-testid="callback-card">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 4 }}>
-                    <span style={{ fontWeight: 700, color: "var(--accent-emerald)", display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <CheckCircle2 size={13} /> CALLBACK · {item.title}
-                    </span>
-                    <span className="pill emerald">{item.status}</span>
-                  </div>
-                  <div className="mono" style={{ fontSize: 12 }}>{item.text}</div>
-                </article>
-              );
-            }
-            if (item.kind === "protocol") {
-              return (
-                <article key={item.id} className="protocol-card" data-testid="protocol-card">
-                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: 6 }}>
-                    <span style={{ fontWeight: 700, display: "inline-flex", alignItems: "center", gap: 6 }}>
-                      <Shield size={14} color="var(--accent-amber)" /> PROTOCOL · {item.title}
-                    </span>
-                    <span className="pill amber">{item.status}</span>
-                  </div>
-                  <p style={{ margin: "0 0 10px", color: "var(--text-secondary)" }}>{item.text}</p>
-                  {item.status === "AWAITING APPROVAL" && (
-                    <div style={{ display: "flex", gap: 8 }}>
-                      <button className="emerald" onClick={() => onProtocolAction(activeTab.id, item.id, true)}>
-                        <CheckCircle2 size={13} /> Approve Protocol
-                      </button>
-                      <button className="danger" onClick={() => onProtocolAction(activeTab.id, item.id, false)}>
-                        <XCircle size={13} /> Deny
-                      </button>
-                    </div>
-                  )}
-                </article>
-              );
-            }
-            const isUser = item.kind === "user";
-            return (
-              <article
-                key={item.id}
-                className="card"
-                style={{
-                  background: isUser ? "var(--bg-elevated)" : "var(--bg-card)",
-                  borderLeft: isUser ? "3px solid var(--accent-cyan)" : "3px solid var(--border-strong)",
-                }}
-              >
-                <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4, fontSize: 11.5, color: "var(--text-muted)" }}>
-                  <strong style={{ color: isUser ? "var(--accent-cyan)" : "var(--text-primary)" }}>
-                    {isUser ? "You" : `${activeTab.title} (${activeTab.adapter})`}
-                  </strong>
-                  <span className="mono">{item.time}</span>
-                </div>
-                <div>{item.text}</div>
-                {item.diff && (
-                  <pre className="diff-block mono">
-                    {item.diff.map((line, idx) => (
-                      <div
-                        key={idx}
-                        className={line.startsWith("+") ? "diff-add" : line.startsWith("-") ? "diff-del" : ""}
-                      >
-                        {line}
-                      </div>
-                    ))}
-                  </pre>
-                )}
-              </article>
-            );
-          })}
-        </div>
-
-        {/* Docked Composer */}
-        <form
-          onSubmit={handleSubmit}
-          style={{
-            padding: 12,
-            borderTop: "1px solid var(--border-subtle)",
-            background: "var(--bg-surface)",
-            display: "flex",
-            flexDirection: "column",
-            gap: 8,
-          }}
-        >
-          <div style={{ display: "flex", gap: 6 }}>
-            <button type="button" onClick={() => setDraft("/plan ")} style={{ padding: "2px 8px", fontSize: 11.5 }}>
-              /plan
-            </button>
-            <button type="button" onClick={() => setDraft("/debug ")} style={{ padding: "2px 8px", fontSize: 11.5 }}>
-              /debug
-            </button>
-            <button type="button" onClick={() => setDraft("/protocol ")} style={{ padding: "2px 8px", fontSize: 11.5 }}>
-              /protocol
-            </button>
-            <span className="pill" style={{ marginLeft: "auto" }}>
-              <Cpu size={11} /> {activeTab?.model}
-            </span>
+          <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase" }}>
+            Project Inspector
           </div>
-          <div style={{ display: "flex", gap: 8 }}>
-            <input
-              aria-label="Message composer"
-              placeholder="Ask Harness Ultimatool, run a protocol, or attach a behavioral hook…"
-              value={draft}
-              onChange={(e) => setDraft(e.target.value)}
-              style={{ flex: 1 }}
-            />
-            <button type="submit" className="primary">
-              <Send size={13} /> Send
-            </button>
-          </div>
-        </form>
-      </section>
-
-      {/* Right Collapsible Mind Map + Verifier Gate + Journal Inspector */}
-      {showInspector && (
-        <aside className="inspector">
-          {verifierGate && verifierGate.active && (
-            <div
-              className="card"
-              data-testid="verifier-gate-card"
-              style={{
-                padding: 10,
-                fontSize: 12,
-                borderColor:
-                  verifierGate.phase === "approved"
-                    ? "var(--accent-emerald)"
-                    : verifierGate.phase === "rework_requested"
-                      ? "var(--accent-rose)"
-                      : "var(--accent-amber-border)",
-                background: "var(--bg-elevated)",
-                marginBottom: 8,
-              }}
-            >
-              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
-                <span style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: 5 }}>
-                  <Shield size={13} color="var(--accent-amber)" />
-                  VERIFY GATE · R{Math.max(1, verifierGate.round)}
-                </span>
-                <span
-                  className={`pill ${
-                    verifierGate.phase === "approved"
-                      ? "emerald"
-                      : verifierGate.phase === "rework_requested"
-                        ? "rose"
-                        : "amber"
-                  }`}
-                >
-                  {verifierGate.phase.replace("_", " ").toUpperCase()}
-                </span>
-              </div>
-              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>
-                Sibling Verifier: <span className="mono" style={{ fontWeight: 600 }}>{verifierGate.verifier_nick}</span>
-                {verifierGate.protocol ? ` · protocol: ${verifierGate.protocol}` : ""}
-              </div>
-              {verifierGate.defects && (
-                <div style={{ fontSize: 11.5, color: "var(--accent-rose)", marginBottom: 4 }}>
-                  Defects: {verifierGate.defects}
-                </div>
-              )}
-              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-                CON-244 · Exclusive close handle locked to Verifier (`pipeline_verify_approve`)
-              </div>
+          {!activeProject ? (
+            <div className="card" style={{ padding: 12, fontSize: 12.5, color: "var(--text-secondary)" }}>
+              No project open. Click <strong>Open Project</strong> to inspect a <code>.harness</code> workspace.
             </div>
-          )}
-
-          <div className="section-label">
-            <span>
-              <GitBranch size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-              Live Mind Map · #310
-            </span>
-            <span className="pill amber">CON-243</span>
-          </div>
-          <div className="card dot-canvas" style={{ padding: 10, fontSize: 12 }}>
-            <div style={{ fontWeight: 700, marginBottom: 6 }}>Harness Ultimatool</div>
-            <div style={{ display: "flex", flexDirection: "column", gap: 4, paddingLeft: 10, borderLeft: "1px solid var(--accent-amber-border)" }}>
-              <div style={{ color: "var(--accent-emerald)" }}>✓ U1 · crates/desktop-bridge</div>
-              <div style={{ color: "var(--accent-amber)" }}>● U2 · Themes, Splash & Workspace</div>
-              <div style={{ color: "var(--text-muted)" }}>○ U3 · Native Dashboard & Graph</div>
-              <div style={{ color: "var(--text-muted)" }}>○ U4 · Overlays & 16-Tab Settings</div>
-              <div style={{ color: "var(--text-muted)" }}>○ U5 · Release CI & Docs</div>
-            </div>
-          </div>
-
-          <div className="section-label" style={{ marginTop: 4 }}>
-            <span>
-              <Sparkles size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />
-              Recent Journal
-            </span>
-          </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
-            {journal.slice(0, 4).map((entry) => (
-              <div key={entry.id} className="card" style={{ padding: "8px 10px", background: "var(--bg-elevated)" }}>
-                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 3 }}>
-                  <span className="mono" style={{ fontSize: 11.5, fontWeight: 700 }}>#{entry.id}</span>
-                  <span className={`pill ${entry.status === "verified" ? "emerald" : entry.status === "in_progress" ? "amber" : ""}`}>
-                    {entry.status}
+          ) : (
+            <>
+              <div className="card" style={{ padding: 12, fontSize: 12.5 }}>
+                <div style={{ fontWeight: 700, marginBottom: 4 }}>{activeProject.name}</div>
+                <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
+                  {activeProject.root}
+                </div>
+                <div style={{ marginTop: 8, display: "flex", flexWrap: "wrap", gap: 4 }}>
+                  <span className={`pill ${activeProject.has_harness ? "emerald" : ""}`}>
+                    {activeProject.has_harness ? ".harness detected" : "Plain folder"}
                   </span>
                 </div>
-                <div style={{ fontSize: 12, fontWeight: 600 }}>{entry.title}</div>
               </div>
-            ))}
-          </div>
+
+              {verifierGate && verifierGate.active && (
+                <div className="card" data-testid="verifier-gate-card" style={{ padding: 12, borderColor: "var(--accent-amber-border)" }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 12.5 }}>
+                    <Shield size={13} color="var(--accent-amber)" />
+                    VERIFY GATE · R{Math.max(1, verifierGate.round)}
+                  </div>
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
+                    Phase: {verifierGate.phase}
+                  </div>
+                </div>
+              )}
+
+              <div className="card" style={{ padding: 12, fontSize: 12.5 }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>Active Hooks ({hooks.length})</div>
+                {hooks.length === 0 ? (
+                  <div style={{ color: "var(--text-muted)", fontSize: 12 }}>No message hooks configured.</div>
+                ) : (
+                  hooks.map((h) => (
+                    <div key={`${h.scope}-${h.name}`} style={{ fontSize: 12, marginTop: 4 }}>
+                      <span className="mono">{h.name}</span> [{h.scope}]
+                    </div>
+                  ))
+                )}
+              </div>
+
+              <div className="card" style={{ padding: 12, fontSize: 12.5 }}>
+                <div style={{ fontWeight: 600, marginBottom: 4 }}>Journal Entries ({journal.length})</div>
+                {journal.length === 0 ? (
+                  <div style={{ color: "var(--text-muted)", fontSize: 12 }}>No journal entries loaded.</div>
+                ) : (
+                  journal.slice(0, 5).map((j) => (
+                    <div key={j.id} style={{ fontSize: 12, marginTop: 4 }}>
+                      <span className="mono">#{j.id}</span> {j.title}
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
         </aside>
       )}
     </div>

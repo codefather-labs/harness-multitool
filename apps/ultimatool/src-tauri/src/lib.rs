@@ -61,6 +61,24 @@ fn verifier_gate_status(ctx: BridgeContext) -> Value {
     harness_desktop_bridge::verifier_gate_status(&ctx)
 }
 
+#[tauri::command]
+fn default_data_dir() -> String {
+    harness_desktop_bridge::default_data_dir().to_string_lossy().into_owned()
+}
+
+#[tauri::command]
+fn inspect_project(root: PathBuf) -> Value {
+    harness_desktop_bridge::inspect_project(&root)
+}
+
+#[tauri::command]
+fn pick_project_folder() -> Option<Value> {
+    let picked = rfd::FileDialog::new()
+        .set_title("Open Project Folder (.harness or any directory)")
+        .pick_folder()?;
+    Some(harness_desktop_bridge::inspect_project(&picked))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _debug = harness_desktop_bridge::start_debug_router_if_enabled("127.0.0.1:40729", None).ok().flatten();
@@ -77,6 +95,9 @@ pub fn run() {
             chrome_status,
             monitors_list,
             verifier_gate_status,
+            default_data_dir,
+            inspect_project,
+            pick_project_folder,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Harness Ultimatool");
