@@ -19,6 +19,7 @@ import type {
   MeshNode,
   MessageHookItem,
   TabSession,
+  VerifierGateStatus,
 } from "../lib/ipc";
 
 const ADAPTERS: AdapterKind[] = ["Antigravity", "Claude Code", "Codex", "OpenCode", "Ollama"];
@@ -29,6 +30,7 @@ interface Props {
   mesh: MeshNode[];
   hooks: MessageHookItem[];
   journal: JournalItem[];
+  verifierGate?: VerifierGateStatus;
   onSelectTab: (id: string) => void;
   onNewTab: () => void;
   onSendPrompt: (tabId: string, text: string) => void;
@@ -44,6 +46,7 @@ export function Workspace({
   mesh,
   hooks,
   journal,
+  verifierGate,
   onSelectTab,
   onNewTab,
   onSendPrompt,
@@ -91,7 +94,14 @@ export function Workspace({
                 }}
               >
                 <div style={{ minWidth: 0 }}>
-                  <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{tab.title}</div>
+                  <div style={{ fontWeight: 600, color: "var(--text-primary)", display: "flex", alignItems: "center", gap: 5 }}>
+                    <span>{tab.title}</span>
+                    {tab.isVerifier && (
+                      <span className="pill amber" data-testid="verifier-tab-badge" style={{ fontSize: 9.5, padding: "1px 5px" }}>
+                        VERIFIER
+                      </span>
+                    )}
+                  </div>
                   <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
                     {tab.adapter} · {tab.node}
                   </div>
@@ -350,9 +360,58 @@ export function Workspace({
         </form>
       </section>
 
-      {/* Right Collapsible Mind Map + Journal Inspector */}
+      {/* Right Collapsible Mind Map + Verifier Gate + Journal Inspector */}
       {showInspector && (
         <aside className="inspector">
+          {verifierGate && verifierGate.active && (
+            <div
+              className="card"
+              data-testid="verifier-gate-card"
+              style={{
+                padding: 10,
+                fontSize: 12,
+                borderColor:
+                  verifierGate.phase === "approved"
+                    ? "var(--accent-emerald)"
+                    : verifierGate.phase === "rework_requested"
+                      ? "var(--accent-rose)"
+                      : "var(--accent-amber-border)",
+                background: "var(--bg-elevated)",
+                marginBottom: 8,
+              }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                <span style={{ fontWeight: 700, display: "flex", alignItems: "center", gap: 5 }}>
+                  <Shield size={13} color="var(--accent-amber)" />
+                  VERIFY GATE · R{Math.max(1, verifierGate.round)}
+                </span>
+                <span
+                  className={`pill ${
+                    verifierGate.phase === "approved"
+                      ? "emerald"
+                      : verifierGate.phase === "rework_requested"
+                        ? "rose"
+                        : "amber"
+                  }`}
+                >
+                  {verifierGate.phase.replace("_", " ").toUpperCase()}
+                </span>
+              </div>
+              <div style={{ fontSize: 11.5, color: "var(--text-secondary)", marginBottom: 4 }}>
+                Sibling Verifier: <span className="mono" style={{ fontWeight: 600 }}>{verifierGate.verifier_nick}</span>
+                {verifierGate.protocol ? ` · protocol: ${verifierGate.protocol}` : ""}
+              </div>
+              {verifierGate.defects && (
+                <div style={{ fontSize: 11.5, color: "var(--accent-rose)", marginBottom: 4 }}>
+                  Defects: {verifierGate.defects}
+                </div>
+              )}
+              <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                CON-244 · Exclusive close handle locked to Verifier (`pipeline_verify_approve`)
+              </div>
+            </div>
+          )}
+
           <div className="section-label">
             <span>
               <GitBranch size={12} style={{ verticalAlign: "-2px", marginRight: 4 }} />

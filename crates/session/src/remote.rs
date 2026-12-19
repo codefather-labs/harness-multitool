@@ -479,6 +479,8 @@ struct Orchestra {
 struct PipelinePlan {
     flowchart: Option<u64>,
     exit_at_end: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    verifier: Option<Value>,
 }
 
 const MAX_SLAVES: usize = 8;
@@ -650,8 +652,9 @@ impl DaemonHost {
                         check if check["error"].is_string() => return Err(check["error"].as_str().unwrap_or_default().to_string()),
                         _ => return Err("the plan's chart was not checked: the op came without the daemon's check; call this again".to_string()),
                     }
+                    let verifier = op.get("verifier").filter(|v| v.is_object() || v.as_bool() == Some(true)).cloned();
                     let mut orchestra = self.orchestra.lock().expect("orchestra");
-                    orchestra.pipeline.insert(session.clone(), PipelinePlan { flowchart: Some(flowchart), exit_at_end: op["exit_at_end"] == true });
+                    orchestra.pipeline.insert(session.clone(), PipelinePlan { flowchart: Some(flowchart), exit_at_end: op["exit_at_end"] == true, verifier });
                     self.save_orchestra(&orchestra);
                 }
                 let slave = self.orchestra.lock().expect("orchestra").slaves.contains_key(&session);
@@ -1034,7 +1037,7 @@ impl DaemonHost {
     fn pipeline_approved(&self, window: &mut Window, tab: u64, session: &str) -> bool {
         let Some(plan) = self.orchestra.lock().expect("orchestra").pipeline.get(session).cloned() else { return false };
         window.sessions.step_debug(tab, true);
-        window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "approved".into(), flowchart: plan.flowchart, exit_at_end: plan.exit_at_end });
+        window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "approved".into(), flowchart: plan.flowchart, exit_at_end: plan.exit_at_end, verifier: plan.verifier });
         true
     }
 
@@ -1625,10 +1628,14 @@ impl DaemonHost {
                         }
                         // A pipeline plan approved (CON-226 as amended): the daemon starts its
                         // pipeline and gives the agent the first task.
-                        if let harness_api::Event::PipelineMode { on: true, by, flowchart: Some(flowchart), exit_at_end } = &entry.event
+                        if let harness_api::Event::PipelineMode { on: true, by, flowchart: Some(flowchart), exit_at_end, verifier } = &entry.event
                             && by == "approved"
                         {
-                            let (data, op) = (self.data_dir.clone(), json!({"op": "plan_pipeline_start", "by_harness": true, "window": id, "tab": tab, "root": window.root, "flowchart": flowchart, "exit_at_end": exit_at_end}));
+                            let mut op = json!({"op": "plan_pipeline_start", "by_harness": true, "window": id, "tab": tab, "root": window.root, "flowchart": flowchart, "exit_at_end": exit_at_end});
+                            if let Some(v) = verifier {
+                                op["verifier"] = v.clone();
+                            }
+                            let data = self.data_dir.clone();
                             std::thread::spawn(move || {
                                 if let Some(client) = harness_daemon::client::Client::find(&data)
                                     && let Err(why) = client.conversation_op(&op)
@@ -2204,6 +2211,56 @@ impl ConversationHost for DaemonHost {
             if let Some((tab, _)) = window.sessions.open().into_iter().find(|(_, s)| s == session) {
                 window.sessions.step_debug(tab, false);
                 window.sessions.pipeline(tab, harness_core::PipelineChange { on: false, by: "done".into(), ..Default::default() });
+                drop(windows);
+                self.wake.notify_all();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn spawn_verifier(
+        &self,
+        implementer_session: &str,
+        nick: &str,
+        task: u64,
+        adapter: Option<&str>,
+        model: Option<&str>,
+        prompt: &str,
+    ) -> Option<String> {
+        let mut windows = self.windows.lock().expect("windows");
+        for window in windows.values_mut().filter(|w| w.reachable()) {
+            if let Some((tab, _)) = window.sessions.open().into_iter().find(|(_, s)| s == implementer_session) {
+                let provider = adapter.map(str::to_string).unwrap_or_else(|| window.settings.provider.clone());
+                let model = model.map(str::to_string).unwrap_or_else(|| window.settings.model.clone());
+                window.say(json!({
+                    "kind": "spawn",
+                    "tab": tab,
+                    "nick": nick,
+                    "provider": provider,
+                    "model": model,
+                    "task": task,
+                    "verifier": true,
+                    "prompt": prompt,
+                }));
+                drop(windows);
+                self.wake.notify_all();
+                return Some(nick.to_string());
+            }
+        }
+        None
+    }
+
+    fn close_session(&self, session: &str) -> bool {
+        let nicks = self.nicks.lock().expect("nicks").clone();
+        let mut windows = self.windows.lock().expect("windows");
+        for window in windows.values_mut().filter(|w| w.reachable()) {
+            if let Some((their_tab, _)) = window.sessions.open().into_iter().find(|(_, s)| {
+                s == session || nicks.get(s).is_some_and(|n| n == session)
+            }) {
+                window.sessions.stop(their_tab);
+                window.sessions.forget(their_tab);
+                window.say(json!({"kind": "close_tab", "tab": their_tab}));
                 drop(windows);
                 self.wake.notify_all();
                 return true;

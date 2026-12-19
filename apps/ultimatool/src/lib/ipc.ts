@@ -2,6 +2,20 @@ export type AdapterKind = "Antigravity" | "Claude Code" | "Codex" | "OpenCode" |
 export type ActiveMode = "normal" | "plan" | "debug" | "protocol";
 export type HookScope = "session" | "project" | "global";
 export type HookEventKind = "pre-message" | "post-message";
+export type VerifyPhaseKind = "pending" | "spawning" | "in_review" | "rework_requested" | "approved";
+
+export interface VerifierGateStatus {
+  active: boolean;
+  flowchart: number;
+  todo: number;
+  phase: VerifyPhaseKind;
+  round: number;
+  verifier_nick: string;
+  protocol?: string;
+  criteria?: string;
+  defects?: string;
+  proof?: string;
+}
 
 export type InboundKind =
   | "telegram"
@@ -44,6 +58,7 @@ export interface TabSession {
   model: string;
   mode: ActiveMode;
   node: string;
+  isVerifier?: boolean;
   items: TranscriptItem[];
 }
 
@@ -78,7 +93,7 @@ export interface JournalItem {
 
 export interface GraphNode {
   id: number;
-  kind: "start" | "process" | "decision" | "end" | "topic" | "task";
+  kind: "start" | "process" | "decision" | "end" | "topic" | "task" | "verify";
   text: string;
   state: "open" | "done" | "dropped";
   refs: number[];
@@ -193,7 +208,38 @@ export const INITIAL_TABS: TabSession[] = [
       },
     ],
   },
+  {
+    id: "tab-3",
+    title: "verifier-f314",
+    project: "vladcraft-multitool",
+    adapter: "Claude Code",
+    model: "Claude Sonnet 4.6",
+    mode: "debug",
+    node: "linux",
+    isVerifier: true,
+    items: [
+      {
+        id: "v1",
+        kind: "callback",
+        time: "15:21",
+        title: "pipeline:verify",
+        status: "VERIFY GATE · R1",
+        text: "Independent Verifier Gate active for flowchart #314. Inspect work against protocol `strict-qa` and call `pipeline_verify_approve` or `pipeline_verify_reject`.",
+      },
+    ],
+  },
 ];
+
+export const INITIAL_VERIFIER_GATE: VerifierGateStatus = {
+  active: true,
+  flowchart: 314,
+  todo: 2796,
+  phase: "in_review",
+  round: 1,
+  verifier_nick: "verifier-f314",
+  protocol: "strict-qa",
+  criteria: "Zero self-verification, full Dark & Light parity, all unit + integration tests green",
+};
 
 export const RECENT_SESSIONS: RecentSession[] = [
   { id: "s-1", title: "CON-243 Harness Ultimatool Desktop", project: "/projects/vladcraft-multitool", adapter: "Antigravity", model: "Gemini Pro", updatedAt: "2m ago", messages: 48 },

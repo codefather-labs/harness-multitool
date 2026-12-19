@@ -16,6 +16,7 @@ import {
   INITIAL_JOURNAL,
   INITIAL_MESH,
   INITIAL_TABS,
+  INITIAL_VERIFIER_GATE,
   RECENT_SESSIONS,
   type ActiveMode,
   type AdapterKind,
@@ -43,6 +44,7 @@ export default function App() {
   const [hooks, setHooks] = useState<MessageHookItem[]>(INITIAL_HOOKS);
   const [mesh] = useState(INITIAL_MESH);
   const [journal] = useState(INITIAL_JOURNAL);
+  const [verifierGate] = useState(INITIAL_VERIFIER_GATE);
   const [overlay, setOverlay] = useState<OverlayKind>("none");
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -204,6 +206,7 @@ export default function App() {
             mesh={mesh}
             hooks={hooks}
             journal={journal}
+            verifierGate={verifierGate}
             onSelectTab={setActiveTabId}
             onNewTab={handleNewTab}
             onSendPrompt={handleSendPrompt}
@@ -219,6 +222,7 @@ export default function App() {
             project="vladcraft-multitool"
             journal={journal}
             mesh={mesh}
+            verifierGate={verifierGate}
             onOpenInSession={(entry) => {
               handleSendPrompt(activeTabId, `Inspect journal#${entry.id}: ${entry.title}`);
               setView("workspace");

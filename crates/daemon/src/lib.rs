@@ -219,6 +219,24 @@ pub trait ConversationHost: Send + Sync {
     fn deliver_agent_message(&self, _to: &str, _from: &str, _text: &str) -> Result<Value, String> {
         Err("no conversations are hosted here".to_string())
     }
+    /// Spawns a dedicated Verifier subagent in a sibling tab for a pipeline's terminal Verifier Gate
+    /// (CON-244). Returns the spawned Verifier's session id if started.
+    fn spawn_verifier(
+        &self,
+        _implementer_session: &str,
+        _nick: &str,
+        _task: u64,
+        _adapter: Option<&str>,
+        _model: Option<&str>,
+        _prompt: &str,
+    ) -> Option<String> {
+        None
+    }
+    /// Closes a session and its tab cleanly (used when a Verifier subagent approves and closes a
+    /// Verifier Gate, CON-244).
+    fn close_session(&self, _session: &str) -> bool {
+        false
+    }
 }
 
 /// Cross-machine agent mesh bridge implemented by `Daemon` and consumed by `DaemonHost` (CON-240).
@@ -787,10 +805,19 @@ impl Daemon {
         }
         // A plan pipeline (CON-226): the agent's tools.
         if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("plan_pipeline_")) {
-            let Some(session) = input["tab"].as_u64().and_then(|tab| host.session_of(window, tab)) else { return (400, json!({"error": "this tab has no conversation yet"})) };
             let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
+            if op == "plan_pipeline_status" && input["all_project"] == true {
+                return self.plan_pipeline_op(op, "", root, false, &input);
+            }
+            let Some(session) = input["tab"].as_u64().and_then(|tab| host.session_of(window, tab)) else { return (400, json!({"error": "this tab has no conversation yet"})) };
             let planning = host.planning(&session);
             return self.plan_pipeline_op(op, &session, root, planning, &input);
+        }
+        // Terminal Verifier-Subagent Gate state-machine tools (CON-244).
+        if let Some(op) = input["op"].as_str().filter(|n| matches!(*n, "pipeline_verify_reject" | "pipeline_verify_resubmit" | "pipeline_verify_approve")) {
+            let Some(session) = input["tab"].as_u64().and_then(|tab| host.session_of(window, tab)) else { return (400, json!({"error": "this tab has no conversation yet"})) };
+            let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
+            return self.pipeline_verify_op(op, &session, root, &input);
         }
         // PASM pipelines (CON-216): the agent's tools.
         if let Some(op) = input["op"].as_str().filter(|n| n.starts_with("pasm_")) {
@@ -2811,16 +2838,23 @@ impl Daemon {
         let Ok(request) = serde_json::from_str::<memory::Request>(body) else {
             return (400, json!({"error": "not a memory request"}));
         };
+        let host = self.conversations();
+        let early_writer = request.window.as_deref().zip(request.tab).and_then(|(window, tab)| host.as_ref()?.session_of(window, tab)).or_else(|| serde_json::from_str::<Value>(body).ok().and_then(|b| b["origin_session"].as_str().map(str::to_string)));
+        // Hard 403 Trust Boundary (CON-244): neither the Implementer nor any non-verifier session
+        // may close or abandon an active pipeline's terminal Verifier Gate todo.
+        if let Some(reason) = self.verifier_gate_guard(&request.root, &request.call, early_writer.as_deref(), &request.owner) {
+            return (403, json!({"error": reason}));
+        }
         // A project bound to a shared daemon keeps its context there, not here (journal#2254 p.3).
         if let Some((url, origin)) = self.shared_of(&request.root) {
-            let session = request.window.as_deref().zip(request.tab).and_then(|(window, tab)| self.conversations()?.session_of(window, tab));
+            let session = early_writer.clone();
             let answer = self.forward_memory(&url, &origin, body, session);
             // Its dashboard here knows the project, and looks again at once (journal#2254 p.6).
             self.roots.lock().expect("roots").insert(request.root.clone());
             self.wake_dashboards();
             // A plan pipeline here moves on a close made there (CON-226).
             if answer.0 == 200 {
-                self.plan_pipeline_seen(&request.root, &request.call);
+                self.plan_pipeline_seen(&request.root, &request.call, early_writer.as_deref());
             }
             return answer;
         }
@@ -2831,10 +2865,9 @@ impl Daemon {
             Err(error) => return (500, json!({"error": error})),
         };
         // The session asking, when it says which: what it writes is noted as its own (journal#456).
-        let host = self.conversations();
         // The writing session: on this daemon by its window and tab, or as a member's local daemon
         // named it when it sent the call on (journal#2254 p.4).
-        let writer = request.window.as_deref().zip(request.tab).and_then(|(window, tab)| host.as_ref()?.session_of(window, tab)).or_else(|| serde_json::from_str::<Value>(body).ok().and_then(|b| b["origin_session"].as_str().map(str::to_string)));
+        let writer = early_writer;
         let answer = memory::serve(&store, request.call);
         // The project dashboards look again (CON-206): a write shows there at once.
         self.roots.lock().expect("roots").insert(request.root.clone());
@@ -2873,7 +2906,7 @@ impl Daemon {
                     _ => {}
                 }
                 // A plan pipeline moves on (CON-226).
-                self.plan_pipeline_seen(&request.root, &call);
+                self.plan_pipeline_seen(&request.root, &call, writer.as_deref());
                 let closed = match &call {
                     memory::Call::JournalClose { id, .. } => Some(*id),
                     memory::Call::More { more: harness_api::MemoryOp::JournalAbandon { id, .. } } => Some(*id),

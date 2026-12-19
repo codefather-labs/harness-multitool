@@ -23,6 +23,56 @@ pub enum State {
     Done,
 }
 
+/// Live state machine phase of an optional terminal Verifier-Subagent Gate (CON-244).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case", tag = "phase")]
+pub enum VerifyPhase {
+    /// Earlier implementation tasks are still running; the Verifier has not spawned yet.
+    #[default]
+    Pending,
+    /// Terminal node reached; harness is spawning the sibling Verifier tab.
+    Spawning,
+    /// Verifier subagent is inspecting the work in round `round`.
+    InReview { round: u32 },
+    /// Verifier rejected round `round` with structured defects; Implementer must fix & resubmit.
+    ReworkRequested { round: u32, defects: String },
+    /// Verifier approved & closed the gate via `pipeline_verify_approve`.
+    Approved { round: u32, proof: String },
+}
+
+/// Configuration and live state of a pipeline's optional terminal Verifier-Subagent Gate (CON-244).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifierGate {
+    pub todo: u64,
+    pub node: u64,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    #[serde(default)]
+    pub criteria: String,
+    #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub verifier_session: Option<String>,
+    #[serde(default)]
+    pub verifier_nick: Option<String>,
+    #[serde(default)]
+    pub phase: VerifyPhase,
+}
+
+impl VerifierGate {
+    /// Current review round number (0 before review begins).
+    pub fn round(&self) -> u32 {
+        match &self.phase {
+            VerifyPhase::Pending | VerifyPhase::Spawning => 0,
+            VerifyPhase::InReview { round }
+            | VerifyPhase::ReworkRequested { round, .. }
+            | VerifyPhase::Approved { round, .. } => *round,
+        }
+    }
+}
+
 /// A plan pipeline of one session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Pipeline {
@@ -33,6 +83,8 @@ pub struct Pipeline {
     pub end: u64,
     pub tasks: Vec<Task>,
     pub exit_at_end: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verifier: Option<VerifierGate>,
     #[serde(flatten)]
     pub state: State,
 }
@@ -111,10 +163,42 @@ mod tests {
     #[test]
     fn pipelines_are_kept_across_a_restart() {
         let dir = tempfile::tempdir().unwrap();
-        let p = Pipeline { session: "s".into(), root: "/r".into(), map: 9, start: 2, end: 5, tasks: vec![Task { node: 3, todo: 100, done: true }, Task { node: 4, todo: 101, done: false }], exit_at_end: true, state: State::Paused { why: "x".into() } };
+        let p = Pipeline { session: "s".into(), root: "/r".into(), map: 9, start: 2, end: 5, tasks: vec![Task { node: 3, todo: 100, done: true }, Task { node: 4, todo: 101, done: false }], exit_at_end: true, verifier: None, state: State::Paused { why: "x".into() } };
         save(dir.path(), std::slice::from_ref(&p)).unwrap();
         let back = load(dir.path());
         assert_eq!(back, vec![p.clone()]);
         assert_eq!(back[0].current().map(|t| t.todo), Some(101));
+    }
+
+    #[test]
+    fn verifier_gate_persists_across_daemon_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let gate = VerifierGate {
+            todo: 202,
+            node: 4,
+            protocol: Some("strict-qa".into()),
+            criteria: "All 3D meshes watertight and unit tests green".into(),
+            adapter: Some("claude-code".into()),
+            model: Some("claude-sonnet-4-6".into()),
+            verifier_session: Some("sess-verifier-1".into()),
+            verifier_nick: Some("verifier-f9".into()),
+            phase: VerifyPhase::ReworkRequested { round: 2, defects: "Missing bevel on handle".into() },
+        };
+        let p = Pipeline {
+            session: "sess-impl".into(),
+            root: "/proj".into(),
+            map: 9,
+            start: 2,
+            end: 5,
+            tasks: vec![Task { node: 3, todo: 201, done: true }, Task { node: 4, todo: 202, done: false }],
+            exit_at_end: false,
+            verifier: Some(gate.clone()),
+            state: State::Running,
+        };
+        save(dir.path(), std::slice::from_ref(&p)).unwrap();
+        let back = load(dir.path());
+        assert_eq!(back, vec![p]);
+        assert_eq!(back[0].verifier.as_ref().map(|v| v.round()), Some(2));
+        assert_eq!(back[0].verifier, Some(gate));
     }
 }

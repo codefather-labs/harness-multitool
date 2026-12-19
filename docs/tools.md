@@ -177,3 +177,6 @@ The daemon holds the tables (ADR 0029). An agent is told what concerns it as an 
 | `chrome_observe` | Reading captured `console` logs, `network` requests, or `cookies` for a live Chrome tab (CON-233). | Captured items or cookie metadata. |
 | `debug_contract` | The contract a step-debug router is built by. A utility to read; the mode is `mode__debug`. | The OpenAPI document. |
 | `debug_runs` | Saved step-debug runs, to compare. A utility to read. | Runs with their steps. |
+| `pipeline_verify_reject` | Verifier-only (CON-244, HTTP 403 for Implementer): reject current Verifier Gate round with structured defects. | `rework_requested` status and round number. |
+| `pipeline_verify_resubmit` | Implementer-only (CON-244, HTTP 403 for Verifier): resubmit fixed work to the Verifier for the next review round. | `in_review` status and incremented round number. |
+| `pipeline_verify_approve` | Verifier-only exclusive completion handle (CON-244, HTTP 403 for Implementer): record verified proof, close terminal gate todo, end Debug Pipeline, and close Verifier sibling tab. | `approved` status, todo id, and round number. |

@@ -39,3 +39,10 @@ npx @tauri-apps/cli@2 dev
 ## Cross-Platform Release CI
 
 `.github/workflows/release-desktop.yml` builds native `.dmg`, `.msi`, and `.AppImage`/`.deb` installers via `tauri-apps/tauri-action` on `macos-15`, `windows-latest`, and `ubuntu-24.04`.
+
+## Terminal Verifier-Subagent Gate Parity (CON-244)
+
+Harness Ultimatool surfaces live CON-244 Verifier Gate state directly from `multitool-daemon` via `harness_desktop_bridge::verifier_gate_status` and the `verifier_gate_status` Tauri IPC command:
+- **Workspace:** sibling Verifier tabs display a `VERIFIER` badge, and the right inspector renders a live **Verifier Gate Card** (`VERIFY GATE · R{n}`, phase pill, protocol name, defect list, and exclusive close-handle indicator) in both Dark & Light themes.
+- **Built-In Native Project Dashboard:** shows an active Verifier Gate status strip across the top of the Kanban view.
+- **Interactive Knowledge Graph:** renders terminal `verify` gate nodes on the Flowchart canvas.

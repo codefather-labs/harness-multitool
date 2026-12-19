@@ -222,7 +222,30 @@ When the last task closes:
 ### Kept
 
 `<data>/pipelines/plan.json` keeps every pipeline: its session, project, chart, tasks with their
-state, and `exit_at_end`. A daemon restart reads it back, and the next close moves it on.
+state, optional `verifier` (`VerifierGate` + `VerifyPhase`), and `exit_at_end`. A daemon restart
+reads it back, and the next close moves it on.
+
+### Optional Terminal Verifier-Subagent Gate (CON-244)
+
+During Planning Pipeline, the agent proactively offers to append an optional terminal
+**Verifier-Subagent Gate** (`mode__plan_exit { plan, flowchart, verifier: { protocol?, criteria?, adapter?, model? } }`)
+to the final todo on the plan chain:
+
+- **Auto-spawn in sibling tab:** when the penultimate task closes, the daemon spawns an independent
+  Verifier subagent (`verifier-f<map>`) in a sibling Multitool tab (TUI and Harness Ultimatool
+  Desktop) with the verification protocol, user acceptance criteria, Implementer nick, and A2A
+  instructions (`agent_send`).
+- **Hard 403 trust boundary:** the Implementer is blocked at the daemon level (HTTP 403) from
+  closing, abandoning, or self-verifying the terminal Verifier Gate todo.
+- **Harness-enforced A2A rework loop:**
+  - `pipeline_verify_reject { flowchart?, defects }` (**Verifier-only**, 403 for Implementer) moves
+    the gate to `ReworkRequested` and sends `[callback:pipeline:verify]` to the Implementer.
+  - `pipeline_verify_resubmit { flowchart?, summary }` (**Implementer-only**, 403 for Verifier)
+    increments the review round (`InReview`) and wakes the Verifier.
+  - `pipeline_verify_approve { flowchart?, summary, proof }` (**Verifier-only exclusive handle**,
+    403 for Implementer) records a verified `Verifies` entry with proof, closes the terminal todo,
+    marks the flowchart node `done`, ends Debug Pipeline, notifies Implementer & Telegram, and
+    closes the Verifier sibling tab.
 
 ### Not in this version
 

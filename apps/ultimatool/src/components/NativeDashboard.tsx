@@ -9,18 +9,20 @@ import {
   Radio,
   Rocket,
   Search,
+  Shield,
 } from "lucide-react";
-import type { JournalItem, MeshNode } from "../lib/ipc";
+import type { JournalItem, MeshNode, VerifierGateStatus } from "../lib/ipc";
 
 interface Props {
   project: string;
   journal: JournalItem[];
   mesh: MeshNode[];
+  verifierGate?: VerifierGateStatus;
   onOpenInSession: (entry: JournalItem) => void;
   onOpenGraph: () => void;
 }
 
-export function NativeDashboard({ project, journal, mesh, onOpenInSession, onOpenGraph }: Props) {
+export function NativeDashboard({ project, journal, mesh, verifierGate, onOpenInSession, onOpenGraph }: Props) {
   const [tunnelOpen, setTunnelOpen] = useState(false);
   const [filter, setFilter] = useState("");
 
@@ -73,6 +75,35 @@ export function NativeDashboard({ project, journal, mesh, onOpenInSession, onOpe
           </button>
         </div>
       </div>
+
+      {/* Active Verifier Gate Strip (CON-244) */}
+      {verifierGate && verifierGate.active && (
+        <div
+          className="card"
+          data-testid="dashboard-verifier-strip"
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 12,
+            padding: "10px 14px",
+            borderColor: "var(--accent-amber-border)",
+            background: "var(--accent-amber-soft)",
+          }}
+        >
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 12.5 }}>
+            <Shield size={15} color="var(--accent-amber)" />
+            <strong>Verifier Gate · Flowchart #{verifierGate.flowchart}</strong>
+            <span className="pill amber">Round {Math.max(1, verifierGate.round)} · {verifierGate.phase.replace("_", " ")}</span>
+            <span className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+              {verifierGate.verifier_nick}
+            </span>
+          </div>
+          <span style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            A2A Review/Rework Gate · Self-close blocked (HTTP 403)
+          </span>
+        </div>
+      )}
 
       {/* 4 KPI Stat Cards */}
       <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>

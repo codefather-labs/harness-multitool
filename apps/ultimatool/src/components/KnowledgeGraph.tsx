@@ -7,7 +7,7 @@ const FLOW_NODES: GraphNode[] = [
   { id: 2, kind: "process", text: "U1 · desktop-bridge", state: "done", refs: [2771], x: 210, y: 120 },
   { id: 3, kind: "process", text: "U2 · Themes & Workspace", state: "done", refs: [2772], x: 390, y: 120 },
   { id: 4, kind: "process", text: "U3 · Native Dashboard", state: "open", refs: [2773], x: 580, y: 120 },
-  { id: 5, kind: "process", text: "U4 · Overlays & Settings", state: "open", refs: [2774], x: 770, y: 120 },
+  { id: 5, kind: "verify", text: "Verifier Gate · CON-244", state: "open", refs: [2792], x: 770, y: 120 },
 ];
 
 const FLOW_EDGES: GraphEdge[] = [

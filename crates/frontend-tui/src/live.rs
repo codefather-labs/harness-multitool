@@ -801,7 +801,29 @@ pub fn inbound_kind(label: &str) -> (InboundKind, String) {
     if let Some(entry) = label.strip_prefix("reminder:") {
         return (InboundKind::Reminder { id: entry.parse().unwrap_or(0), every: String::new() }, String::new());
     }
+    if label == "callback:pipeline:verify" || label == "pipeline:verify" {
+        return (InboundKind::Callback { transport: "VERIFY GATE".into(), status: "CON-244".into() }, "verifier-gate".to_string());
+    }
     (InboundKind::Callback { transport: "HTTP".into(), status: "200".into() }, label.to_string())
+}
+
+/// Formats the TUI status pill for an active Verifier Gate (CON-244).
+pub fn format_verifier_badge(phase: &str, round: u32) -> String {
+    match phase {
+        "in_review" => format!("VERIFY · R{} (REVIEW)", round.max(1)),
+        "rework_requested" => format!("VERIFY · R{} (REWORK)", round.max(1)),
+        "approved" => format!("VERIFY · R{} (PASS)", round.max(1)),
+        "spawning" => "VERIFY · SPAWNING".to_string(),
+        _ => "VERIFY · PENDING".to_string(),
+    }
+}
+
+/// Updates the session view's status bar with the active Verifier Gate badge (CON-244).
+pub fn show_verifier_gate(v: &mut SessionView, phase: Option<(&str, u32)>) {
+    match phase {
+        Some((p, round)) => set_status(v, "VERIFY", &format_verifier_badge(p, round)),
+        None => v.status.fields.retain(|(k, _)| k != "VERIFY"),
+    }
 }
 
 /// A message a launcher typed in, by the prefix it comes with: its label and its text. Only the start
@@ -1099,7 +1121,7 @@ mod activity_tests {
         let mut f = Feed::new(|_| String::new(), 1000);
         let mut v = SessionView::default();
         let mode = |v: &SessionView| v.status.fields.iter().find(|(k, _)| k == "MODE").map(|(_, value)| value.clone()).unwrap_or_default();
-        let pipeline = |on: bool, by: &str, flowchart: Option<u64>| LogEntry { seq: 1, at_ms: 0, event: Event::PipelineMode { on, by: by.into(), flowchart, exit_at_end: false } };
+        let pipeline = |on: bool, by: &str, flowchart: Option<u64>| LogEntry { seq: 1, at_ms: 0, event: Event::PipelineMode { on, by: by.into(), flowchart, exit_at_end: false, verifier: None } };
         f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::PlanMode { on: true, by: "agent".into() } });
         f.apply(&mut v, &pipeline(true, "agent", None));
         assert_eq!(mode(&v), "planning pipeline");
@@ -1504,6 +1526,21 @@ mod inbound_tests {
         assert!(matches!(inbound_kind(harness_api::TELEGRAM_LABEL).0, InboundKind::Telegram));
         assert!(matches!(inbound_kind("agent:peer").0, InboundKind::Agent { .. }));
         assert!(matches!(inbound_kind("reminder:7").0, InboundKind::Reminder { id: 7, .. }));
+    }
+
+    #[test]
+    fn verifier_gate_callback_card_and_badge_render_cleanly() {
+        let (kind, from) = inbound_kind("callback:pipeline:verify");
+        assert!(matches!(kind, InboundKind::Callback { ref transport, ref status } if transport == "VERIFY GATE" && status == "CON-244"));
+        assert_eq!(from, "verifier-gate");
+        assert_eq!(format_verifier_badge("in_review", 1), "VERIFY · R1 (REVIEW)");
+        assert_eq!(format_verifier_badge("rework_requested", 2), "VERIFY · R2 (REWORK)");
+        assert_eq!(format_verifier_badge("approved", 2), "VERIFY · R2 (PASS)");
+        let mut v = SessionView::default();
+        show_verifier_gate(&mut v, Some(("in_review", 1)));
+        assert!(v.status.fields.iter().any(|(k, val)| k == "VERIFY" && val == "VERIFY · R1 (REVIEW)"));
+        show_verifier_gate(&mut v, None);
+        assert!(!v.status.fields.iter().any(|(k, _)| k == "VERIFY"));
     }
 
     #[test]

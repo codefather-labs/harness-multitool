@@ -587,8 +587,17 @@ impl Tool for TunnelTool {
     }
 }
 
-/// The plan pipeline's tools (CON-226): each a word to the daemon, which keeps the pipeline.
-pub const PLAN_PIPELINE_TOOLS: [&str; 4] = ["plan_pipeline_start", "plan_pipeline_edit", "plan_pipeline_stop", "plan_pipeline_status"];
+/// The plan pipeline's tools (CON-226, CON-244): each a word to the daemon, which keeps the pipeline
+/// and enforces the optional terminal Verifier-Subagent Gate state machine.
+pub const PLAN_PIPELINE_TOOLS: [&str; 7] = [
+    "plan_pipeline_start",
+    "plan_pipeline_edit",
+    "plan_pipeline_stop",
+    "plan_pipeline_status",
+    "pipeline_verify_reject",
+    "pipeline_verify_resubmit",
+    "pipeline_verify_approve",
+];
 
 pub struct PlanPipelineTool {
     pub name: &'static str,
@@ -608,7 +617,19 @@ impl Tool for PlanPipelineTool {
             ),
             "plan_pipeline_edit" => ("Change this session's plan pipeline: whether the window closes at its end.", json!({"type": "object", "properties": {"exit_at_end": {"type": "boolean"}}, "required": ["exit_at_end"]})),
             "plan_pipeline_stop" => ("Pause this session's plan pipeline, saying why: the user is told in the window and on Telegram. plan_pipeline_start resumes it.", json!({"type": "object", "properties": {"why": {"type": "string"}}, "required": ["why"]})),
-            _ => ("This session's plan pipelines: their tasks, the current one, and the state.", json!({"type": "object", "properties": {}})),
+            "pipeline_verify_reject" => (
+                "Verifier-only (CON-244, HTTP 403 for Implementer): reject the current verification round with a concrete defects list. Transitions the Verifier Gate to ReworkRequested and delivers rework to the Implementer.",
+                json!({"type": "object", "properties": {"flowchart": {"type": "integer", "description": "Optional plan flowchart id."}, "defects": {"type": "string", "description": "Concrete list of defects the Implementer must fix."}}, "required": ["defects"]}),
+            ),
+            "pipeline_verify_resubmit" => (
+                "Implementer-only (CON-244, HTTP 403 for Verifier): after fixing defects from pipeline_verify_reject, resubmit work to the Verifier subagent for the next review round.",
+                json!({"type": "object", "properties": {"flowchart": {"type": "integer", "description": "Optional plan flowchart id."}, "summary": {"type": "string", "description": "Summary of fixes and verification evidence for the Verifier."}}, "required": ["summary"]}),
+            ),
+            "pipeline_verify_approve" => (
+                "Verifier-only exclusive completion handle (CON-244, HTTP 403 for Implementer): approve the Verifier Gate once all criteria pass, record verified proof, close the terminal todo, end Debug Pipeline, and close the Verifier sibling tab.",
+                json!({"type": "object", "properties": {"flowchart": {"type": "integer", "description": "Optional plan flowchart id."}, "summary": {"type": "string", "description": "Final verification summary."}, "proof": {"type": "string", "description": "Concrete proof/evidence that all verification criteria passed."}}, "required": ["summary", "proof"]}),
+            ),
+            _ => ("This session's plan pipelines: their tasks, the current one, the state, and any active Verifier Gate.", json!({"type": "object", "properties": {}})),
         };
         let how = harness_context_default::prompts::load(self.data_dir.as_deref(), self.prompt_load, "plan_pipeline_how");
         ToolSpec { name: self.name.into(), description: format!("{what} {how}"), schema }

@@ -56,6 +56,11 @@ fn monitors_list(data_dir: PathBuf) -> Value {
     harness_desktop_bridge::monitors_list(&data_dir)
 }
 
+#[tauri::command]
+fn verifier_gate_status(ctx: BridgeContext) -> Value {
+    harness_desktop_bridge::verifier_gate_status(&ctx)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _debug = harness_desktop_bridge::start_debug_router_if_enabled("127.0.0.1:40729", None).ok().flatten();
@@ -71,6 +76,7 @@ pub fn run() {
             session_op,
             chrome_status,
             monitors_list,
+            verifier_gate_status,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Harness Ultimatool");

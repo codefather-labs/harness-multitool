@@ -220,6 +220,9 @@ pub enum Event {
         flowchart: Option<u64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         exit_at_end: bool,
+        /// Optional terminal Verifier-Subagent Gate spec from `mode__plan_exit` (CON-244).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verifier: Option<Value>,
     },
     /// A protocol of this conversation (CON-223): `state` is `received` (shown, waiting for the
     /// person's approval), `declined`, `bound` (in work: `text` is its whole file then),

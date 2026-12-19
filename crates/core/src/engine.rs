@@ -23,7 +23,7 @@ use crate::registry::Parts;
 /// The tool the engine answers itself: the mode is its own state.
 const DEBUG_MODE_TOOL: &str = "mode__debug";
 /// Said when Planning Pipeline comes on (CON-226 amended, journal#2581, journal#2586).
-pub const PLAN_AND_PIPELINE_ON: &str = "Planning Pipeline is on. Follow its rules: plan tasks as journal todos with verification contracts and planned callbacks (do not build callbacks yet), draw the plan's flowchart chain (start -> one node per todo in order with refs = [that todo] -> end), and pass its id in mode__plan_exit's flowchart. Approved, the harness switches to Debug Pipeline and gives you the tasks one by one.";
+pub const PLAN_AND_PIPELINE_ON: &str = "Planning Pipeline is on. Follow its rules: plan tasks as journal todos with verification contracts and planned callbacks (do not build callbacks yet), proactively offer the user an optional terminal Verifier-Subagent Gate node (CON-244: verification protocol + optional criteria) when appropriate, draw the plan's flowchart chain (start -> one node per todo in order with refs = [that todo] -> end), and pass its id in mode__plan_exit's flowchart (with optional `verifier` if opted in). Approved, the harness switches to Debug Pipeline and gives you the tasks one by one.";
 /// Said when a Planning Pipeline exit names no chart (CON-226 amended).
 pub const PIPELINE_CHART_NEEDED: &str = "Planning Pipeline requires the plan's chart in flowchart: a chain from a start node through one node per todo of the plan, in order, each with refs = [that todo], to an end node.";
 /// Said when debug is switched off while a Debug Pipeline runs (CON-226 amended).
@@ -77,6 +77,8 @@ pub struct PipelineChange {
     /// The plan's chart, when the plan was approved and its pipeline is to run.
     pub flowchart: Option<u64>,
     pub exit_at_end: bool,
+    /// Optional terminal Verifier-Subagent Gate config (CON-244).
+    pub verifier: Option<serde_json::Value>,
 }
 
 /// A protocol's change of state (CON-223), as the log records it (`Event::Protocol`).
@@ -157,7 +159,7 @@ pub fn own_tool_specs() -> Vec<ToolSpec> {
         ToolSpec {
             name: plan::EXIT_TOOL.into(),
             description: "HARNESS MODE (pipeline by design), not a utility. Show the user the plan and design, after asking what only they can decide and journaling it, and ask to leave Planning Pipeline and start Debug Pipeline. Requires `flowchart`: the plan's chain chart (start -> one node per todo in order, each with refs = [that todo] -> end). Only the user's approval leaves Planning Pipeline, given by their words in user_said or else when asked.".into(),
-            schema: serde_json::json!({"type": "object", "properties": {"plan": {"type": "string", "description": "The plan in short, with the journal ids of its work items."}, "user_said": {"type": "string", "description": "When the user has just said to implement the plan, their words, quoted exactly from their last message: that is their approval, and they are not asked again. Leave it out otherwise: they will be asked."}, "flowchart": {"type": "integer", "description": "Required: the plan's chain flowchart id, from a start node through one node per todo in order, each with refs = [that todo], to an end node. Approved, the harness switches to Debug Pipeline and runs it task by task."}, "exit_at_end": {"type": "boolean", "description": "Close this window after the last task of Debug Pipeline, only when the person asked for that beforehand."}, "unrelated": {"type": "boolean", "description": "True only when you found nothing the project already knows that this plan relates to; no reason is needed. Otherwise tie the plan to what it touches (map_link to the maps it crosses, refs or journal#N to the entries it builds on) and leave this out."}}, "required": ["plan", "flowchart"]}),
+            schema: serde_json::json!({"type": "object", "properties": {"plan": {"type": "string", "description": "The plan in short, with the journal ids of its work items."}, "user_said": {"type": "string", "description": "When the user has just said to implement the plan, their words, quoted exactly from their last message: that is their approval, and they are not asked again. Leave it out otherwise: they will be asked."}, "flowchart": {"type": "integer", "description": "Required: the plan's chain flowchart id, from a start node through one node per todo in order, each with refs = [that todo], to an end node. Approved, the harness switches to Debug Pipeline and runs it task by task."}, "exit_at_end": {"type": "boolean", "description": "Close this window after the last task of Debug Pipeline, only when the person asked for that beforehand."}, "unrelated": {"type": "boolean", "description": "True only when you found nothing the project already knows that this plan relates to; no reason is needed. Otherwise tie the plan to what it touches (map_link to the maps it crosses, refs or journal#N to the entries it builds on) and leave this out."}, "verifier": {"type": "object", "description": "Optional terminal Verifier-Subagent Gate (CON-244) attached to the final todo on the plan chain: spawns an independent Verifier in a sibling tab with exclusive approval authority.", "properties": {"protocol": {"type": "string", "description": "Optional verification protocol name or path."}, "criteria": {"type": "string", "description": "Optional extra acceptance criteria from the user."}, "adapter": {"type": "string", "description": "Optional verifier adapter override (defaults to Implementer's adapter)."}, "model": {"type": "string", "description": "Optional verifier model override (defaults to Implementer's model)."}}}}, "required": ["plan", "flowchart"]}),
         },
         ToolSpec {
             name: ASK_TOOL.into(),
@@ -614,8 +616,8 @@ impl Engine {
         if self.state.borrow().pipeline == change.on && change.flowchart.is_none() {
             return;
         }
-        let PipelineChange { on, by, flowchart, exit_at_end } = change;
-        self.emit(Event::PipelineMode { on, by, flowchart, exit_at_end });
+        let PipelineChange { on, by, flowchart, exit_at_end, verifier } = change;
+        self.emit(Event::PipelineMode { on, by, flowchart, exit_at_end, verifier });
         let _ = self.flush().await;
     }
 
@@ -650,7 +652,8 @@ impl Engine {
         self.set_step_debug(true, "pipeline").await;
         let flowchart = call.input["flowchart"].as_u64();
         let exit_at_end = call.input["exit_at_end"].as_bool().unwrap_or(false);
-        self.set_pipeline(PipelineChange { on: true, by: "approved".into(), flowchart, exit_at_end }).await;
+        let verifier = call.input.get("verifier").filter(|v| v.is_object() || v.as_bool() == Some(true)).cloned();
+        self.set_pipeline(PipelineChange { on: true, by: "approved".into(), flowchart, exit_at_end, verifier }).await;
         APPROVED_PIPELINE.to_string()
     }
 

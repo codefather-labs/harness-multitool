@@ -151,10 +151,12 @@ pub fn project_dashboard_snapshot(ctx: &BridgeContext) -> Value {
         .and_then(|v| v["monitors"].as_array().cloned())
         .unwrap_or_default();
 
+    let verifier_gate = verifier_gate_status(ctx);
     json!({
         "connected": true,
         "root": ctx.root,
         "daemon": daemon,
+        "verifier_gate": verifier_gate,
         "kpis": {
             "open_todos": pending.len() + in_progress.len(),
             "verified_count": verified.len(),
@@ -291,6 +293,67 @@ pub fn monitors_list(data_dir: &Path) -> Value {
     client.monitor_list(None).unwrap_or_else(|e| json!({ "monitors": [], "error": e }))
 }
 
+/// Live terminal Verifier-Subagent Gate status for the project (CON-244), queried directly from
+/// `multitool-daemon`'s `plan_pipeline_status` (`all_project: true`).
+pub fn verifier_gate_status(ctx: &BridgeContext) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({
+            "connected": false,
+            "active": false,
+            "phase": "pending",
+            "round": 0,
+        });
+    };
+    let reply = client.conversation_op(&json!({
+        "op": "plan_pipeline_status",
+        "window": "ultimatool",
+        "root": ctx.root.to_string_lossy(),
+        "all_project": true,
+    }));
+    let Ok(body) = reply else {
+        return json!({
+            "connected": true,
+            "active": false,
+            "phase": "pending",
+            "round": 0,
+        });
+    };
+    let pipelines = body["pipelines"].as_array().cloned().unwrap_or_default();
+    let active_pipe = pipelines
+        .into_iter()
+        .find(|p| p["verifier"].is_object() && p["state"]["state"] != "done")
+        .or_else(|| body["pipelines"].as_array().and_then(|arr| arr.iter().find(|p| p["verifier"].is_object()).cloned()));
+    let Some(p) = active_pipe else {
+        return json!({
+            "connected": true,
+            "active": false,
+            "phase": "pending",
+            "round": 0,
+        });
+    };
+    let v = &p["verifier"];
+    let phase = v["phase"]["phase"].as_str().unwrap_or("pending");
+    let round = v["phase"]["round"].as_u64().unwrap_or(0);
+    let defects = v["phase"]["defects"].as_str().map(str::to_string);
+    let proof = v["phase"]["proof"].as_str().map(str::to_string);
+    json!({
+        "connected": true,
+        "active": p["state"]["state"] != "done",
+        "flowchart": p["flowchart"],
+        "implementer_session": p["session"],
+        "todo": v["todo"],
+        "node": v["node"],
+        "phase": phase,
+        "round": round,
+        "verifier_nick": v["verifier_nick"],
+        "verifier_session": v["verifier_session"],
+        "protocol": v["protocol"],
+        "criteria": v["criteria"],
+        "defects": defects,
+        "proof": proof,
+    })
+}
+
 /// Env-gated anti-flood debug router (`MULTITOOL_DEBUG_MODE=1`, `debug_contract`) for Harness
 /// Ultimatool automated verification (CON-226). Never binds unless `MULTITOOL_DEBUG_MODE=1`.
 pub struct DebugRouterHandle {
@@ -355,7 +418,7 @@ pub fn start_debug_router(listen: &str, expected_token: String) -> Result<DebugR
             }
             let (status, body) = if first.starts_with("GET /debug/status") {
                 let count = *approved_bg.lock().expect("approved");
-                ("200 OK", json!({"ok": true, "app": "harness-ultimatool", "approved": count}).to_string())
+                ("200 OK", json!({"ok": true, "app": "harness-ultimatool", "approved": count, "breakpoints": ["verifier_gate"]}).to_string())
             } else if first.starts_with("POST /debug/approve") {
                 let mut count = approved_bg.lock().expect("approved");
                 *count += 1;
@@ -399,6 +462,10 @@ mod tests {
         let dash = project_dashboard_snapshot(&ctx);
         assert_eq!(dash["connected"], true, "{dash}");
         assert!(dash["kanban"]["pending"].is_array());
+        assert_eq!(dash["verifier_gate"]["active"], false, "{dash}");
+        let vg = verifier_gate_status(&ctx);
+        assert_eq!(vg["connected"], true, "{vg}");
+        assert_eq!(vg["active"], false, "{vg}");
         let graph = graph_snapshot(&ctx, None, None, vec![]);
         assert_eq!(graph["connected"], true, "{graph}");
         assert!(graph["maps"].is_array());
@@ -438,6 +505,103 @@ mod tests {
         assert!(resp2.contains("200 OK") && router.approved_count() == 1, "{resp2}");
 
         drop(router);
+        drop(daemon);
+    }
+
+    #[test]
+    fn desktop_bridge_reads_live_verifier_gate_in_review_and_rework() {
+        use std::time::Duration;
+        use harness_api::{JournalEntry, MapKind, NewMapNode};
+        use harness_daemon::ConversationHost;
+
+        struct BridgeMockHost;
+        impl ConversationHost for BridgeMockHost {
+            fn op(&self, _id: &str, _op: &Value) -> Result<Value, String> { Ok(json!({})) }
+            fn events(&self, _id: &str, _after: u64, _wait: Duration) -> Vec<Value> { Vec::new() }
+            fn stats(&self) -> Value { json!({}) }
+            fn close(&self, _only_if_idle: bool) -> bool { true }
+            fn session_of(&self, _window: &str, tab: u64) -> Option<String> {
+                match tab {
+                    1 => Some("ult-impl".into()),
+                    2 => Some("ult-verifier".into()),
+                    _ => None,
+                }
+            }
+            fn spawn_verifier(&self, _impl: &str, _nick: &str, _task: u64, _a: Option<&str>, _m: Option<&str>, _p: &str) -> Option<String> {
+                Some("ult-verifier".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+
+        let daemon = harness_daemon::Daemon::start(&data_dir, 0).unwrap();
+        daemon.host_conversations(Arc::new(BridgeMockHost));
+        let client = Client::find(&data_dir).unwrap();
+
+        let todo = client.memory(&Request {
+            root: root_s.clone(),
+            owner: "ult".into(),
+            call: Call::JournalAdd {
+                entry: JournalEntry { body: "Terminal verify gate".into(), category: "todo".into(), tags: vec!["verifier".into()], flags: vec!["todo".into()], ..Default::default() },
+            },
+            window: Some("w1".into()),
+            tab: Some(1),
+        }).unwrap()["id"].as_u64().unwrap();
+        let map = client.memory(&Request {
+            root: root_s.clone(),
+            owner: "ult".into(),
+            call: Call::MapNew { title: "VG plan".into(), kind: MapKind::Flowchart, direction: Some("right".into()) },
+            window: Some("w1".into()),
+            tab: Some(1),
+        }).unwrap()["id"].as_u64().unwrap();
+        let add = |kind: &str, text: &str, after: Option<u64>, refs: Vec<u64>| {
+            let r = client.memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapAdd { map, node: NewMapNode { parent: None, kind: kind.into(), text: text.into(), after, label: String::new(), refs } },
+                window: Some("w1".into()),
+                tab: Some(1),
+            }).unwrap();
+            r["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_u64().unwrap()).max().unwrap()
+        };
+        let s = add("start", "Start", None, vec![]);
+        let n1 = add("process", "Verify Gate", Some(s), vec![todo]);
+        let _e = add("end", "End", Some(n1), vec![]);
+
+        client.conversation_op(&json!({
+            "op": "plan_pipeline_start",
+            "window": "w1",
+            "tab": 1,
+            "root": root_s,
+            "flowchart": map,
+            "verifier": { "protocol": "desktop-qa", "criteria": "Dark + Light parity" }
+        })).unwrap();
+
+        let ctx = BridgeContext { data_dir: data_dir.clone(), root: root.clone(), session_id: Some("ult-impl".into()) };
+        let vg1 = verifier_gate_status(&ctx);
+        assert_eq!(vg1["active"], true, "{vg1}");
+        assert_eq!(vg1["phase"], "in_review", "{vg1}");
+        assert_eq!(vg1["round"], 1, "{vg1}");
+        assert_eq!(vg1["protocol"], "desktop-qa", "{vg1}");
+
+        client.conversation_op(&json!({
+            "op": "pipeline_verify_reject",
+            "window": "w1",
+            "tab": 2,
+            "root": root_s,
+            "flowchart": map,
+            "defects": "Contrast too low in Light theme"
+        })).unwrap();
+
+        let vg2 = verifier_gate_status(&ctx);
+        assert_eq!(vg2["phase"], "rework_requested", "{vg2}");
+        assert_eq!(vg2["defects"], "Contrast too low in Light theme", "{vg2}");
+
         drop(daemon);
     }
 }

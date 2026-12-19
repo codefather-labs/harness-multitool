@@ -105,4 +105,27 @@ describe("Harness Ultimatool U2 — Theme System, Startup & Multi-Tab Workspace"
       expect(screen.getByTestId(`toast-${kind}`)).toBeInTheDocument();
     }
   });
+
+  it("renders CON-244 Verifier Gate card, sibling Verifier tab badge, Dashboard strip, and Flowchart gate node in Dark & Light themes", () => {
+    localStorage.clear();
+    render(<App />);
+    // Workspace: Verifier Gate card + sibling Verifier tab badge
+    fireEvent.click(screen.getByRole("button", { name: /open workspace/i }));
+    expect(screen.getByTestId("verifier-gate-card")).toHaveTextContent(/VERIFY GATE · R1/i);
+    expect(screen.getByTestId("verifier-gate-card")).toHaveTextContent(/verifier-f314/i);
+    expect(screen.getByTestId("verifier-tab-badge")).toHaveTextContent(/VERIFIER/i);
+
+    // Switch to Light theme and verify Verifier Gate remains rendered
+    fireEvent.click(screen.getByRole("button", { name: /switch theme/i }));
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(screen.getByTestId("verifier-gate-card")).toBeInTheDocument();
+
+    // Native Project Dashboard: Verifier Gate strip
+    fireEvent.click(screen.getByRole("button", { name: /native project dashboard/i }));
+    expect(screen.getByTestId("dashboard-verifier-strip")).toHaveTextContent(/Verifier Gate · Flowchart #314/i);
+
+    // Knowledge Graph: terminal Verifier Gate node
+    fireEvent.click(screen.getByRole("button", { name: /open full graph/i }));
+    expect(screen.getByText(/Verifier Gate · CON-244/i)).toBeInTheDocument();
+  });
 });
