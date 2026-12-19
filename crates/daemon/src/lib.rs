@@ -790,6 +790,24 @@ impl Daemon {
             let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
             return self.plan_pipeline_op("plan_pipeline_check", "", root, true, &input);
         }
+        // Live sessions & direct delivery for desktop/external clients (CON-247).
+        if input["op"] == "live_sessions" {
+            return (200, json!({"sessions": host.list_agents()}));
+        }
+        if input["op"] == "deliver_user" {
+            let Some(session) = input["session"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return (400, json!({"error": "session is required"}));
+            };
+            let Some(text) = input["text"].as_str().filter(|t| !t.trim().is_empty()) else {
+                return (400, json!({"error": "text is required"}));
+            };
+            let label = input["label"].as_str().map(str::trim).filter(|l| !l.is_empty()).unwrap_or("ultimatool");
+            return if host.deliver_to(session, label, text) {
+                (200, json!({"ok": true, "delivered": true, "session": session}))
+            } else {
+                (404, json!({"error": format!("session {session} is not currently open in any window")}))
+            };
+        }
         let Some(window) = input["window"].as_str() else { return (400, json!({"error": "window is required"})) };
         // An agent's own callback URL (CON-164).
         if input["op"] == "callback_url" {

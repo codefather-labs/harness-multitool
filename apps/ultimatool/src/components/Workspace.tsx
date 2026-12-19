@@ -1,18 +1,26 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import {
+  AlertCircle,
+  Check,
   FolderOpen,
+  Loader2,
   MessageSquare,
   PanelRight,
   Plus,
   Send,
   Shield,
+  Square,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import {
   ADAPTER_MODELS,
+  formatRelativeTime,
+  providerToAdapterKind,
   type ActiveMode,
   type AdapterKind,
+  type AuthorizedAdapter,
   type ChatSession,
   type JournalItem,
   type MessageHookItem,
@@ -20,14 +28,16 @@ import {
   type VerifierGateStatus,
 } from "../lib/ipc";
 import { UltimatoolLogo } from "./UltimatoolLogo";
+import { MarkdownMessage } from "./MarkdownMessage";
 
-const ADAPTERS: AdapterKind[] = ["Antigravity", "Claude Code", "Codex", "OpenCode", "Ollama"];
+const FALLBACK_ADAPTERS: AdapterKind[] = ["Antigravity", "Claude Code", "Codex", "OpenCode", "Ollama"];
 
 interface Props {
   chats: ChatSession[];
   activeChatId: string;
   projects: OpenedProject[];
   activeProject: OpenedProject | null;
+  authorizedAdapters: AuthorizedAdapter[];
   hooks: MessageHookItem[];
   journal: JournalItem[];
   verifierGate?: VerifierGateStatus;
@@ -38,7 +48,9 @@ interface Props {
   onSelectProject: (root: string | null) => void;
   onCloseProject: (root: string) => void;
   onSendMessage: (chatId: string, text: string) => void;
-  onAdapterChange: (chatId: string, adapter: AdapterKind) => void;
+  onStopChat: (chatId: string) => void;
+  onAnswerAsk: (chatId: string, answer: "once" | "always" | "deny") => void;
+  onAdapterChange: (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => void;
   onModeChange: (chatId: string, mode: ActiveMode) => void;
 }
 
@@ -47,6 +59,7 @@ export function Workspace({
   activeChatId,
   projects,
   activeProject,
+  authorizedAdapters,
   hooks,
   journal,
   verifierGate,
@@ -57,29 +70,91 @@ export function Workspace({
   onSelectProject,
   onCloseProject,
   onSendMessage,
+  onStopChat,
+  onAnswerAsk,
   onAdapterChange,
   onModeChange,
 }: Props) {
   const [draft, setDraft] = useState("");
   const [showInspector, setShowInspector] = useState(false);
+  const scrollEndRef = useRef<HTMLDivElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
 
   const activeChat = chats.find((c) => c.id === activeChatId) ?? chats[0];
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
+  // Auto-scroll to bottom when messages or streaming output grow.
+  useEffect(() => {
+    scrollEndRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
+  }, [activeChat?.id, activeChat?.messages.length, activeChat?.streamingText, activeChat?.pendingAsk]);
+
+  // Auto-resize composer textarea cleanly.
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+  }, [draft]);
+
+  const submitDraft = () => {
     const trimmed = draft.trim();
     if (!trimmed || !activeChat) return;
     onSendMessage(activeChat.id, trimmed);
     setDraft("");
   };
 
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    submitDraft();
+  };
+
+  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      submitDraft();
+    }
+  };
+
+  // Build real adapter/model dropdown options from daemon's authorized_models when available.
+  const modelOptions: Array<{ key: string; label: string; adapter: AdapterKind; provider?: string; model: string }> =
+    authorizedAdapters.length > 0
+      ? authorizedAdapters.flatMap((a) => {
+          const kind = providerToAdapterKind(a.adapter);
+          const list = a.models.length > 0 ? a.models : [ADAPTER_MODELS[kind]];
+          return list.map((m) => ({
+            key: `${a.adapter}::${m}`,
+            label: `${kind} · ${m}`,
+            adapter: kind,
+            provider: a.adapter,
+            model: m,
+          }));
+        })
+      : FALLBACK_ADAPTERS.map((a) => ({
+          key: `${a}::${ADAPTER_MODELS[a]}`,
+          label: `${a} · ${ADAPTER_MODELS[a]}`,
+          adapter: a,
+          provider: undefined,
+          model: ADAPTER_MODELS[a],
+        }));
+
+  const currentSelectValue = (() => {
+    if (!activeChat) return modelOptions[0]?.key ?? "";
+    const exact = modelOptions.find(
+      (o) =>
+        (o.provider && activeChat.provider && o.provider === activeChat.provider && o.model === activeChat.model) ||
+        (o.adapter === activeChat.adapter && o.model === activeChat.model)
+    );
+    if (exact) return exact.key;
+    const byAdapter = modelOptions.find((o) => o.adapter === activeChat.adapter);
+    return byAdapter?.key ?? modelOptions[0]?.key ?? "";
+  })();
+
   return (
     <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden" }}>
       {/* Clean Classic LLM Left Sidebar */}
       <aside
         style={{
-          width: 256,
-          minWidth: 256,
+          width: 268,
+          minWidth: 268,
           borderRight: "1px solid var(--border-subtle)",
           background: "var(--bg-surface)",
           display: "flex",
@@ -123,10 +198,7 @@ export function Workspace({
             }}
           >
             <span>Projects</span>
-            <button
-              onClick={onOpenProject}
-              style={{ padding: "2px 6px", fontSize: 11 }}
-            >
+            <button onClick={onOpenProject} style={{ padding: "2px 6px", fontSize: 11 }}>
               Open…
             </button>
           </div>
@@ -207,6 +279,9 @@ export function Workspace({
         <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
           <div
             style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
               fontSize: 11,
               fontWeight: 700,
               letterSpacing: "0.06em",
@@ -216,11 +291,13 @@ export function Workspace({
               padding: "0 4px",
             }}
           >
-            Chats
+            <span>Chats</span>
+            <span>{chats.length}</span>
           </div>
-          <div style={{ display: "flex", flexDirection: "column", gap: 4, overflowY: "auto" }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 3, overflowY: "auto" }}>
             {chats.map((chat) => {
               const selected = chat.id === activeChat?.id;
+              const rel = formatRelativeTime(chat.lastMs);
               return (
                 <div
                   key={chat.id}
@@ -228,7 +305,7 @@ export function Workspace({
                     display: "flex",
                     alignItems: "center",
                     gap: 4,
-                    padding: "6px 8px",
+                    padding: "7px 8px",
                     borderRadius: 8,
                     border: `1px solid ${selected ? "var(--border-strong)" : "transparent"}`,
                     background: selected ? "var(--bg-elevated)" : "transparent",
@@ -244,19 +321,36 @@ export function Workspace({
                       justifyContent: "flex-start",
                       minWidth: 0,
                       textAlign: "left",
+                      gap: 7,
                     }}
                   >
-                    <MessageSquare size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
-                    <span
-                      style={{
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                        fontWeight: selected ? 600 : 400,
-                      }}
-                    >
-                      {chat.title}
-                    </span>
+                    {chat.live ? (
+                      <span
+                        className={`live-dot ${chat.running ? "running" : ""}`}
+                        title={chat.running ? "Agent running" : "Live session"}
+                      />
+                    ) : (
+                      <MessageSquare size={13} style={{ flexShrink: 0, color: "var(--text-muted)" }} />
+                    )}
+                    <div style={{ flex: 1, minWidth: 0, display: "flex", flexDirection: "column", gap: 1 }}>
+                      <span
+                        style={{
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                          fontWeight: selected ? 600 : 450,
+                          fontSize: 12.5,
+                        }}
+                      >
+                        {chat.title}
+                      </span>
+                      {(chat.live || rel) && (
+                        <span style={{ fontSize: 10.5, color: "var(--text-muted)", display: "flex", gap: 6 }}>
+                          <span>{chat.adapter}</span>
+                          {rel && <span>· {rel}</span>}
+                        </span>
+                      )}
+                    </div>
                   </button>
                   {chats.length > 1 && (
                     <button
@@ -289,19 +383,31 @@ export function Workspace({
             background: "var(--bg-app)",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <select
               aria-label="Select adapter"
-              value={activeChat?.adapter ?? "Antigravity"}
-              onChange={(e) => activeChat && onAdapterChange(activeChat.id, e.target.value as AdapterKind)}
-              style={{ padding: "5px 10px", fontSize: 12.5, fontWeight: 600 }}
+              value={currentSelectValue}
+              onChange={(e) => {
+                if (!activeChat) return;
+                const found = modelOptions.find((o) => o.key === e.target.value);
+                if (found) {
+                  onAdapterChange(activeChat.id, found.adapter, found.provider, found.model);
+                }
+              }}
+              style={{ padding: "5px 10px", fontSize: 12.5, fontWeight: 600, maxWidth: 280 }}
             >
-              {ADAPTERS.map((a) => (
-                <option key={a} value={a}>
-                  {a} · {ADAPTER_MODELS[a]}
+              {modelOptions.map((opt) => (
+                <option key={opt.key} value={opt.key}>
+                  {opt.label}
                 </option>
               ))}
             </select>
+            {activeChat?.live && (
+              <span className="pill emerald" style={{ fontSize: 11 }}>
+                <span className={`live-dot ${activeChat.running ? "running" : ""}`} />
+                {activeChat.syncMode === "live_elsewhere" ? "Live in TUI" : "Live"}
+              </span>
+            )}
             {activeProject && (
               <span className="pill" title={activeProject.root}>
                 <FolderOpen size={11} /> {activeProject.name}
@@ -334,7 +440,7 @@ export function Workspace({
 
         {/* Messages or Classic Empty State */}
         <div style={{ flex: 1, overflowY: "auto", padding: "24px 20px", display: "flex", flexDirection: "column" }}>
-          {!activeChat || activeChat.messages.length === 0 ? (
+          {!activeChat || (activeChat.messages.length === 0 && !activeChat.running && !activeChat.streamingText) ? (
             <div className="empty-state chat-column">
               <UltimatoolLogo size={44} />
               <h2 style={{ margin: "6px 0 0", fontSize: 22, fontWeight: 700, letterSpacing: "-0.02em" }}>
@@ -360,44 +466,212 @@ export function Workspace({
               </div>
             </div>
           ) : (
-            <div className="chat-column" style={{ display: "flex", flexDirection: "column", gap: 18 }}>
-              {activeChat.messages.map((msg) => (
-                <div
-                  key={msg.id}
-                  style={{
-                    display: "flex",
-                    flexDirection: "column",
-                    alignItems: msg.role === "user" ? "flex-end" : "flex-start",
-                  }}
-                >
+            <div className="chat-column" style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+              {activeChat.messages.map((msg) => {
+                if (msg.role === "tool") {
+                  return (
+                    <div key={msg.id} style={{ display: "flex", justifyContent: "flex-start" }}>
+                      <span className="tool-pill mono" title={msg.text}>
+                        <Wrench size={11} color="var(--accent-amber)" />
+                        <strong>{msg.meta ?? "tool"}</strong>
+                        {msg.text && (
+                          <span style={{ color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 420 }}>
+                            {msg.text}
+                          </span>
+                        )}
+                      </span>
+                    </div>
+                  );
+                }
+
+                if (msg.role === "user") {
+                  return (
+                    <div key={msg.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
+                      <div
+                        style={{
+                          maxWidth: "82%",
+                          padding: "10px 14px",
+                          borderRadius: 14,
+                          background: "var(--bg-elevated)",
+                          border: "1px solid var(--border-strong)",
+                          whiteSpace: "pre-wrap",
+                          lineHeight: 1.55,
+                        }}
+                      >
+                        <div
+                          style={{
+                            fontSize: 11,
+                            color: "var(--text-muted)",
+                            marginBottom: 4,
+                            display: "flex",
+                            justifyContent: "space-between",
+                            gap: 12,
+                          }}
+                        >
+                          <strong>You</strong>
+                          {msg.time && <span>{msg.time}</span>}
+                        </div>
+                        <div>{msg.text}</div>
+                      </div>
+                    </div>
+                  );
+                }
+
+                return (
+                  <div key={msg.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
+                    <div
+                      style={{
+                        width: "100%",
+                        padding: "14px 18px",
+                        borderRadius: 14,
+                        background: msg.role === "system" ? "var(--bg-surface)" : "var(--bg-card)",
+                        border: `1px solid ${msg.role === "system" ? "var(--border-subtle)" : "var(--border-subtle)"}`,
+                      }}
+                    >
+                      <div
+                        style={{
+                          fontSize: 11,
+                          color: "var(--text-muted)",
+                          marginBottom: 8,
+                          display: "flex",
+                          justifyContent: "space-between",
+                          gap: 12,
+                        }}
+                      >
+                        <strong>{msg.role === "system" ? msg.meta ?? "System" : activeChat.nick || activeChat.adapter}</strong>
+                        {msg.time && <span>{msg.time}</span>}
+                      </div>
+                      {msg.role === "assistant" ? (
+                        <MarkdownMessage content={msg.text} />
+                      ) : (
+                        <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
+                          {msg.text}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+
+              {/* Live Streaming Bubble */}
+              {(activeChat.running || activeChat.streamingText) && (
+                <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }} data-testid="streaming-bubble">
                   <div
                     style={{
-                      maxWidth: msg.role === "user" ? "82%" : "100%",
-                      padding: msg.role === "user" ? "10px 14px" : "12px 16px",
-                      borderRadius: 12,
-                      background: msg.role === "user" ? "var(--bg-elevated)" : "var(--bg-card)",
-                      border: `1px solid ${msg.role === "user" ? "var(--border-strong)" : "var(--border-subtle)"}`,
-                      whiteSpace: "pre-wrap",
-                      lineHeight: 1.55,
+                      width: "100%",
+                      padding: "14px 18px",
+                      borderRadius: 14,
+                      background: "var(--bg-card)",
+                      border: "1px solid var(--accent-amber-border)",
                     }}
                   >
                     <div
                       style={{
                         fontSize: 11,
-                        color: "var(--text-muted)",
-                        marginBottom: 4,
+                        color: "var(--accent-amber)",
+                        marginBottom: 8,
                         display: "flex",
-                        justifyContent: "space-between",
-                        gap: 12,
+                        alignItems: "center",
+                        gap: 6,
                       }}
                     >
-                      <strong>{msg.role === "user" ? "You" : msg.meta ?? activeChat.adapter}</strong>
-                      <span>{msg.time}</span>
+                      <Loader2 size={12} className="spin" />
+                      <strong>{activeChat.nick || activeChat.adapter}</strong>
+                      <span>
+                        {activeChat.syncMode === "live_elsewhere"
+                          ? "· waiting for live agent reply…"
+                          : "· streaming…"}
+                      </span>
                     </div>
-                    <div>{msg.text}</div>
+                    {activeChat.toolCalls && activeChat.toolCalls.length > 0 && (
+                      <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 8 }}>
+                        {activeChat.toolCalls.map((t, i) => (
+                          <span key={`${t}-${i}`} className="tool-pill mono">
+                            <Wrench size={11} color="var(--accent-amber)" /> {t}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                    {activeChat.thinkingText && (
+                      <div
+                        style={{
+                          fontSize: 12,
+                          color: "var(--text-muted)",
+                          fontStyle: "italic",
+                          marginBottom: 8,
+                          whiteSpace: "pre-wrap",
+                        }}
+                      >
+                        {activeChat.thinkingText.slice(-300)}
+                      </div>
+                    )}
+                    {activeChat.streamingText ? (
+                      <MarkdownMessage content={activeChat.streamingText} />
+                    ) : (
+                      <span style={{ fontSize: 12.5, color: "var(--text-muted)" }}>Thinking…</span>
+                    )}
                   </div>
                 </div>
-              ))}
+              )}
+
+              {/* Inline Permission / Plan / Protocol Approval Card */}
+              {activeChat.pendingAsk && (
+                <div className="ask-card" data-testid="pending-ask-card">
+                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
+                    <Shield size={14} color="var(--accent-amber)" />
+                    Approval Required: <span className="mono">{activeChat.pendingAsk.toolName}</span>
+                  </div>
+                  <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
+                    {activeChat.pendingAsk.summary}
+                  </div>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => onAnswerAsk(activeChat.id, "once")}
+                    >
+                      <Check size={13} /> Allow once
+                    </button>
+                    <button
+                      type="button"
+                      className="emerald"
+                      onClick={() => onAnswerAsk(activeChat.id, "always")}
+                    >
+                      Always allow
+                    </button>
+                    <button
+                      type="button"
+                      className="danger"
+                      onClick={() => onAnswerAsk(activeChat.id, "deny")}
+                    >
+                      Deny
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {/* Error Banner */}
+              {activeChat.error && (
+                <div
+                  role="alert"
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 8,
+                    padding: "10px 14px",
+                    borderRadius: 10,
+                    background: "var(--accent-crimson-soft)",
+                    border: "1px solid var(--accent-crimson)",
+                    color: "var(--accent-crimson)",
+                    fontSize: 12.5,
+                  }}
+                >
+                  <AlertCircle size={15} style={{ flexShrink: 0 }} />
+                  <span>{activeChat.error}</span>
+                </div>
+              )}
+
+              <div ref={scrollEndRef} />
             </div>
           )}
         </div>
@@ -405,30 +679,40 @@ export function Workspace({
         {/* Classic Bottom Composer */}
         <div style={{ padding: "0 20px 18px" }}>
           <form onSubmit={handleSubmit} className="chat-column composer-box">
-            <input
+            <textarea
+              ref={textareaRef}
               aria-label="Message composer"
+              rows={1}
+              className="composer-textarea"
               placeholder={
                 activeProject
-                  ? `Message ${activeChat?.adapter ?? "assistant"} in ${activeProject.name}…`
+                  ? `Message ${activeChat?.nick || activeChat?.adapter || "assistant"} in ${activeProject.name}… (Enter to send, Shift+Enter for newline)`
                   : `Message ${activeChat?.adapter ?? "assistant"}…`
               }
               value={draft}
               onChange={(e) => setDraft(e.target.value)}
-              style={{
-                border: "none",
-                background: "transparent",
-                padding: "4px 2px",
-                fontSize: 14,
-              }}
+              onKeyDown={handleComposerKeyDown}
             />
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
               <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
                 {activeChat?.adapter} · {activeChat?.model}
                 {activeProject ? ` · ${activeProject.name}` : ""}
               </div>
-              <button type="submit" className="primary" style={{ padding: "6px 14px" }}>
-                <Send size={13} /> Send
-              </button>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                {activeChat?.running && activeChat.syncMode === "owned" && (
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => onStopChat(activeChat.id)}
+                    style={{ padding: "6px 12px" }}
+                  >
+                    <Square size={12} /> Stop
+                  </button>
+                )}
+                <button type="submit" className="primary" style={{ padding: "6px 14px" }} disabled={!draft.trim()}>
+                  <Send size={13} /> Send
+                </button>
+              </div>
             </div>
           </form>
         </div>

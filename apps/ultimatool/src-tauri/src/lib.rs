@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 
-use harness_desktop_bridge::{BridgeContext, CreateHookRequest};
+use harness_desktop_bridge::{BridgeContext, ChatSendRequest, CreateHookRequest};
 use serde_json::Value;
 
 #[tauri::command]
@@ -82,6 +82,36 @@ fn project_session_messages(ctx: BridgeContext, session_id: String, limit: Optio
 }
 
 #[tauri::command]
+fn live_sessions(data_dir: PathBuf) -> Value {
+    harness_desktop_bridge::live_sessions(&data_dir)
+}
+
+#[tauri::command]
+fn authorized_models(ctx: BridgeContext) -> Value {
+    harness_desktop_bridge::authorized_models(&ctx)
+}
+
+#[tauri::command]
+fn chat_send(ctx: BridgeContext, req: ChatSendRequest) -> Result<Value, String> {
+    harness_desktop_bridge::chat_send(&ctx, req)
+}
+
+#[tauri::command]
+fn chat_stop(ctx: BridgeContext, tab_id: u64) -> Result<Value, String> {
+    harness_desktop_bridge::chat_stop(&ctx, tab_id)
+}
+
+#[tauri::command]
+fn chat_answer(ctx: BridgeContext, tab_id: u64, answer: String) -> Result<Value, String> {
+    harness_desktop_bridge::chat_answer(&ctx, tab_id, &answer)
+}
+
+#[tauri::command]
+fn chat_poll_events(ctx: BridgeContext, after_seq: u64) -> Value {
+    harness_desktop_bridge::chat_poll_events(&ctx, after_seq)
+}
+
+#[tauri::command]
 fn pick_project_folder() -> Option<Value> {
     let picked = rfd::FileDialog::new()
         .set_title("Open Project Folder (.harness or any directory)")
@@ -109,6 +139,12 @@ pub fn run() {
             inspect_project,
             project_sessions,
             project_session_messages,
+            live_sessions,
+            authorized_models,
+            chat_send,
+            chat_stop,
+            chat_answer,
+            chat_poll_events,
             pick_project_folder,
         ])
         .run(tauri::generate_context!())

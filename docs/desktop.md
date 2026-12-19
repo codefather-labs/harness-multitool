@@ -59,3 +59,11 @@ Harness Ultimatool surfaces live CON-244 Verifier Gate state directly from `mult
 - **Live Project Conversation & Transcript Sync:** Opening a project automatically populates the `CHATS` sidebar with its real `multitool` conversations (`project_sessions` + `project_session_messages` with bounded head+tail reads safe on 100+ MB logs) and renders the selected conversation's transcript.
 - **Linux `.deb` AppStream Metadata:** `tauri.conf.json` bundles `metainfo/dev.ultimatool.harness.metainfo.xml` (`DeveloperTool`, `Section: devel`) for Linux software centers.
 - **Honest Empty States:** Project Dashboard and Knowledge Graph display clean empty states with an **Open Project** CTA until a `.harness` project is explicitly attached.
+
+## Live Bidirectional Chat, Streaming & Commercial Markdown UX (CON-247)
+
+- **Real Daemon Execution (`chat_send`, `chat_stop`, `chat_answer`, `chat_poll_events`, `authorized_models`, `live_sessions`):**
+  - New chats and closed/historical project sessions open directly in Ultimatool's persistent `multitool-daemon` conversation window with live streaming of `thinking`, `text`, `tool_call`, `ask`, `error`, and `turn_finished` events.
+  - Sessions already open in a live `multitool` TUI window automatically route messages through `/conversations` `deliver_user` (`label: "ultimatool"`) and live-tail the session transcript so responses appear seamlessly inside Ultimatool (`Live in TUI` badge).
+  - Clean sidebar titles automatically strip internal harness prefixes (`[from the harness]`, `[callback:`, `[agent:`) and surface live emerald indicators, adapter badges, and relative timestamps.
+- **Commercial Markdown & Composer:** Assistant replies render full GFM Markdown (`react-markdown` + `remark-gfm`) with language-tagged fenced code blocks, one-click Copy buttons, inline code pills, clickable links, tables, blockquotes, compact tool-call pills, inline approval cards (`Allow once` / `Always allow` / `Deny`), Stop button, auto-scroll, and an auto-growing `Enter` / `Shift+Enter` composer.

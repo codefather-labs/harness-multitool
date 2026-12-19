@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   FolderOpen,
   GitBranch,
@@ -12,9 +12,14 @@ import {
 import { useTheme } from "./lib/theme";
 import {
   ADAPTER_MODELS,
+  chatAnswer,
+  chatPollEvents,
+  chatSend,
+  chatStop,
   createEmptyChat,
   createHookBridge,
   deleteHookBridge,
+  fetchAuthorizedModels,
   fetchDaemonStatus,
   fetchDashboardSnapshot,
   fetchGraphMaps,
@@ -22,12 +27,13 @@ import {
   fetchProjectSessionMessages,
   fetchProjectSessions,
   getDefaultDataDir,
-  inferAdapterFromModel,
   inspectProject,
   isTauriRuntime,
   pickProjectFolder,
+  providerToAdapterKind,
   type ActiveMode,
   type AdapterKind,
+  type AuthorizedAdapter,
   type ChatSession,
   type DaemonStatus,
   type GraphMapSummary,
@@ -73,6 +79,9 @@ export default function App() {
 
   const [chats, setChats] = useState<ChatSession[]>(() => [createEmptyChat()]);
   const [activeChatId, setActiveChatId] = useState<string>(() => chats[0]?.id ?? "");
+  const [authorizedAdapters, setAuthorizedAdapters] = useState<AuthorizedAdapter[]>([]);
+  const lastEventSeqRef = useRef<number>(0);
+  const nextSessionTabRef = useRef<number>(100);
 
   const [hooks, setHooks] = useState<MessageHookItem[]>([]);
   const [journal, setJournal] = useState<JournalItem[]>([]);
@@ -116,13 +125,17 @@ export default function App() {
       return;
     }
     const ctx = { data_dir: dataDir, root: activeProject.root };
-    const [dash, graphMaps, loadedHooks, loadedSessions] = await Promise.all([
+    const [dash, graphMaps, loadedHooks, loadedSessions, authModels] = await Promise.all([
       fetchDashboardSnapshot(ctx),
       fetchGraphMaps(ctx),
       fetchHooks(ctx),
       fetchProjectSessions(ctx),
+      fetchAuthorizedModels(ctx),
     ]);
-    setDaemon((prev) => ({ ...prev, connected: dash.connected }));
+    setDaemon((prev) => ({ ...prev, connected: dash.connected || authModels.connected }));
+    if (authModels.adapters.length > 0) {
+      setAuthorizedAdapters(authModels.adapters);
+    }
     setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
     setMaps(graphMaps);
     setMapsCount(dash.mapsCount || graphMaps.length);
@@ -134,18 +147,29 @@ export default function App() {
       const firstSession = loadedSessions[0];
       const firstMessages = await fetchProjectSessionMessages(ctx, firstSession.id, 150);
       const mapped: ChatSession[] = loadedSessions.map((s, idx) => {
-        const adapter = inferAdapterFromModel(s.model);
+        const adapter = providerToAdapterKind(s.adapter, s.model);
+        const displayTitle = s.nick
+          ? s.title && s.title !== s.nick
+            ? `${s.nick} · ${s.title}`
+            : s.nick
+          : s.title;
         return {
           id: `session:${s.id}`,
+          tabId: nextSessionTabRef.current++,
           sessionId: s.id,
           nick: s.nick,
-          title: s.nick ? `${s.nick} · ${s.title}` : s.title,
+          title: displayTitle,
           projectRoot: activeProject.root,
           adapter,
+          provider: s.adapter,
           model: s.model || ADAPTER_MODELS[adapter],
           mode: "chat",
           messages: idx === 0 ? firstMessages : [],
           loaded: idx === 0,
+          live: Boolean(s.live),
+          running: Boolean(s.running),
+          syncMode: s.live ? "live_elsewhere" : undefined,
+          lastMs: s.last_ms,
         };
       });
       setChats((prev) => {
@@ -153,8 +177,18 @@ export default function App() {
         const byId = new Map(prev.map((c) => [c.id, c]));
         const merged = mapped.map((m) => {
           const existing = byId.get(m.id);
-          if (existing && existing.loaded && !m.loaded) {
-            return { ...m, messages: existing.messages, loaded: true };
+          if (existing) {
+            return {
+              ...m,
+              tabId: existing.tabId,
+              syncMode: existing.syncMode ?? m.syncMode,
+              streamingText: existing.streamingText,
+              thinkingText: existing.thinkingText,
+              toolCalls: existing.toolCalls,
+              pendingAsk: existing.pendingAsk,
+              messages: existing.loaded && !m.loaded ? existing.messages : m.messages,
+              loaded: existing.loaded || m.loaded,
+            };
           }
           return m;
         });
@@ -193,6 +227,14 @@ export default function App() {
   const attachProject = (proj: OpenedProject) => {
     setProjects((prev) => [proj, ...prev.filter((p) => p.root !== proj.root)]);
     setActiveProjectRoot(proj.root);
+    if (!dataDir) {
+      void getDefaultDataDir().then((dir) => {
+        if (dir) {
+          setDataDir(dir);
+          void fetchDaemonStatus(dir).then(setDaemon);
+        }
+      });
+    }
     setToasts((prev) => [
       ...prev,
       {
@@ -256,24 +298,226 @@ export default function App() {
     });
   };
 
-  const handleSendMessage = (chatId: string, text: string) => {
+  // Poll streamed daemon conversation events for owned chats (CON-247).
+  const hasOwnedActive = chats.some((c) => c.syncMode === "owned" && (c.running || c.pendingAsk));
+  useEffect(() => {
+    if (!hasOwnedActive || !dataDir) return;
+    const root = activeProject?.root || ".";
+    let cancelled = false;
+    const tick = async () => {
+      const res = await chatPollEvents({ data_dir: dataDir, root }, lastEventSeqRef.current);
+      if (cancelled || res.events.length === 0) return;
+      lastEventSeqRef.current = Math.max(lastEventSeqRef.current, res.last_seq);
+      const now = new Date().toTimeString().slice(0, 5);
+      setChats((prev) =>
+        prev.map((chat) => {
+          const relevant = res.events.filter((e) => Number(e.event.tab ?? -1) === chat.tabId);
+          if (relevant.length === 0) return chat;
+          let updated = { ...chat };
+          for (const { event } of relevant) {
+            const kind = String(event.kind ?? "");
+            if (kind === "turn_started") {
+              updated.running = true;
+              updated.error = undefined;
+              if (typeof event.model === "string" && event.model) {
+                updated.model = event.model;
+              }
+            } else if (kind === "text" || kind === "text_delta") {
+              const chunk = String(event.text ?? "");
+              updated.streamingText = (updated.streamingText ?? "") + chunk;
+            } else if (kind === "thinking" || kind === "thinking_delta") {
+              const chunk = String(event.text ?? "");
+              updated.thinkingText = (updated.thinkingText ?? "") + chunk;
+            } else if (kind === "tool_call" || kind === "tool") {
+              const name = String(event.name ?? event.tool ?? "tool");
+              updated.toolCalls = [...(updated.toolCalls ?? []), name];
+            } else if (kind === "ask") {
+              const call = (event.call as Record<string, unknown>) ?? {};
+              const toolName = String(call.name ?? "Approval required");
+              const inputStr = call.input ? JSON.stringify(call.input).slice(0, 220) : "";
+              updated.pendingAsk = {
+                callId: String(call.id ?? `ask-${Date.now()}`),
+                toolName,
+                summary: inputStr || "Agent requests your approval to proceed.",
+              };
+            } else if (kind === "ask_withdrawn") {
+              updated.pendingAsk = undefined;
+            } else if (kind === "error") {
+              updated.error = String(event.message ?? event.text ?? "Daemon error");
+              updated.running = false;
+            } else if (kind === "turn_finished" || kind === "done") {
+              const finalText = (updated.streamingText ?? "").trim();
+              if (finalText) {
+                updated.messages = [
+                  ...updated.messages,
+                  { id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, role: "assistant", time: now, text: finalText },
+                ];
+              }
+              updated.streamingText = undefined;
+              updated.thinkingText = undefined;
+              updated.toolCalls = undefined;
+              updated.pendingAsk = undefined;
+              updated.running = false;
+            }
+          }
+          return updated;
+        })
+      );
+    };
+    const timer = setInterval(() => void tick(), 200);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [hasOwnedActive, activeProject, dataDir]);
+
+  // Tail live transcript for sessions currently open in another window (e.g. TUI, CON-247).
+  const activeChatObj = chats.find((c) => c.id === activeChatId);
+  const shouldTailActive = Boolean(
+    activeProject &&
+      dataDir &&
+      activeChatObj?.sessionId &&
+      (activeChatObj.syncMode === "live_elsewhere" || activeChatObj.live)
+  );
+  useEffect(() => {
+    if (!shouldTailActive || !activeProject || !dataDir || !activeChatObj?.sessionId) return;
+    const sessionId = activeChatObj.sessionId;
+    const chatId = activeChatObj.id;
+    let cancelled = false;
+    const pollTranscript = async () => {
+      const msgs = await fetchProjectSessionMessages(
+        { data_dir: dataDir, root: activeProject.root },
+        sessionId,
+        150
+      );
+      if (cancelled || msgs.length === 0) return;
+      setChats((prev) =>
+        prev.map((c) => {
+          if (c.id !== chatId) return c;
+          const prevLast = c.messages[c.messages.length - 1];
+          const nextLast = msgs[msgs.length - 1];
+          if (
+            c.messages.length === msgs.length &&
+            prevLast?.text === nextLast?.text &&
+            prevLast?.role === nextLast?.role
+          ) {
+            return c;
+          }
+          const gotAssistantReply = nextLast?.role === "assistant" && prevLast?.text !== nextLast.text;
+          return {
+            ...c,
+            messages: msgs,
+            loaded: true,
+            running: gotAssistantReply ? false : c.running,
+          };
+        })
+      );
+    };
+    const timer = setInterval(() => void pollTranscript(), 1200);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [shouldTailActive, activeProject, dataDir, activeChatObj?.sessionId, activeChatObj?.id]);
+
+  const handleSendMessage = async (chatId: string, text: string) => {
+    const target = chats.find((c) => c.id === chatId);
+    if (!target) return;
     const now = new Date().toTimeString().slice(0, 5);
+    const optimisticId = `u-opt-${Date.now()}`;
     setChats((prev) =>
       prev.map((c) => {
         if (c.id !== chatId) return c;
-        const title = c.messages.length === 0 ? text.slice(0, 42) : c.title;
+        const title = c.messages.length === 0 && !c.sessionId ? text.slice(0, 48) : c.title;
         return {
           ...c,
           title,
-          messages: [...c.messages, { id: `m-${Date.now()}`, role: "user", time: now, text }],
+          running: true,
+          error: undefined,
+          streamingText: "",
+          messages: [...c.messages, { id: optimisticId, role: "user", time: now, text }],
         };
       })
     );
+
+    if (!dataDir) {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? { ...c, running: false, streamingText: undefined, error: "Connect to multitool-daemon to send live messages." }
+            : c
+        )
+      );
+      return;
+    }
+
+    const root = target.projectRoot || activeProject?.root || ".";
+    const res = await chatSend(
+      { data_dir: dataDir, root, session_id: target.sessionId },
+      {
+        tab_id: target.tabId,
+        session_id: target.sessionId,
+        text,
+        adapter: target.provider || target.adapter,
+        model: target.model,
+        mode: target.mode,
+      }
+    );
+
+    if (!res.ok) {
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? { ...c, running: false, streamingText: undefined, error: res.error || "Failed to send message to daemon." }
+            : c
+        )
+      );
+      return;
+    }
+
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === chatId
+          ? {
+              ...c,
+              sessionId: res.session_id ?? c.sessionId,
+              syncMode: res.mode ?? "owned",
+              live: true,
+              running: true,
+              error: undefined,
+            }
+          : c
+      )
+    );
   };
 
-  const handleAdapterChange = (chatId: string, adapter: AdapterKind) => {
+  const handleStopChat = async (chatId: string) => {
+    const target = chats.find((c) => c.id === chatId);
+    if (!target || !dataDir) return;
+    const root = target.projectRoot || activeProject?.root || ".";
+    await chatStop({ data_dir: dataDir, root }, target.tabId);
     setChats((prev) =>
-      prev.map((c) => (c.id !== chatId ? c : { ...c, adapter, model: ADAPTER_MODELS[adapter] }))
+      prev.map((c) => (c.id === chatId ? { ...c, running: false, streamingText: undefined, thinkingText: undefined } : c))
+    );
+  };
+
+  const handleAnswerAsk = async (chatId: string, answer: "once" | "always" | "deny") => {
+    const target = chats.find((c) => c.id === chatId);
+    if (!target || !dataDir) return;
+    const root = target.projectRoot || activeProject?.root || ".";
+    await chatAnswer({ data_dir: dataDir, root }, target.tabId, answer);
+    setChats((prev) =>
+      prev.map((c) => (c.id === chatId ? { ...c, pendingAsk: undefined } : c))
+    );
+  };
+
+  const handleAdapterChange = (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => {
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id !== chatId
+          ? c
+          : { ...c, adapter, provider, model: model || ADAPTER_MODELS[adapter] }
+      )
     );
   };
 
@@ -372,6 +616,7 @@ export default function App() {
             activeChatId={activeChatId}
             projects={projects}
             activeProject={activeProject}
+            authorizedAdapters={authorizedAdapters}
             hooks={hooks}
             journal={journal}
             verifierGate={verifierGate}
@@ -381,7 +626,9 @@ export default function App() {
             onOpenProject={handleOpenProject}
             onSelectProject={setActiveProjectRoot}
             onCloseProject={handleCloseProject}
-            onSendMessage={handleSendMessage}
+            onSendMessage={(id, text) => void handleSendMessage(id, text)}
+            onStopChat={(id) => void handleStopChat(id)}
+            onAnswerAsk={(id, ans) => void handleAnswerAsk(id, ans)}
             onAdapterChange={handleAdapterChange}
             onModeChange={handleModeChange}
           />

@@ -132,4 +132,107 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(await screen.findByText(/Please audit the Stripe webhook handler/i)).toBeInTheDocument();
     expect(await screen.findByText(/Audited webhook signature verification/i)).toBeInTheDocument();
   });
+
+  it("renders GFM Markdown with code blocks and executes live chat_send + streaming + approval", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let sentTabId = 0;
+    let pollCount = 0;
+    const answers: string[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/live-app",
+            name: "live-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: false,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 0, active_monitors: 0 } };
+        case "graph_snapshot":
+          return { connected: true, maps: [] };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return {
+            connected: true,
+            current: { provider: "agy", model: "gemini-4-neon-medium" },
+            adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium"] }],
+          };
+        case "project_sessions":
+          return { sessions: [] };
+        case "chat_send": {
+          const req = args?.req as { tab_id: number; text: string };
+          sentTabId = req.tab_id;
+          return { ok: true, mode: "owned", tab_id: sentTabId, session_id: "live-s-1" };
+        }
+        case "chat_poll_events": {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return {
+              last_seq: 3,
+              events: [
+                { seq: 1, event: { kind: "turn_started", tab: sentTabId, model: "gemini-4-neon-medium" } },
+                {
+                  seq: 2,
+                  event: {
+                    kind: "text",
+                    tab: sentTabId,
+                    text: "**Status**: ready\n\n```ts\nconst ok = true;\n```",
+                  },
+                },
+                {
+                  seq: 3,
+                  event: {
+                    kind: "ask",
+                    tab: sentTabId,
+                    call: { id: "c1", name: "run_command", input: { cmd: "cargo test" } },
+                  },
+                },
+              ],
+            };
+          }
+          if (pollCount === 2) {
+            return {
+              last_seq: 4,
+              events: [{ seq: 4, event: { kind: "turn_finished", tab: sentTabId } }],
+            };
+          }
+          return { last_seq: 4, events: [] };
+        }
+        case "chat_answer": {
+          answers.push(String(args?.answer ?? ""));
+          return { ok: true };
+        }
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/Daemon connected/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+    await screen.findByText(/Opened live-app/i);
+
+    const composer = screen.getByLabelText(/message composer/i);
+    fireEvent.change(composer, { target: { value: "Check build status" } });
+    fireEvent.submit(composer.closest("form")!);
+
+    // Verify rendered Markdown (bold text + code block Copy button) and inline Approval card
+    expect(await screen.findByText("Status")).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: /copy code/i })).toBeInTheDocument();
+    expect(await screen.findByTestId("pending-ask-card")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /allow once/i }));
+    expect(answers).toContain("once");
+  });
 });

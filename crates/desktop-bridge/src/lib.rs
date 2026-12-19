@@ -5,11 +5,12 @@
 //! (`MULTITOOL_DEBUG_MODE=1`) in a GTK/WebKit-free workspace crate so every command is unit- and
 //! integration-tested against a real loopback `harness_daemon::Daemon` on any host.
 
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use harness_api::JournalFilter;
 use harness_daemon::client::Client;
@@ -418,18 +419,98 @@ fn read_tail_lines(path: &Path, tail_bytes: u64) -> (Vec<String>, bool) {
     (String::from_utf8_lossy(slice).lines().map(str::to_string).collect(), truncated)
 }
 
-/// Lists real `multitool` conversations stored for `ctx.root` (CON-246 amended), using bounded
-/// head+tail reads so 100+ MB session logs load instantaneously without blocking the UI.
+fn is_system_noise_message(text: &str) -> bool {
+    let t = text.trim_start();
+    t.is_empty()
+        || t.starts_with("[from the harness]")
+        || t.starts_with("[callback:")
+        || t.starts_with("[agent:")
+        || t.starts_with("[system]")
+        || t.starts_with("<CONTEXT_SUMMARY>")
+        || t.starts_with("<USER_REQUEST>")
+}
+
+fn clean_session_title(raw: &str) -> Option<String> {
+    let mut trimmed = raw.trim();
+    for prefix in [
+        "[telegram_voice_message]:",
+        "[telegram_message]:",
+        "[ultimatool]:",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            trimmed = rest.trim();
+        }
+    }
+    if is_system_noise_message(trimmed) {
+        return None;
+    }
+    let compact = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        return None;
+    }
+    let cut: String = compact.chars().take(72).collect();
+    if cut.chars().count() < compact.chars().count() {
+        Some(format!("{cut}…"))
+    } else {
+        Some(cut)
+    }
+}
+
+/// Lists all currently open live sessions across all windows of `multitool-daemon` (CON-247).
+pub fn live_sessions(data_dir: &Path) -> Value {
+    let Some(client) = Client::find(data_dir) else {
+        return json!({ "connected": false, "sessions": [] });
+    };
+    match client.conversation_op(&json!({ "op": "live_sessions" })) {
+        Ok(reply) => json!({
+            "connected": true,
+            "sessions": reply["sessions"].as_array().cloned().unwrap_or_default(),
+        }),
+        Err(err) => json!({
+            "connected": true,
+            "sessions": [],
+            "error": err,
+        }),
+    }
+}
+
+/// Lists real `multitool` conversations stored for `ctx.root` (CON-246 amended, CON-247), using
+/// bounded head+tail reads so 100+ MB session logs load instantaneously without blocking the UI,
+/// enriched with live/running status from `multitool-daemon` and clean human titles.
 pub fn project_sessions(ctx: &BridgeContext) -> Value {
     use harness_api::event::Event;
 
     let root_s = ctx.root.to_string_lossy();
     let dir = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &root_s);
 
+    struct LiveSessionInfo {
+        running: bool,
+        adapter: Option<String>,
+        model: Option<String>,
+        nick: Option<String>,
+    }
+
+    // Query currently live sessions from the daemon to mark active/running chats.
+    let live_map: HashMap<String, LiveSessionInfo> =
+        live_sessions(&ctx.data_dir)["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| {
+                let id = s["id"].as_str()?.to_string();
+                let running = s["running"].as_bool().unwrap_or(false);
+                let adapter = s["adapter"].as_str().map(str::to_string);
+                let model = s["model"].as_str().map(str::to_string);
+                let nick = s["nick"].as_str().map(str::to_string);
+                Some((id, LiveSessionInfo { running, adapter, model, nick }))
+            })
+            .collect();
+
     #[derive(Default)]
     struct Summary {
         id: String,
         first: Option<String>,
+        fallback_first: Option<String>,
         named: Option<String>,
         imported: Option<String>,
         imported_title: Option<String>,
@@ -471,11 +552,16 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
             }
             match log_entry.event {
                 Event::UserMessage { text } => {
-                    if s.first.is_none() {
+                    if s.first.is_none()
+                        && let Some(clean) = clean_session_title(&text)
+                    {
+                        s.first = Some(clean);
+                    }
+                    if s.fallback_first.is_none() {
                         let candidate = harness_api::event::telling_words(&text)
                             .unwrap_or_else(|| text.lines().next().unwrap_or_default().to_string());
-                        if !candidate.trim().is_empty() {
-                            s.first = Some(candidate);
+                        if !candidate.trim().is_empty() && !is_system_noise_message(&candidate) {
+                            s.fallback_first = Some(candidate);
                         }
                     }
                 }
@@ -483,7 +569,7 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
                 Event::ConversationImported { id: imp_id, title, .. } => {
                     if s.imported.is_none() {
                         s.imported = Some(imp_id.clone());
-                        if !title.is_empty() && title != imp_id {
+                        if !title.is_empty() && title != imp_id && !is_system_noise_message(&title) {
                             s.imported_title = Some(title);
                         }
                     }
@@ -507,13 +593,22 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
         .into_iter()
         .filter(|s| s.linked || s.imported.as_ref().is_none_or(|i| !linked_imports.contains(i)))
         .filter_map(|s| {
+            let live_info = live_map.get(&s.id);
+            let is_live = live_info.is_some();
+            let running = live_info.is_some_and(|i| i.running);
+            let adapter = live_info.and_then(|i| i.adapter.clone());
+            let model = live_info.and_then(|i| i.model.clone()).or(s.model);
+            let nick = live_info.and_then(|i| i.nick.clone()).or(s.nick);
+
             let raw_title = s
                 .named
                 .or(s.imported_title)
                 .or(s.first)
-                .or_else(|| s.nick.clone())?;
+                .or(s.fallback_first)
+                .or_else(|| nick.clone())
+                .or_else(|| is_live.then(|| format!("Session {}", &s.id[..s.id.len().min(8)])))?;
             let compact = raw_title.split_whitespace().collect::<Vec<_>>().join(" ");
-            let cut: String = compact.chars().take(80).collect();
+            let cut: String = compact.chars().take(72).collect();
             let title = if cut.chars().count() < compact.chars().count() {
                 format!("{cut}…")
             } else {
@@ -522,8 +617,11 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
             Some(json!({
                 "id": s.id,
                 "title": title,
-                "nick": s.nick,
-                "model": s.model,
+                "nick": nick,
+                "adapter": adapter,
+                "model": model,
+                "live": is_live,
+                "running": running,
                 "last_ms": s.last_ms,
                 "size_bytes": s.size_bytes,
             }))
@@ -531,9 +629,13 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
         .collect();
 
     sessions.sort_by(|a, b| {
-        let am = a["last_ms"].as_u64().unwrap_or(0);
-        let bm = b["last_ms"].as_u64().unwrap_or(0);
-        bm.cmp(&am)
+        let al = a["live"].as_bool().unwrap_or(false);
+        let bl = b["live"].as_bool().unwrap_or(false);
+        bl.cmp(&al).then_with(|| {
+            let am = a["last_ms"].as_u64().unwrap_or(0);
+            let bm = b["last_ms"].as_u64().unwrap_or(0);
+            bm.cmp(&am)
+        })
     });
 
     json!({
@@ -543,7 +645,7 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
 }
 
 /// Reads the recent conversation transcript for a specific `session_id` of `ctx.root` (CON-246
-/// amended), reusing `harness_daemon::project_dash::conversation_items` with a bounded tail read.
+/// amended, CON-247), reusing `harness_daemon::project_dash::conversation_items` with a bounded tail read.
 pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: usize) -> Value {
     if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.contains("..") {
         return json!({ "session_id": session_id, "messages": [], "truncated": false });
@@ -585,15 +687,33 @@ pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: us
                     }));
                 }
             }
+            "tool" => {
+                let name = item["name"].as_str().unwrap_or("tool");
+                let summary = item["t"].as_str().unwrap_or_default().trim();
+                messages.push(json!({
+                    "id": format!("t-{idx}"),
+                    "role": "tool",
+                    "label": name,
+                    "content": summary,
+                    "at_ms": 0,
+                }));
+            }
             "inbound" | "notice" => {
                 let text = item["t"].as_str().unwrap_or_default().trim();
                 let label = item["label"].as_str().unwrap_or(kind);
                 if !text.is_empty() {
+                    // Messages sent from Ultimatool to a live TUI session arrive as inbound(label="ultimatool").
+                    let role = if label == "ultimatool" { "user" } else { "system" };
+                    let content = if role == "user" {
+                        text.to_string()
+                    } else {
+                        format!("[{label}] {text}")
+                    };
                     messages.push(json!({
                         "id": format!("s-{idx}"),
-                        "role": "system",
+                        "role": role,
                         "label": label,
-                        "content": format!("[{label}] {text}"),
+                        "content": content,
                         "at_ms": item["at"].as_u64().unwrap_or(0),
                     }));
                 }
@@ -624,6 +744,501 @@ pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: us
         "session_id": session_id,
         "messages": messages,
         "truncated": file_truncated || extra_truncated,
+    })
+}
+
+/// Request payload for sending a chat message from Harness Ultimatool (CON-247).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatSendRequest {
+    pub tab_id: u64,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub text: String,
+    #[serde(default)]
+    pub adapter: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+const MAX_BUFFERED_EVENTS: usize = 1000;
+
+struct DesktopWindowState {
+    window: String,
+    _client: Client,
+    events: Arc<Mutex<VecDeque<(u64, Value)>>>,
+    next_seq: Arc<AtomicU64>,
+    tab_sessions: Mutex<HashMap<u64, String>>,
+    tab_choices: Mutex<HashMap<u64, (String, String)>>,
+    tab_modes: Mutex<HashMap<u64, String>>,
+}
+
+type WindowRegistry = HashMap<(PathBuf, PathBuf), Arc<DesktopWindowState>>;
+
+static DESKTOP_WINDOWS: OnceLock<Mutex<WindowRegistry>> = OnceLock::new();
+static WINDOW_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn desktop_windows() -> &'static Mutex<WindowRegistry> {
+    DESKTOP_WINDOWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn config_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(explicit) = std::env::var("MULTITOOL_CONFIG")
+        && !explicit.trim().is_empty()
+    {
+        out.push(PathBuf::from(explicit));
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+        && !xdg.trim().is_empty()
+    {
+        let base = PathBuf::from(xdg).join("harness-multitool");
+        out.push(base.join("profiles/default/config.toml"));
+        out.push(base.join("config.toml"));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(&home).join(".config/harness-multitool");
+        out.push(base.join("profiles/default/config.toml"));
+        out.push(base.join("config.toml"));
+        #[cfg(target_os = "macos")]
+        {
+            let mac = PathBuf::from(&home).join("Library/Application Support/harness-multitool");
+            out.push(mac.join("profiles/default/config.toml"));
+            out.push(mac.join("config.toml"));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        let base = PathBuf::from(appdata).join("harness-multitool");
+        out.push(base.join("profiles/default/config.toml"));
+        out.push(base.join("config.toml"));
+    }
+    out
+}
+
+/// Loads the user's real `harness_session::Settings` from `config.toml` when present, falling back
+/// cleanly to `Settings::default()`.
+fn load_user_settings() -> harness_session::Settings {
+    let mut settings = harness_session::Settings::default();
+    for path in config_candidates() {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        let Ok(val) = toml::from_str::<Value>(&raw) else {
+            continue;
+        };
+        let src = val.get("session").unwrap_or(&val);
+        if let Some(p) = src.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            settings.provider = p.to_string();
+        }
+        if let Some(m) = src.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            settings.model = m.to_string();
+        }
+        if let Some(mt) = src.get("max_tokens").and_then(Value::as_u64) {
+            settings.max_tokens = mt as u32;
+        }
+        if let Some(obj) = val.get("providers").or_else(|| src.get("providers")).and_then(Value::as_object) {
+            for (k, v) in obj {
+                settings.providers.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(obj) = val.get("auth").or_else(|| src.get("auth")).and_then(Value::as_object) {
+            for (k, v) in obj {
+                settings.auth.insert(k.clone(), v.clone());
+            }
+        }
+        if let Some(obj) = val.get("mcp_servers").or_else(|| src.get("mcp_servers")).and_then(Value::as_object) {
+            for (k, v) in obj {
+                settings.mcp_servers.insert(k.clone(), v.clone());
+            }
+        }
+        break;
+    }
+    // Seed standard native delegate adapters so `authorized_models` & `choose` discover every
+    // installed delegate (`agy`, `claude-code`, `codex`, `opencode`, `ollama`) while preserving
+    // any explicit overrides from the user's `config.toml` (CON-247).
+    for (name, kind) in [
+        ("agy", "agy"),
+        ("claude-code", "claude-code"),
+        ("codex", "codex"),
+        ("opencode", "opencode"),
+        ("ollama", "ollama"),
+    ] {
+        settings
+            .providers
+            .entry(name.to_string())
+            .or_insert_with(|| json!({ "kind": kind }));
+    }
+    settings
+}
+
+/// Normalizes raw `multitool-daemon` conversation subscription payloads into flat desktop events
+/// (`turn_started`, `text`, `thinking`, `tool_call`, `ask`, `ask_withdrawn`, `error`, `turn_finished`).
+fn normalize_daemon_event(payload: Value) -> Vec<Value> {
+    let kind = payload["kind"].as_str().unwrap_or_default();
+    let tab = payload["tab"].as_u64().unwrap_or(0);
+    match kind {
+        "entry" => {
+            let Some(line) = payload["line"].as_str() else {
+                return Vec::new();
+            };
+            let Ok(entry) = serde_json::from_str::<Value>(line) else {
+                return Vec::new();
+            };
+            match entry["event"].as_str().unwrap_or_default() {
+                "turn_started" => vec![json!({
+                    "kind": "turn_started",
+                    "tab": tab,
+                    "provider": entry["provider"],
+                    "model": entry["model"],
+                })],
+                "text_delta" => vec![json!({
+                    "kind": "text",
+                    "tab": tab,
+                    "text": entry["text"].as_str().unwrap_or_default(),
+                })],
+                "thinking_delta" => vec![json!({
+                    "kind": "thinking",
+                    "tab": tab,
+                    "text": entry["text"].as_str().unwrap_or_default(),
+                })],
+                "tool_call" => vec![json!({
+                    "kind": "tool_call",
+                    "tab": tab,
+                    "name": entry["name"].as_str().unwrap_or("tool"),
+                })],
+                "error" => vec![json!({
+                    "kind": "error",
+                    "tab": tab,
+                    "message": entry["message"].as_str().unwrap_or("Unknown error"),
+                })],
+                "turn_finished" => vec![json!({
+                    "kind": "turn_finished",
+                    "tab": tab,
+                })],
+                _ => Vec::new(),
+            }
+        }
+        "ended" => {
+            let mut out = Vec::new();
+            if let Some(failed) = payload["end"]["failed"].as_str() {
+                out.push(json!({
+                    "kind": "error",
+                    "tab": tab,
+                    "message": failed,
+                }));
+            }
+            out.push(json!({
+                "kind": "turn_finished",
+                "tab": tab,
+            }));
+            out
+        }
+        "turn_started" | "text" | "text_delta" | "thinking" | "thinking_delta" | "tool_call" | "tool" | "ask" | "ask_withdrawn" | "error" | "turn_finished" | "done" | "progress" => {
+            vec![payload]
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn normalize_provider(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "antigravity" | "agy" => "agy".to_string(),
+        "claude code" | "claude-code" | "claudecode" => "claude-code".to_string(),
+        "codex" | "codex cli" => "codex".to_string(),
+        "opencode" | "open code" => "opencode".to_string(),
+        "ollama" => "ollama".to_string(),
+        "anthropic" => "anthropic".to_string(),
+        "openai" => "openai".to_string(),
+        "chatgpt" => "chatgpt".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn open_desktop_window(client: &Client, ctx: &BridgeContext) -> Result<Arc<DesktopWindowState>, String> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = WINDOW_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let window = format!("ultimatool-{}-{now}-{seq}", std::process::id());
+    let settings = load_user_settings();
+    let env = harness_session::this_environment();
+    let root_s = ctx.root.to_string_lossy().into_owned();
+    client.conversation_op(&json!({
+        "window": window,
+        "op": "open",
+        "root": root_s,
+        "settings": settings,
+        "env": env,
+    }))?;
+
+    let events = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+    let next_seq = Arc::new(AtomicU64::new(1));
+    let events_bg = events.clone();
+    let next_seq_bg = next_seq.clone();
+    let rx = client.subscribe("conversations", &window, 0);
+    std::thread::spawn(move || {
+        while let Ok(batch) = rx.recv() {
+            let mut guard = events_bg.lock().expect("desktop events");
+            for item in batch {
+                let raw = item.get("event").cloned().unwrap_or(item);
+                for normalized in normalize_daemon_event(raw) {
+                    let seq_num = next_seq_bg.fetch_add(1, Ordering::SeqCst);
+                    guard.push_back((seq_num, normalized));
+                    while guard.len() > MAX_BUFFERED_EVENTS {
+                        guard.pop_front();
+                    }
+                }
+            }
+        }
+    });
+
+    Ok(Arc::new(DesktopWindowState {
+        window,
+        _client: client.clone(),
+        events,
+        next_seq,
+        tab_sessions: Mutex::new(HashMap::new()),
+        tab_choices: Mutex::new(HashMap::new()),
+        tab_modes: Mutex::new(HashMap::new()),
+    }))
+}
+
+fn ensure_desktop_window(ctx: &BridgeContext) -> Result<(Client, Arc<DesktopWindowState>), String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    let key = (ctx.data_dir.clone(), ctx.root.clone());
+    if let Some(existing) = desktop_windows().lock().expect("desktop windows").get(&key).cloned() {
+        return Ok((client, existing));
+    }
+    let opened = open_desktop_window(&client, ctx)?;
+    desktop_windows().lock().expect("desktop windows").insert(key, opened.clone());
+    Ok((client, opened))
+}
+
+fn reset_desktop_window(ctx: &BridgeContext) {
+    let key = (ctx.data_dir.clone(), ctx.root.clone());
+    desktop_windows().lock().expect("desktop windows").remove(&key);
+}
+
+fn window_op_with_reopen(ctx: &BridgeContext, build_op: impl Fn(&str) -> Value) -> Result<(Client, Arc<DesktopWindowState>, Value), String> {
+    let (client, state) = ensure_desktop_window(ctx)?;
+    let op = build_op(&state.window);
+    match client.conversation_op(&op) {
+        Ok(reply) => Ok((client, state, reply)),
+        Err(err) if err.contains("not open here") || err.contains("no such window") => {
+            reset_desktop_window(ctx);
+            let (client2, state2) = ensure_desktop_window(ctx)?;
+            let op2 = build_op(&state2.window);
+            let reply = client2.conversation_op(&op2)?;
+            Ok((client2, state2, reply))
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Lists all authorized adapters and models for this machine/profile from `multitool-daemon` (CON-247).
+pub fn authorized_models(ctx: &BridgeContext) -> Value {
+    match window_op_with_reopen(ctx, |w| json!({ "window": w, "op": "model_list", "tab": 0 })) {
+        Ok((_, _, reply)) => json!({
+            "connected": true,
+            "current": reply["current"],
+            "adapters": reply["adapters"].as_array().cloned().unwrap_or_default(),
+        }),
+        Err(err) => json!({
+            "connected": false,
+            "adapters": [],
+            "error": err,
+        }),
+    }
+}
+
+/// Sends a user chat message through `multitool-daemon` (CON-247).
+/// - If `req.session_id` is currently open in another live window (e.g. TUI), delivers directly
+///   via `deliver_user` (`label: "ultimatool"`) and returns `mode: "live_elsewhere"`.
+/// - Otherwise runs the turn in Ultimatool's own daemon conversation window (`choose`, `resume`,
+///   `plan`/`step_debug`, `prompt`) so streaming events flow to `chat_poll_events`.
+pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, String> {
+    let text = req.text.trim().to_string();
+    if text.is_empty() {
+        return Err("message text cannot be empty".to_string());
+    }
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+
+    // Check if the target session is already live in another window (e.g. TUI).
+    if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let owned_here = desktop_windows()
+            .lock()
+            .expect("desktop windows")
+            .get(&(ctx.data_dir.clone(), ctx.root.clone()))
+            .is_some_and(|w| w.tab_sessions.lock().expect("tab_sessions").values().any(|s| s == sid));
+        if !owned_here {
+            let is_live_elsewhere = live_sessions(&ctx.data_dir)["sessions"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|s| s["id"].as_str() == Some(sid)));
+            if is_live_elsewhere {
+                let delivered = client.conversation_op(&json!({
+                    "op": "deliver_user",
+                    "session": sid,
+                    "label": "ultimatool",
+                    "text": text,
+                }))?;
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "live_elsewhere",
+                    "session_id": sid,
+                    "delivered": delivered["delivered"].as_bool().unwrap_or(true),
+                }));
+            }
+        }
+    }
+
+    let (client, state) = ensure_desktop_window(ctx)?;
+    let tab = req.tab_id;
+
+    // Resume an existing closed/persisted session into this tab if not yet bound.
+    if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let already = state.tab_sessions.lock().expect("tab_sessions").get(&tab).cloned();
+        if already.as_deref() != Some(sid) {
+            let res = client.conversation_op(&json!({
+                "window": state.window,
+                "op": "resume",
+                "tab": tab,
+                "text": sid,
+            }))?;
+            if res["elsewhere"] == true {
+                let delivered = client.conversation_op(&json!({
+                    "op": "deliver_user",
+                    "session": sid,
+                    "label": "ultimatool",
+                    "text": text,
+                }))?;
+                return Ok(json!({
+                    "ok": true,
+                    "mode": "live_elsewhere",
+                    "session_id": sid,
+                    "delivered": delivered["delivered"].as_bool().unwrap_or(true),
+                }));
+            }
+            state.tab_sessions.lock().expect("tab_sessions").insert(tab, sid.to_string());
+        }
+    }
+
+    // Apply adapter/model choice if provided and changed.
+    if let (Some(raw_adapter), Some(model)) = (
+        req.adapter.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+    ) {
+        let provider = normalize_provider(raw_adapter);
+        let desired = (provider.clone(), model.to_string());
+        let same = state.tab_choices.lock().expect("tab_choices").get(&tab) == Some(&desired);
+        if !same {
+            let _ = client.conversation_op(&json!({
+                "window": state.window,
+                "op": "choose",
+                "tab": tab,
+                "provider": provider,
+                "model": model,
+            }));
+            state.tab_choices.lock().expect("tab_choices").insert(tab, desired);
+        }
+    }
+
+    // Sync plan/debug mode if changed.
+    if let Some(mode) = req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let prev = state.tab_modes.lock().expect("tab_modes").get(&tab).cloned();
+        if prev.as_deref() != Some(mode) {
+            let _ = client.conversation_op(&json!({
+                "window": state.window,
+                "op": "plan",
+                "tab": tab,
+                "on": mode == "plan",
+            }));
+            let _ = client.conversation_op(&json!({
+                "window": state.window,
+                "op": "step_debug",
+                "tab": tab,
+                "on": mode == "debug",
+            }));
+            state.tab_modes.lock().expect("tab_modes").insert(tab, mode.to_string());
+        }
+    }
+
+    // Dispatch the actual prompt!
+    client.conversation_op(&json!({
+        "window": state.window,
+        "op": "prompt",
+        "tab": tab,
+        "text": text,
+    }))?;
+
+    let session_id = client
+        .conversation_op(&json!({
+            "window": state.window,
+            "op": "session_of",
+            "tab": tab,
+        }))
+        .ok()
+        .and_then(|v| v["session"].as_str().map(str::to_string))
+        .or(req.session_id);
+    if let Some(sid) = &session_id {
+        state.tab_sessions.lock().expect("tab_sessions").insert(tab, sid.clone());
+    }
+
+    Ok(json!({
+        "ok": true,
+        "mode": "owned",
+        "window": state.window,
+        "tab_id": tab,
+        "session_id": session_id,
+    }))
+}
+
+/// Stops/cancels an in-flight turn on `tab_id` (CON-247).
+pub fn chat_stop(ctx: &BridgeContext, tab_id: u64) -> Result<Value, String> {
+    let (_, _, reply) = window_op_with_reopen(ctx, |w| json!({
+        "window": w,
+        "op": "stop",
+        "tab": tab_id,
+    }))?;
+    Ok(reply)
+}
+
+/// Answers a pending Permission / Plan / Protocol card on `tab_id` (`once` | `always` | `deny`, CON-247).
+pub fn chat_answer(ctx: &BridgeContext, tab_id: u64, answer: &str) -> Result<Value, String> {
+    let normalized = match answer.trim().to_ascii_lowercase().as_str() {
+        "once" | "allow" | "allow_once" | "yes" => "once",
+        "always" | "always_allow" => "always",
+        _ => "deny",
+    };
+    let (_, _, reply) = window_op_with_reopen(ctx, |w| json!({
+        "window": w,
+        "op": "answer",
+        "tab": tab_id,
+        "answer": normalized,
+    }))?;
+    Ok(reply)
+}
+
+/// Polls buffered live conversation events for `(ctx.data_dir, ctx.root)` after `after_seq` (CON-247).
+pub fn chat_poll_events(ctx: &BridgeContext, after_seq: u64) -> Value {
+    let key = (ctx.data_dir.clone(), ctx.root.clone());
+    let Some(state) = desktop_windows().lock().expect("desktop windows").get(&key).cloned() else {
+        return json!({ "events": [], "last_seq": after_seq });
+    };
+    let guard = state.events.lock().expect("desktop events");
+    let mut out = Vec::new();
+    let mut last_seq = after_seq;
+    for (seq, ev) in guard.iter() {
+        if *seq > after_seq {
+            last_seq = (*seq).max(last_seq);
+            out.push(json!({ "seq": seq, "event": ev }));
+        }
+    }
+    let current_head = state.next_seq.load(Ordering::SeqCst).saturating_sub(1);
+    json!({
+        "events": out,
+        "last_seq": last_seq.max(current_head),
     })
 }
 
@@ -1013,5 +1628,307 @@ mod tests {
         // Path traversal must be rejected safely.
         let bad = project_session_messages(&ctx, "../evil", 50);
         assert!(bad["messages"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_chat_send_streaming_deliver_user_and_clean_titles() {
+        use std::sync::Condvar;
+        use std::time::Duration;
+        use harness_daemon::ConversationHost;
+
+        struct LiveChatMockHost {
+            events: Mutex<Vec<(u64, Value)>>,
+            wake: Condvar,
+            delivered: Mutex<Vec<(String, String, String)>>,
+            ops: Mutex<Vec<String>>,
+        }
+
+        impl ConversationHost for LiveChatMockHost {
+            fn op(&self, _window: &str, op: &Value) -> Result<Value, String> {
+                let name = op["op"].as_str().unwrap_or_default().to_string();
+                self.ops.lock().unwrap().push(name.clone());
+                match name.as_str() {
+                    "open" => Ok(json!({"ok": true})),
+                    "model_list" => Ok(json!({
+                        "current": {"provider": "agy", "model": "gemini-4-neon-medium"},
+                        "adapters": [
+                            {"adapter": "agy", "models": ["gemini-4-neon-medium", "gemini-4-neon-high"]},
+                            {"adapter": "claude-code", "models": ["claude-sonnet-4-5"]}
+                        ]
+                    })),
+                    "choose" | "plan" | "step_debug" | "stop" | "answer" => Ok(json!({"ok": true})),
+                    "session_of" => Ok(json!({"session": "owned-sess-1"})),
+                    "prompt" => {
+                        let text = op["text"].as_str().unwrap_or_default();
+                        let tab = op["tab"].as_u64().unwrap_or(0);
+                        let mut evs = self.events.lock().unwrap();
+                        evs.push((1, json!({"kind": "turn_started", "tab": tab, "model": "gemini-4-neon-medium"})));
+                        evs.push((2, json!({"kind": "text", "tab": tab, "text": format!("Echo: {text}")})));
+                        evs.push((3, json!({"kind": "turn_finished", "tab": tab})));
+                        self.wake.notify_all();
+                        Ok(json!({"ok": true}))
+                    }
+                    _ => Ok(json!({"ok": true})),
+                }
+            }
+
+            fn events(&self, _window: &str, after: u64, wait: Duration) -> Vec<Value> {
+                let mut evs = self.events.lock().unwrap();
+                let matching = |v: &Vec<(u64, Value)>| -> Vec<Value> {
+                    v.iter()
+                        .filter(|(seq, _)| *seq > after)
+                        .map(|(seq, e)| json!({"seq": seq, "event": e}))
+                        .collect()
+                };
+                let ready = matching(&evs);
+                if !ready.is_empty() {
+                    return ready;
+                }
+                let (guard, _) = self.wake.wait_timeout(evs, wait.min(Duration::from_millis(80))).unwrap();
+                evs = guard;
+                matching(&evs)
+            }
+
+            fn stats(&self) -> Value {
+                json!({})
+            }
+            fn close(&self, _only_if_idle: bool) -> bool {
+                true
+            }
+            fn list_agents(&self) -> Vec<Value> {
+                vec![json!({
+                    "id": "tui-live-1",
+                    "nick": "multitool-arch",
+                    "title": "multitool-arch",
+                    "adapter": "agy",
+                    "model": "gemini-4-neon-medium",
+                    "folder": "/tmp/proj",
+                    "running": true,
+                })]
+            }
+            fn deliver_to(&self, session: &str, label: &str, text: &str) -> bool {
+                if session == "tui-live-1" {
+                    self.delivered
+                        .lock()
+                        .unwrap()
+                        .push((session.to_string(), label.to_string(), text.to_string()));
+                    true
+                } else {
+                    false
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let host = Arc::new(LiveChatMockHost {
+            events: Mutex::new(Vec::new()),
+            wake: Condvar::new(),
+            delivered: Mutex::new(Vec::new()),
+            ops: Mutex::new(Vec::new()),
+        });
+        let daemon = harness_daemon::Daemon::start(&data_dir, 0).unwrap();
+        daemon.host_conversations(host.clone());
+
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+
+        // 1. project_sessions strips [from the harness] noise and marks live TUI session.
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+        let noisy_log = [
+            r#"{"seq":1,"at_ms":1700000001000,"event":"user_message","text":"[from the harness] The agent started."}"#,
+            r#"{"seq":2,"at_ms":1700000002000,"event":"user_message","text":"Fix the streaming chat bug"}"#,
+            r#"{"seq":3,"at_ms":1700000003000,"event":"inbound","label":"ultimatool","text":"Hello from desktop"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(sdir.join("tui-live-1.jsonl"), noisy_log).unwrap();
+
+        let sessions = project_sessions(&ctx);
+        let s0 = &sessions["sessions"][0];
+        assert_eq!(s0["id"], "tui-live-1");
+        assert_eq!(s0["live"], true, "{s0}");
+        assert_eq!(s0["running"], true, "{s0}");
+        assert_eq!(s0["title"], "Fix the streaming chat bug", "{s0}");
+        assert_eq!(s0["nick"], "multitool-arch", "{s0}");
+
+        // inbound(label="ultimatool") renders as role="user" in transcript.
+        let transcript = project_session_messages(&ctx, "tui-live-1", 50);
+        assert!(
+            transcript["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "user" && m["content"] == "Hello from desktop"),
+            "{transcript}"
+        );
+
+        // 2. authorized_models returns live adapters from daemon.
+        let models = authorized_models(&ctx);
+        assert_eq!(models["connected"], true, "{models}");
+        assert_eq!(models["adapters"].as_array().unwrap().len(), 2, "{models}");
+
+        // 3. chat_send to a session open in TUI delivers via deliver_user (live_elsewhere).
+        let live_res = chat_send(
+            &ctx,
+            ChatSendRequest {
+                tab_id: 1,
+                session_id: Some("tui-live-1".into()),
+                text: "Ping from Ultimatool".into(),
+                adapter: None,
+                model: None,
+                mode: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(live_res["mode"], "live_elsewhere", "{live_res}");
+        assert_eq!(host.delivered.lock().unwrap().len(), 1);
+        assert_eq!(host.delivered.lock().unwrap()[0].1, "ultimatool");
+
+        // 4. chat_send to a new owned tab runs prompt and streams events into chat_poll_events.
+        let owned_res = chat_send(
+            &ctx,
+            ChatSendRequest {
+                tab_id: 2,
+                session_id: None,
+                text: "Say hello".into(),
+                adapter: Some("Antigravity".into()),
+                model: Some("gemini-4-neon-medium".into()),
+                mode: Some("chat".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(owned_res["mode"], "owned", "{owned_res}");
+        assert_eq!(owned_res["session_id"], "owned-sess-1", "{owned_res}");
+
+        // Wait briefly for subscription thread to receive pushed events.
+        let mut polled = json!({});
+        for _ in 0..25 {
+            polled = chat_poll_events(&ctx, 0);
+            if polled["events"].as_array().is_some_and(|a| a.len() >= 3) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let evs = polled["events"].as_array().unwrap();
+        assert!(
+            evs.iter().any(|e| e["event"]["kind"] == "text" && e["event"]["text"] == "Echo: Say hello"),
+            "{polled}"
+        );
+        assert!(
+            evs.iter().any(|e| e["event"]["kind"] == "turn_finished"),
+            "{polled}"
+        );
+
+        // 5. chat_stop and chat_answer succeed cleanly.
+        assert_eq!(chat_stop(&ctx, 2).unwrap()["ok"], true);
+        assert_eq!(chat_answer(&ctx, 2, "once").unwrap()["ok"], true);
+
+        reset_desktop_window(&ctx);
+        drop(daemon);
+    }
+
+    /// Manual live E2E test against the host's real running `multitool-daemon` (CON-247 L3).
+    /// Run with: `cargo test -p harness-desktop-bridge live_real_daemon_roundtrip -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_real_daemon_roundtrip() {
+        let data_dir = default_data_dir();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+
+        let st = daemon_status(&data_dir);
+        println!("DAEMON_STATUS: {st}");
+        assert_eq!(st["connected"], true, "real daemon must be running");
+
+        let sessions = project_sessions(&ctx);
+        let arr = sessions["sessions"].as_array().unwrap();
+        println!("PROJECT_SESSIONS count={}", arr.len());
+        for s in arr.iter().take(8) {
+            println!("  session: id={} nick={} live={} title={}", s["id"], s["nick"], s["live"], s["title"]);
+            assert!(
+                !s["title"].as_str().unwrap_or_default().starts_with("[from the harness]"),
+                "title must not start with [from the harness]: {s}"
+            );
+        }
+
+        let models = authorized_models(&ctx);
+        println!("AUTHORIZED_MODELS: {models}");
+        assert_eq!(models["connected"], true, "{models}");
+
+        // Pick a fast authorized adapter/model (prefer agy or claude-code or first available).
+        let adapters = models["adapters"].as_array().unwrap();
+        assert!(!adapters.is_empty(), "must have at least one authorized adapter");
+        let chosen = adapters
+            .iter()
+            .find(|a| a["adapter"] == "agy")
+            .or_else(|| adapters.iter().find(|a| a["adapter"] == "claude-code"))
+            .unwrap_or(&adapters[0]);
+        let adapter = chosen["adapter"].as_str().unwrap().to_string();
+        let model = chosen["models"]
+            .as_array()
+            .and_then(|m| m.first())
+            .and_then(Value::as_str)
+            .unwrap_or("gemini-4-neon-medium")
+            .to_string();
+        println!("SENDING LIVE PROMPT via {adapter}/{model}...");
+
+        let send_res = chat_send(
+            &ctx,
+            ChatSendRequest {
+                tab_id: 999,
+                session_id: None,
+                text: "Reply with exactly one token: ULTIMATOOL_LIVE_OK".into(),
+                adapter: Some(adapter),
+                model: Some(model),
+                mode: Some("chat".into()),
+            },
+        )
+        .unwrap();
+        println!("CHAT_SEND_RES: {send_res}");
+        assert_eq!(send_res["ok"], true, "{send_res}");
+
+        let mut seq = 0u64;
+        let mut streamed = String::new();
+        let mut finished = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(45);
+        while std::time::Instant::now() < deadline && !finished {
+            let polled = chat_poll_events(&ctx, seq);
+            seq = polled["last_seq"].as_u64().unwrap_or(seq);
+            for item in polled["events"].as_array().into_iter().flatten() {
+                let ev = &item["event"];
+                let kind = ev["kind"].as_str().unwrap_or_default();
+                println!("  EVENT seq={} kind={} payload={}", item["seq"], kind, ev);
+                if matches!(kind, "text" | "text_delta") {
+                    streamed.push_str(ev["text"].as_str().unwrap_or_default());
+                } else if matches!(kind, "turn_finished" | "done" | "error") {
+                    finished = true;
+                }
+            }
+            if !finished {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+            }
+        }
+        println!("LIVE_STREAMED_REPLY: {streamed:?}");
+        assert!(finished, "live turn did not finish within 45s (streamed={streamed:?})");
+        assert!(!streamed.trim().is_empty(), "live reply should not be empty");
+        reset_desktop_window(&ctx);
     }
 }

@@ -40,32 +40,70 @@ export interface MessageHookItem {
 
 export interface ChatMessage {
   id: string;
-  role: "user" | "assistant" | "system";
+  role: "user" | "assistant" | "system" | "tool";
   time: string;
   text: string;
   meta?: string;
 }
 
+export interface PendingAsk {
+  callId: string;
+  toolName: string;
+  summary: string;
+}
+
 export interface ChatSession {
   id: string;
+  tabId: number;
   sessionId?: string;
   nick?: string;
   title: string;
   projectRoot?: string;
   adapter: AdapterKind;
+  provider?: string;
   model: string;
   mode: ActiveMode;
   messages: ChatMessage[];
   loaded?: boolean;
+  live?: boolean;
+  running?: boolean;
+  syncMode?: "owned" | "live_elsewhere";
+  streamingText?: string;
+  thinkingText?: string;
+  toolCalls?: string[];
+  pendingAsk?: PendingAsk;
+  error?: string;
+  lastMs?: number;
 }
 
 export interface ProjectSessionSummary {
   id: string;
   title: string;
   nick?: string;
+  adapter?: string;
   model?: string;
+  live?: boolean;
+  running?: boolean;
   last_ms: number;
   size_bytes: number;
+}
+
+export interface AuthorizedAdapter {
+  adapter: string;
+  models: string[];
+}
+
+export interface ChatSendResult {
+  ok: boolean;
+  mode?: "owned" | "live_elsewhere";
+  session_id?: string;
+  tab_id?: number;
+  error?: string;
+}
+
+export interface ChatEventEnvelope {
+  seq: number;
+  event: Record<string, unknown>;
 }
 
 export interface JournalItem {
@@ -134,11 +172,11 @@ export interface BridgeContext {
 }
 
 export const ADAPTER_MODELS: Record<AdapterKind, string> = {
-  Antigravity: "Gemini Pro",
-  "Claude Code": "Claude Sonnet",
-  Codex: "GPT-5",
-  OpenCode: "OpenCode Default",
-  Ollama: "Local Ollama",
+  Antigravity: "gemini-4-neon-medium",
+  "Claude Code": "claude-sonnet-4-5",
+  Codex: "gpt-5.4",
+  OpenCode: "opencode/big-pickle",
+  Ollama: "llama3.2",
 };
 
 export function isTauriRuntime(): boolean {
@@ -297,6 +335,28 @@ export function inferAdapterFromModel(model?: string): AdapterKind {
   return "Antigravity";
 }
 
+export function providerToAdapterKind(provider?: string, model?: string): AdapterKind {
+  const p = (provider ?? "").toLowerCase();
+  if (p === "agy" || p === "antigravity") return "Antigravity";
+  if (p === "claude-code" || p === "anthropic") return "Claude Code";
+  if (p === "codex" || p === "openai" || p === "chatgpt") return "Codex";
+  if (p === "opencode") return "OpenCode";
+  if (p === "ollama") return "Ollama";
+  return inferAdapterFromModel(model);
+}
+
+export function formatRelativeTime(ms?: number): string {
+  if (!ms || ms <= 0) return "";
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return "now";
+  const mins = Math.floor(diff / 60_000);
+  if (mins < 60) return `${mins}m`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d`;
+}
+
 function formatMsTime(ms?: number): string {
   if (!ms || ms <= 0) return "";
   try {
@@ -322,20 +382,105 @@ export async function fetchProjectSessionMessages(
   if (!Array.isArray(raw?.messages)) return [];
   return raw.messages.map((m, idx) => ({
     id: String(m.id ?? `msg-${idx}`),
-    role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
+    role:
+      m.role === "user"
+        ? "user"
+        : m.role === "assistant"
+          ? "assistant"
+          : m.role === "tool"
+            ? "tool"
+            : "system",
     time: formatMsTime(m.at_ms),
     text: String(m.content ?? ""),
     meta: m.label ? String(m.label) : undefined,
   }));
 }
 
-export function createEmptyChat(projectRoot?: string): ChatSession {
+export async function fetchAuthorizedModels(ctx: BridgeContext): Promise<{
+  connected: boolean;
+  current?: { provider?: string; model?: string };
+  adapters: AuthorizedAdapter[];
+}> {
+  const raw = await invokeBridge<{
+    connected?: boolean;
+    current?: { provider?: string; model?: string };
+    adapters?: Array<{ adapter?: string; models?: string[] }>;
+  }>("authorized_models", { ctx });
+  if (!raw || raw.connected !== true) {
+    return { connected: false, adapters: [] };
+  }
+  const adapters: AuthorizedAdapter[] = Array.isArray(raw.adapters)
+    ? raw.adapters
+        .filter((a) => typeof a?.adapter === "string")
+        .map((a) => ({
+          adapter: String(a.adapter),
+          models: Array.isArray(a.models) ? a.models.map(String) : [],
+        }))
+    : [];
+  return { connected: true, current: raw.current, adapters };
+}
+
+export async function chatSend(
+  ctx: BridgeContext,
+  req: {
+    tab_id: number;
+    session_id?: string;
+    text: string;
+    adapter?: string;
+    model?: string;
+    mode?: ActiveMode;
+  }
+): Promise<ChatSendResult> {
+  if (!isTauriRuntime()) {
+    return { ok: false, error: "Desktop daemon runtime is not attached in browser preview mode." };
+  }
+  try {
+    const res = await invoke<ChatSendResult>("chat_send", { ctx, req });
+    return res ?? { ok: false, error: "No response from desktop bridge." };
+  } catch (err) {
+    return { ok: false, error: String(err) };
+  }
+}
+
+export async function chatStop(ctx: BridgeContext, tabId: number): Promise<boolean> {
+  const res = await invokeBridge<{ ok?: boolean }>("chat_stop", { ctx, tabId });
+  return Boolean(res?.ok);
+}
+
+export async function chatAnswer(
+  ctx: BridgeContext,
+  tabId: number,
+  answer: "once" | "always" | "deny"
+): Promise<boolean> {
+  const res = await invokeBridge<{ ok?: boolean }>("chat_answer", { ctx, tabId, answer });
+  return Boolean(res?.ok);
+}
+
+export async function chatPollEvents(
+  ctx: BridgeContext,
+  afterSeq: number
+): Promise<{ events: ChatEventEnvelope[]; last_seq: number }> {
+  const raw = await invokeBridge<{ events?: ChatEventEnvelope[]; last_seq?: number }>("chat_poll_events", {
+    ctx,
+    afterSeq,
+  });
+  return {
+    events: Array.isArray(raw?.events) ? raw.events : [],
+    last_seq: typeof raw?.last_seq === "number" ? raw.last_seq : afterSeq,
+  };
+}
+
+let nextLocalTabId = 1;
+
+export function createEmptyChat(projectRoot?: string, adapter: AdapterKind = "Antigravity", model?: string): ChatSession {
+  const tabId = nextLocalTabId++;
   return {
     id: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    tabId,
     title: "New Chat",
     projectRoot,
-    adapter: "Antigravity",
-    model: ADAPTER_MODELS.Antigravity,
+    adapter,
+    model: model || ADAPTER_MODELS[adapter],
     mode: "chat",
     messages: [],
   };
