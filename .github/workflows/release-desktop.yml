@@ -130,7 +130,7 @@ jobs:
       - name: Create atomic GitHub Release for Harness Ultimatool
         run: |
           ls -la desktop-bundles
-          (cd desktop-bundles && sha256sum * > SHA256SUMS.txt)
+          (cd desktop-bundles && sha256sum -- * > SHA256SUMS.txt)
           tag="ultimatool-v$VERSION"
           {
             echo "# Harness Ultimatool $VERSION"
