@@ -1,3 +1,5 @@
+import { invoke } from "@tauri-apps/api/core";
+
 export type AdapterKind = "Antigravity" | "Claude Code" | "Codex" | "OpenCode" | "Ollama";
 export type ActiveMode = "chat" | "plan" | "debug";
 export type HookScope = "session" | "project" | "global";
@@ -46,12 +48,24 @@ export interface ChatMessage {
 
 export interface ChatSession {
   id: string;
+  sessionId?: string;
+  nick?: string;
   title: string;
   projectRoot?: string;
   adapter: AdapterKind;
   model: string;
   mode: ActiveMode;
   messages: ChatMessage[];
+  loaded?: boolean;
+}
+
+export interface ProjectSessionSummary {
+  id: string;
+  title: string;
+  nick?: string;
+  model?: string;
+  last_ms: number;
+  size_bytes: number;
 }
 
 export interface JournalItem {
@@ -134,7 +148,6 @@ export function isTauriRuntime(): boolean {
 export async function invokeBridge<T>(command: string, args?: Record<string, unknown>): Promise<T | null> {
   if (!isTauriRuntime()) return null;
   try {
-    const { invoke } = await import("@tauri-apps/api/core");
     return await invoke<T>(command, args);
   } catch {
     return null;
@@ -273,6 +286,47 @@ export async function createHookBridge(ctx: BridgeContext, hook: MessageHookItem
 export async function deleteHookBridge(ctx: BridgeContext, name: string, scope: HookScope): Promise<boolean> {
   const res = await invokeBridge<{ ok?: boolean }>("hooks_delete", { ctx, name, scope });
   return Boolean(res?.ok);
+}
+
+export function inferAdapterFromModel(model?: string): AdapterKind {
+  const m = (model ?? "").toLowerCase();
+  if (m.includes("claude")) return "Claude Code";
+  if (m.includes("gpt") || m.includes("codex") || m.includes("o3") || m.includes("o4")) return "Codex";
+  if (m.includes("opencode")) return "OpenCode";
+  if (m.includes("ollama") || m.includes("llama") || m.includes("qwen") || m.includes("deepseek")) return "Ollama";
+  return "Antigravity";
+}
+
+function formatMsTime(ms?: number): string {
+  if (!ms || ms <= 0) return "";
+  try {
+    return new Date(ms).toTimeString().slice(0, 5);
+  } catch {
+    return "";
+  }
+}
+
+export async function fetchProjectSessions(ctx: BridgeContext): Promise<ProjectSessionSummary[]> {
+  const raw = await invokeBridge<{ sessions?: ProjectSessionSummary[] }>("project_sessions", { ctx });
+  return Array.isArray(raw?.sessions) ? raw.sessions : [];
+}
+
+export async function fetchProjectSessionMessages(
+  ctx: BridgeContext,
+  sessionId: string,
+  limit = 150
+): Promise<ChatMessage[]> {
+  const raw = await invokeBridge<{
+    messages?: Array<{ id?: string; role?: string; content?: string; label?: string; at_ms?: number }>;
+  }>("project_session_messages", { ctx, sessionId, limit });
+  if (!Array.isArray(raw?.messages)) return [];
+  return raw.messages.map((m, idx) => ({
+    id: String(m.id ?? `msg-${idx}`),
+    role: m.role === "user" ? "user" : m.role === "assistant" ? "assistant" : "system",
+    time: formatMsTime(m.at_ms),
+    text: String(m.content ?? ""),
+    meta: m.label ? String(m.label) : undefined,
+  }));
 }
 
 export function createEmptyChat(projectRoot?: string): ChatSession {

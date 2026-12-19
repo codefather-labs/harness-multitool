@@ -19,7 +19,10 @@ import {
   fetchDashboardSnapshot,
   fetchGraphMaps,
   fetchHooks,
+  fetchProjectSessionMessages,
+  fetchProjectSessions,
   getDefaultDataDir,
+  inferAdapterFromModel,
   inspectProject,
   isTauriRuntime,
   pickProjectFolder,
@@ -113,10 +116,11 @@ export default function App() {
       return;
     }
     const ctx = { data_dir: dataDir, root: activeProject.root };
-    const [dash, graphMaps, loadedHooks] = await Promise.all([
+    const [dash, graphMaps, loadedHooks, loadedSessions] = await Promise.all([
       fetchDashboardSnapshot(ctx),
       fetchGraphMaps(ctx),
       fetchHooks(ctx),
+      fetchProjectSessions(ctx),
     ]);
     setDaemon((prev) => ({ ...prev, connected: dash.connected }));
     setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
@@ -125,7 +129,62 @@ export default function App() {
     setMonitorsCount(dash.monitorsCount);
     setVerifierGate(dash.verifierGate);
     setHooks(loadedHooks);
+
+    if (loadedSessions.length > 0) {
+      const firstSession = loadedSessions[0];
+      const firstMessages = await fetchProjectSessionMessages(ctx, firstSession.id, 150);
+      const mapped: ChatSession[] = loadedSessions.map((s, idx) => {
+        const adapter = inferAdapterFromModel(s.model);
+        return {
+          id: `session:${s.id}`,
+          sessionId: s.id,
+          nick: s.nick,
+          title: s.nick ? `${s.nick} · ${s.title}` : s.title,
+          projectRoot: activeProject.root,
+          adapter,
+          model: s.model || ADAPTER_MODELS[adapter],
+          mode: "chat",
+          messages: idx === 0 ? firstMessages : [],
+          loaded: idx === 0,
+        };
+      });
+      setChats((prev) => {
+        const localOnly = prev.filter((c) => !c.sessionId && (c.messages.length > 0 || c.projectRoot !== activeProject.root));
+        const byId = new Map(prev.map((c) => [c.id, c]));
+        const merged = mapped.map((m) => {
+          const existing = byId.get(m.id);
+          if (existing && existing.loaded && !m.loaded) {
+            return { ...m, messages: existing.messages, loaded: true };
+          }
+          return m;
+        });
+        return [...merged, ...localOnly];
+      });
+      setActiveChatId((current) => {
+        if (current.startsWith("session:") && loadedSessions.some((s) => `session:${s.id}` === current)) {
+          return current;
+        }
+        return `session:${firstSession.id}`;
+      });
+    }
   }, [activeProject, dataDir]);
+
+  const handleSelectChat = useCallback(
+    async (chatId: string) => {
+      setActiveChatId(chatId);
+      const target = chats.find((c) => c.id === chatId);
+      if (!target?.sessionId || target.loaded || !activeProject || !dataDir) return;
+      const msgs = await fetchProjectSessionMessages(
+        { data_dir: dataDir, root: activeProject.root },
+        target.sessionId,
+        150
+      );
+      setChats((prev) =>
+        prev.map((c) => (c.id === chatId ? { ...c, messages: msgs, loaded: true } : c))
+      );
+    },
+    [chats, activeProject, dataDir]
+  );
 
   useEffect(() => {
     void refreshProjectData();
@@ -316,7 +375,7 @@ export default function App() {
             hooks={hooks}
             journal={journal}
             verifierGate={verifierGate}
-            onSelectChat={setActiveChatId}
+            onSelectChat={(id) => void handleSelectChat(id)}
             onNewChat={handleNewChat}
             onDeleteChat={handleDeleteChat}
             onOpenProject={handleOpenProject}

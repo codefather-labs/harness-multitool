@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>dev.ultimatool.harness</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>MIT</project_license>
+  <name>Harness Ultimatool</name>
+  <summary>Native desktop workspace for autonomous coding agents</summary>
+  <description>
+    <p>
+      Harness Ultimatool is the cross-platform native desktop workspace for Claude Code,
+      Codex, Antigravity, OpenCode, and Ollama with shared .harness project contracts,
+      live conversation history, Knowledge Graph, Built-In Dashboard, and Verifier-Subagent Gates.
+    </p>
+  </description>
+  <launchable type="desktop-id">Harness Ultimatool.desktop</launchable>
+  <url type="homepage">https://ultimatool.dev</url>
+  <url type="bugtracker">https://github.com/codefather-labs/harness-multitool/issues</url>
+  <developer id="dev.codefather">
+    <name>Codefather Labs</name>
+  </developer>
+  <categories>
+    <category>Development</category>
+  </categories>
+  <content_rating type="oars-1.1" />
+</component>

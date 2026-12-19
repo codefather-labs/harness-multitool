@@ -28,12 +28,26 @@
   "bundle": {
     "active": true,
     "targets": "all",
+    "category": "DeveloperTool",
+    "publisher": "Codefather Labs",
+    "homepage": "https://ultimatool.dev",
+    "shortDescription": "Native desktop workspace for autonomous coding agents",
+    "longDescription": "Harness Ultimatool is the cross-platform native desktop workspace for Claude Code, Codex, Antigravity, OpenCode, and Ollama with shared .harness project contracts.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.ico",
       "icons/icon.png"
-    ]
+    ],
+    "linux": {
+      "deb": {
+        "section": "devel",
+        "priority": "optional",
+        "files": {
+          "/usr/share/metainfo/dev.ultimatool.harness.metainfo.xml": "metainfo/dev.ultimatool.harness.metainfo.xml"
+        }
+      }
+    }
   }
 }

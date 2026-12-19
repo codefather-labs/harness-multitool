@@ -72,6 +72,16 @@ fn inspect_project(root: PathBuf) -> Value {
 }
 
 #[tauri::command]
+fn project_sessions(ctx: BridgeContext) -> Value {
+    harness_desktop_bridge::project_sessions(&ctx)
+}
+
+#[tauri::command]
+fn project_session_messages(ctx: BridgeContext, session_id: String, limit: Option<usize>) -> Value {
+    harness_desktop_bridge::project_session_messages(&ctx, &session_id, limit.unwrap_or(150))
+}
+
+#[tauri::command]
 fn pick_project_folder() -> Option<Value> {
     let picked = rfd::FileDialog::new()
         .set_title("Open Project Folder (.harness or any directory)")
@@ -97,6 +107,8 @@ pub fn run() {
             verifier_gate_status,
             default_data_dir,
             inspect_project,
+            project_sessions,
+            project_session_messages,
             pick_project_folder,
         ])
         .run(tauri::generate_context!())

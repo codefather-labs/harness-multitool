@@ -5,7 +5,7 @@
 //! (`MULTITOOL_DEBUG_MODE=1`) in a GTK/WebKit-free workspace crate so every command is unit- and
 //! integration-tested against a real loopback `harness_daemon::Daemon` on any host.
 
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -353,6 +353,280 @@ pub fn inspect_project(root: &Path) -> Value {
     })
 }
 
+fn read_head_and_tail_lines(path: &Path, head_bytes: u64, tail_bytes: u64) -> Vec<String> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    if len == 0 {
+        return Vec::new();
+    }
+    if len <= head_bytes.saturating_add(tail_bytes) {
+        let mut buf = Vec::with_capacity(len as usize);
+        if file.read_to_end(&mut buf).is_err() {
+            return Vec::new();
+        }
+        return String::from_utf8_lossy(&buf).lines().map(str::to_string).collect();
+    }
+    let mut lines = Vec::new();
+    let mut head = vec![0u8; head_bytes as usize];
+    if let Ok(n) = file.read(&mut head) {
+        head.truncate(n);
+        if let Some(end) = head.iter().rposition(|b| *b == b'\n') {
+            lines.extend(String::from_utf8_lossy(&head[..end]).lines().map(str::to_string));
+        }
+    }
+    let start = len.saturating_sub(tail_bytes);
+    if file.seek(SeekFrom::Start(start)).is_ok() {
+        let mut tail = Vec::with_capacity(tail_bytes as usize);
+        if file.read_to_end(&mut tail).is_ok() {
+            let slice = match tail.iter().position(|b| *b == b'\n') {
+                Some(first_nl) => &tail[first_nl + 1..],
+                None => &tail[..],
+            };
+            lines.extend(String::from_utf8_lossy(slice).lines().map(str::to_string));
+        }
+    }
+    lines
+}
+
+fn read_tail_lines(path: &Path, tail_bytes: u64) -> (Vec<String>, bool) {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (Vec::new(), false);
+    };
+    let len = file.metadata().map_or(0, |m| m.len());
+    if len == 0 {
+        return (Vec::new(), false);
+    }
+    let truncated = len > tail_bytes;
+    let start = len.saturating_sub(tail_bytes);
+    if start > 0 && file.seek(SeekFrom::Start(start)).is_err() {
+        return (Vec::new(), false);
+    }
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return (Vec::new(), false);
+    }
+    let slice = if truncated {
+        match buf.iter().position(|b| *b == b'\n') {
+            Some(first_nl) => &buf[first_nl + 1..],
+            None => &buf[..],
+        }
+    } else {
+        &buf[..]
+    };
+    (String::from_utf8_lossy(slice).lines().map(str::to_string).collect(), truncated)
+}
+
+/// Lists real `multitool` conversations stored for `ctx.root` (CON-246 amended), using bounded
+/// head+tail reads so 100+ MB session logs load instantaneously without blocking the UI.
+pub fn project_sessions(ctx: &BridgeContext) -> Value {
+    use harness_api::event::Event;
+
+    let root_s = ctx.root.to_string_lossy();
+    let dir = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &root_s);
+
+    #[derive(Default)]
+    struct Summary {
+        id: String,
+        first: Option<String>,
+        named: Option<String>,
+        imported: Option<String>,
+        imported_title: Option<String>,
+        linked: bool,
+        model: Option<String>,
+        nick: Option<String>,
+        last_ms: u64,
+        size_bytes: u64,
+    }
+
+    let mut summaries: Vec<Summary> = Vec::new();
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(id) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        let mtime_ms = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_millis() as u64);
+
+        let mut s = Summary {
+            id: id.to_string(),
+            last_ms: mtime_ms,
+            size_bytes: meta.len(),
+            ..Default::default()
+        };
+        for line in read_head_and_tail_lines(&path, 128 * 1024, 128 * 1024) {
+            let Ok(log_entry) = harness_api::event::from_line(&line) else {
+                continue;
+            };
+            if log_entry.at_ms > s.last_ms {
+                s.last_ms = log_entry.at_ms;
+            }
+            match log_entry.event {
+                Event::UserMessage { text } => {
+                    if s.first.is_none() {
+                        let candidate = harness_api::event::telling_words(&text)
+                            .unwrap_or_else(|| text.lines().next().unwrap_or_default().to_string());
+                        if !candidate.trim().is_empty() {
+                            s.first = Some(candidate);
+                        }
+                    }
+                }
+                Event::Edited { title, .. } if !title.is_empty() => s.named = Some(title),
+                Event::ConversationImported { id: imp_id, title, .. } => {
+                    if s.imported.is_none() {
+                        s.imported = Some(imp_id.clone());
+                        if !title.is_empty() && title != imp_id {
+                            s.imported_title = Some(title);
+                        }
+                    }
+                }
+                Event::FormSynced { .. } => s.linked = true,
+                Event::TurnStarted { model, .. } => s.model = Some(model),
+                Event::AgentName { name, .. } => s.nick = Some(name),
+                _ => {}
+            }
+        }
+        summaries.push(s);
+    }
+
+    let linked_imports: Vec<String> = summaries
+        .iter()
+        .filter(|s| s.linked)
+        .filter_map(|s| s.imported.clone())
+        .collect();
+
+    let mut sessions: Vec<Value> = summaries
+        .into_iter()
+        .filter(|s| s.linked || s.imported.as_ref().is_none_or(|i| !linked_imports.contains(i)))
+        .filter_map(|s| {
+            let raw_title = s
+                .named
+                .or(s.imported_title)
+                .or(s.first)
+                .or_else(|| s.nick.clone())?;
+            let compact = raw_title.split_whitespace().collect::<Vec<_>>().join(" ");
+            let cut: String = compact.chars().take(80).collect();
+            let title = if cut.chars().count() < compact.chars().count() {
+                format!("{cut}…")
+            } else {
+                cut
+            };
+            Some(json!({
+                "id": s.id,
+                "title": title,
+                "nick": s.nick,
+                "model": s.model,
+                "last_ms": s.last_ms,
+                "size_bytes": s.size_bytes,
+            }))
+        })
+        .collect();
+
+    sessions.sort_by(|a, b| {
+        let am = a["last_ms"].as_u64().unwrap_or(0);
+        let bm = b["last_ms"].as_u64().unwrap_or(0);
+        bm.cmp(&am)
+    });
+
+    json!({
+        "sessions": sessions,
+        "sessions_dir": dir.to_string_lossy(),
+    })
+}
+
+/// Reads the recent conversation transcript for a specific `session_id` of `ctx.root` (CON-246
+/// amended), reusing `harness_daemon::project_dash::conversation_items` with a bounded tail read.
+pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: usize) -> Value {
+    if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.contains("..") {
+        return json!({ "session_id": session_id, "messages": [], "truncated": false });
+    }
+    let root_s = ctx.root.to_string_lossy();
+    let path = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &root_s)
+        .join(format!("{session_id}.jsonl"));
+    if !path.is_file() {
+        return json!({ "session_id": session_id, "messages": [], "truncated": false });
+    }
+
+    let (lines, file_truncated) = read_tail_lines(&path, 2 * 1024 * 1024);
+    let items = harness_daemon::project_dash::conversation_items(&lines);
+    let cap = limit.clamp(1, 500);
+
+    let mut messages: Vec<Value> = Vec::new();
+    for (idx, item) in items.into_iter().enumerate() {
+        let kind = item["k"].as_str().unwrap_or_default();
+        match kind {
+            "user" => {
+                let text = item["t"].as_str().unwrap_or_default().trim();
+                if !text.is_empty() {
+                    messages.push(json!({
+                        "id": format!("u-{idx}"),
+                        "role": "user",
+                        "content": text,
+                        "at_ms": item["at"].as_u64().unwrap_or(0),
+                    }));
+                }
+            }
+            "text" => {
+                let text = item["t"].as_str().unwrap_or_default().trim();
+                if !text.is_empty() {
+                    messages.push(json!({
+                        "id": format!("a-{idx}"),
+                        "role": "assistant",
+                        "content": text,
+                        "at_ms": 0,
+                    }));
+                }
+            }
+            "inbound" | "notice" => {
+                let text = item["t"].as_str().unwrap_or_default().trim();
+                let label = item["label"].as_str().unwrap_or(kind);
+                if !text.is_empty() {
+                    messages.push(json!({
+                        "id": format!("s-{idx}"),
+                        "role": "system",
+                        "label": label,
+                        "content": format!("[{label}] {text}"),
+                        "at_ms": item["at"].as_u64().unwrap_or(0),
+                    }));
+                }
+            }
+            "error" => {
+                let text = item["t"].as_str().unwrap_or_default().trim();
+                if !text.is_empty() {
+                    messages.push(json!({
+                        "id": format!("e-{idx}"),
+                        "role": "system",
+                        "label": "error",
+                        "content": format!("[error] {text}"),
+                        "at_ms": 0,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let extra_truncated = messages.len() > cap;
+    if extra_truncated {
+        let drop_n = messages.len() - cap;
+        messages.drain(..drop_n);
+    }
+
+    json!({
+        "session_id": session_id,
+        "messages": messages,
+        "truncated": file_truncated || extra_truncated,
+    })
+}
+
 /// Live terminal Verifier-Subagent Gate status for the project (CON-244), queried directly from
 /// `multitool-daemon`'s `plan_pipeline_status` (`all_project: true`).
 pub fn verifier_gate_status(ctx: &BridgeContext) -> Value {
@@ -690,5 +964,54 @@ mod tests {
         assert_eq!(h["has_protocols"], true);
 
         assert!(!default_data_dir().to_string_lossy().is_empty());
+    }
+
+    #[test]
+    fn project_sessions_and_messages_read_real_jsonl_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("my-project");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+
+        let log = [
+            r#"{"seq":1,"at_ms":1700000001000,"event":"agent_name","name":"dev-agent","by":"agent"}"#,
+            r#"{"seq":2,"at_ms":1700000002000,"event":"turn_started","turn":1,"provider":"anthropic","model":"claude-sonnet-4-5"}"#,
+            r#"{"seq":3,"at_ms":1700000003000,"event":"user_message","text":"Build the auth module"}"#,
+            r#"{"seq":4,"at_ms":1700000004000,"event":"text_delta","text":"Implementing auth module now."}"#,
+            r#"{"seq":5,"at_ms":1700000005000,"event":"inbound","label":"ci","text":"tests passed"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(sdir.join("sess-1.jsonl"), log).unwrap();
+
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+        let list = project_sessions(&ctx);
+        let arr = list["sessions"].as_array().unwrap();
+        assert_eq!(arr.len(), 1, "{list}");
+        assert_eq!(arr[0]["id"], "sess-1");
+        assert_eq!(arr[0]["nick"], "dev-agent");
+        assert_eq!(arr[0]["model"], "claude-sonnet-4-5");
+        assert!(arr[0]["title"].as_str().unwrap().contains("Build"));
+
+        let transcript = project_session_messages(&ctx, "sess-1", 50);
+        let msgs = transcript["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3, "{transcript}");
+        assert_eq!(msgs[0]["role"], "user");
+        assert_eq!(msgs[0]["content"], "Build the auth module");
+        assert_eq!(msgs[1]["role"], "assistant");
+        assert_eq!(msgs[1]["content"], "Implementing auth module now.");
+        assert_eq!(msgs[2]["role"], "system");
+        assert!(msgs[2]["content"].as_str().unwrap().contains("tests passed"));
+
+        // Path traversal must be rejected safely.
+        let bad = project_session_messages(&ctx, "../evil", 50);
+        assert!(bad["messages"].as_array().unwrap().is_empty());
     }
 }
