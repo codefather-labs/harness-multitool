@@ -1,0 +1,41 @@
+# Harness Ultimatool — Native Desktop Application (CON-243)
+
+**Harness Ultimatool** (`apps/ultimatool/`) is the official cross-platform native desktop edition of `harness-multitool` for **macOS** (`.dmg`), **Windows** (`.msi` / `.exe`), and **Linux** (`.AppImage` / `.deb`), inspired by the **Ultimatool constellation** (7-star amber-and-cyan `"U"` emblem).
+
+## Architecture (Zero Duplicated Logic)
+
+- **`crates/desktop-bridge/`** — Pure-Rust workspace crate (zero GTK/WebKit dependencies, tested on every CI host via `cargo test -p harness-desktop-bridge`). Wraps `harness-daemon::client::Client`, `harness-session::message_hooks`, and `harness-session::protocols` for daemon status, Built-In Native Project Dashboard aggregation, Knowledge Graph snapshots, Message Hooks CRUD, Protocol listing, session RPCs, Chrome Bridge status, monitors, and an env-gated debug router (`MULTITOOL_DEBUG_MODE=1`).
+- **`apps/ultimatool/src-tauri/`** — Thin Tauri v2 native shell (`dev.ultimatool.harness`) exposing `crates/desktop-bridge` commands to the WebView. Excluded from the root Cargo workspace default members so CLI/daemon builds remain GTK-free.
+- **`apps/ultimatool/src/`** — React 19 + TypeScript + Vite 6 + Vitest UI implementing:
+  - **Dark (Obsidian Starlight)**, **Light (Daylight Alabaster)**, and **System** (`prefers-color-scheme`) themes (`src/styles/tokens.css`, `src/lib/theme.ts`).
+  - **Launch Splash & Startup Home** (`CON-224` feature slideshow, filterable Recent Sessions across all 5 adapters).
+  - **Main Multi-Tab Workspace** (`Antigravity`, `Claude Code`, `Codex`, `OpenCode`, `Ollama` + own loop, diffs, framed `HOOK` / `CALLBACK` / `PROTOCOL` cards, docked composer, live Mind Map + Journal inspector).
+  - **Built-In Native Project Dashboard** embedded directly inside Harness Ultimatool (KPIs, 3-column Journal Kanban `Pending` / `In Progress` / `Verified`, live daemon activity feed, interactive mini-graph, optional Public Tunnel toggle — zero external Chrome tab required).
+  - **Interactive Knowledge Graph** (`Flowchart`, `Mind Map`, `Journal` views with zoomable Bezier SVG canvas and detail drawer).
+  - **All Interactive Overlays & 8-Kind Notifications** (`PermissionModal`, `LeaveModal` CON-181, `PlanAskModal`, `ChatEditorModal` CON-189, `OrchestraRoomPanel` CON-203, all 8 `InboundKind` toast/card variants + status banners).
+  - **16-Section Settings Control Center** (`Provider` + 3-tier `Prompt Load`, `Tools` Chrome Bridge + MCP Sync, `Telegram` Master-Slave Failover Mesh CON-241, `Theme`, `Journal` SQLite/Postgres/Neo4j + GitHub/ClickUp/Jira/Asana, `Games` Texas Hold'em, `Pipelines`, plus live **Message Hooks Manager** CON-242).
+
+## Visual Reference Library
+
+All 12 approved visual design mockups live in `docs/design/desktop/`:
+`01-main-workspace.jpg` through `12-ultimatool-splash-screen.jpg`.
+
+## Local Development & Verification
+
+```bash
+# Pure-Rust daemon bridge integration tests (no GTK needed)
+cargo test -p harness-desktop-bridge
+
+# Frontend unit & component tests + production build
+cd apps/ultimatool
+npm install
+npm run test
+npm run build
+
+# Run native Tauri v2 desktop app (requires WebKitGTK 4.1 on Linux, Xcode on macOS, WebView2 on Windows)
+npx @tauri-apps/cli@2 dev
+```
+
+## Cross-Platform Release CI
+
+`.github/workflows/release-desktop.yml` builds native `.dmg`, `.msi`, and `.AppImage`/`.deb` installers via `tauri-apps/tauri-action` on `macos-15`, `windows-latest`, and `ubuntu-24.04`.

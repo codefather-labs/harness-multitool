@@ -1255,6 +1255,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-desktop-bridge"
+version = "0.1.0-dev"
+dependencies = [
+ "harness-api",
+ "harness-daemon",
+ "harness-session",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "harness-docs-mirror"
 version = "0.1.0-dev"
 dependencies = [
