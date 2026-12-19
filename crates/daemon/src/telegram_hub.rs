@@ -9,13 +9,15 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use harness_api::Secret;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -23,6 +25,10 @@ use crate::ws;
 
 /// WebSocket path served by the Master Hub.
 pub const PATH: &str = "/telegram/hub";
+/// Default TCP port for the Master Hub WebSocket server (CON-239, CON-241).
+pub const DEFAULT_PORT: u16 = 40726;
+/// Default listen address when promoting to Master Hub (CON-241).
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:40726";
 /// Keepalive ping interval to prevent idle NAT/proxy disconnects.
 const PING_EVERY: Duration = Duration::from_secs(25);
 /// Per-peer bounded queue so a slow or dead peer never stalls the Master's poll loop.
@@ -33,6 +39,121 @@ const MAX_FRAME_BYTES: u64 = 4 << 20;
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
 /// Interval between local agent roster diff checks.
 const SYNC_EVERY: Duration = Duration::from_secs(1);
+
+/// One node in the Master-Slave failover mesh (CON-241).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshPeer {
+    pub node: String,
+    pub url: String,
+    #[serde(default)]
+    pub started_at_ms: u64,
+}
+
+/// Persisted and broadcast cluster topology (CON-241).
+/// `peers` is deterministically sorted by `started_at_ms` DESC, `node` ASC so every surviving
+/// Slave agrees on Candidate #1 (the most recently started Slave).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MeshTopology {
+    #[serde(default)]
+    pub epoch: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub master: Option<MeshPeer>,
+    #[serde(default)]
+    pub peers: Vec<MeshPeer>,
+}
+
+/// Sorts and deduplicates peers deterministically: highest `started_at_ms` first, tie-broken by
+/// lowercase `node` ascending.
+pub fn sort_failover_peers(peers: &mut Vec<MeshPeer>) {
+    let mut by_node: HashMap<String, MeshPeer> = HashMap::new();
+    for p in peers.drain(..) {
+        let key = p.node.to_ascii_lowercase();
+        match by_node.get(&key) {
+            Some(existing) if existing.started_at_ms > p.started_at_ms => {}
+            _ => {
+                by_node.insert(key, p);
+            }
+        }
+    }
+    *peers = by_node.into_values().collect();
+    peers.sort_by(|a, b| {
+        b.started_at_ms
+            .cmp(&a.started_at_ms)
+            .then_with(|| a.node.to_ascii_lowercase().cmp(&b.node.to_ascii_lowercase()))
+    });
+}
+
+/// Loads `<dir>/mesh_peers.json` if present; returns empty topology on missing/invalid file.
+pub fn load_topology(dir: &Path) -> MeshTopology {
+    std::fs::read_to_string(dir.join("mesh_peers.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<MeshTopology>(&s).ok())
+        .unwrap_or_default()
+}
+
+/// Atomically persists `<dir>/mesh_peers.json`.
+pub fn save_topology(dir: &Path, topo: &MeshTopology) {
+    let _ = std::fs::create_dir_all(dir);
+    let path = dir.join("mesh_peers.json");
+    let tmp = dir.join(format!("mesh_peers.json.{}.tmp", std::process::id()));
+    if let Ok(text) = serde_json::to_string_pretty(topo)
+        && std::fs::write(&tmp, text).is_ok()
+    {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Detects a LAN-reachable WebSocket URL (`ws://<ip>:<port>/telegram/hub`) for `listen`.
+/// Uses the UDP route-lookup trick (zero packets sent) when `listen` binds `0.0.0.0` / `::`.
+pub fn detect_local_advertise_url(listen: &str) -> String {
+    let parsed: Option<SocketAddr> = listen.parse().ok();
+    let port = parsed.map(|a| a.port()).filter(|&p| p > 0).unwrap_or(DEFAULT_PORT);
+    let ip = match parsed {
+        Some(addr) if !addr.ip().is_unspecified() => addr.ip().to_string(),
+        _ => UdpSocket::bind("0.0.0.0:0")
+            .and_then(|sock| {
+                sock.connect("8.8.8.8:80")?;
+                sock.local_addr()
+            })
+            .map(|a| a.ip().to_string())
+            .unwrap_or_else(|_| "127.0.0.1".to_string()),
+    };
+    format!("ws://{ip}:{port}{PATH}")
+}
+
+/// Timing and persistence parameters for `run_peer_loop_with_failover` (CON-241).
+#[derive(Debug, Clone)]
+pub struct FailoverConfig {
+    pub advertise_url: String,
+    pub started_at_ms: u64,
+    pub data_dir: Option<PathBuf>,
+    pub grace_retries: u32,
+    pub retry_delay: Duration,
+    pub candidate_stagger: Duration,
+    pub probe_timeout: Duration,
+}
+
+impl FailoverConfig {
+    pub fn production(advertise_url: String, started_at_ms: u64, data_dir: Option<PathBuf>) -> Self {
+        Self {
+            advertise_url,
+            started_at_ms,
+            data_dir,
+            grace_retries: 2,
+            retry_delay: Duration::from_millis(1500),
+            candidate_stagger: Duration::from_millis(1200),
+            probe_timeout: Duration::from_secs(2),
+        }
+    }
+}
+
+/// Outcome returned when `run_peer_loop_with_failover` exits (CON-241).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerOutcome {
+    Stopped,
+    PromoteToMaster { epoch: u64 },
+    SwitchMaster { url: String, epoch: u64 },
+}
 
 /// Callback invoked when a remote daemon routes an `agent_send` to this daemon.
 pub type DeliverFn = Arc<dyn Fn(&str, &str, &str) -> Result<Value, String> + Send + Sync>;
@@ -80,8 +201,14 @@ type PendingRpc = Arc<Mutex<HashMap<String, SyncSender<Result<Value, String>>>>>
 
 struct HubShared {
     local_node: String,
+    master_peer: MeshPeer,
+    epoch: u64,
+    data_dir: Option<PathBuf>,
     stopped: Arc<AtomicBool>,
     peers: Mutex<Vec<PeerConn>>,
+    peer_meta: Mutex<HashMap<u64, MeshPeer>>,
+    topology: Mutex<MeshTopology>,
+    step_down_to: Mutex<Option<MeshPeer>>,
     local_agents: Mutex<Vec<Value>>,
     remote_agents: Mutex<BTreeMap<String, Vec<Value>>>,
     remote_known: Mutex<BTreeMap<String, Vec<crate::known::Known>>>,
@@ -122,6 +249,35 @@ impl HubShared {
         self.broadcast_raw(frame);
     }
 
+    fn rebuild_and_broadcast_topology(&self) {
+        let mut peers: Vec<MeshPeer> = self
+            .peer_meta
+            .lock()
+            .expect("peer meta")
+            .values()
+            .filter(|p| !p.node.eq_ignore_ascii_case(&self.local_node))
+            .cloned()
+            .collect();
+        sort_failover_peers(&mut peers);
+        let topo = MeshTopology {
+            epoch: self.epoch,
+            master: Some(self.master_peer.clone()),
+            peers,
+        };
+        *self.topology.lock().expect("hub topology") = topo.clone();
+        if let Some(dir) = &self.data_dir {
+            save_topology(dir, &topo);
+        }
+        let frame = json!({
+            "type": "mesh_topology",
+            "epoch": topo.epoch,
+            "master": topo.master,
+            "peers": topo.peers,
+        })
+        .to_string();
+        self.broadcast_raw(frame);
+    }
+
     fn handle_peer_message(self: &Arc<Self>, peer_id: u64, text: &str) {
         let Ok(msg) = serde_json::from_str::<Value>(text) else { return };
         match msg["type"].as_str() {
@@ -129,10 +285,21 @@ impl HubShared {
                 let Some(node) = msg["node"].as_str().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string) else { return };
                 let agents = msg["agents"].as_array().cloned().unwrap_or_default();
                 let known: Vec<crate::known::Known> = msg.get("known").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+                let advertise_url = msg["advertise_url"].as_str().map(str::trim).filter(|u| !u.is_empty()).map(str::to_string);
+                let started_at_ms = msg["started_at_ms"].as_u64().unwrap_or(0);
                 {
                     let mut peers = self.peers.lock().expect("hub peers");
                     if let Some(p) = peers.iter_mut().find(|p| p.id == peer_id) {
                         p.node = Some(node.clone());
+                    }
+                }
+                let mut topo_changed = false;
+                if let Some(url) = advertise_url {
+                    let meta = MeshPeer { node: node.clone(), url, started_at_ms };
+                    let mut pm = self.peer_meta.lock().expect("peer meta");
+                    if pm.get(&peer_id) != Some(&meta) {
+                        pm.insert(peer_id, meta);
+                        topo_changed = true;
                     }
                 }
                 {
@@ -144,6 +311,17 @@ impl HubShared {
                     rk.insert(node, known);
                 }
                 self.broadcast_mesh_agents();
+                if topo_changed {
+                    self.rebuild_and_broadcast_topology();
+                }
+            }
+            Some("step_down") => {
+                if let Some(new_master) = msg.get("new_master").and_then(|v| serde_json::from_value::<MeshPeer>(v.clone()).ok())
+                    && !new_master.url.trim().is_empty()
+                {
+                    *self.step_down_to.lock().expect("step down") = Some(new_master);
+                    self.stopped.store(true, Ordering::SeqCst);
+                }
             }
             Some("agent_send") => {
                 let req_id = msg["req_id"].as_str().unwrap_or_default().to_string();
@@ -225,6 +403,23 @@ impl HubServer {
     /// Binds `listen` (e.g. `"0.0.0.0:40726"` or `"127.0.0.1:0"`) and accepts authenticated peer
     /// WebSocket connections on `/telegram/hub`.
     pub fn start(listen: &str, bot_token: &Secret, local_node: String, list_agents: ListAgentsFn, deliver: DeliverFn) -> Result<Self, String> {
+        let advertise = detect_local_advertise_url(listen);
+        Self::start_with_topology(listen, bot_token, local_node, advertise, 0, 1, None, list_agents, deliver)
+    }
+
+    /// Starts `HubServer` with full failover topology metadata (CON-241).
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_topology(
+        listen: &str,
+        bot_token: &Secret,
+        local_node: String,
+        advertise_url: String,
+        started_at_ms: u64,
+        epoch: u64,
+        data_dir: Option<PathBuf>,
+        list_agents: ListAgentsFn,
+        deliver: DeliverFn,
+    ) -> Result<Self, String> {
         let ephemeral = listen.ends_with(":0");
         let end = Instant::now() + Duration::from_secs(if ephemeral { 0 } else { 5 });
         let listener = loop {
@@ -235,14 +430,44 @@ impl HubServer {
             }
         };
         let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let effective_advertise = if advertise_url.contains(":0/") || advertise_url.trim().is_empty() {
+            detect_local_advertise_url(&addr.to_string())
+        } else {
+            advertise_url
+        };
+        let master_peer = MeshPeer {
+            node: local_node.clone(),
+            url: effective_advertise,
+            started_at_ms,
+        };
+        let initial_topology = MeshTopology {
+            epoch: epoch.max(1),
+            master: Some(master_peer.clone()),
+            peers: Vec::new(),
+        };
+        if let Some(dir) = &data_dir {
+            // Preserve previously known peers on disk while updating master + epoch.
+            let mut merged = load_topology(dir);
+            merged.epoch = merged.epoch.max(initial_topology.epoch);
+            merged.master = Some(master_peer.clone());
+            merged.peers.retain(|p| !p.node.eq_ignore_ascii_case(&local_node));
+            sort_failover_peers(&mut merged.peers);
+            save_topology(dir, &merged);
+        }
         let stopped = Arc::new(AtomicBool::new(false));
         let expected = hub_auth_token(bot_token.expose());
         let next_id = Arc::new(AtomicU64::new(1));
         let initial_local = (list_agents)();
         let shared = Arc::new(HubShared {
             local_node,
+            master_peer,
+            epoch: epoch.max(1),
+            data_dir,
             stopped: stopped.clone(),
             peers: Mutex::new(Vec::new()),
+            peer_meta: Mutex::new(HashMap::new()),
+            topology: Mutex::new(initial_topology),
+            step_down_to: Mutex::new(None),
             local_agents: Mutex::new(initial_local),
             remote_agents: Mutex::new(BTreeMap::new()),
             remote_known: Mutex::new(BTreeMap::new()),
@@ -300,6 +525,19 @@ impl HubServer {
 
     pub fn peer_count(&self) -> usize {
         self.shared.peers.lock().expect("hub peers").len()
+    }
+
+    pub fn advertise_url(&self) -> String {
+        self.shared.master_peer.url.clone()
+    }
+
+    pub fn topology(&self) -> MeshTopology {
+        self.shared.topology.lock().expect("hub topology").clone()
+    }
+
+    /// If another node explicitly took over via `--master` (`step_down`), returns its peer descriptor.
+    pub fn step_down_target(&self) -> Option<MeshPeer> {
+        self.shared.step_down_to.lock().expect("step down").clone()
     }
 
     /// Fans out a raw Telegram `Update` JSON to all connected peers without blocking.
@@ -489,10 +727,14 @@ fn serve_peer(mut stream: TcpStream, expected_token: &str, shared: Arc<HubShared
         let still_present = node.as_ref().is_some_and(|n| peers.iter().any(|p| p.node.as_deref() == Some(n.as_str())));
         if still_present { None } else { node }
     };
+    let meta_removed = shared.peer_meta.lock().expect("peer meta").remove(&peer_id).is_some();
     if let Some(node) = departed_node {
         shared.remote_agents.lock().expect("remote agents").remove(&node);
         shared.remote_known.lock().expect("remote known").remove(&node);
         shared.broadcast_mesh_agents();
+    }
+    if meta_removed {
+        shared.rebuild_and_broadcast_topology();
     }
     Ok(())
 }
@@ -502,6 +744,7 @@ fn serve_peer(mut stream: TcpStream, expected_token: &str, shared: Arc<HubShared
 pub struct PeerMesh {
     local_node: String,
     remote_agents: Mutex<BTreeMap<String, Vec<Value>>>,
+    topology: Mutex<MeshTopology>,
     outgoing: Mutex<Option<SyncSender<String>>>,
     pending_rpc: PendingRpc,
 }
@@ -511,9 +754,18 @@ impl PeerMesh {
         Self {
             local_node,
             remote_agents: Mutex::new(BTreeMap::new()),
+            topology: Mutex::new(MeshTopology::default()),
             outgoing: Mutex::new(None),
             pending_rpc: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn topology(&self) -> MeshTopology {
+        self.topology.lock().expect("peer topology").clone()
+    }
+
+    pub fn set_topology(&self, topo: MeshTopology) {
+        *self.topology.lock().expect("peer topology") = topo;
     }
 
     pub fn remote_agents(&self) -> Vec<Value> {
@@ -575,15 +827,69 @@ fn set_ws_timeout(ws: &tungstenite::WebSocket<tungstenite::stream::MaybeTlsStrea
     };
 }
 
-/// Slave peer loop: connects to the Master Hub's `/telegram/hub` WebSocket with bearer auth,
-/// forwards received Telegram updates to `on_update`, syncs local agents, and handles incoming
-/// cross-machine `agent_send` RPCs.
+fn connect_ws_timeout(url: &str, auth: &str, timeout: Duration) -> Result<tungstenite::WebSocket<tungstenite::stream::MaybeTlsStream<TcpStream>>, String> {
+    use std::net::ToSocketAddrs;
+    use tungstenite::client::IntoClientRequest;
+    // Fast TCP connect with explicit timeout so dead LAN peers fail in ~2s instead of OS TCP SYN timeout (~60s).
+    let stripped = url
+        .strip_prefix("ws://")
+        .or_else(|| url.strip_prefix("wss://"))
+        .unwrap_or(url);
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    let addr = host_port
+        .to_socket_addrs()
+        .map_err(|e| format!("resolving {host_port}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for {host_port}"))?;
+    let tcp = TcpStream::connect_timeout(&addr, timeout).map_err(|e| e.to_string())?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let _ = tcp.set_nodelay(true);
+    let mut request = url.into_client_request().map_err(|e| e.to_string())?;
+    if let Ok(val) = format!("Bearer {auth}").parse() {
+        request.headers_mut().insert("authorization", val);
+    }
+    let stream = tungstenite::stream::MaybeTlsStream::Plain(tcp);
+    let (sock, _) = tungstenite::client(request, stream).map_err(|e| e.to_string())?;
+    Ok(sock)
+}
+
+/// Returns `true` if a live, authenticated Master Hub answers on `url` within `timeout`.
+pub fn probe_hub(url: &str, bot_token: &Secret, timeout: Duration) -> bool {
+    let auth = hub_auth_token(bot_token.expose());
+    match connect_ws_timeout(url, &auth, timeout) {
+        Ok(mut sock) => {
+            let _ = sock.close(None);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Sends a graceful `step_down` control frame to an active Master Hub so it yields and reconnects
+/// as a Slave to `new_master` (CON-241).
+pub fn send_step_down(url: &str, bot_token: &Secret, new_master: &MeshPeer, timeout: Duration) -> bool {
+    let auth = hub_auth_token(bot_token.expose());
+    let Ok(mut sock) = connect_ws_timeout(url, &auth, timeout) else {
+        return false;
+    };
+    let frame = json!({"type": "step_down", "new_master": new_master}).to_string();
+    let ok = sock.send(tungstenite::Message::text(frame)).is_ok() && sock.flush().is_ok();
+    let _ = sock.close(None);
+    ok
+}
+
+/// Slave peer loop with deterministic Master failover (CON-239, CON-240, CON-241):
+/// connects to `url`, syncs agents/known/`advertise_url`/`started_at_ms`, persists `mesh_topology`,
+/// and when the Master is unreachable beyond `failover.grace_retries`, deterministically elects
+/// either a surviving peer (`SwitchMaster`) or self (`PromoteToMaster`).
 #[allow(clippy::too_many_arguments)]
-pub fn run_peer_loop(
+pub fn run_peer_loop_with_failover(
     url: &str,
     bot_token: &Secret,
     connected: &AtomicBool,
     mesh: &Arc<PeerMesh>,
+    failover: &FailoverConfig,
     list_agents: ListAgentsFn,
     list_known: ListKnownFn,
     deliver: DeliverFn,
@@ -591,32 +897,47 @@ pub fn run_peer_loop(
     mut on_idle: impl FnMut(),
     mut on_update: impl FnMut(Value),
     mut on_error: impl FnMut(Option<String>),
-) {
-    use tungstenite::client::IntoClientRequest;
+) -> PeerOutcome {
     let auth = hub_auth_token(bot_token.expose());
-    let mut backoff = Duration::from_secs(1);
+    let mut consecutive_failures: u32 = 0;
 
     while keep_running() {
         on_idle();
-        let mut request = match url.into_client_request() {
-            Ok(r) => r,
-            Err(e) => {
-                on_error(Some(format!("Telegram hub URL {url}: {e}")));
-                sleep_while(Duration::from_secs(5), &keep_running);
-                continue;
-            }
-        };
-        if let Ok(val) = format!("Bearer {auth}").parse() {
-            request.headers_mut().insert("authorization", val);
-        }
-        let mut socket = match tungstenite::connect(request) {
-            Ok((sock, _)) => sock,
+        let mut socket = match connect_ws_timeout(url, &auth, failover.probe_timeout) {
+            Ok(sock) => sock,
             Err(e) => {
                 connected.store(false, Ordering::SeqCst);
                 mesh.set_disconnected();
+                consecutive_failures = consecutive_failures.saturating_add(1);
                 on_error(Some(format!("Telegram hub at {url} unreachable: {e}")));
-                sleep_while(backoff, &keep_running);
-                backoff = (backoff * 2).min(Duration::from_secs(5));
+                if consecutive_failures > failover.grace_retries {
+                    // Deterministic failover election across the sorted peer list.
+                    let topo = mesh.topology();
+                    let mut candidates = topo.peers.clone();
+                    sort_failover_peers(&mut candidates);
+                    for candidate in &candidates {
+                        if !keep_running() {
+                            return PeerOutcome::Stopped;
+                        }
+                        if candidate.node.eq_ignore_ascii_case(&mesh.local_node) {
+                            return PeerOutcome::PromoteToMaster { epoch: topo.epoch.saturating_add(1) };
+                        }
+                        // Give higher-priority candidate a brief window to bind HubServer.
+                        sleep_while(failover.candidate_stagger, &keep_running);
+                        if !keep_running() {
+                            return PeerOutcome::Stopped;
+                        }
+                        if probe_hub(&candidate.url, bot_token, failover.probe_timeout) {
+                            return PeerOutcome::SwitchMaster {
+                                url: candidate.url.clone(),
+                                epoch: topo.epoch.saturating_add(1),
+                            };
+                        }
+                    }
+                    // Sole survivor or no other candidate answered: promote self to Master.
+                    return PeerOutcome::PromoteToMaster { epoch: topo.epoch.saturating_add(1) };
+                }
+                sleep_while(failover.retry_delay, &keep_running);
                 continue;
             }
         };
@@ -625,12 +946,22 @@ pub fn run_peer_loop(
         *mesh.outgoing.lock().expect("peer outgoing") = Some(out_tx.clone());
         connected.store(true, Ordering::SeqCst);
         on_error(None);
-        backoff = Duration::from_secs(1);
+        consecutive_failures = 0;
 
-        // Immediately push our local agent roster and known conversations on connect.
+        // Immediately push our local agent roster, known conversations, and failover endpoint.
         let mut last_agents = (list_agents)();
         let mut last_known = (list_known)();
-        let _ = out_tx.try_send(json!({"type": "agents_sync", "node": mesh.local_node, "agents": last_agents, "known": last_known}).to_string());
+        let _ = out_tx.try_send(
+            json!({
+                "type": "agents_sync",
+                "node": mesh.local_node,
+                "agents": last_agents,
+                "known": last_known,
+                "advertise_url": failover.advertise_url,
+                "started_at_ms": failover.started_at_ms,
+            })
+            .to_string(),
+        );
         let mut last_sync = Instant::now();
 
         while keep_running() {
@@ -641,7 +972,17 @@ pub fn run_peer_loop(
                 if current != last_agents || current_known != last_known {
                     last_agents = current;
                     last_known = current_known;
-                    let _ = out_tx.try_send(json!({"type": "agents_sync", "node": mesh.local_node, "agents": last_agents, "known": last_known}).to_string());
+                    let _ = out_tx.try_send(
+                        json!({
+                            "type": "agents_sync",
+                            "node": mesh.local_node,
+                            "agents": last_agents,
+                            "known": last_known,
+                            "advertise_url": failover.advertise_url,
+                            "started_at_ms": failover.started_at_ms,
+                        })
+                        .to_string(),
+                    );
                 }
                 last_sync = Instant::now();
             }
@@ -678,6 +1019,20 @@ pub fn run_peer_loop(
                                             remote.insert(node.clone(), list.as_array().cloned().unwrap_or_default());
                                         }
                                     }
+                                }
+                            }
+                            Some("mesh_topology") => {
+                                let epoch = msg["epoch"].as_u64().unwrap_or(0);
+                                let master = msg.get("master").and_then(|v| serde_json::from_value::<MeshPeer>(v.clone()).ok());
+                                let mut peers: Vec<MeshPeer> = msg
+                                    .get("peers")
+                                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                                    .unwrap_or_default();
+                                sort_failover_peers(&mut peers);
+                                let topo = MeshTopology { epoch, master, peers };
+                                mesh.set_topology(topo.clone());
+                                if let Some(dir) = &failover.data_dir {
+                                    save_topology(dir, &topo);
                                 }
                             }
                             Some("agent_send") => {
@@ -738,12 +1093,12 @@ pub fn run_peer_loop(
         mesh.set_disconnected();
         let _ = socket.close(None);
         if keep_running() {
-            sleep_while(backoff, &keep_running);
-            backoff = (backoff * 2).min(Duration::from_secs(5));
+            sleep_while(failover.retry_delay, &keep_running);
         }
     }
     connected.store(false, Ordering::SeqCst);
     mesh.set_disconnected();
+    PeerOutcome::Stopped
 }
 
 fn sleep_while(duration: Duration, keep_running: &impl Fn() -> bool) {
@@ -868,5 +1223,248 @@ mod tests {
         assert_eq!(resolve_remote_target("s-dup-2", &remote).unwrap(), ("mac".into(), "s-dup-2".into()));
         let err = resolve_remote_target("helper", &remote).unwrap_err();
         assert!(err.contains("windows:s-dup-1") && err.contains("mac:s-dup-2"), "{err}");
+    }
+
+    fn fast_failover(advertise_url: String, started_at_ms: u64, data_dir: Option<PathBuf>) -> FailoverConfig {
+        FailoverConfig {
+            advertise_url,
+            started_at_ms,
+            data_dir,
+            grace_retries: 1,
+            retry_delay: Duration::from_millis(60),
+            candidate_stagger: Duration::from_millis(250),
+            probe_timeout: Duration::from_millis(400),
+        }
+    }
+
+    fn free_loopback_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    /// CON-241 test 1: 3-node failover — Master + Slave A (older) + Slave B (newer).
+    /// When Master stops, Slave B (highest started_at_ms) promotes to Master, Slave A switches to
+    /// Slave B, and both exchange `telegram_update` and `agent_send`.
+    #[test]
+    fn three_node_failover_promotes_newest_slave_and_reconnects_sibling() {
+        let token = Secret::new("999:FAILOVER");
+        let master = HubServer::start_with_topology(
+            "127.0.0.1:0",
+            &token,
+            "linux".into(),
+            String::new(),
+            1_000,
+            1,
+            None,
+            noop_list(),
+            noop_deliver(),
+        )
+        .unwrap();
+        let master_url = format!("ws://127.0.0.1:{}{PATH}", master.port());
+
+        let port_a = free_loopback_port();
+        let port_b = free_loopback_port();
+        let url_a = format!("ws://127.0.0.1:{port_a}{PATH}");
+        let url_b = format!("ws://127.0.0.1:{port_b}{PATH}");
+
+        let mesh_a = Arc::new(PeerMesh::new("win-old".into()));
+        let mesh_b = Arc::new(PeerMesh::new("win-new".into()));
+        let conn_a = Arc::new(AtomicBool::new(false));
+        let conn_b = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let received_a = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let delivered_b = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        // Thread for Slave B (newer: started_at_ms = 3_000) -> promotes to Master on failover.
+        let tok_b = token.clone();
+        let mesh_b_t = mesh_b.clone();
+        let conn_b_t = conn_b.clone();
+        let stop_b = stop.clone();
+        let murl_b = master_url.clone();
+        let url_b_t = url_b.clone();
+        let del_b = delivered_b.clone();
+        let handle_b = std::thread::spawn(move || {
+            let cfg = fast_failover(url_b_t.clone(), 3_000, None);
+            let outcome = run_peer_loop_with_failover(
+                &murl_b,
+                &tok_b,
+                &conn_b_t,
+                &mesh_b_t,
+                &cfg,
+                noop_list(),
+                Arc::new(Vec::new),
+                noop_deliver(),
+                || !stop_b.load(Ordering::SeqCst),
+                || {},
+                |_| {},
+                |_| {},
+            );
+            assert!(matches!(outcome, PeerOutcome::PromoteToMaster { .. }), "newest slave must promote, got {outcome:?}");
+            let PeerOutcome::PromoteToMaster { epoch } = outcome else { unreachable!() };
+            let new_master = HubServer::start_with_topology(
+                &format!("127.0.0.1:{port_b}"),
+                &tok_b,
+                "win-new".into(),
+                url_b_t,
+                3_000,
+                epoch,
+                None,
+                Arc::new(|| vec![json!({"id": "s-b", "nick": "agent-b"})]),
+                Arc::new(move |to, from, text| {
+                    del_b.lock().unwrap().push(format!("{from}->{to}:{text}"));
+                    Ok(json!({"delivered_to": to, "queued": false}))
+                }),
+            )
+            .unwrap();
+            // Wait for Slave A to reconnect, then fan out a Telegram update.
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while new_master.peer_count() == 0 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(new_master.peer_count(), 1, "older slave must reconnect to promoted master");
+            new_master.broadcast(&json!({"update_id": 505, "message": {"text": "after-failover"}}));
+            while !stop_b.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            new_master.stop();
+        });
+
+        // Thread for Slave A (older: started_at_ms = 2_000) -> switches to Slave B on failover.
+        let tok_a = token.clone();
+        let mesh_a_t = mesh_a.clone();
+        let conn_a_t = conn_a.clone();
+        let stop_a = stop.clone();
+        let murl_a = master_url.clone();
+        let rec_a = received_a.clone();
+        let handle_a = std::thread::spawn(move || {
+            let cfg = fast_failover(url_a, 2_000, None);
+            let outcome = run_peer_loop_with_failover(
+                &murl_a,
+                &tok_a,
+                &conn_a_t,
+                &mesh_a_t,
+                &cfg,
+                noop_list(),
+                Arc::new(Vec::new),
+                noop_deliver(),
+                || !stop_a.load(Ordering::SeqCst),
+                || {},
+                |_| {},
+                |_| {},
+            );
+            assert_eq!(outcome, PeerOutcome::SwitchMaster { url: url_b.clone(), epoch: 2 });
+            // Reconnect to the newly promoted Master (Slave B) and receive update + send agent RPC.
+            let _ = run_peer_loop_with_failover(
+                &url_b,
+                &tok_a,
+                &conn_a_t,
+                &mesh_a_t,
+                &cfg,
+                noop_list(),
+                Arc::new(Vec::new),
+                noop_deliver(),
+                || !stop_a.load(Ordering::SeqCst),
+                || {},
+                move |u| rec_a.lock().unwrap().push(u),
+                |_| {},
+            );
+        });
+
+        // Wait until both slaves are connected and have received mesh_topology with 2 peers.
+        let deadline = Instant::now() + Duration::from_secs(4);
+        while (master.peer_count() < 2 || mesh_a.topology().peers.len() < 2 || mesh_b.topology().peers.len() < 2)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(master.peer_count(), 2);
+        assert_eq!(mesh_a.topology().peers[0].node, "win-new");
+        assert_eq!(mesh_b.topology().peers[0].node, "win-new");
+
+        // Kill Master!
+        master.stop();
+
+        // Wait until Slave A receives the post-failover Telegram update from Slave B.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while received_a.lock().unwrap().is_empty() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(received_a.lock().unwrap()[0]["update_id"], 505);
+
+        // Verify cross-machine agent_send works through the newly promoted Master.
+        let res = mesh_a.send_to_remote("win-new", "agent-b", "agent-a", "hello-new-master").unwrap();
+        assert_eq!(res["delivered_to"], "agent-b");
+        assert_eq!(delivered_b.lock().unwrap().as_slice(), &["agent-a@win-old->agent-b:hello-new-master"]);
+
+        stop.store(true, Ordering::SeqCst);
+        handle_a.join().unwrap();
+        handle_b.join().unwrap();
+    }
+
+    /// CON-241 test 2: Cold-start auto-promotion when configured Master is unreachable (e.g. Windows
+    /// opens while Linux Master is powered off).
+    #[test]
+    fn cold_start_with_unreachable_master_auto_promotes() {
+        let token = Secret::new("999:COLDSTART");
+        let dead_port = free_loopback_port();
+        let dead_url = format!("ws://127.0.0.1:{dead_port}{PATH}");
+        let mesh = Arc::new(PeerMesh::new("windows".into()));
+        let conn = Arc::new(AtomicBool::new(false));
+        let cfg = fast_failover(format!("ws://127.0.0.1:{}{PATH}", free_loopback_port()), 5_000, None);
+
+        let outcome = run_peer_loop_with_failover(
+            &dead_url,
+            &token,
+            &conn,
+            &mesh,
+            &cfg,
+            noop_list(),
+            Arc::new(Vec::new),
+            noop_deliver(),
+            || true,
+            || {},
+            |_| {},
+            |_| {},
+        );
+        assert_eq!(outcome, PeerOutcome::PromoteToMaster { epoch: 1 });
+    }
+
+    /// CON-241 test 3: Sticky-master probe + graceful `step_down` handover when `--master` takes over.
+    #[test]
+    fn sticky_master_probe_and_graceful_step_down() {
+        let token = Secret::new("999:STEPDOWN");
+        let dir = tempfile::tempdir().unwrap();
+        let win_master = HubServer::start_with_topology(
+            "127.0.0.1:0",
+            &token,
+            "windows".into(),
+            String::new(),
+            5_000,
+            2,
+            Some(dir.path().to_path_buf()),
+            noop_list(),
+            noop_deliver(),
+        )
+        .unwrap();
+        let win_url = format!("ws://127.0.0.1:{}{PATH}", win_master.port());
+
+        // Returning Linux node probes Windows and sees a live Master (Sticky Master).
+        assert!(probe_hub(&win_url, &token, Duration::from_secs(1)));
+        let persisted = load_topology(dir.path());
+        assert_eq!(persisted.master.as_ref().map(|m| m.node.as_str()), Some("windows"));
+
+        // Explicit `--master` sends `step_down` so Windows yields cleanly.
+        let new_master = MeshPeer {
+            node: "linux".into(),
+            url: format!("ws://127.0.0.1:{}{PATH}", free_loopback_port()),
+            started_at_ms: 9_000,
+        };
+        assert!(send_step_down(&win_url, &token, &new_master, Duration::from_secs(1)));
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while win_master.step_down_target().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(win_master.step_down_target(), Some(new_master));
     }
 }

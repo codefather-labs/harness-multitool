@@ -123,7 +123,7 @@ The chat is told when the window has gone (`✅ Окно закрыто`), or th
 
 ## Specs and decisions
 
-- [Constraints](spec/constraints.md): CON-52, CON-87, CON-88, CON-89, CON-124, CON-156, CON-158, CON-159, CON-160, CON-161, CON-163, CON-167, CON-168, CON-169, CON-238, CON-239, CON-240.
+- [Constraints](spec/constraints.md): CON-52, CON-87, CON-88, CON-89, CON-124, CON-156, CON-158, CON-159, CON-160, CON-161, CON-163, CON-167, CON-168, CON-169, CON-238, CON-239, CON-240, CON-241.
 - [ADR 0026](decisions/0026-profiles.md): Telegram and voice are shared by every profile.
 - [Terminal UI: Telegram](tui.md#telegram), and [The daemon](daemon.md), which carries the channel.
 - [Tools and modes](tools.md): `telegram_send`.
@@ -167,6 +167,13 @@ hub_url = "ws://192.168.0.102:40726/telegram/hub"
 - **Authentication:** the WebSocket handshake uses `Authorization: Bearer <sha256("multitool-telegram-hub:" + bot_token)>` — derived automatically on both sides from the shared bot token, without sending the raw bot token over the LAN.
 - **Universal `🛠 Service` & unified `💬 Sessions`:** in Hub+Peer mode, the Master answers `🛠 Service` / `/service` once in every topic (including brand-new unbound topics), and answers `/agents` / `💬 Sessions` with **one** unified message combining local and connected Slave sessions (`[linux]`, `[windows]`, …) so replies never duplicate. Topic-scoped actions (`📊 Dashboard`, `❓ Which session`, `🔄 Reload`, `♻️ Restart`, `🚪 Exit`) are handled strictly by whichever daemon owns that topic.
 - **Cross-machine agent mesh (CON-240):** the same `/telegram/hub` WebSocket syncs open agents across connected machines so `agent_list` and `agent_send` work seamlessly between Linux, Windows, and any other peer daemon ([Agents](agents.md#talking-across-machines-con-240)).
+- **Automatic Master failover & CLI primitives (CON-241):** configure and inspect nodes directly from the CLI without editing TOML by hand:
+  ```bash
+  multitool daemon start --master                       # start as Master Hub on 0.0.0.0:40726 (steps down any active Master)
+  multitool daemon start --slave 192.168.0.102          # connect as Slave Peer (port 40726 by default) with failover ready
+  multitool daemon status                               # show live role (master/slave), active Master URL, peers & failover order
+  ```
+  Every node persists the live peer table in `<data_dir>/daemon/mesh_peers.json` (sorted by `started_at_ms` descending). If the Master goes offline, the most recently started Slave (or sole remaining node) automatically promotes itself to Master and all surviving Slaves reconnect to it. If a Slave starts while its Master is powered off, it automatically promotes itself to Master so Telegram inbound messages work immediately; when the old Master comes back online, it probes saved peers and joins as a Slave (sticky Master) unless explicitly told `multitool daemon start --master`.
 - **Strict non-target filtering & handoff:** messages, files, and voice notes in topics not bound to a daemon are silently ignored before downloading or transcribing. Tapping another node's `switch` or `open` button in a bound topic automatically unbinds the previous daemon; `/unbind` explicitly releases a binding.
 
 ### Network-free fallback: Short-Polling with Delayed ACK (CON-238)

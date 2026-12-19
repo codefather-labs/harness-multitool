@@ -28,6 +28,7 @@ When daemons are linked through the Master-Slave Hub (`hub_listen` / `hub_url`, 
 - `agent_list` returns local agents and every connected peer machine's agents, each tagged with `"node"` (for example `"linux"`, `"windows"`). Orchestra slaves stay restricted to their own orchestrator (CON-100).
 - `agent_send` routes messages across machines (Master → Slave, Slave → Master, or Slave A → Master → Slave B). Address a remote agent by `node:nick`, `nick@node`, or a bare unique nick/id; ambiguous nicks across multiple nodes are refused with `node:id` hints.
 - Remote messages arrive as external data labelled `agent:<sender>@<from_node>` (INV-12), and the 60 messages / 10 minutes rate limit (CON-99) applies equally. Disconnected peers disappear from the roster immediately.
+- With **CON-241** automatic failover, if the Master goes down, the most recently started Slave promotes itself to Master and surviving peers reconnect automatically, keeping both Telegram routing and cross-machine `agent_list`/`agent_send` online. Use `multitool daemon start --master`, `multitool daemon start --slave <ip[:port]>`, and `multitool daemon status` to manage topology.
 
 ### Sending
 
@@ -110,6 +111,7 @@ Talking between agents has no setting of its own.
 - P-9: many agents are the normal case
 - CON-99: `agent_list` and `agent_send`
 - CON-240: cross-machine agent mesh over the Master-Slave Hub
+- CON-241: self-healing Master-Slave failover mesh & CLI topology primitives
 - CON-88, CON-170: nicks and the terminal's title
 - CON-116: inbound messages during a run
 - CON-158: how inbound messages are labelled

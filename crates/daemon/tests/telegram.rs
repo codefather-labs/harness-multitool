@@ -1128,7 +1128,13 @@ fn two_daemons_share_one_bot_without_conflicts_and_ignore_foreign_topics() {
         let host = Arc::new(FakeHost { open: Mutex::new(vec![session(sess_id, sess_title)]), ..Default::default() });
         daemon.host_conversations(host.clone());
         let mut cfg = config(&url, &[42]);
-        cfg.shared = Some(SharedBot { node: node.into(), role: HubRole::ShortPoll { poll_interval_ms: 40, ack_delay_s: 1 } });
+        cfg.shared = Some(SharedBot {
+            node: node.into(),
+            role: HubRole::ShortPoll { poll_interval_ms: 40, ack_delay_s: 1 },
+            failover_listen: None,
+            advertise_url: None,
+            force_master: false,
+        });
         daemon.start_telegram(cfg);
         let client = Client::find(data.path()).unwrap();
         (data, daemon, host, client)
@@ -1208,7 +1214,13 @@ fn master_hub_fans_out_updates_to_slave_peer_instantly() {
     let host_m = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { root: "/linux/proj".into(), ..session("s-linux", "Linux Arch") }]), ..Default::default() });
     daemon_m.host_conversations(host_m.clone());
     let mut cfg_m = config(&url, &[42]);
-    cfg_m.shared = Some(SharedBot { node: "linux".into(), role: HubRole::Hub { listen: "127.0.0.1:0".into() } });
+    cfg_m.shared = Some(SharedBot {
+        node: "linux".into(),
+        role: HubRole::Hub { listen: "127.0.0.1:0".into() },
+        failover_listen: None,
+        advertise_url: None,
+        force_master: false,
+    });
     daemon_m.start_telegram(cfg_m);
     let client_m = Client::find(data_m.path()).unwrap();
 
@@ -1225,7 +1237,13 @@ fn master_hub_fans_out_updates_to_slave_peer_instantly() {
     let host_s = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { root: "C:\\win\\skyrim".into(), ..session("s-win", "Skyrim Agent") }]), ..Default::default() });
     daemon_s.host_conversations(host_s.clone());
     let mut cfg_s = config(&url, &[42]);
-    cfg_s.shared = Some(SharedBot { node: "win".into(), role: HubRole::Peer { url: hub_ws_url.clone() } });
+    cfg_s.shared = Some(SharedBot {
+        node: "win".into(),
+        role: HubRole::Peer { url: hub_ws_url.clone() },
+        failover_listen: Some("127.0.0.1:0".into()),
+        advertise_url: None,
+        force_master: false,
+    });
     daemon_s.start_telegram(cfg_s);
     let client_s = Client::find(data_s.path()).unwrap();
 
@@ -1321,7 +1339,13 @@ fn master_and_slave_agents_list_and_message_across_machines() {
     let host_m = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { nick: Some("linux-arch".into()), ..session("s-linux", "linux-arch") }]), ..Default::default() });
     daemon_m.host_conversations(host_m.clone());
     let mut cfg_m = config(&url, &[42]);
-    cfg_m.shared = Some(SharedBot { node: "linux".into(), role: HubRole::Hub { listen: "127.0.0.1:0".into() } });
+    cfg_m.shared = Some(SharedBot {
+        node: "linux".into(),
+        role: HubRole::Hub { listen: "127.0.0.1:0".into() },
+        failover_listen: None,
+        advertise_url: None,
+        force_master: false,
+    });
     daemon_m.start_telegram(cfg_m);
     let client_m = Client::find(data_m.path()).unwrap();
 
@@ -1334,7 +1358,13 @@ fn master_and_slave_agents_list_and_message_across_machines() {
     let host_s = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { nick: Some("skyrim-dev".into()), ..session("s-win", "skyrim-dev") }]), ..Default::default() });
     daemon_s.host_conversations(host_s.clone());
     let mut cfg_s = config(&url, &[42]);
-    cfg_s.shared = Some(SharedBot { node: "win".into(), role: HubRole::Peer { url: hub_ws_url } });
+    cfg_s.shared = Some(SharedBot {
+        node: "win".into(),
+        role: HubRole::Peer { url: hub_ws_url },
+        failover_listen: Some("127.0.0.1:0".into()),
+        advertise_url: None,
+        force_master: false,
+    });
     daemon_s.start_telegram(cfg_s);
 
     // 1. Both Master and Slave see each other's agents with node tags.

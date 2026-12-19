@@ -134,6 +134,10 @@ pub struct Telegram {
     /// receives Telegram updates from the Master Hub instead of calling `getUpdates`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_url: Option<String>,
+    /// Optional LAN-reachable WebSocket URL advertised to peers for failover (CON-241).
+    /// Auto-detected from local LAN IP + hub port when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hub_advertise: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1096,16 +1100,131 @@ fn transcriber() -> Option<harness_daemon::telegram::Transcriber> {
     harness_speech::ready(&data, chosen).then(|| -> harness_daemon::telegram::Transcriber { std::sync::Arc::new(move |note: &[u8]| harness_speech::transcribe(&data, chosen, note)) })
 }
 
+/// Normalizes a user-supplied Master Hub target (`<ip>`, `<ip>:<port>`, or `ws://...`) into a
+/// canonical `/telegram/hub` WebSocket URL using default port `40726` (CON-241).
+pub fn normalize_hub_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        let scheme_end = trimmed.find("://").map(|i| i + 3).unwrap_or(0);
+        let rest = &trimmed[scheme_end..];
+        return if rest.contains('/') {
+            trimmed.to_string()
+        } else {
+            format!("{trimmed}{}", harness_daemon::telegram_hub::PATH)
+        };
+    }
+    let stripped = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or(trimmed)
+        .trim_end_matches('/');
+    let (host_port, path) = match stripped.find('/') {
+        Some(idx) => (&stripped[..idx], &stripped[idx..]),
+        None => (stripped, harness_daemon::telegram_hub::PATH),
+    };
+    let has_port = if host_port.starts_with('[') {
+        host_port.contains("]:")
+    } else {
+        host_port.contains(':')
+    };
+    let hp = if has_port {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:{}", harness_daemon::telegram_hub::DEFAULT_PORT)
+    };
+    format!("ws://{hp}{path}")
+}
+
+/// Pure update helper for `Telegram` mesh settings (CON-241).
+pub fn apply_telegram_mesh(
+    tg: &mut Telegram,
+    master: bool,
+    slave: Option<&str>,
+    listen: Option<&str>,
+    advertise: Option<&str>,
+    node: Option<&str>,
+) {
+    if master {
+        let l = listen
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| tg.hub_listen.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| harness_daemon::telegram_hub::DEFAULT_LISTEN.to_string());
+        tg.hub_listen = Some(l);
+        tg.hub_url = None;
+    } else if let Some(target) = slave.map(str::trim).filter(|s| !s.is_empty()) {
+        tg.hub_url = Some(normalize_hub_url(target));
+        let l = listen
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| tg.hub_listen.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| harness_daemon::telegram_hub::DEFAULT_LISTEN.to_string());
+        tg.hub_listen = Some(l);
+    } else if let Some(l) = listen.map(str::trim).filter(|s| !s.is_empty()) {
+        tg.hub_listen = Some(l.to_string());
+    }
+    if let Some(adv) = advertise.map(str::trim).filter(|s| !s.is_empty()) {
+        tg.hub_advertise = Some(normalize_hub_url(adv));
+    }
+    if let Some(n) = node.map(str::trim).filter(|s| !s.is_empty()) {
+        tg.node = Some(n.to_string());
+    }
+}
+
+/// Persists Master/Slave failover mesh settings to `shared.toml` and (when `master` is true)
+/// writes a one-shot `force_master` marker so the restarted daemon triggers graceful `step_down`
+/// on any existing Master (CON-241).
+pub fn save_telegram_mesh(
+    master: bool,
+    slave: Option<&str>,
+    listen: Option<&str>,
+    advertise: Option<&str>,
+    node: Option<&str>,
+) -> Result<Telegram> {
+    let mut cfg = load().unwrap_or_default();
+    apply_telegram_mesh(&mut cfg.telegram, master, slave, listen, advertise, node);
+    save(&cfg)?;
+    if let Ok(dir) = data_dir() {
+        let marker = dir.join("daemon").join("force_master");
+        if master {
+            let _ = std::fs::create_dir_all(dir.join("daemon"));
+            let _ = std::fs::write(&marker, "1");
+        } else {
+            let _ = std::fs::remove_file(&marker);
+        }
+    }
+    Ok(cfg.telegram)
+}
+
 /// The Telegram channel's settings, if it has a token: the environment wins over the file.
 pub fn telegram() -> Option<harness_daemon::telegram::Config> {
     let file = load().map(|c| c.telegram).unwrap_or_default();
     let token = std::env::var("MULTITOOL_TELEGRAM_TOKEN").ok().filter(|t| !t.is_empty()).or(file.token.clone())?;
     let local_server = local_server(&file);
     let node_name = || file.node.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(harness_daemon::telegram::default_node_name);
+    let advertise_url = file.hub_advertise.clone().filter(|u| !u.trim().is_empty());
+    let force_master = data_dir()
+        .ok()
+        .map(|d| d.join("daemon").join("force_master"))
+        .is_some_and(|p| p.exists() && std::fs::remove_file(&p).is_ok());
     let shared = if let Some(url) = file.hub_url.clone().filter(|u| !u.trim().is_empty()) {
-        Some(harness_daemon::telegram::SharedBot { node: node_name(), role: harness_daemon::telegram::HubRole::Peer { url } })
+        Some(harness_daemon::telegram::SharedBot {
+            node: node_name(),
+            role: harness_daemon::telegram::HubRole::Peer { url },
+            failover_listen: file.hub_listen.clone().filter(|l| !l.trim().is_empty()),
+            advertise_url,
+            force_master: false,
+        })
     } else if let Some(listen) = file.hub_listen.clone().filter(|l| !l.trim().is_empty()) {
-        Some(harness_daemon::telegram::SharedBot { node: node_name(), role: harness_daemon::telegram::HubRole::Hub { listen } })
+        Some(harness_daemon::telegram::SharedBot {
+            node: node_name(),
+            role: harness_daemon::telegram::HubRole::Hub { listen },
+            failover_listen: None,
+            advertise_url,
+            force_master,
+        })
     } else if file.shared_bot {
         Some(harness_daemon::telegram::SharedBot {
             node: node_name(),
@@ -1113,6 +1232,9 @@ pub fn telegram() -> Option<harness_daemon::telegram::Config> {
                 poll_interval_ms: file.poll_interval_secs.unwrap_or(10).max(1) * 1000,
                 ack_delay_s: file.ack_delay_secs.unwrap_or(60),
             },
+            failover_listen: None,
+            advertise_url: None,
+            force_master: false,
         })
     } else {
         None
@@ -1522,6 +1644,26 @@ mod tests {
             assert!(text.contains(&format!("prompt_load = \"{}\"", tier.as_str())), "{text}");
             assert_eq!(toml::from_str::<Config>(&text).unwrap().session.prompt_load, tier);
         }
+    }
+
+    #[test]
+    fn normalize_hub_url_and_apply_telegram_mesh_handle_master_and_slave() {
+        assert_eq!(normalize_hub_url("192.168.0.102"), "ws://192.168.0.102:40726/telegram/hub");
+        assert_eq!(normalize_hub_url("192.168.0.102:40799"), "ws://192.168.0.102:40799/telegram/hub");
+        assert_eq!(normalize_hub_url("ws://192.168.0.102:40726"), "ws://192.168.0.102:40726/telegram/hub");
+        assert_eq!(normalize_hub_url("ws://192.168.0.102:40726/telegram/hub"), "ws://192.168.0.102:40726/telegram/hub");
+
+        let mut tg = Telegram::default();
+        apply_telegram_mesh(&mut tg, false, Some("192.168.0.102"), None, Some("192.168.0.105"), Some("windows"));
+        assert_eq!(tg.hub_url.as_deref(), Some("ws://192.168.0.102:40726/telegram/hub"));
+        assert_eq!(tg.hub_listen.as_deref(), Some("0.0.0.0:40726"));
+        assert_eq!(tg.hub_advertise.as_deref(), Some("ws://192.168.0.105:40726/telegram/hub"));
+        assert_eq!(tg.node.as_deref(), Some("windows"));
+
+        apply_telegram_mesh(&mut tg, true, None, Some("0.0.0.0:40800"), None, None);
+        assert_eq!(tg.hub_url, None);
+        assert_eq!(tg.hub_listen.as_deref(), Some("0.0.0.0:40800"));
+        assert_eq!(tg.node.as_deref(), Some("windows"));
     }
 
     #[cfg(unix)]

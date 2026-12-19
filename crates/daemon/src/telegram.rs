@@ -42,13 +42,19 @@ pub enum HubRole {
     Peer { url: String },
 }
 
-/// Multi-daemon shared-bot settings (CON-238 / CON-239).
+/// Multi-daemon shared-bot settings (CON-238 / CON-239 / CON-241).
 #[derive(Clone, Debug)]
 pub struct SharedBot {
     /// Human-readable machine/daemon label shown in discovery menus and encoded in button prefixes.
     pub node: String,
     /// Coordination role (`ShortPoll`, `Hub`, or `Peer`).
     pub role: HubRole,
+    /// Listen address used when promoting to Master Hub (default: `"0.0.0.0:40726"`, CON-241).
+    pub failover_listen: Option<String>,
+    /// Explicit LAN WebSocket URL advertised to peers (auto-detected if `None`, CON-241).
+    pub advertise_url: Option<String>,
+    /// If true (explicit `--master`), send `step_down` to any live Master instead of joining as Peer.
+    pub force_master: bool,
 }
 
 /// Default node name for `shared_bot` mode when `[telegram] node` is unset.
@@ -351,6 +357,16 @@ impl Channel {
             Some(HubRole::Hub { .. }) => "hub",
             Some(HubRole::Peer { .. }) => "peer",
         };
+        let topology = self
+            .hub
+            .as_ref()
+            .map(|h| h.topology())
+            .or_else(|| self.peer_mesh.as_ref().map(|p| p.topology()));
+        let master_url = match self.config.shared.as_ref().map(|s| &s.role) {
+            Some(HubRole::Hub { .. }) => self.hub.as_ref().map(|h| h.advertise_url()),
+            Some(HubRole::Peer { url }) => Some(url.clone()),
+            _ => None,
+        };
         json!({
             "on": true,
             "server": if self.server.is_some() { "local" } else { "cloud" },
@@ -358,7 +374,10 @@ impl Channel {
             "shared_bot": self.config.shared.is_some(),
             "node": self.config.shared.as_ref().map(|s| s.node.as_str()),
             "hub_port": self.hub.as_ref().map(|h| h.port()),
+            "master_url": master_url,
             "peers": self.hub.as_ref().map(|h| h.peer_count()),
+            "failover_peers": topology.as_ref().map(|t| &t.peers),
+            "epoch": topology.as_ref().map(|t| t.epoch),
             "hub_connected": matches!(self.config.shared.as_ref().map(|s| &s.role), Some(HubRole::Peer { .. })).then(|| self.hub_connected.load(Ordering::SeqCst)),
             "delivered": self.delivered,
             "ignored": self.ignored,
@@ -745,56 +764,231 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         })
     };
 
-    // CON-239/CON-240 Slave Peer mode: never calls getUpdates; receives updates & agent RPCs over WS from Master Hub.
-    if let Some(SharedBot { node, role: HubRole::Peer { url } }) = &shared {
-        let mesh = Arc::new(crate::telegram_hub::PeerMesh::new(node.clone()));
-        daemon.with_channel(|c| c.peer_mesh = Some(mesh.clone()));
-        let daemon_idle = daemon.clone();
-        let req_idle = requester.clone();
-        let daemon_upd = daemon.clone();
-        let req_upd = requester.clone();
-        let daemon_err = daemon.clone();
-        crate::telegram_hub::run_peer_loop(
-            url,
-            &requester.token,
-            &hub_connected,
-            &mesh,
-            list_agents,
-            list_known,
-            deliver_agent,
-            || current() && !daemon.channels_stopped.load(Ordering::Relaxed),
-            move || {
-                say_done(&daemon_idle, &req_idle, started);
-                release_held(&daemon_idle, &req_idle);
-            },
-            move |update| {
-                if let Some(id) = update["update_id"].as_i64() {
-                    let _ = take(&daemon_upd, &req_upd, &update, id, &allowed);
-                }
-            },
-            move |err| {
-                daemon_err.with_channel(|c| c.last_error = err);
-            },
-        );
-        return;
-    }
+    // CON-239/CON-240/CON-241 Master-Slave Failover Mesh state machine (dynamic Master <-> Peer).
+    if let Some(SharedBot {
+        node,
+        role: initial_role @ (HubRole::Peer { .. } | HubRole::Hub { .. }),
+        failover_listen,
+        advertise_url,
+        force_master,
+    }) = shared.clone()
+    {
+        let mesh_dir = daemon.data_dir.join("daemon");
+        let saved_topo = crate::telegram_hub::load_topology(&mesh_dir);
+        let listen = match &initial_role {
+            HubRole::Hub { listen } => listen.clone(),
+            _ => failover_listen.unwrap_or_else(|| crate::telegram_hub::DEFAULT_LISTEN.to_string()),
+        };
+        let my_advertise = advertise_url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| crate::telegram_hub::detect_local_advertise_url(&listen));
+        let started_at_ms = now_ms();
+        let my_peer = crate::telegram_hub::MeshPeer {
+            node: node.clone(),
+            url: my_advertise.clone(),
+            started_at_ms,
+        };
 
-    // CON-239/CON-240 Master Hub mode: start WebSocket fan-out & agent mesh server alongside instant long-polling.
-    let hub: Option<Arc<crate::telegram_hub::HubServer>> = if let Some(SharedBot { node, role: HubRole::Hub { listen } }) = &shared {
-        match crate::telegram_hub::HubServer::start(listen, &requester.token, node.clone(), list_agents, deliver_agent) {
-            Ok(server) => {
-                let server = Arc::new(server);
-                daemon.with_channel(|c| c.hub = Some(server.clone()));
-                Some(server)
+        // Gather candidate peer URLs from config + saved mesh_peers.json (excluding self).
+        let mut known_urls: Vec<String> = Vec::new();
+        let mut push_url = |u: &str| {
+            let trimmed = u.trim();
+            if !trimmed.is_empty() && trimmed != my_advertise && !known_urls.iter().any(|x| x == trimmed) {
+                known_urls.push(trimmed.to_string());
             }
-            Err(why) => {
-                daemon.with_channel(|c| c.last_error = Some(why));
-                None
+        };
+        if let HubRole::Peer { url } = &initial_role {
+            push_url(url);
+        }
+        if let Some(m) = &saved_topo.master
+            && !m.node.eq_ignore_ascii_case(&node)
+        {
+            push_url(&m.url);
+        }
+        for p in &saved_topo.peers {
+            if !p.node.eq_ignore_ascii_case(&node) {
+                push_url(&p.url);
             }
         }
-    } else {
-        None
-    };
+
+        enum ActiveRole {
+            Master { epoch: u64 },
+            Peer { target_url: String },
+        }
+
+        let probe_timeout = Duration::from_secs(2);
+        let mut active = if force_master {
+            for u in &known_urls {
+                if crate::telegram_hub::send_step_down(u, &requester.token, &my_peer, probe_timeout) {
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+            ActiveRole::Master { epoch: saved_topo.epoch.saturating_add(1) }
+        } else {
+            // Sticky Master (CON-241): probe configured hub_url & known peers first. If any live
+            // Master answers, join as Peer; if none answer (cold start without Master), auto-promote!
+            match known_urls.iter().find(|u| crate::telegram_hub::probe_hub(u, &requester.token, probe_timeout)) {
+                Some(live_url) => ActiveRole::Peer { target_url: live_url.clone() },
+                None => ActiveRole::Master { epoch: saved_topo.epoch.saturating_add(1) },
+            }
+        };
+
+        while current() && !daemon.channels_stopped.load(Ordering::Relaxed) {
+            match active {
+                ActiveRole::Peer { target_url } => {
+                    let mesh = Arc::new(crate::telegram_hub::PeerMesh::new(node.clone()));
+                    mesh.set_topology(crate::telegram_hub::load_topology(&mesh_dir));
+                    daemon.with_channel(|c| {
+                        c.hub = None;
+                        c.peer_mesh = Some(mesh.clone());
+                        if let Some(s) = &mut c.config.shared {
+                            s.role = HubRole::Peer { url: target_url.clone() };
+                        }
+                    });
+                    let failover_cfg = crate::telegram_hub::FailoverConfig::production(
+                        my_advertise.clone(),
+                        started_at_ms,
+                        Some(mesh_dir.clone()),
+                    );
+                    let daemon_idle = daemon.clone();
+                    let req_idle = requester.clone();
+                    let daemon_upd = daemon.clone();
+                    let req_upd = requester.clone();
+                    let allowed_upd = allowed.clone();
+                    let daemon_err = daemon.clone();
+                    let outcome = crate::telegram_hub::run_peer_loop_with_failover(
+                        &target_url,
+                        &requester.token,
+                        &hub_connected,
+                        &mesh,
+                        &failover_cfg,
+                        list_agents.clone(),
+                        list_known.clone(),
+                        deliver_agent.clone(),
+                        || current() && !daemon.channels_stopped.load(Ordering::Relaxed),
+                        move || {
+                            say_done(&daemon_idle, &req_idle, started);
+                            release_held(&daemon_idle, &req_idle);
+                        },
+                        move |update| {
+                            if let Some(id) = update["update_id"].as_i64() {
+                                let _ = take(&daemon_upd, &req_upd, &update, id, &allowed_upd);
+                            }
+                        },
+                        move |err| {
+                            daemon_err.with_channel(|c| c.last_error = err);
+                        },
+                    );
+                    match outcome {
+                        crate::telegram_hub::PeerOutcome::Stopped => return,
+                        crate::telegram_hub::PeerOutcome::SwitchMaster { url, .. } => {
+                            active = ActiveRole::Peer { target_url: url };
+                        }
+                        crate::telegram_hub::PeerOutcome::PromoteToMaster { epoch } => {
+                            active = ActiveRole::Master { epoch };
+                        }
+                    }
+                }
+                ActiveRole::Master { epoch } => {
+                    daemon.with_channel(|c| {
+                        c.peer_mesh = None;
+                        c.hub_connected.store(false, Ordering::SeqCst);
+                        if let Some(s) = &mut c.config.shared {
+                            s.role = HubRole::Hub { listen: listen.clone() };
+                        }
+                    });
+                    let hub = match crate::telegram_hub::HubServer::start_with_topology(
+                        &listen,
+                        &requester.token,
+                        node.clone(),
+                        my_advertise.clone(),
+                        started_at_ms,
+                        epoch,
+                        Some(mesh_dir.clone()),
+                        list_agents.clone(),
+                        deliver_agent.clone(),
+                    ) {
+                        Ok(server) => {
+                            let server = Arc::new(server);
+                            daemon.with_channel(|c| {
+                                c.hub = Some(server.clone());
+                                c.last_error = None;
+                            });
+                            Some(server)
+                        }
+                        Err(why) => {
+                            daemon.with_channel(|c| c.last_error = Some(why));
+                            None
+                        }
+                    };
+                    let mut stepped_down: Option<String> = None;
+                    while current() && !daemon.channels_stopped.load(Ordering::Relaxed) {
+                        if let Some(target) = hub.as_ref().and_then(|h| h.step_down_target()) {
+                            stepped_down = Some(target.url);
+                            break;
+                        }
+                        say_done(&daemon, &requester, started);
+                        release_held(&daemon, &requester);
+                        let has_peers = hub.as_ref().is_some_and(|h| h.peer_count() > 0);
+                        if !has_peers && daemon.listening_window().is_none() && daemon.conversations().is_none_or(|host| host.open_sessions().is_empty()) {
+                            std::thread::sleep(Duration::from_millis(200));
+                            continue;
+                        }
+                        let answer = requester.call("getUpdates", &json!({"offset": offset, "timeout": timeout, "allowed_updates": ["message", "callback_query"]}));
+                        if !current() || daemon.channels_stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        if let Some(target) = hub.as_ref().and_then(|h| h.step_down_target()) {
+                            stepped_down = Some(target.url);
+                            break;
+                        }
+                        let updates = match answer {
+                            Answer::Result(updates) => updates,
+                            Answer::Wait(seconds) => {
+                                std::thread::sleep(Duration::from_secs(seconds));
+                                continue;
+                            }
+                            Answer::Conflict => {
+                                daemon.with_channel(|c| c.last_error = Some(CONFLICT_MESSAGE.to_string()));
+                                std::thread::sleep(ERROR_WAIT);
+                                continue;
+                            }
+                            Answer::Failed(message) => {
+                                daemon.with_channel(|c| c.last_error = Some(message));
+                                std::thread::sleep(ERROR_WAIT);
+                                continue;
+                            }
+                        };
+                        daemon.with_channel(|c| c.last_error = None);
+                        let list = updates.as_array().cloned().unwrap_or_default();
+                        if list.is_empty() && timeout == 0 {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                        for update in list {
+                            let Some(id) = update["update_id"].as_i64() else { continue };
+                            if let Some(h) = &hub {
+                                h.broadcast(&update);
+                            }
+                            let _ = take(&daemon, &requester, &update, id, &allowed);
+                            offset = id + 1;
+                            daemon.with_channel(|c| c.kept.offset = offset);
+                            save_kept(&daemon);
+                        }
+                    }
+                    if let Some(h) = &hub {
+                        h.stop();
+                    }
+                    daemon.with_channel(|c| c.hub = None);
+                    if let Some(new_url) = stepped_down {
+                        active = ActiveRole::Peer { target_url: new_url };
+                    } else {
+                        return;
+                    }
+                }
+            }
+        }
+        return;
+    }
 
     let is_short_poll = matches!(shared.as_ref().map(|s| &s.role), Some(HubRole::ShortPoll { .. }));
     let mut consecutive_conflicts: u32 = 0;
@@ -802,9 +996,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         say_done(&daemon, &requester, started);
         release_held(&daemon, &requester);
         // With nothing to deliver to, nothing is taken, so nothing is confirmed and lost.
-        // In Hub mode, keep polling whenever any Slave peer is connected even if Master has 0 local sessions.
-        let has_peers = hub.as_ref().is_some_and(|h| h.peer_count() > 0);
-        if !has_peers && daemon.listening_window().is_none() && daemon.conversations().is_none_or(|host| host.open_sessions().is_empty()) {
+        if daemon.listening_window().is_none() && daemon.conversations().is_none_or(|host| host.open_sessions().is_empty()) {
             std::thread::sleep(Duration::from_millis(200));
             continue;
         }
@@ -812,9 +1004,6 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         let answer = requester.call("getUpdates", &json!({"offset": offset, "timeout": poll_timeout, "allowed_updates": ["message", "callback_query"]}));
         // Replaced while it waited: what came is the new one's to take.
         if !current() {
-            if let Some(h) = &hub {
-                h.stop();
-            }
             return;
         }
         let updates = match answer {
@@ -888,19 +1077,13 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
         }
         for update in list {
             let Some(id) = update["update_id"].as_i64() else { continue };
-            if let Some(h) = &hub {
-                h.broadcast(&update);
-                let _ = take(&daemon, &requester, &update, id, &allowed);
-            } else if !take(&daemon, &requester, &update, id, &allowed) {
+            if !take(&daemon, &requester, &update, id, &allowed) {
                 break; // Nothing to deliver to: this one stays unconfirmed.
             }
             offset = id + 1;
             daemon.with_channel(|c| c.kept.offset = offset);
             save_kept(&daemon);
         }
-    }
-    if let Some(h) = &hub {
-        h.stop();
     }
 }
 
@@ -2322,8 +2505,20 @@ mod done_tests {
 
     #[test]
     fn node_scoped_callbacks_route_to_owner_and_detect_other_nodes() {
-        let linux = SharedBot { node: "codefather-server".into(), role: HubRole::ShortPoll { poll_interval_ms: 10_000, ack_delay_s: 60 } };
-        let win = SharedBot { node: "vlad".into(), role: HubRole::ShortPoll { poll_interval_ms: 10_000, ack_delay_s: 60 } };
+        let linux = SharedBot {
+            node: "codefather-server".into(),
+            role: HubRole::ShortPoll { poll_interval_ms: 10_000, ack_delay_s: 60 },
+            failover_listen: None,
+            advertise_url: None,
+            force_master: false,
+        };
+        let win = SharedBot {
+            node: "vlad".into(),
+            role: HubRole::ShortPoll { poll_interval_ms: 10_000, ack_delay_s: 60 },
+            failover_listen: None,
+            advertise_url: None,
+            force_master: false,
+        };
         let cb = scope_callback(Some(&win), "switch:sess-w");
         assert_eq!(cb, "@vlad:switch:sess-w");
         assert_eq!(unscope_callback(Some(&win), &cb), CallbackTarget::Mine("switch:sess-w"));

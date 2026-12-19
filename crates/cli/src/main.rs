@@ -43,6 +43,33 @@ struct Cli {
 
 #[derive(clap::Subcommand)]
 enum DaemonAction {
+    /// Starts (or restarts) the daemon, optionally configuring Master Hub or Slave Peer failover
+    /// mode (CON-241): e.g. `multitool daemon start --master` or `--slave 192.168.0.102`.
+    Start {
+        /// Run this daemon as the Master Hub (listens on `--listen`, default `0.0.0.0:40726`, and
+        /// gracefully steps down any currently active Master).
+        #[arg(long, conflicts_with = "slave")]
+        master: bool,
+        /// Connect this daemon as a Slave Peer to `<ip[:port]>` (default port `40726`), with
+        /// automatic failover promotion if the Master becomes unreachable.
+        #[arg(long, value_name = "IP[:PORT]")]
+        slave: Option<String>,
+        /// Hub listen address used as Master or upon failover promotion (default `0.0.0.0:40726`).
+        #[arg(long)]
+        listen: Option<String>,
+        /// Explicit LAN IP or `ws://...` URL advertised to peers (auto-detected if omitted).
+        #[arg(long)]
+        advertise: Option<String>,
+        /// Node label for this machine in Telegram and agent mesh menus.
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Shows the running daemon's live status, Master/Slave failover role, and peer order (CON-241).
+    Status {
+        /// Output raw JSON stats.
+        #[arg(long)]
+        json: bool,
+    },
     /// Stops the running daemon, its runs included, and starts this build's in its place, on the
     /// same port when it is free; open windows reopen their conversations in it (CON-128).
     Restart,
@@ -1050,6 +1077,78 @@ fn main() -> Result<()> {
             // Its one session has ended: the Ollama model it held goes (CON-190 point 11).
             harness_provider_ollama::held::release_all(&harness_platform_native::NativeNet::default());
             ran
+        }
+        Command::Daemon {
+            action: Some(DaemonAction::Start { master, slave, listen, advertise, node }),
+            ..
+        } => {
+            if master || slave.is_some() || listen.is_some() || advertise.is_some() || node.is_some() {
+                let tg = config::save_telegram_mesh(master, slave.as_deref(), listen.as_deref(), advertise.as_deref(), node.as_deref())?;
+                if master {
+                    println!(
+                        "configured daemon as Master Hub (listen: {})",
+                        tg.hub_listen.as_deref().unwrap_or(harness_daemon::telegram_hub::DEFAULT_LISTEN)
+                    );
+                } else if let Some(url) = tg.hub_url.as_deref() {
+                    println!(
+                        "configured daemon as Slave Peer -> {url} (failover listen: {})",
+                        tg.hub_listen.as_deref().unwrap_or(harness_daemon::telegram_hub::DEFAULT_LISTEN)
+                    );
+                }
+            }
+            daemon_restart(true, None)
+        }
+        Command::Daemon { action: Some(DaemonAction::Status { json }), .. } => {
+            let client = harness_daemon::client::Client::find(&config::data_dir()?).ok_or_else(|| anyhow!("no daemon is running"))?;
+            let stats = client.stats().map_err(|e| anyhow!(e))?;
+            if json {
+                println!("{stats}");
+                return Ok(());
+            }
+            let pid = stats["pid"].as_u64().map_or("?".to_string(), |p| p.to_string());
+            println!("daemon pid {pid} on port {}", client.port());
+            let tg = &stats["telegram"];
+            if tg["on"] != true {
+                println!("telegram: off");
+                return Ok(());
+            }
+            let role = tg["role"].as_str().unwrap_or("single");
+            let role_label = match role {
+                "hub" => "master (hub)",
+                "peer" => "slave (peer)",
+                "short_poll" => "shared_bot (short-poll)",
+                _ => "standalone",
+            };
+            println!("telegram role: {role_label}");
+            if let Some(node) = tg["node"].as_str() {
+                println!("node: {node}");
+            }
+            if let Some(url) = tg["master_url"].as_str() {
+                println!("master url: {url}");
+            }
+            if let Some(port) = tg["hub_port"].as_u64() {
+                println!("hub port: {port}");
+            }
+            if let Some(connected) = tg["hub_connected"].as_bool() {
+                println!("hub connected: {connected}");
+            }
+            if let Some(peers) = tg["peers"].as_u64() {
+                println!("connected slaves: {peers}");
+            }
+            if let Some(list) = tg["failover_peers"].as_array()
+                && !list.is_empty()
+            {
+                println!("failover order:");
+                for (i, p) in list.iter().enumerate() {
+                    let n = p["node"].as_str().unwrap_or("?");
+                    let u = p["url"].as_str().unwrap_or("?");
+                    println!("  #{} {n} ({u})", i + 1);
+                }
+            }
+            if let Some(err) = tg["last_error"].as_str() {
+                println!("last error: {err}");
+            }
+            Ok(())
         }
         Command::Daemon { action: Some(DaemonAction::Restart), .. } => daemon_restart(true, None),
         Command::Daemon { action: Some(DaemonAction::Stop { pid }), .. } => daemon_restart(false, pid),
