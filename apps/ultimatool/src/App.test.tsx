@@ -37,8 +37,11 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.submit(input.closest("form")!);
     expect(screen.getAllByText("Hello Ultimatool").length).toBeGreaterThanOrEqual(1);
 
-    // Model selector lives neatly under the composer input (never a native top-bar <select>)
+    // Model selector lives neatly under the composer input (never a native top-bar <select>),
+    // and harness modes are controlled by the agent, never manual top-bar Chat/Plan/Debug toggles.
     expect(container.querySelector("select")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Plan$/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Debug$/i })).toBeNull();
     const picker = screen.getByRole("button", { name: /select model/i });
     fireEvent.click(picker);
     fireEvent.click(screen.getByRole("option", { name: /claude-sonnet-4-5/i }));

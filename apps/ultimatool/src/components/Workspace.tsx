@@ -20,7 +20,6 @@ import {
   ADAPTER_MODELS,
   formatRelativeTime,
   providerToAdapterKind,
-  type ActiveMode,
   type AdapterKind,
   type AuthorizedAdapter,
   type ChatSession,
@@ -53,7 +52,6 @@ interface Props {
   onStopChat: (chatId: string) => void;
   onAnswerAsk: (chatId: string, answer: "once" | "always" | "deny") => void;
   onAdapterChange: (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => void;
-  onModeChange: (chatId: string, mode: ActiveMode) => void;
 }
 
 export function Workspace({
@@ -75,7 +73,6 @@ export function Workspace({
   onStopChat,
   onAnswerAsk,
   onAdapterChange,
-  onModeChange,
 }: Props) {
   const [draft, setDraft] = useState("");
   const [showInspector, setShowInspector] = useState(false);
@@ -187,22 +184,13 @@ export function Workspace({
           overflowY: "auto",
         }}
       >
-        <div style={{ display: "flex", gap: 6 }}>
-          <button
-            className="primary"
-            style={{ flex: 1, justifyContent: "center" }}
-            onClick={onNewChat}
-          >
-            <Plus size={14} /> New Chat
-          </button>
-          <button
-            onClick={onOpenProject}
-            title="Open a local project folder (.harness or any directory)"
-            aria-label="Open Project"
-          >
-            <FolderOpen size={14} />
-          </button>
-        </div>
+        <button
+          className="primary"
+          style={{ width: "100%", justifyContent: "center" }}
+          onClick={onNewChat}
+        >
+          <Plus size={14} /> New Chat
+        </button>
 
         {/* Opened Projects (.harness contract) */}
         <div>
@@ -221,8 +209,13 @@ export function Workspace({
             }}
           >
             <span>Projects</span>
-            <button onClick={onOpenProject} style={{ padding: "2px 6px", fontSize: 11 }}>
-              Open…
+            <button
+              onClick={onOpenProject}
+              aria-label="Open Project"
+              title="Open a local project folder (.harness or any directory)"
+              style={{ padding: "2px 7px", fontSize: 11 }}
+            >
+              <FolderOpen size={11} /> Open…
             </button>
           </div>
           {projects.length === 0 ? (
@@ -436,16 +429,21 @@ export function Workspace({
           </div>
 
           <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-            {(["chat", "plan", "debug"] as ActiveMode[]).map((m) => (
-              <button
-                key={m}
-                className={activeChat?.mode === m ? "primary" : ""}
-                onClick={() => activeChat && onModeChange(activeChat.id, m)}
-                style={{ padding: "4px 10px", fontSize: 12, textTransform: "capitalize" }}
+            {activeChat && activeChat.mode !== "chat" && (
+              <span
+                className="pill"
+                style={{
+                  fontSize: 11,
+                  textTransform: "capitalize",
+                  borderColor: "var(--accent-amber-border)",
+                  color: "var(--accent-amber)",
+                  background: "var(--accent-amber-soft)",
+                }}
+                title="Current harness mode (controlled by the agent)"
               >
-                {m}
-              </button>
-            ))}
+                {activeChat.mode === "plan" ? "Planning Pipeline" : "Debug Pipeline"}
+              </span>
+            )}
             <button
               aria-label="Toggle project inspector"
               onClick={() => setShowInspector((v) => !v)}

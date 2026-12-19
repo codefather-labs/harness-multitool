@@ -31,7 +31,6 @@ import {
   isTauriRuntime,
   pickProjectFolder,
   providerToAdapterKind,
-  type ActiveMode,
   type AdapterKind,
   type AuthorizedAdapter,
   type ChatSession,
@@ -460,7 +459,6 @@ export default function App() {
         text,
         adapter: target.provider || target.adapter,
         model: target.model,
-        mode: target.mode,
       }
     );
 
@@ -521,10 +519,6 @@ export default function App() {
     );
   };
 
-  const handleModeChange = (chatId: string, mode: ActiveMode) => {
-    setChats((prev) => prev.map((c) => (c.id !== chatId ? c : { ...c, mode })));
-  };
-
   const handleCreateHook = async (hook: MessageHookItem) => {
     if (activeProject && dataDir) {
       await createHookBridge({ data_dir: dataDir, root: activeProject.root }, hook);
@@ -546,14 +540,10 @@ export default function App() {
         <div className="titlebar-group">
           <UltimatoolLogo size={24} />
           <strong style={{ letterSpacing: "-0.01em" }}>Harness Ultimatool</strong>
-          {activeProject ? (
+          {activeProject && (
             <span className="pill">
               <FolderOpen size={11} /> {activeProject.name}
             </span>
-          ) : (
-            <button onClick={handleOpenProject} style={{ padding: "3px 9px", fontSize: 12 }}>
-              <FolderOpen size={12} /> Open Project
-            </button>
           )}
         </div>
         <div className="titlebar-group">
@@ -630,7 +620,6 @@ export default function App() {
             onStopChat={(id) => void handleStopChat(id)}
             onAnswerAsk={(id, ans) => void handleAnswerAsk(id, ans)}
             onAdapterChange={handleAdapterChange}
-            onModeChange={handleModeChange}
           />
         )}
 
