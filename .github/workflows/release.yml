@@ -52,9 +52,11 @@ jobs:
             echo "v$v is released already: nothing to do"
             released=true
           fi
-          echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          echo "released=$released" >> "$GITHUB_OUTPUT"
+          {
+            echo "version=$v"
+            echo "sha=$sha"
+            echo "released=$released"
+          } >> "$GITHUB_OUTPUT"
   build:
     needs: version
     if: needs.version.outputs.released != 'true'
