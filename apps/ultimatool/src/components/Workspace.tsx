@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import {
   AlertCircle,
   Check,
+  ChevronDown,
   FolderOpen,
   Loader2,
   MessageSquare,
@@ -9,6 +10,7 @@ import {
   Plus,
   Send,
   Shield,
+  Sparkles,
   Square,
   Trash2,
   Wrench,
@@ -77,10 +79,31 @@ export function Workspace({
 }: Props) {
   const [draft, setDraft] = useState("");
   const [showInspector, setShowInspector] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const modelPickerRef = useRef<HTMLDivElement | null>(null);
 
   const activeChat = chats.find((c) => c.id === activeChatId) ?? chats[0];
+
+  // Close model popover on outside click or Escape.
+  useEffect(() => {
+    if (!modelMenuOpen) return;
+    const onMouseDown = (e: MouseEvent) => {
+      if (modelPickerRef.current && !modelPickerRef.current.contains(e.target as Node)) {
+        setModelMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.key === "Escape") setModelMenuOpen(false);
+    };
+    document.addEventListener("mousedown", onMouseDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onMouseDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [modelMenuOpen]);
 
   // Auto-scroll to bottom when messages or streaming output grow.
   useEffect(() => {
@@ -384,24 +407,20 @@ export function Workspace({
           }}
         >
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-            <select
-              aria-label="Select adapter"
-              value={currentSelectValue}
-              onChange={(e) => {
-                if (!activeChat) return;
-                const found = modelOptions.find((o) => o.key === e.target.value);
-                if (found) {
-                  onAdapterChange(activeChat.id, found.adapter, found.provider, found.model);
-                }
+            <span
+              style={{
+                fontWeight: 600,
+                fontSize: 13,
+                color: "var(--text-primary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                maxWidth: 360,
               }}
-              style={{ padding: "5px 10px", fontSize: 12.5, fontWeight: 600, maxWidth: 280 }}
+              title={activeChat?.title}
             >
-              {modelOptions.map((opt) => (
-                <option key={opt.key} value={opt.key}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+              {activeChat?.title || "New Chat"}
+            </span>
             {activeChat?.live && (
               <span className="pill emerald" style={{ fontSize: 11 }}>
                 <span className={`live-dot ${activeChat.running ? "running" : ""}`} />
@@ -694,9 +713,60 @@ export function Workspace({
               onKeyDown={handleComposerKeyDown}
             />
             <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
-                {activeChat?.adapter} · {activeChat?.model}
-                {activeProject ? ` · ${activeProject.name}` : ""}
+              <div className="model-picker" ref={modelPickerRef}>
+                <button
+                  type="button"
+                  aria-label="Select model"
+                  aria-haspopup="listbox"
+                  aria-expanded={modelMenuOpen}
+                  className="model-picker-trigger"
+                  onClick={() => setModelMenuOpen((v) => !v)}
+                >
+                  <Sparkles size={12} color="var(--accent-amber)" style={{ flexShrink: 0 }} />
+                  <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {activeChat?.adapter} · {activeChat?.model}
+                  </span>
+                  <ChevronDown size={12} style={{ flexShrink: 0, opacity: 0.7 }} />
+                </button>
+                {modelMenuOpen && (
+                  <div className="model-picker-menu" role="listbox" aria-label="Models">
+                    {Array.from(
+                      modelOptions.reduce((map, opt) => {
+                        const list = map.get(opt.adapter) ?? [];
+                        list.push(opt);
+                        map.set(opt.adapter, list);
+                        return map;
+                      }, new Map<AdapterKind, typeof modelOptions>())
+                    ).map(([adapterGroup, opts]) => (
+                      <div key={adapterGroup}>
+                        <div className="model-picker-group">{adapterGroup}</div>
+                        {opts.map((opt) => {
+                          const selected = opt.key === currentSelectValue;
+                          return (
+                            <button
+                              key={opt.key}
+                              type="button"
+                              role="option"
+                              aria-selected={selected}
+                              className={`model-picker-option ${selected ? "selected" : ""}`}
+                              onClick={() => {
+                                if (activeChat) {
+                                  onAdapterChange(activeChat.id, opt.adapter, opt.provider, opt.model);
+                                }
+                                setModelMenuOpen(false);
+                              }}
+                            >
+                              <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                {opt.model}
+                              </span>
+                              {selected && <Check size={12} color="var(--accent-amber)" style={{ flexShrink: 0 }} />}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
               <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
                 {activeChat?.running && activeChat.syncMode === "owned" && (

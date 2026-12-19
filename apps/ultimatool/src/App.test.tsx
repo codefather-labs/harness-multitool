@@ -36,6 +36,13 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.change(input, { target: { value: "Hello Ultimatool" } });
     fireEvent.submit(input.closest("form")!);
     expect(screen.getAllByText("Hello Ultimatool").length).toBeGreaterThanOrEqual(1);
+
+    // Model selector lives neatly under the composer input (never a native top-bar <select>)
+    expect(container.querySelector("select")).toBeNull();
+    const picker = screen.getByRole("button", { name: /select model/i });
+    fireEvent.click(picker);
+    fireEvent.click(screen.getByRole("option", { name: /claude-sonnet-4-5/i }));
+    expect(picker.textContent).toContain("Claude Code · claude-sonnet-4-5");
   });
 
   it("opens a project explicitly via Open Project modal and switches Dark/Light themes", async () => {
@@ -128,7 +135,7 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
 
     expect(await screen.findByText(/Opened sample-project/i)).toBeInTheDocument();
-    expect(await screen.findByText(/billing-dev · Refactor billing service/i)).toBeInTheDocument();
+    expect((await screen.findAllByText(/billing-dev · Refactor billing service/i)).length).toBeGreaterThanOrEqual(1);
     expect(await screen.findByText(/Please audit the Stripe webhook handler/i)).toBeInTheDocument();
     expect(await screen.findByText(/Audited webhook signature verification/i)).toBeInTheDocument();
   });
