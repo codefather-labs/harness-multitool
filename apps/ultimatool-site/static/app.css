@@ -237,6 +237,29 @@ section.block { padding: 48px 0; }
 .feature p { margin: 0; font-size: 14px; color: var(--text-2); }
 
 /* Downloads */
+.surface-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 18px;
+  padding: 5px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+.surface-tab {
+  padding: 8px 16px;
+  border-radius: 999px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-2);
+  transition: background 0.14s ease, color 0.14s ease;
+}
+.surface-tab:hover { color: var(--text); }
+.surface-tab.active {
+  background: linear-gradient(135deg, var(--amber), #f97316);
+  color: #0b0f19;
+}
 .dl-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
 .dl-card {
   border: 1px solid var(--border);

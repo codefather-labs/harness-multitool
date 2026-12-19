@@ -213,8 +213,12 @@ pub fn render_index(rel: &LatestRelease) -> String {
 
     <section id="download" class="block">
       <div class="block-head">
-        <h2>Download Harness Ultimatool</h2>
-        <p>Every unified GitHub Release ships signed SHA-256 checksums for both the Desktop app and the CLI.</p>
+        <h2>Install &amp; Download</h2>
+        <p>Choose your surface: Native Desktop App (<code>ultimatool.dev</code>) or Terminal CLI (<code>harness-multitool.dev</code>).</p>
+        <div class="surface-switch" role="navigation" aria-label="Choose install surface">
+          <a class="surface-tab active" href="#download" aria-current="page">✦ Desktop App (Ultimatool)</a>
+          <a class="surface-tab" href="https://harness-multitool.dev/#install">Terminal CLI (Multitool) ↗</a>
+        </div>
       </div>
       <div class="dl-grid">
         <div class="dl-card" data-os-card="macos">
