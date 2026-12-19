@@ -474,17 +474,18 @@ impl Engine {
     async fn hooks(&self, point: HookPoint<'_>) -> Option<(String, String)> {
         let mut veto = None;
         for hook in self.parts.hooks.iter().filter(|h| h.applies(&point)) {
-            let outcome = hook.run(&point).await;
-            if matches!(outcome, HookOutcome::Continue { .. }) {
-                self.go_on.set(true);
+            for (name, outcome) in hook.run_all(&point).await {
+                if matches!(outcome, HookOutcome::Continue { .. }) {
+                    self.go_on.set(true);
+                }
+                if let (HookOutcome::Blocked { reason }, None) = (&outcome, &veto) {
+                    veto = Some((name.clone(), reason.clone()));
+                }
+                if hook.quiet_when_ok() && outcome == HookOutcome::Ok {
+                    continue;
+                }
+                self.emit(Event::HookRan { point: point.kind(), hook: name, outcome, detail: None });
             }
-            if let (HookOutcome::Blocked { reason }, None) = (&outcome, &veto) {
-                veto = Some((hook.name().to_string(), reason.clone()));
-            }
-            if hook.quiet_when_ok() && outcome == HookOutcome::Ok {
-                continue;
-            }
-            self.emit(Event::HookRan { point: point.kind(), hook: hook.name().to_string(), outcome, detail: None });
         }
         veto
     }
@@ -1240,6 +1241,13 @@ impl Engine {
                 continue;
             }
             self.hooks(HookPoint::Stop).await;
+            if self.go_on.take() {
+                let rem = self.state.borrow().reminders.join("\n");
+                if !rem.is_empty() {
+                    next_prompt = Some(format!("[from the harness] {rem}"));
+                }
+                continue;
+            }
             let Some(protocol) = protocol.filter(|_| !self.state.borrow().plan_mode) else {
                 return RunEnd::AwaitingInput;
             };

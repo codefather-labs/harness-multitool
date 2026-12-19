@@ -38,21 +38,23 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          sha="$(git rev-parse HEAD)"
-          v="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)+$(git rev-parse --short HEAD)"
+          out="$(bash scripts/next-version.sh)"
+          printf '%s\n' "$out"
+          v="$(printf '%s\n' "$out" | sed -n 's/^version=//p')"
+          sha="$(printf '%s\n' "$out" | sed -n 's/^sha=//p')"
+          released="$(printf '%s\n' "$out" | sed -n 's/^released=//p')"
+          if [ "$released" != "true" ] && gh release view "v$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "v$v is released already: nothing to do"
+            released=true
+          fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
-          if gh release view "v$v" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            echo "v$v is released already: nothing to do"
-            echo "released=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "releasing v$v at $sha"
-            echo "released=false" >> "$GITHUB_OUTPUT"
-          fi
+          echo "released=$released" >> "$GITHUB_OUTPUT"
   build:
     needs: version
     if: needs.version.outputs.released != 'true'
@@ -92,6 +94,8 @@ jobs:
         if: matrix.container == ''
         run: rustup default stable
       - name: Build
+        env:
+          MULTITOOL_VERSION: ${{ needs.version.outputs.version }}
         run: cargo build --release --locked -p multitool -p multitool-daemon
       - name: Smoke test
         run: target/release/multitool${{ matrix.exe }} --version

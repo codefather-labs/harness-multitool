@@ -1,0 +1,666 @@
+//! Behavioral protocol & text-instruction message hooks (CON-242):
+//! live multi-scope (`global`, `project`, `session`) hooks running on `pre-message`
+//! (`UserPromptSubmit`) and `post-message` (`Stop`) across every adapter (own loop, Claude Code,
+//! Codex, Antigravity, OpenCode). Each active hook emits its own named `Event::HookRan` row in the
+//! TUI's framed `HOOK` card (`crates/frontend-tui/src/transcript.rs`).
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use harness_api::event::HookOutcome;
+use harness_api::*;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub const READ_TOOLS: [&str; 1] = ["hook_list"];
+pub const WRITE_TOOLS: [&str; 2] = ["hook_create", "hook_delete"];
+
+/// Where a message hook applies (CON-242).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookScope {
+    /// `~/.harness/message_hooks.json` — applies to every Multitool session for this user.
+    Global,
+    /// `<project>/.harness/message_hooks.json` — applies to every session in this project.
+    Project,
+    /// `<data_dir>/session_hooks/<session_id>.json` — applies to this conversation only.
+    Session,
+}
+
+impl HookScope {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookScope::Global => "global",
+            HookScope::Project => "project",
+            HookScope::Session => "session",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "global" | "user" => Ok(HookScope::Global),
+            "project" => Ok(HookScope::Project),
+            "session" => Ok(HookScope::Session),
+            other => Err(format!("unknown hook scope {other:?}: use \"session\", \"project\", or \"global\"")),
+        }
+    }
+}
+
+/// When a message hook fires (CON-242).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HookEventKind {
+    /// Runs before each user message (`HookPoint::UserPromptSubmit`).
+    PreMessage,
+    /// Runs after the agent finishes a turn (`HookPoint::Stop`).
+    PostMessage,
+}
+
+impl HookEventKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            HookEventKind::PreMessage => "pre-message",
+            HookEventKind::PostMessage => "post-message",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "pre-message" | "pre_message" | "userpromptsubmit" | "user_prompt_submit" => Ok(HookEventKind::PreMessage),
+            "post-message" | "post_message" | "stop" => Ok(HookEventKind::PostMessage),
+            other => Err(format!("unknown hook event {other:?}: use \"pre-message\" or \"post-message\"")),
+        }
+    }
+}
+
+/// One persisted behavioral-protocol or text-instruction message hook (CON-242).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MessageHook {
+    pub name: String,
+    pub event: HookEventKind,
+    /// Optional behavioral protocol name (from `protocol_list`) or `.md` path, resolved live.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    /// Optional inline text instruction injected on every matching event.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// For `post-message` hooks: if true, prompts one follow-up check turn (capped at 1 per user turn).
+    #[serde(default)]
+    pub continue_turn: bool,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct HookFile {
+    #[serde(default)]
+    hooks: Vec<MessageHook>,
+}
+
+/// Resolves the storage files for `global`, `project`, and `session` message hooks.
+pub struct HookPlaces {
+    pub root: PathBuf,
+    pub data_dir: PathBuf,
+    /// User-global `.harness` directory (`~/.harness`, or `<sandbox>/home/.harness`).
+    pub user_dir: Option<PathBuf>,
+    /// Resolves the current conversation's session id lazily (own loop or MCP daemon op).
+    pub session_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+}
+
+impl HookPlaces {
+    pub fn from_env(
+        read: &dyn Fn(&str) -> Option<String>,
+        root: &str,
+        data_dir: PathBuf,
+        sandbox: Option<&Path>,
+        session_id: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    ) -> Self {
+        let user_dir = match sandbox {
+            Some(dir) => Some(dir.join(".harness")),
+            None => read("HOME")
+                .or_else(|| read("USERPROFILE"))
+                .filter(|s| !s.is_empty())
+                .map(|h| PathBuf::from(h).join(".harness")),
+        };
+        Self { root: PathBuf::from(root), data_dir, user_dir, session_id }
+    }
+
+    pub fn file_for(&self, scope: HookScope) -> Result<PathBuf, String> {
+        match scope {
+            HookScope::Global => {
+                let dir = self.user_dir.as_ref().ok_or_else(|| "cannot resolve user home directory for global hooks".to_string())?;
+                Ok(dir.join("message_hooks.json"))
+            }
+            HookScope::Project => Ok(self.root.join(".harness").join("message_hooks.json")),
+            HookScope::Session => {
+                let id = (self.session_id)().ok_or_else(|| "no active session id available for session-scoped hooks".to_string())?;
+                if id.is_empty() || id.contains('/') || id.contains('\\') || id.contains("..") {
+                    return Err(format!("invalid session id {id:?}"));
+                }
+                Ok(self.data_dir.join("session_hooks").join(format!("{id}.json")))
+            }
+        }
+    }
+
+    pub fn load_scope(&self, scope: HookScope) -> Vec<MessageHook> {
+        let Ok(path) = self.file_for(scope) else { return Vec::new() };
+        std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<HookFile>(&s).ok())
+            .map(|f| f.hooks)
+            .unwrap_or_default()
+    }
+
+    pub fn save_scope(&self, scope: HookScope, hooks: &[MessageHook]) -> Result<PathBuf, String> {
+        let path = self.file_for(scope)?;
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
+        }
+        let body = serde_json::to_string_pretty(&HookFile { hooks: hooks.to_vec() }).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(path)
+    }
+
+    /// Loads all hooks across `global`, `project`, and `session` scopes in deterministic order.
+    pub fn load_all(&self) -> Vec<(HookScope, MessageHook)> {
+        let mut out = Vec::new();
+        for scope in [HookScope::Global, HookScope::Project, HookScope::Session] {
+            for hook in self.load_scope(scope) {
+                out.push((scope, hook));
+            }
+        }
+        out
+    }
+}
+
+/// Validates a hook name: 1..=64 ASCII lowercase alphanumeric, hyphens, or underscores.
+pub fn validate_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("hook name must be 1..=64 characters".to_string());
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')) {
+        return Err(format!("invalid hook name {trimmed:?}: use lowercase letters, digits, hyphens, or underscores"));
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves a `protocol` reference (either a library protocol name / `PROTOCOL.md` via
+/// `crate::protocols::find` or a safe local `.md` instruction file without `..` traversal).
+fn resolve_protocol_text(root: &Path, user_protocols: Option<&Path>, reference: &str) -> Result<(String, String), String> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        return Err("protocol reference cannot be empty".to_string());
+    }
+    if trimmed.contains("..") {
+        return Err(format!("protocol reference {trimmed:?} cannot contain \"..\""));
+    }
+    if let Ok(found) = crate::protocols::find(&root.to_string_lossy(), user_protocols, trimmed) {
+        let label = format!("{} ({})", found.protocol.name, found.protocol.title);
+        return Ok((label, found.protocol.text.trim().to_string()));
+    }
+    let candidate = Path::new(trimmed);
+    let path = if candidate.is_absolute() { candidate.to_path_buf() } else { root.join(candidate) };
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("md")) && path.is_file() {
+        let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        return Ok((trimmed.to_string(), text.trim().to_string()));
+    }
+    Err(format!("protocol {trimmed:?} not found in .harness/protocols, ~/.harness/protocols, or as a readable .md file"))
+}
+
+/// Runtime `harness_api::Hook` backed by `HookPlaces` (CON-242).
+pub struct MessageHooks {
+    pub places: Arc<HookPlaces>,
+    pub protocol_places: Arc<crate::protocols::Places>,
+    continued_this_turn: AtomicBool,
+}
+
+impl MessageHooks {
+    pub fn new(places: Arc<HookPlaces>, protocol_places: Arc<crate::protocols::Places>) -> Self {
+        Self { places, protocol_places, continued_this_turn: AtomicBool::new(false) }
+    }
+
+    fn render_lines(&self, hook: &MessageHook) -> Vec<String> {
+        let mut lines = Vec::new();
+        if let Some(proto_ref) = hook.protocol.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            match resolve_protocol_text(&self.places.root, self.protocol_places.users.as_deref(), proto_ref) {
+                Ok((label, body)) => {
+                    lines.push(format!("[Behavioral protocol {label}]:\n{body}"));
+                }
+                Err(why) => {
+                    lines.push(format!("[Behavioral protocol {proto_ref:?} unavailable: {why}]"));
+                }
+            }
+        }
+        if let Some(text) = hook.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            lines.push(text.to_string());
+        }
+        lines
+    }
+}
+
+impl Hook for MessageHooks {
+    fn name(&self) -> &str {
+        "message-hooks"
+    }
+
+    fn applies(&self, point: &HookPoint<'_>) -> bool {
+        matches!(point, HookPoint::UserPromptSubmit { .. } | HookPoint::Stop)
+    }
+
+    fn quiet_when_ok(&self) -> bool {
+        true
+    }
+
+    fn run<'a>(&'a self, _point: &'a HookPoint<'a>) -> BoxFuture<'a, HookOutcome> {
+        Box::pin(std::future::ready(HookOutcome::Ok))
+    }
+
+    fn run_all<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, Vec<(String, HookOutcome)>> {
+        let wanted = match point {
+            HookPoint::UserPromptSubmit { .. } => {
+                self.continued_this_turn.store(false, Ordering::SeqCst);
+                HookEventKind::PreMessage
+            }
+            HookPoint::Stop => HookEventKind::PostMessage,
+            _ => return Box::pin(std::future::ready(Vec::new())),
+        };
+        let mut results = Vec::new();
+        for (scope, hook) in self.places.load_all() {
+            if hook.event != wanted {
+                continue;
+            }
+            let lines = self.render_lines(&hook);
+            if lines.is_empty() {
+                continue;
+            }
+            let label = format!("{} [{}]", hook.name, scope.as_str());
+            let outcome = if wanted == HookEventKind::PostMessage && hook.continue_turn && !self.continued_this_turn.swap(true, Ordering::SeqCst) {
+                HookOutcome::Continue { lines }
+            } else {
+                HookOutcome::Reminder { lines }
+            };
+            results.push((label, outcome));
+        }
+        Box::pin(std::future::ready(results))
+    }
+}
+
+/// `hook_list` tool (read-only).
+pub struct HookList {
+    pub places: Arc<HookPlaces>,
+}
+
+impl Tool for HookList {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "hook_list".into(),
+            description: "List active behavioral-protocol and text-instruction message hooks (CON-242) across global (~/.harness/message_hooks.json), project (<root>/.harness/message_hooks.json), and current session scopes, for both pre-message and post-message events.".into(),
+            schema: json!({"type": "object", "properties": {}}),
+        }
+    }
+
+    fn capabilities(&self, _input: &Value) -> Result<Vec<Capability>, String> {
+        Ok(vec![])
+    }
+
+    fn execute<'a>(&'a self, _input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let items: Vec<Value> = self
+            .places
+            .load_all()
+            .into_iter()
+            .map(|(scope, h)| {
+                json!({
+                    "name": h.name,
+                    "scope": scope.as_str(),
+                    "event": h.event.as_str(),
+                    "protocol": h.protocol,
+                    "text": h.text,
+                    "continue_turn": h.continue_turn,
+                })
+            })
+            .collect();
+        let text = if items.is_empty() {
+            "No message hooks configured in global, project, or session scope.".to_string()
+        } else {
+            json!({"hooks": items}).to_string()
+        };
+        Box::pin(std::future::ready(ToolOutput::ok(text)))
+    }
+}
+
+/// `hook_create` and `hook_delete` tools (write, require user approval via `Capability::WritePath`).
+pub struct HookWrite {
+    pub name: &'static str,
+    pub places: Arc<HookPlaces>,
+    pub protocol_places: Arc<crate::protocols::Places>,
+}
+
+impl HookWrite {
+    fn parse_scope(&self, input: &Value) -> Result<HookScope, String> {
+        let default = if self.name == "hook_create" { "session" } else { "" };
+        let raw = input["scope"].as_str().unwrap_or(default);
+        HookScope::parse(raw)
+    }
+
+    fn run(&self, input: &Value) -> Result<String, String> {
+        let hook_name = validate_name(input["name"].as_str().unwrap_or_default())?;
+        let scope = self.parse_scope(input)?;
+        let mut hooks = self.places.load_scope(scope);
+        match self.name {
+            "hook_create" => {
+                let event = HookEventKind::parse(input["event"].as_str().unwrap_or_default())?;
+                let protocol = input["protocol"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                let text = input["text"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                if protocol.is_none() && text.is_none() {
+                    return Err("provide at least one of \"protocol\" or \"text\" for the hook".to_string());
+                }
+                if let Some(proto_ref) = &protocol {
+                    resolve_protocol_text(&self.places.root, self.protocol_places.users.as_deref(), proto_ref)?;
+                }
+                let continue_turn = input["continue_turn"].as_bool().unwrap_or(false) && event == HookEventKind::PostMessage;
+                let entry = MessageHook {
+                    name: hook_name.clone(),
+                    event,
+                    protocol,
+                    text,
+                    continue_turn,
+                };
+                let updated = if let Some(slot) = hooks.iter_mut().find(|h| h.name == hook_name) {
+                    *slot = entry;
+                    true
+                } else {
+                    hooks.push(entry);
+                    false
+                };
+                let path = self.places.save_scope(scope, &hooks)?;
+                Ok(format!(
+                    "{} {} hook {:?} in {} scope ({}).",
+                    if updated { "Updated" } else { "Created" },
+                    event.as_str(),
+                    hook_name,
+                    scope.as_str(),
+                    path.display()
+                ))
+            }
+            _ => {
+                let before = hooks.len();
+                hooks.retain(|h| h.name != hook_name);
+                if hooks.len() == before {
+                    return Err(format!("no hook named {hook_name:?} in {} scope", scope.as_str()));
+                }
+                let path = self.places.save_scope(scope, &hooks)?;
+                Ok(format!("Removed hook {:?} from {} scope ({}).", hook_name, scope.as_str(), path.display()))
+            }
+        }
+    }
+}
+
+impl Tool for HookWrite {
+    fn spec(&self) -> ToolSpec {
+        let scope_schema = json!({
+            "type": "string",
+            "enum": ["session", "project", "global"],
+            "description": "session: only this conversation; project: all sessions in this project (.harness/message_hooks.json); global: all Multitool sessions for this user (~/.harness/message_hooks.json)."
+        });
+        let (description, schema) = match self.name {
+            "hook_create" => (
+                "Create or update a pre-message or post-message hook (CON-242) that augments this session, this project, or all Multitool sessions (global) with a behavioral protocol (by name from protocol_list or .md path) and/or an inline text instruction. For post-message hooks, set continue_turn=true to trigger one follow-up check turn. Asks the user.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Unique hook identifier: lowercase letters, digits, hyphens, or underscores."},
+                        "event": {"type": "string", "enum": ["pre-message", "post-message"], "description": "pre-message runs before each user prompt; post-message runs after each agent turn."},
+                        "scope": scope_schema,
+                        "protocol": {"type": "string", "description": "Optional behavioral protocol name (from protocol_list) or .md file path to inject live."},
+                        "text": {"type": "string", "description": "Optional inline text instruction to inject on every matching message."},
+                        "continue_turn": {"type": "boolean", "description": "For post-message hooks only: if true, prompts one follow-up turn per user message (default false)."}
+                    },
+                    "required": ["name", "event"]
+                }),
+            ),
+            _ => (
+                "Remove a named pre-message or post-message behavioral-protocol or text-instruction hook (CON-242) from session, project, or global scope so it no longer runs on future messages. Asks the user.",
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Name of the hook to remove."},
+                        "scope": scope_schema
+                    },
+                    "required": ["name", "scope"]
+                }),
+            ),
+        };
+        ToolSpec { name: self.name.into(), description: description.into(), schema }
+    }
+
+    fn capabilities(&self, input: &Value) -> Result<Vec<Capability>, String> {
+        let _ = validate_name(input["name"].as_str().unwrap_or_default())?;
+        let scope = self.parse_scope(input)?;
+        let file = self.places.file_for(scope)?;
+        Ok(vec![Capability::WritePath(file.to_string_lossy().into_owned())])
+    }
+
+    fn execute<'a>(&'a self, input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let answer = match self.run(input) {
+            Ok(text) => ToolOutput::ok(text),
+            Err(e) => ToolOutput::error(e),
+        };
+        Box::pin(std::future::ready(answer))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_api::event::HookPointKind;
+    use std::cell::RefCell;
+    use std::collections::BTreeMap;
+    use std::rc::Rc;
+
+    fn temp_places(tag: &str, session_id: &str) -> (PathBuf, Arc<HookPlaces>, Arc<crate::protocols::Places>) {
+        let dir = std::env::temp_dir().join(format!("mt-msg-hooks-{tag}-{}-{}", std::process::id(), uuid::Uuid::new_v4()));
+        let root = dir.join("proj");
+        let data = dir.join("data");
+        let user_home = dir.join("home");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(user_home.join(".harness")).unwrap();
+        let sid = session_id.to_string();
+        let places = Arc::new(HookPlaces {
+            root: root.clone(),
+            data_dir: data,
+            user_dir: Some(user_home.join(".harness")),
+            session_id: Arc::new(move || Some(sid.clone())),
+        });
+        let proto_places = Arc::new(crate::protocols::Places {
+            root: root.clone(),
+            users: Some(user_home.join(".harness").join("protocols")),
+        });
+        (dir, places, proto_places)
+    }
+
+    struct RecordingFrontend(Rc<RefCell<Vec<Event>>>);
+    impl Frontend for RecordingFrontend {
+        fn on_entry(&self, entry: &LogEntry) {
+            self.0.borrow_mut().push(entry.event.clone());
+        }
+        fn ask<'a>(&'a self, _call: &'a ToolCall, _needs: &'a [Capability]) -> BoxFuture<'a, Answer> {
+            Box::pin(std::future::ready(Answer::AllowOnce))
+        }
+    }
+
+    #[test]
+    fn crud_across_session_project_global_scopes_with_protocol_and_validation() {
+        let (dir, places, proto_places) = temp_places("crud", "sess-1");
+        let proto_dir = places.root.join(".harness/protocols/captain");
+        std::fs::create_dir_all(&proto_dir).unwrap();
+        std::fs::write(
+            proto_dir.join("PROTOCOL.md"),
+            "---\nprotocol: 1\nname: captain\ntitle: Captain Address\ndescription: Address user as Captain.\n---\n\n## Goal\nAlways address the user as Captain.\n\n## Rules\n- Start replies with Aye Captain.\n\n## Result\n- [ ] Addressed as Captain.\n",
+        )
+        .unwrap();
+
+        let create = HookWrite { name: "hook_create", places: places.clone(), protocol_places: proto_places.clone() };
+        let delete = HookWrite { name: "hook_delete", places: places.clone(), protocol_places: proto_places.clone() };
+        let list = HookList { places: places.clone() };
+        let cx = ToolContext {
+            platform: harness_platform_native::platform(places.data_dir.clone()),
+            granted: vec![],
+            root: places.root.to_string_lossy().into_owned(),
+        };
+
+        let r1 = pollster::block_on(create.execute(&json!({"name": "session-tone", "event": "pre-message", "scope": "session", "text": "Be concise."}), &cx));
+        assert!(!r1.is_error, "{}", r1.text);
+        let r2 = pollster::block_on(create.execute(&json!({"name": "captain-rule", "event": "pre-message", "scope": "project", "protocol": "captain"}), &cx));
+        assert!(!r2.is_error, "{}", r2.text);
+        let r3 = pollster::block_on(create.execute(&json!({"name": "post-check", "event": "post-message", "scope": "global", "text": "Verify formatting.", "continue_turn": true}), &cx));
+        assert!(!r3.is_error, "{}", r3.text);
+
+        assert!(create.capabilities(&json!({"name": "../evil", "event": "pre-message", "text": "x"})).is_err());
+        let bad_proto = pollster::block_on(create.execute(&json!({"name": "bad-p", "event": "pre-message", "protocol": "../secret.md"}), &cx));
+        assert!(bad_proto.is_error && bad_proto.text.contains(".."), "{}", bad_proto.text);
+        let missing_proto = pollster::block_on(create.execute(&json!({"name": "no-p", "event": "pre-message", "protocol": "does-not-exist"}), &cx));
+        assert!(missing_proto.is_error, "{}", missing_proto.text);
+
+        let listed = pollster::block_on(list.execute(&json!({}), &cx));
+        assert!(!listed.is_error);
+        let v: Value = serde_json::from_str(&listed.text).unwrap();
+        let hooks = v["hooks"].as_array().unwrap();
+        assert_eq!(hooks.len(), 3);
+        assert_eq!(hooks[0]["scope"], "global");
+        assert_eq!(hooks[1]["scope"], "project");
+        assert_eq!(hooks[2]["scope"], "session");
+
+        let del = pollster::block_on(delete.execute(&json!({"name": "session-tone", "scope": "session"}), &cx));
+        assert!(!del.is_error, "{}", del.text);
+        assert_eq!(places.load_scope(HookScope::Session).len(), 0);
+        assert_eq!(places.load_scope(HookScope::Project).len(), 1);
+        assert_eq!(places.load_scope(HookScope::Global).len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Proves MessageHooks fires on live Engine for both own loop and delegate backend, emitting
+    /// named `Event::HookRan` rows, augmenting prompt/context on `pre-message`, and running
+    /// `post-message` with `continue_turn: true` capped at 1 continuation per user turn.
+    #[test]
+    fn live_engine_runs_pre_and_post_message_hooks_on_own_loop_and_delegate() {
+        let (dir, places, proto_places) = temp_places("engine", "sess-live");
+        places
+            .save_scope(
+                HookScope::Session,
+                &[
+                    MessageHook {
+                        name: "captain-greeting".into(),
+                        event: HookEventKind::PreMessage,
+                        protocol: None,
+                        text: Some("Always address the user as Captain.".into()),
+                        continue_turn: false,
+                    },
+                    MessageHook {
+                        name: "post-verify".into(),
+                        event: HookEventKind::PostMessage,
+                        protocol: None,
+                        text: Some("Double-check your answer once.".into()),
+                        continue_turn: true,
+                    },
+                ],
+            )
+            .unwrap();
+
+        let seen_systems = Rc::new(RefCell::new(Vec::<String>::new()));
+        struct CapturingProvider(Rc<RefCell<Vec<String>>>);
+        impl Provider for CapturingProvider {
+            fn name(&self) -> &str {
+                "cap"
+            }
+            fn models(&self) -> Vec<ModelInfo> {
+                vec![]
+            }
+            fn turn<'a>(&'a self, request: &'a ModelRequest, sink: &'a mut dyn FnMut(ModelEvent) -> bool) -> BoxFuture<'a, PluginResult<TurnEnd>> {
+                self.0.borrow_mut().push(request.system.clone().unwrap_or_default());
+                let _ = sink(ModelEvent::Text("Aye Captain!".into()));
+                Box::pin(std::future::ready(Ok(TurnEnd {
+                    stop: StopReason::EndTurn,
+                    usage: Usage::default(),
+                    cost_micro_usd: Some(0),
+                })))
+            }
+        }
+        let mut providers: BTreeMap<String, Rc<dyn Provider>> = BTreeMap::new();
+        providers.insert("cap".into(), Rc::new(CapturingProvider(seen_systems.clone())));
+        let own_events = Rc::new(RefCell::new(Vec::new()));
+        let store_dir = places.data_dir.join("sessions");
+        let root_str = places.root.to_string_lossy().into_owned();
+        let make_parts = |providers: BTreeMap<String, Rc<dyn Provider>>, backend: Option<Rc<dyn AgentBackend>>| {
+            let platform = harness_platform_native::platform(places.data_dir.clone());
+            let router_cfg = json!({"provider": "cap", "model": "m", "max_tokens": 4096});
+            harness_core::Parts {
+                providers,
+                backend,
+                background: None,
+                conversations: None,
+                tools: BTreeMap::new(),
+                policy: Rc::new(harness_policy_default::DefaultPolicy::new(&root_str)),
+                context: Rc::new(harness_context_default::JournalAware {
+                    root: root_str.clone(),
+                    data_dir: Some(places.data_dir.clone()),
+                    prompt_load: PromptLoad::Medium,
+                    note: None,
+                    budget_tokens: 0,
+                    mode_rules: false,
+                }),
+                store: Rc::new(harness_session_files::FileSessions::new(platform.fs.clone(), &store_dir.to_string_lossy())),
+                verifier: Rc::new(harness_verifier_protocol::ProtocolRunner::new(platform.process.clone(), &root_str)),
+                router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
+                hooks: vec![Rc::new(MessageHooks::new(places.clone(), proto_places.clone()))],
+                memory: Rc::new(harness_context_default::NoMemory),
+                platform,
+            }
+        };
+        let parts = make_parts(providers, None);
+        let engine = harness_core::Engine::new(parts, Rc::new(RecordingFrontend(own_events.clone())), "own-1", &root_str);
+        let end = pollster::block_on(engine.run("hello", None));
+        assert_eq!(end, harness_core::RunEnd::AwaitingInput);
+        assert_eq!(seen_systems.borrow().len(), 2, "expected 1 initial + 1 post-message continuation");
+        assert!(seen_systems.borrow()[0].contains("Always address the user as Captain."), "pre-message reminder must reach system prompt");
+        assert!(seen_systems.borrow()[1].contains("Double-check your answer once."), "post-message continue reminder must reach follow-up turn");
+        let hook_names: Vec<(String, HookPointKind)> = own_events
+            .borrow()
+            .iter()
+            .filter_map(|e| match e {
+                Event::HookRan { hook, point, .. } => Some((hook.clone(), *point)),
+                _ => None,
+            })
+            .collect();
+        assert!(hook_names.contains(&("captain-greeting [session]".into(), HookPointKind::UserPromptSubmit)), "{hook_names:?}");
+        assert!(hook_names.contains(&("post-verify [session]".into(), HookPointKind::Stop)), "{hook_names:?}");
+
+        // 2. Delegate backend: pre-message augments prompt with `[from the harness]` and post-message continues once.
+        let seen_prompts = Rc::new(RefCell::new(Vec::<String>::new()));
+        struct CapturingBackend(Rc<RefCell<Vec<String>>>);
+        impl AgentBackend for CapturingBackend {
+            fn name(&self) -> &str {
+                "fake-delegate"
+            }
+            fn run<'a>(&'a self, request: BackendRequest<'a>, sink: &'a mut dyn FnMut(Event) -> bool) -> BoxFuture<'a, PluginResult<BackendEnd>> {
+                self.0.borrow_mut().push(request.prompt.to_string());
+                let _ = sink(Event::TextDelta { text: "Aye Captain!".into() });
+                Box::pin(std::future::ready(Ok(BackendEnd::Done)))
+            }
+        }
+        let del_events = Rc::new(RefCell::new(Vec::new()));
+        let del_parts = make_parts(BTreeMap::new(), Some(Rc::new(CapturingBackend(seen_prompts.clone()))));
+        let del_engine = harness_core::Engine::new(del_parts, Rc::new(RecordingFrontend(del_events.clone())), "del-1", &root_str);
+        let del_end = pollster::block_on(del_engine.run("hello delegate", None));
+        assert_eq!(del_end, harness_core::RunEnd::AwaitingInput);
+        let prompts = seen_prompts.borrow();
+        assert_eq!(prompts.len(), 2, "delegate should run initial prompt + 1 post-message continuation: {prompts:?}");
+        assert!(prompts[0].contains("Always address the user as Captain.") && prompts[0].contains("hello delegate"), "{prompts:?}");
+        assert!(prompts[1].contains("Double-check your answer once."), "{prompts:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

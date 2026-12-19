@@ -142,6 +142,35 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
     for name in crate::protocols::WRITE_TOOLS {
         out.push(Rc::new(crate::protocols::ProtocolWrite { name, places: protocol_places.clone() }));
     }
+    // Behavioral-protocol & text-instruction message hooks (CON-242): on every adapter except isolated slaves (CON-100).
+    if !serving.isolated {
+        let session_resolver: std::sync::Arc<dyn Fn() -> Option<String> + Send + Sync> = match (client.clone(), serving.window.clone()) {
+            (Some(c), Some((window, tab))) => {
+                let root_s = serving.root.clone();
+                std::sync::Arc::new(move || {
+                    c.conversation_op(&json!({"window": window, "op": "callback_url", "tab": tab, "root": root_s}))
+                        .ok()
+                        .and_then(|v| v["session"].as_str().map(str::to_string))
+                })
+            }
+            _ => std::sync::Arc::new(|| None),
+        };
+        let hook_places = std::sync::Arc::new(crate::message_hooks::HookPlaces::from_env(
+            read_env,
+            &serving.root,
+            serving.data_dir.clone(),
+            sandboxed.as_deref(),
+            session_resolver,
+        ));
+        out.push(Rc::new(crate::message_hooks::HookList { places: hook_places.clone() }));
+        for name in crate::message_hooks::WRITE_TOOLS {
+            out.push(Rc::new(crate::message_hooks::HookWrite {
+                name,
+                places: hook_places.clone(),
+                protocol_places: protocol_places.clone(),
+            }));
+        }
+    }
     if let (Some(client), Some((window, tab))) = (client, &serving.window) {
         for name in crate::host_tools::DELEGATE_MODE_TOOLS.into_iter().chain(crate::host_tools::MODE_TOOLS).chain(crate::host_tools::PROTOCOL_MODE_TOOLS) {
             out.push(Rc::new(crate::host_tools::ModeTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
@@ -205,6 +234,9 @@ fn is_eager_tool(name: &str, in_mode: bool) -> bool {
             name,
             "skill_list"
                 | "skill_load"
+                | "hook_list"
+                | "hook_create"
+                | "hook_delete"
                 | "agent_list"
                 | "agent_send"
                 | "set_nick"
@@ -434,6 +466,8 @@ mod tests {
             .chain(crate::skills::WRITE_TOOLS)
             .chain(crate::protocols::READ_TOOLS)
             .chain(crate::protocols::WRITE_TOOLS)
+            .chain(crate::message_hooks::READ_TOOLS)
+            .chain(crate::message_hooks::WRITE_TOOLS)
             .chain(crate::host_tools::GAME_TOOLS)
             .chain(crate::host_tools::TUNNEL_TOOLS)
             .chain(crate::host_tools::PASM_TOOLS)

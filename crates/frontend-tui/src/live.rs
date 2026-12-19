@@ -1439,6 +1439,46 @@ mod tests {
     }
 
     #[test]
+    fn message_hooks_render_framed_hook_card_with_scope_and_instruction() {
+        let (mut f, mut v) = (feed(), SessionView::default());
+        f.apply(
+            &mut v,
+            &entry(
+                1,
+                Event::HookRan {
+                    point: HookPointKind::UserPromptSubmit,
+                    hook: "captain-greeting [session]".into(),
+                    outcome: LogOutcome::Reminder { lines: vec!["Always address the user as Captain.".into()] },
+                    detail: None,
+                },
+            ),
+        );
+        let Item::Hook(h) = &v.transcript[0] else { panic!("expected Item::Hook") };
+        assert_eq!(h.event, "UserPromptSubmit");
+        assert_eq!(h.runs[0].script, "captain-greeting [session]");
+        let state = crate::model::AppState {
+            header: crate::model::HeaderInfo {
+                product: "multitool".into(),
+                version: "0.1.1".into(),
+                location: "session/1".into(),
+                cwd: "/proj".into(),
+                branch: None,
+                online: true,
+            },
+            mode: crate::model::Mode::Session(crate::model::Workspace::one(v, "chat")),
+            eyes: crate::images::Eyes::Open,
+            pictures: false,
+        };
+        let theme = crate::theme::Theme::builtin("dark").unwrap();
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 24)).unwrap();
+        terminal.draw(|f| { crate::view::draw(f, &state, &theme); }).unwrap();
+        let text: String = terminal.backend().buffer().content().iter().map(|c| c.symbol()).collect();
+        assert!(text.contains("HOOK") && text.contains("UserPromptSubmit"), "{text}");
+        assert!(text.contains("captain-greeting [session]"), "{text}");
+        assert!(text.contains("Always address the user as Captain."), "{text}");
+    }
+
+    #[test]
     fn a_permission_prompt_names_the_call_and_its_needs() {
         let call = LogCall { id: "c".into(), name: "shell".into(), input: json!({"command": "rm -rf target"}) };
         let p = permission(7, &call, &[Capability::Command("rm".into())], "/work");

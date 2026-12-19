@@ -62,6 +62,16 @@ You see the protocol first, as a card: its goal, what it will ask you, what you 
 
 The protocol holds against drift. When something you ask is not in its goal, rules or alternatives, the agent says so plainly and offers the nearest alternative, finishing the result first, or stopping the protocol; it does not quietly follow, nor lower the quality the rules set.
 
+## Behavioral protocol & text-instruction message hooks (CON-242)
+
+In addition to binding a single goal-driven protocol with `mode__protocol`, any behavioral protocol `.md` file or inline text instruction can be attached to **`pre-message`** (`UserPromptSubmit`) or **`post-message`** (`Stop`) hooks across three scopes:
+
+- `session` (`<data_dir>/session_hooks/<session_id>.json`) — applies to this conversation only.
+- `project` (`<project>/.harness/message_hooks.json`) — applies to every session in this project.
+- `global` (`~/.harness/message_hooks.json`) — applies to every Multitool session for this user.
+
+Agents on every adapter (own loop, Claude Code, Codex, Antigravity, OpenCode) have `hook_list`, `hook_create`, and `hook_delete` (`hook_create` and `hook_delete` ask for user approval). When you give a standing behavioral preference (for example, how to address you or a recurring check), the agent offers to save it as a behavioral protocol (`protocol_create`) and attach it via `hook_create`. Every firing hook is shown in the conversation inside a framed `HOOK` card labelled `<name> [<scope>]`.
+
 ## Safety
 
 A protocol from someone else is only text until you approve it. It cannot give the agent any permission, and the harness's own rules still hold. Under a protocol the agent never asks for your keys, passwords or seed phrases.

@@ -18,8 +18,14 @@ mod plugins;
 mod reload;
 mod telegram_server;
 
+/// Release builds pass `MULTITOOL_VERSION` (e.g. `0.1.1`) from `scripts/next-version.sh` (CON-193 amended).
+const CLI_VERSION: &str = match option_env!("MULTITOOL_VERSION") {
+    Some(v) if !v.is_empty() => v,
+    _ => env!("CARGO_PKG_VERSION"),
+};
+
 #[derive(Parser)]
-#[command(name = "multitool", version, about = "harness-multitool")]
+#[command(name = "multitool", version = CLI_VERSION, about = "harness-multitool")]
 struct Cli {
     /// The profile this run works on, for this run only, as autostart wants it (CON-127). Without it,
     /// the one last chosen with Use in the settings, else `default`.

@@ -17,6 +17,7 @@ mod host_tools;
 mod wire;
 
 pub mod mcp;
+pub mod message_hooks;
 pub mod skills;
 pub mod protocols;
 
@@ -1046,6 +1047,34 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
                 "protocol_show" => Ok(Rc::new(protocols::ProtocolShow { places: places.clone() }) as Rc<dyn harness_api::Tool>),
                 _ => Ok(Rc::new(protocols::ProtocolWrite { name, places: places.clone() }) as Rc<dyn harness_api::Tool>),
             });
+        }
+        // Behavioral-protocol & text-instruction message hooks (CON-242): live on every adapter
+        // (own loop + delegates), never on isolated orchestra slaves (CON-100).
+        let is_slave = settings.providers.get(&settings.provider).is_some_and(|r| r["slave"] == true);
+        if !is_slave {
+            let sid = session.to_string();
+            let hook_places = Arc::new(message_hooks::HookPlaces::from_env(
+                &|name| read(name),
+                &root,
+                data_dir.clone(),
+                sandboxed.as_deref(),
+                Arc::new(move || Some(sid.clone())),
+            ));
+            let mh_places = hook_places.clone();
+            let mh_protos = protocol_places.clone();
+            selection.hooks.push("message-hooks".to_string());
+            registry.hook("message-hooks", move |_| {
+                Ok(Rc::new(message_hooks::MessageHooks::new(mh_places.clone(), mh_protos.clone())))
+            });
+            for name in message_hooks::READ_TOOLS.into_iter().chain(message_hooks::WRITE_TOOLS) {
+                selection.tools.push(name.to_string());
+                let hp = hook_places.clone();
+                let pp = protocol_places.clone();
+                registry.tool(name, move |_| match name {
+                    "hook_list" => Ok(Rc::new(message_hooks::HookList { places: hp.clone() }) as Rc<dyn harness_api::Tool>),
+                    _ => Ok(Rc::new(message_hooks::HookWrite { name, places: hp.clone(), protocol_places: pp.clone() }) as Rc<dyn harness_api::Tool>),
+                });
+            }
         }
         // What a session runs on its own loop can leave running; a delegate has its own.
         let background = (!settings.runs_delegate()).then(|| Rc::new(harness_tools_builtin::Background::new(&data_dir.join("background").to_string_lossy())));
@@ -2107,6 +2136,16 @@ mod every_tool {
         tools.push(Rc::new(protocols::ProtocolShow { places: places.clone() }));
         for name in protocols::WRITE_TOOLS {
             tools.push(Rc::new(protocols::ProtocolWrite { name, places: places.clone() }));
+        }
+        let hook_places = Arc::new(message_hooks::HookPlaces {
+            root: PathBuf::new(),
+            data_dir: dir.clone(),
+            user_dir: None,
+            session_id: Arc::new(|| Some("s".into())),
+        });
+        tools.push(Rc::new(message_hooks::HookList { places: hook_places.clone() }));
+        for name in message_hooks::WRITE_TOOLS {
+            tools.push(Rc::new(message_hooks::HookWrite { name, places: hook_places.clone(), protocol_places: places.clone() }));
         }
         for name in host_tools::MONITOR_TOOLS {
             tools.push(Rc::new(host_tools::MonitorTool { name, client: client.clone(), window: String::new(), tab: 0 }));

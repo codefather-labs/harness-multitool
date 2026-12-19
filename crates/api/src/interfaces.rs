@@ -219,6 +219,18 @@ pub trait Hook {
         false
     }
     fn run<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, HookOutcome>;
+    /// Runs the hook and returns zero or more `(hook_name, outcome)` entries (CON-242), allowing a
+    /// dynamic hook store to emit one named `Event::HookRan` per active user/project/session hook.
+    fn run_all<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, Vec<(String, HookOutcome)>> {
+        Box::pin(async move {
+            let outcome = self.run(point).await;
+            if self.quiet_when_ok() && outcome == HookOutcome::Ok {
+                Vec::new()
+            } else {
+                vec![(self.name().to_string(), outcome)]
+            }
+        })
+    }
 }
 
 /// A new journal entry (CON-21).
