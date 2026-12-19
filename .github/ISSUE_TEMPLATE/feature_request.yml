@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new capability, adapter, protocol, or desktop enhancement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or Motivation
+      description: What workflow or pain point does this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Design
+      description: Describe the desired behavior across TUI, Desktop, or Daemon.
+    validations:
+      required: true

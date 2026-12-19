@@ -46,3 +46,8 @@ Harness Ultimatool surfaces live CON-244 Verifier Gate state directly from `mult
 - **Workspace:** sibling Verifier tabs display a `VERIFIER` badge, and the right inspector renders a live **Verifier Gate Card** (`VERIFY GATE · R{n}`, phase pill, protocol name, defect list, and exclusive close-handle indicator) in both Dark & Light themes.
 - **Built-In Native Project Dashboard:** shows an active Verifier Gate status strip across the top of the Kanban view.
 - **Interactive Knowledge Graph:** renders terminal `verify` gate nodes on the Flowchart canvas.
+
+## Unified Releases & `ultimatool.dev` (CON-245)
+
+- **Unified Atomic Releases (`.github/workflows/release.yml`):** Every `v<version>` GitHub Release (`--latest`) atomically ships CLI bundles, Chrome Extension, and Harness Ultimatool Desktop installers (`.dmg`, `.msi`, `-setup.exe`, `.AppImage`, `.deb`) with per-file `.sha256` checksums.
+- **Official Rust Website (`apps/ultimatool-site/`):** Standalone `actix-web` server for `ultimatool.dev` featuring Obsidian Starlight (Dark) + Daylight Alabaster (Light) themes, interactive 4-tab Desktop Showcase, and OS-aware downloads hydrated live from `/api/latest`.

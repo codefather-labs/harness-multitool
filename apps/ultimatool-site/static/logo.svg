@@ -1,0 +1,23 @@
+<svg viewBox="0 0 64 64" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141b2d"/>
+      <stop offset="100%" stop-color="#090c14"/>
+    </linearGradient>
+    <linearGradient id="arc" x1="16" y1="14" x2="48" y2="50" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#f59e0b"/>
+      <stop offset="52%" stop-color="#fbbf24"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="#f59e0b" stroke-opacity="0.45" stroke-width="1.5"/>
+  <path d="M17 16 L17 34 L24 46 L32 49 L40 46 L47 34 L47 16" stroke="url(#arc)" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M17 34 L47 34" stroke="#38bdf8" stroke-opacity="0.35" stroke-width="1.2" stroke-dasharray="2 3"/>
+  <circle cx="17" cy="16" r="3.4" fill="#fbbf24"/>
+  <circle cx="17" cy="34" r="2.7" fill="#f59e0b"/>
+  <circle cx="24" cy="46" r="2.9" fill="#fbbf24"/>
+  <circle cx="32" cy="49" r="3.6" fill="#38bdf8"/>
+  <circle cx="40" cy="46" r="2.9" fill="#fbbf24"/>
+  <circle cx="47" cy="34" r="2.7" fill="#f59e0b"/>
+  <circle cx="47" cy="16" r="3.4" fill="#38bdf8"/>
+</svg>

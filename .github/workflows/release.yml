@@ -138,8 +138,90 @@ jobs:
           name: bundle-${{ matrix.target }}
           path: bundles/
           if-no-files-found: error
+  # Harness Ultimatool native Tauri v2 desktop installers (CON-243, CON-245): built in parallel
+  # with the CLI bundles and published atomically into the same v<version> GitHub Release.
+  build-desktop:
+    needs: version
+    if: needs.version.outputs.released != 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-15
+            target_id: macos-arm64
+            args: '--target aarch64-apple-darwin'
+          - platform: windows-latest
+            target_id: windows-x64
+            args: ''
+          - platform: ubuntu-24.04
+            target_id: linux-x64
+            args: ''
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.version.outputs.sha }}
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/ultimatool/package-lock.json
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux Tauri v2 system dependencies
+        if: matrix.platform == 'ubuntu-24.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Sync version & test frontend
+        working-directory: apps/ultimatool
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('fs');
+            const semver = process.env.VERSION.split('+')[0];
+            for (const p of ['package.json', 'src-tauri/tauri.conf.json']) {
+              const obj = JSON.parse(fs.readFileSync(p, 'utf8'));
+              obj.version = semver;
+              fs.writeFileSync(p, JSON.stringify(obj, null, 2) + '\n');
+            }
+          "
+          npm ci
+          npm run test
+      - name: Build Harness Ultimatool bundles
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: apps/ultimatool
+          tauriScript: npx --yes @tauri-apps/cli@2
+          args: ${{ matrix.args }}
+          uploadPlainBinary: false
+      - name: Collect desktop installers
+        shell: bash
+        run: |
+          mkdir -p desktop-dist
+          shopt -s nullglob
+          for f in \
+            apps/ultimatool/src-tauri/target/release/bundle/dmg/*.dmg \
+            apps/ultimatool/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg \
+            apps/ultimatool/src-tauri/target/release/bundle/msi/*.msi \
+            apps/ultimatool/src-tauri/target/release/bundle/nsis/*.exe \
+            apps/ultimatool/src-tauri/target/release/bundle/deb/*.deb \
+            apps/ultimatool/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            cp "$f" desktop-dist/
+          done
+          ls -la desktop-dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultimatool-${{ matrix.target_id }}
+          path: desktop-dist/
+          if-no-files-found: error
   publish:
-    needs: [version, build]
+    needs: [version, build, build-desktop]
     if: needs.version.outputs.released != 'true'
     runs-on: ubuntu-24.04
     permissions:
@@ -158,11 +240,29 @@ jobs:
           pattern: bundle-*
           path: bundles
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ultimatool-*
+          path: desktop-bundles
+          merge-multiple: true
       - name: Check the bundles
         run: |
           ls -la bundles
           test "$(find bundles -name 'multitool-*' ! -name '*.sha256' | wc -l)" = 4
           (cd bundles && sha256sum -c ./*.sha256)
+      - name: Checksum desktop installers
+        run: |
+          ls -la desktop-bundles
+          (
+            cd desktop-bundles
+            for f in ./*; do
+              [ -f "$f" ] || continue
+              name="${f#./}"
+              sha256sum -- "$name" > "$name.sha256"
+              sha256sum -c "$name.sha256"
+            done
+          )
+          cp desktop-bundles/* bundles/
       - name: Package Chrome extension
         run: |
           ext_zip="multitool-$VERSION-chrome-extension.zip"
@@ -191,6 +291,8 @@ jobs:
             echo '```'
             echo '.\install.ps1 -Local -NoBuild'
             echo '```'
+            echo
+            echo "Harness Ultimatool Desktop (CON-243, CON-245): download the native installer for your OS right from this release — macOS (\`.dmg\`), Windows (\`.msi\` / \`-setup.exe\`), or Linux (\`.AppImage\` / \`.deb\`), or visit https://ultimatool.dev."
             echo
             echo "Chrome extension (CON-233): run \`multitool chrome install\` to register the Native Messaging host, then unpack \`multitool-$VERSION-chrome-extension.zip\` and select the extracted \`multitool-chrome-extension/\` folder via \`chrome://extensions\` -> Load unpacked (Developer mode)."
             echo
@@ -223,7 +325,7 @@ jobs:
             fi
           fi
           mkdir site
-          cp bundles/*.tar.gz bundles/*.tar.gz.sha256 site/
+          cp bundles/multitool-*.tar.gz bundles/multitool-*.tar.gz.sha256 site/
           install -d -m 700 ~/.ssh
           printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
           printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > ~/.ssh/known_hosts
