@@ -183,6 +183,9 @@ mod tests {
         for entry in std::fs::read_dir(dir).unwrap().flatten() {
             let folder = entry.path();
             let file = folder.file_name().unwrap().to_string_lossy().into_owned();
+            if file == "index.json" {
+                continue;
+            }
             assert!(folder.is_dir() && folder.join(FILE).is_file(), "only protocols in protocols/, each a folder with {FILE}: {file}");
             let p = parse(&std::fs::read_to_string(folder.join(FILE)).unwrap()).unwrap_or_else(|e| panic!("{file}: {e}"));
             assert_eq!(p.name, file, "a folder is named after its protocol");
