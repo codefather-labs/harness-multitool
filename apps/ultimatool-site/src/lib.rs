@@ -9,26 +9,24 @@ const JS: &str = include_str!("../static/app.js");
 const LOGO_SVG: &str = include_str!("../static/logo.svg");
 const OG_JPG: &[u8] = include_bytes!("../static/og.jpg");
 
-fn asset_link(asset: &Option<DownloadAsset>, fallback_url: &str, fallback_label: &str) -> String {
+fn dl_button(asset: &Option<DownloadAsset>, fallback_url: &str, short_label: &str) -> String {
     match asset {
         Some(a) => format!(
-            r#"<a class="btn" href="{url}"><span>{label}</span><span class="mono" style="font-size:11.5px;opacity:.75">{size}</span></a>"#,
+            r#"<a class="dl-btn" href="{url}" title="{name}">{short_label}</a>"#,
             url = a.url,
-            label = a.label,
-            size = a.size_mb
+            name = a.name,
+            short_label = short_label
         ),
-        None => format!(
-            r#"<a class="btn" href="{fallback_url}">{fallback_label}</a>"#
-        ),
+        None => format!(r#"<a class="dl-btn" href="{fallback_url}">{short_label}</a>"#),
     }
 }
 
 pub fn render_index(rel: &LatestRelease) -> String {
-    let mac_dmg = asset_link(&rel.macos_dmg, &rel.release_url, "macOS (.dmg)");
-    let win_msi = asset_link(&rel.windows_msi, &rel.release_url, "Windows (.msi)");
-    let win_exe = asset_link(&rel.windows_exe, &rel.release_url, "Windows Setup (.exe)");
-    let lin_app = asset_link(&rel.linux_appimage, &rel.release_url, "Linux (.AppImage)");
-    let lin_deb = asset_link(&rel.linux_deb, &rel.release_url, "Debian / Ubuntu (.deb)");
+    let mac_dmg = dl_button(&rel.macos_dmg, &rel.release_url, ".dmg (Apple Silicon)");
+    let win_msi = dl_button(&rel.windows_msi, &rel.release_url, ".msi");
+    let win_exe = dl_button(&rel.windows_exe, &rel.release_url, "-setup.exe");
+    let lin_app = dl_button(&rel.linux_appimage, &rel.release_url, ".AppImage");
+    let lin_deb = dl_button(&rel.linux_deb, &rel.release_url, ".deb");
 
     format!(
         r##"<!doctype html>
@@ -36,12 +34,12 @@ pub fn render_index(rel: &LatestRelease) -> String {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Harness Ultimatool — Native Constellation Desktop for Autonomous Coding Agents</title>
-  <meta name="description" content="Native Tauri v2 desktop control plane for Claude Code, Codex, Antigravity, OpenCode, and Ollama — with Built-In Project Dashboard, Knowledge Graph, Message Hooks, and Verifier-Subagent Gates.">
+  <title>Harness Ultimatool — Your Constellation of Autonomous Coding Agents</title>
+  <meta name="description" content="Native Tauri v2 desktop control center for Claude Code, Codex, Antigravity, OpenCode, and Ollama — with Knowledge Graph, Built-In Dashboard, Behavioral Hooks, Failover Mesh, and Verifier-Subagent Gates.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://ultimatool.dev/">
-  <meta property="og:title" content="Harness Ultimatool — Native Constellation Desktop for Autonomous Coding Agents">
-  <meta property="og:description" content="One Rust-powered harness for Claude Code, Codex, Antigravity, OpenCode, and Ollama — Terminal TUI + Native Desktop, Knowledge Graph, and Verifier-Subagent Gates.">
+  <meta property="og:title" content="Harness Ultimatool — Your Constellation of Autonomous Coding Agents">
+  <meta property="og:description" content="Claude Code, Codex, Antigravity, OpenCode &amp; Ollama under one native Rust + Tauri v2 desktop app.">
   <meta property="og:image" content="https://ultimatool.dev/static/og.jpg">
   <meta property="og:image:type" content="image/jpeg">
   <meta name="twitter:card" content="summary_large_image">
@@ -52,222 +50,264 @@ pub fn render_index(rel: &LatestRelease) -> String {
   <link rel="stylesheet" href="/static/app.css">
 </head>
 <body>
-  <header class="nav">
-    <div class="wrap nav-inner">
+  <div class="nav-shell">
+    <header class="nav-pill">
       <a class="brand" href="/">
         <img src="/static/logo.svg" alt="Harness Ultimatool constellation mark">
-        <span>Harness Ultimatool</span>
+        <span><span class="brand-sub">Harness</span>Ultimatool</span>
       </a>
-      <nav class="nav-links">
-        <a href="#showcase">Workspace</a>
-        <a href="#features">Architecture</a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#workspace">Workspace</a>
+        <a href="#architecture">Architecture</a>
         <a href="#download">Download</a>
         <a href="https://harness-multitool.dev/docs">Docs</a>
         <a href="https://github.com/codefather-labs/harness-multitool">GitHub</a>
       </nav>
       <div class="nav-actions">
-        <button id="theme-toggle" class="btn ghost" type="button" aria-label="Switch theme">✦ Obsidian</button>
-        <a class="btn primary" href="#download">Download</a>
+        <button id="theme-toggle" class="theme-pill" type="button" aria-label="Switch theme">Obsidian / Light</button>
+        <a class="nav-cta" href="#download">Download</a>
       </div>
-    </div>
-  </header>
+    </header>
+  </div>
 
   <main class="wrap">
     <section class="hero">
-      <span class="pill">✦ Native Tauri v2 · Rust Daemon · <span id="live-version">{tag}</span></span>
-      <h1>Your Constellation of <span class="grad">Autonomous Coding Agents</span></h1>
-      <p class="lead">
-        One native desktop command center for Claude Code, Codex, Antigravity (<code>agy</code>), OpenCode, and Ollama — backed by a persistent Knowledge Graph, Built-In Project Dashboard, Failover Mesh, and harness-enforced Verifier-Subagent Gates.
-      </p>
-      <div class="hero-cta">
-        <a id="primary-download" class="btn primary" href="{release_url}">Download Harness Ultimatool ({tag})</a>
-        <a class="btn" href="https://harness-multitool.dev">Try Terminal TUI in Browser →</a>
-        <a class="btn ghost" href="https://github.com/codefather-labs/harness-multitool">Star on GitHub</a>
-      </div>
-      <div class="hero-meta">
-        macOS Apple Silicon · Windows x64 · Linux x86_64 · Apache-2.0 Open Source · Zero Telemetry
-      </div>
-    </section>
+      <div class="ver-pill">Native Tauri v2 · Rust Daemon · <span id="live-version">{tag}</span></div>
+      <h1>Your Constellation of<br><span class="grad-title">Autonomous Coding Agents</span></h1>
+      <p class="lead">Claude Code, Codex, Antigravity, OpenCode &amp; Ollama under one native desktop app.</p>
 
-    <section id="showcase" class="showcase">
-      <div class="tabs-bar" role="tablist" aria-label="Harness Ultimatool surfaces">
-        <button class="tab-btn active" data-tab="workspace" type="button">Multi-Tab Workspace</button>
-        <button class="tab-btn" data-tab="verifier" type="button">Verifier-Subagent Gate (CON-244)</button>
-        <button class="tab-btn" data-tab="dashboard" type="button">Built-In Native Dashboard</button>
-        <button class="tab-btn" data-tab="graph" type="button">Knowledge Graph</button>
+      <div class="surface-switch" role="navigation" aria-label="Choose install surface">
+        <a class="surface-tab active" href="#download" aria-current="page">Desktop App (Ultimatool)</a>
+        <a class="surface-tab" href="https://harness-multitool.dev/#install">Terminal CLI → harness-multitool.dev</a>
       </div>
 
-      <div class="window-frame">
-        <div class="window-bar">
-          <div class="dots"><span class="d1"></span><span class="d2"></span><span class="d3"></span></div>
-          <div class="mono">Harness Ultimatool · vladcraft-multitool · Master (linux) · 3 nodes</div>
-          <span class="pill emerald">DAEMON LIVE</span>
-        </div>
-
-        <div class="window-body">
-          <div class="pane active" data-pane="workspace">
-            <div class="sidebar-mock">
-              <div style="font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.08em">Active Sessions</div>
-              <div class="side-row active"><span><strong>multitool-arch</strong><br><small style="color:var(--muted)">Antigravity · DEBUG</small></span><span class="pill">R1</span></div>
-              <div class="side-row"><span><strong>verifier-f314</strong><br><small style="color:var(--muted)">Claude Code · SIBLING</small></span><span class="pill cyan">VERIFIER</span></div>
-              <div class="side-row"><span><strong>skyrim-builder</strong><br><small style="color:var(--muted)">Codex · windows</small></span><span class="pill emerald">MESH</span></div>
-            </div>
-            <div class="main-mock">
-              <div class="card-mock amber">
-                <div class="card-head"><span>HOOK · UserPromptSubmit</span><span class="pill">captain-greeting [session]</span></div>
-                <div>Behavioral protocol injected cleanly before turn — persists across compactions and model switches.</div>
-              </div>
-              <div class="card-mock">
-                <div class="card-head"><span>ASSISTANT · Gemini Pro (Antigravity)</span><span class="mono" style="color:var(--muted)">19:42</span></div>
-                <div>Implemented <code>VerifierGate</code> with hard HTTP 403 self-close protection and sibling-tab spawning.</div>
-              </div>
-              <div class="card-mock emerald">
-                <div class="card-head"><span>CALLBACK · con244-v4</span><span class="pill emerald">HTTP 200 · PASS</span></div>
-                <div class="mono" style="font-size:12px">clippy 0 warnings · vitest 5/5 · multitool docs check ok</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="pane" data-pane="verifier">
-            <div class="sidebar-mock">
-              <div style="font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.08em">Trust Boundary (CON-244)</div>
-              <div class="side-row active"><span>Implementer</span><span class="pill rose">403 CLOSE</span></div>
-              <div class="side-row"><span>Verifier Sibling</span><span class="pill emerald">EXCLUSIVE</span></div>
-              <div class="side-row"><span>A2A Channel</span><span class="pill cyan">agent_send</span></div>
-            </div>
-            <div class="main-mock">
-              <div class="card-mock amber">
-                <div class="card-head"><span>VERIFY GATE · Flowchart #314 · Round 2</span><span class="pill emerald">IN REVIEW</span></div>
-                <div>Independent Verifier <code>verifier-f314</code> inspects diffs, tests, and protocol criteria in a sibling tab.</div>
-              </div>
-              <div class="card-mock">
-                <div class="card-head"><span>Harness-Enforced State Machine</span><span class="mono" style="color:var(--muted)">Pending → Spawning → InReview ↔ Rework → Approved</span></div>
-                <div><code>pipeline_verify_reject</code> routes defects to the Implementer; <code>pipeline_verify_resubmit</code> increments the round; only the Verifier can call <code>pipeline_verify_approve</code> to close the plan.</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="pane" data-pane="dashboard">
-            <div class="sidebar-mock">
-              <div style="font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.08em">Live KPIs</div>
-              <div class="side-row"><span>Open Todos</span><strong>4</strong></div>
-              <div class="side-row"><span>Verified Proofs</span><strong style="color:var(--emerald)">2,812</strong></div>
-              <div class="side-row"><span>Knowledge Maps</span><strong style="color:var(--cyan)">316</strong></div>
-            </div>
-            <div class="kanban-mock">
-              <div class="card-mock"><div class="card-head"><span>Pending</span><span class="pill">1</span></div><div>Android Client over Antigravity</div></div>
-              <div class="card-mock amber"><div class="card-head"><span>In Progress</span><span class="pill">1</span></div><div>CON-245 Unified Release &amp; ultimatool.dev</div></div>
-              <div class="card-mock emerald"><div class="card-head"><span>Verified</span><span class="pill emerald">2</span></div><div>CON-244 Verifier Gate · CON-243 Desktop</div></div>
-            </div>
-          </div>
-
-          <div class="pane" data-pane="graph">
-            <div class="sidebar-mock">
-              <div style="font-size:11px;text-transform:uppercase;color:var(--muted);letter-spacing:.08em">Linked Maps</div>
-              <div class="side-row active"><span>#315 CON-245</span><span class="pill">MIND</span></div>
-              <div class="side-row"><span>#314 CON-244</span><span class="pill emerald">DONE</span></div>
-              <div class="side-row"><span>#310 CON-243</span><span class="pill emerald">DONE</span></div>
-            </div>
-            <div class="main-mock">
-              <div class="card-mock">
-                <div class="card-head"><span>Persistent Project Memory</span><span class="pill cyan">Journal + Mind Maps + Flowcharts</span></div>
-                <div>Every decision, finding, constraint, and verification proof stays linked across sessions, compactions, and model switches.</div>
-              </div>
-              <div class="card-mock amber">
-                <div class="card-head"><span>Live Pipeline Flowchart</span><span class="mono">Start → R1 → R2 → R3 → Verifier Gate → End</span></div>
-                <div>Each verified journal entry advances the pipeline automatically and lights the next node in real time.</div>
-              </div>
-            </div>
-          </div>
-        </div>
+      <div class="cta-row">
+        <a id="primary-download" class="cta-glow" href="{release_url}">Download for macOS / Windows / Linux</a>
       </div>
     </section>
 
-    <section id="features" class="block">
-      <div class="block-head">
-        <h2>Built in Rust for Multi-Agent Engineering</h2>
-        <p>Zero Electron bloat. Thin Tauri v2 native shell talking directly to the shared Rust <code>multitool-daemon</code>.</p>
-      </div>
-      <div class="grid-3">
-        <article class="feature">
-          <span class="pill">5 Native Adapters</span>
-          <h3>One Conversation, Any Model</h3>
-          <p>Switch seamlessly between Claude Code, Codex, Google Antigravity (<code>agy</code>), OpenCode, and local Ollama without losing history or journal context.</p>
-        </article>
-        <article class="feature">
-          <span class="pill emerald">CON-244 Trust Boundary</span>
-          <h3>Independent Verifier Gates</h3>
-          <p>Attach a terminal Verifier subagent to any plan. The harness blocks Implementer self-close (HTTP 403) and runs an A2A rework loop until verified.</p>
-        </article>
-        <article class="feature">
-          <span class="pill cyan">Built-In Dashboard</span>
-          <h3>No Browser Tab Required</h3>
-          <p>Kanban journal board, interactive Mind Maps &amp; Flowcharts, live daemon monitors, and optional Public Tunnel live right inside the desktop window.</p>
-        </article>
-        <article class="feature">
-          <span class="pill">CON-242 Hooks</span>
-          <h3>Behavioral Protocol Hooks</h3>
-          <p>Attach reusable behavioral protocols or inline rules to <code>pre-message</code> and <code>post-message</code> hooks across global, project, or session scopes.</p>
-        </article>
-        <article class="feature">
-          <span class="pill cyan">CON-241 Mesh</span>
-          <h3>Self-Healing Failover Mesh</h3>
-          <p>Coordinate agents across Linux, macOS, and Windows machines with deterministic Master-Slave Telegram failover and cross-machine A2A messaging.</p>
-        </article>
-        <article class="feature">
-          <span class="pill emerald">Obsidian + Alabaster</span>
-          <h3>Dark, Light &amp; System Themes</h3>
-          <p>Crafted for 12-hour coding sessions with instant Dark (Obsidian Starlight), Light (Daylight Alabaster), and OS-synced theme switching.</p>
-        </article>
+    <!-- Floating Glassmorphic Desktop Window Centerpiece -->
+    <section id="workspace" class="stage" aria-label="Interactive Harness Ultimatool Desktop Preview">
+      <div class="win">
+        <div class="win-bar">
+          <div class="win-dots"><span class="r"></span><span class="y"></span><span class="g"></span></div>
+          <div class="win-title">Harness Ultimatool · Master (linux)</div>
+          <div></div>
+        </div>
+        <div class="win-grid">
+          <aside class="win-side" aria-label="Active sessions">
+            <button class="sess-btn active" data-sess="arch" type="button">
+              <span>multitool-arch</span>
+              <span class="badge emerald">LIVE</span>
+            </button>
+            <button class="sess-btn" data-sess="verifier" type="button">
+              <span>verifier-f314</span>
+              <span class="badge amber">VERIFIER</span>
+            </button>
+            <button class="sess-btn" data-sess="mesh" type="button">
+              <span>skyrim-builder</span>
+              <span class="badge cyan">MESH</span>
+            </button>
+          </aside>
+
+          <div class="win-canvas">
+            <!-- Pane 1: Live Animated Knowledge Graph & Verifier Gate -->
+            <div class="win-pane active" data-pane="arch">
+              <svg class="flow-svg" viewBox="0 0 680 210" role="img" aria-label="PLAN to BUILD to VERIFY GATE pipeline flowchart">
+                <defs>
+                  <linearGradient id="edgeCyan" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#38bdf8"/>
+                    <stop offset="100%" stop-color="#60a5fa"/>
+                  </linearGradient>
+                  <linearGradient id="edgeAmber" x1="0%" y1="0%" x2="100%" y2="0%">
+                    <stop offset="0%" stop-color="#38bdf8"/>
+                    <stop offset="100%" stop-color="#f59e0b"/>
+                  </linearGradient>
+                  <filter id="glowCyan" x="-30%" y="-30%" width="160%" height="160%">
+                    <feDropShadow dx="0" dy="0" stdDeviation="6" flood-color="#38bdf8" flood-opacity="0.45"/>
+                  </filter>
+                  <filter id="glowAmber" x="-30%" y="-30%" width="160%" height="160%">
+                    <feDropShadow dx="0" dy="0" stdDeviation="7" flood-color="#f59e0b" flood-opacity="0.5"/>
+                  </filter>
+                </defs>
+
+                <!-- Curved Bezier Edges + Traveling Pulses -->
+                <path class="flow-edge" d="M 164 56 C 218 56, 206 112, 258 112" stroke="url(#edgeCyan)" stroke-opacity="0.7"/>
+                <path class="flow-pulse" d="M 164 56 C 218 56, 206 112, 258 112" stroke="#7dd3fc"/>
+
+                <path class="flow-edge" d="M 386 112 C 440 112, 428 164, 476 164" stroke="url(#edgeAmber)" stroke-opacity="0.8"/>
+                <path class="flow-pulse" d="M 386 112 C 440 112, 428 164, 476 164" stroke="#fcd34d"/>
+
+                <!-- PLAN Node -->
+                <g filter="url(#glowCyan)">
+                  <rect x="44" y="34" width="120" height="44" rx="12" fill="#0d1424" stroke="#38bdf8" stroke-opacity="0.65" stroke-width="1.4"/>
+                  <text x="104" y="61" text-anchor="middle" fill="#f8fafc" font-size="13.5" font-weight="700" font-family="Inter,sans-serif">PLAN</text>
+                </g>
+
+                <!-- BUILD Node -->
+                <g filter="url(#glowCyan)">
+                  <rect x="258" y="90" width="128" height="44" rx="12" fill="#0d1729" stroke="#38bdf8" stroke-width="1.6"/>
+                  <text x="322" y="117" text-anchor="middle" fill="#f8fafc" font-size="13.5" font-weight="700" font-family="Inter,sans-serif">BUILD</text>
+                </g>
+
+                <!-- VERIFY GATE Node -->
+                <g filter="url(#glowAmber)">
+                  <rect x="476" y="142" width="166" height="44" rx="12" fill="#18130c" stroke="#f59e0b" stroke-width="1.7"/>
+                  <text x="559" y="169" text-anchor="middle" fill="#fbbf24" font-size="13" font-weight="700" font-family="Inter,sans-serif">🛡 VERIFY GATE</text>
+                </g>
+              </svg>
+
+              <div class="win-footer-row">
+                <div class="gate-pass"><span class="gate-dot"></span>VERIFY GATE · PASS</div>
+                <div class="mini-cards">
+                  <div class="mini-card"><small>HOOK</small><strong class="mono" style="font-size:13px;color:var(--amber-bright)">PRE-TURN</strong></div>
+                  <div class="mini-card"><small>CALLBACK</small><strong class="mono">200</strong></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Pane 2: Verifier-Subagent Gate (CON-244) -->
+            <div class="win-pane" data-pane="verifier">
+              <div class="pane-cards">
+                <div class="pane-card" style="border-color:var(--border-amber)">
+                  <h4><span>Verifier-Subagent Gate (CON-244)</span><span class="badge amber">ROUND 2</span></h4>
+                  <p>Independent sibling tab <code>verifier-f314</code> inspects diffs, tests, and protocol criteria. Implementer self-close returns <strong>HTTP 403</strong>.</p>
+                </div>
+                <div class="pane-card" style="border-color:rgba(52,211,153,0.4)">
+                  <h4><span>Exclusive Approval Handle</span><span class="badge emerald">VERIFIER ONLY</span></h4>
+                  <p><code>pipeline_verify_reject</code> routes defects; <code>pipeline_verify_resubmit</code> bumps the round; only the Verifier can call <code>pipeline_verify_approve</code>.</p>
+                </div>
+              </div>
+              <div class="win-footer-row">
+                <div class="gate-pass"><span class="gate-dot"></span>A2A REWORK LOOP · VERIFIED</div>
+                <div class="mini-cards">
+                  <div class="mini-card"><small>SELF-CLOSE</small><strong class="mono" style="color:var(--rose)">403</strong></div>
+                  <div class="mini-card"><small>ROUNDS</small><strong class="mono">2</strong></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Pane 3: Failover Mesh & Built-In Dashboard -->
+            <div class="win-pane" data-pane="mesh">
+              <div class="pane-cards">
+                <div class="pane-card" style="border-color:var(--border-cyan)">
+                  <h4><span>Self-Healing Failover Mesh</span><span class="badge cyan">3 NODES</span></h4>
+                  <p><code>linux</code> (Master) ↔ <code>windows</code> (Candidate #1) ↔ <code>macos</code> (Candidate #2). Cross-machine <code>agent_send</code> + Telegram fan-out.</p>
+                </div>
+                <div class="pane-card">
+                  <h4><span>Built-In Native Dashboard</span><span class="badge emerald">NO BROWSER</span></h4>
+                  <p>Live Journal Kanban, Mind Maps, Flowcharts, and daemon monitors rendered natively inside the desktop shell.</p>
+                </div>
+              </div>
+              <div class="win-footer-row">
+                <div class="gate-pass"><span class="gate-dot"></span>MESH HEALTHY · 3 PEERS</div>
+                <div class="mini-cards">
+                  <div class="mini-card"><small>MAPS</small><strong class="mono">316</strong></div>
+                  <div class="mini-card"><small>PROOFS</small><strong class="mono">2.8k</strong></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
-    <section id="download" class="block">
-      <div class="block-head">
-        <h2>Install &amp; Download</h2>
-        <p>Choose your surface: Native Desktop App (<code>ultimatool.dev</code>) or Terminal CLI (<code>harness-multitool.dev</code>).</p>
-        <div class="surface-switch" role="navigation" aria-label="Choose install surface">
-          <a class="surface-tab active" href="#download" aria-current="page">✦ Desktop App (Ultimatool)</a>
-          <a class="surface-tab" href="https://harness-multitool.dev/#install">Terminal CLI (Multitool) ↗</a>
+    <!-- 2x3 Bento Feature Grid -->
+    <section id="architecture" class="bento" aria-label="Core capabilities">
+      <article class="bento-card">
+        <div class="icon-box amber" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8Z"/></svg>
         </div>
-      </div>
+        <h3>5 Native Adapters</h3>
+        <p>Multi-model seamless orchestration across Claude Code, Codex, Antigravity, OpenCode &amp; Ollama.</p>
+      </article>
+
+      <article class="bento-card">
+        <div class="icon-box amber" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10"/><path d="m9 12 2 2 4-4"/></svg>
+        </div>
+        <h3>Verifier-Subagent Gates</h3>
+        <p>Automated sibling-tab verification, hard HTTP 403 self-close blocks, and A2A rework loops.</p>
+      </article>
+
+      <article class="bento-card">
+        <div class="icon-box cyan" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m19 9-5 5-4-4-3 3"/></svg>
+        </div>
+        <h3>Built-In Dashboard</h3>
+        <p>Real-time Journal Kanban, Knowledge Graph, daemon monitors, and optional public tunnel.</p>
+      </article>
+
+      <article class="bento-card">
+        <div class="icon-box amber" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+        </div>
+        <h3>Behavioral Hooks</h3>
+        <p>Attach portable behavioral protocols or standing rules to pre-message and post-message turns.</p>
+      </article>
+
+      <article class="bento-card">
+        <div class="icon-box cyan" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="2" width="6" height="6" rx="1"/><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="16" y="2" width="6" height="6" rx="1"/><path d="M8 5h8M5 8v8M19 8v8M8 19h8"/></svg>
+        </div>
+        <h3>Failover Mesh</h3>
+        <p>Resilient multi-machine Master-Slave peer topology with instant Telegram &amp; A2A failover.</p>
+      </article>
+
+      <article class="bento-card">
+        <div class="icon-box slate" aria-hidden="true">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 3v18a9 9 0 0 0 0-18Z" fill="currentColor"/></svg>
+        </div>
+        <h3>Obsidian &amp; Alabaster Themes</h3>
+        <p>High-contrast Dark, Light, and OS-synced themes crafted for long engineering sessions.</p>
+      </article>
+    </section>
+
+    <!-- Platform Download Cards -->
+    <section id="download" class="dl-section" aria-label="Download Harness Ultimatool">
       <div class="dl-grid">
         <div class="dl-card" data-os-card="macos">
-          <h3>macOS <span class="pill">Apple Silicon</span></h3>
-          <p style="margin:0;font-size:13.5px;color:var(--text-2)">Native universal/arm64 bundle for macOS 13+ with WebKit native rendering.</p>
-          <div class="dl-links">{mac_dmg}</div>
+          <div class="dl-head">
+            <div class="dl-title">
+              <span class="icon-box slate" style="margin:0" aria-hidden="true">⌘</span>
+              <div><strong>macOS</strong><span>Apple Silicon · .dmg</span></div>
+            </div>
+            <span class="rec-tag">RECOMMENDED</span>
+          </div>
+          <div class="dl-btns">{mac_dmg}</div>
         </div>
-        <div class="dl-card" data-os-card="windows">
-          <h3>Windows <span class="pill cyan">x64</span></h3>
-          <p style="margin:0;font-size:13.5px;color:var(--text-2)">Native MSI &amp; NSIS installers powered by WebView2 and Windows Service daemon.</p>
-          <div class="dl-links">{win_msi}{win_exe}</div>
-        </div>
-        <div class="dl-card" data-os-card="linux">
-          <h3>Linux <span class="pill emerald">x86_64</span></h3>
-          <p style="margin:0;font-size:13.5px;color:var(--text-2)">Portable AppImage and Debian/Ubuntu <code>.deb</code> package.</p>
-          <div class="dl-links">{lin_app}{lin_deb}</div>
-        </div>
-      </div>
 
-      <div class="cli-box">
-        <div>
-          <strong>Prefer the Terminal TUI?</strong>
-          <div style="font-size:12.5px;color:var(--muted)">Install <code>multitool</code> CLI + background daemon in one line:</div>
+        <div class="dl-card" data-os-card="windows">
+          <div class="dl-head">
+            <div class="dl-title">
+              <span class="icon-box cyan" style="margin:0" aria-hidden="true">⊞</span>
+              <div><strong>Windows</strong><span>x64 · .msi / .exe</span></div>
+            </div>
+            <span class="rec-tag">RECOMMENDED</span>
+          </div>
+          <div class="dl-btns">{win_msi}{win_exe}</div>
         </div>
-        <pre><code>curl --proto '=https' --tlsv1.2 -sSf https://harness-multitool.dev/install.sh | sh</code></pre>
+
+        <div class="dl-card" data-os-card="linux">
+          <div class="dl-head">
+            <div class="dl-title">
+              <span class="icon-box amber" style="margin:0" aria-hidden="true">🐧</span>
+              <div><strong>Linux</strong><span>x86_64 · .AppImage / .deb</span></div>
+            </div>
+            <span class="rec-tag">RECOMMENDED</span>
+          </div>
+          <div class="dl-btns">{lin_app}{lin_deb}</div>
+        </div>
       </div>
     </section>
   </main>
 
   <footer>
-    <div class="wrap foot-inner">
-      <div><strong>Harness Ultimatool</strong> · Part of the <a href="https://harness-multitool.dev" style="text-decoration:underline">harness-multitool</a> ecosystem · Apache-2.0</div>
-      <div class="foot-links">
-        <a href="https://github.com/codefather-labs/harness-multitool">GitHub</a>
-        <a href="https://github.com/codefather-labs/harness-multitool/releases">Releases</a>
-        <a href="https://harness-multitool.dev/docs">Documentation</a>
-        <a href="/api/latest">API</a>
-      </div>
+    <div class="wrap">
+      <a href="https://ultimatool.dev">ultimatool.dev</a> &nbsp;·&nbsp;
+      <a href="https://harness-multitool.dev">harness-multitool.dev</a> &nbsp;·&nbsp;
+      <a href="https://github.com/codefather-labs/harness-multitool">GitHub</a> &nbsp;·&nbsp;
+      by <a href="https://codefather.dev">codefather.dev</a>
     </div>
   </footer>
 
@@ -381,8 +421,10 @@ mod tests {
         assert!(resp.headers().get("content-security-policy").is_some());
         let body = String::from_utf8(test::read_body(resp).await.to_vec()).unwrap();
         assert!(body.contains("Harness Ultimatool"));
-        assert!(body.contains("Verifier-Subagent Gate (CON-244)"));
+        assert!(body.contains("Verifier-Subagent Gates"));
         assert!(body.contains("ultimatool-v0.1.2"));
+        assert!(body.contains("https://ultimatool.dev/static/og.jpg"));
+        assert!(body.contains("https://harness-multitool.dev/#install"));
 
         let health_resp = test::call_service(&app, test::TestRequest::get().uri("/health").to_request()).await;
         assert_eq!(health_resp.status(), 200);
@@ -403,6 +445,5 @@ mod tests {
         assert_eq!(svg_resp.status(), 200);
         let og_resp = test::call_service(&app, test::TestRequest::get().uri("/static/og.jpg").to_request()).await;
         assert_eq!(og_resp.status(), 200);
-        assert!(body.contains("https://ultimatool.dev/static/og.jpg"));
     }
 }

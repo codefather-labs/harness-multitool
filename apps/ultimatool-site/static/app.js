@@ -8,7 +8,7 @@
   function syncThemeLabel() {
     if (!themeBtn) return;
     const isLight = root.getAttribute("data-theme") === "light";
-    themeBtn.textContent = isLight ? "☀ Light" : "✦ Obsidian";
+    themeBtn.textContent = isLight ? "Light / Obsidian" : "Obsidian / Light";
   }
   syncThemeLabel();
   if (themeBtn) {
@@ -20,27 +20,25 @@
     });
   }
 
-  // Interactive 4-tab Desktop Showcase
-  const tabBtns = document.querySelectorAll("[data-tab]");
+  // Interactive sidebar session switching inside the floating desktop window
+  const sessBtns = document.querySelectorAll("[data-sess]");
   const panes = document.querySelectorAll("[data-pane]");
-  tabBtns.forEach((btn) => {
+  sessBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
-      const target = btn.getAttribute("data-tab");
-      tabBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      const target = btn.getAttribute("data-sess");
+      sessBtns.forEach((b) => b.classList.toggle("active", b === btn));
       panes.forEach((p) => p.classList.toggle("active", p.getAttribute("data-pane") === target));
     });
   });
 
-  // Auto-detect OS to highlight the matching download card
+  // Auto-detect OS and highlight matching download card with amber RECOMMENDED glow
   const ua = navigator.userAgent.toLowerCase();
   const os = ua.includes("mac") ? "macos" : ua.includes("win") ? "windows" : "linux";
   document.querySelectorAll("[data-os-card]").forEach((card) => {
-    if (card.getAttribute("data-os-card") === os) {
-      card.classList.add("recommended");
-    }
+    card.classList.toggle("recommended", card.getAttribute("data-os-card") === os);
   });
 
-  // Hydrate primary CTA with detected OS installer from /api/latest
+  // Hydrate primary CTA & version pill from live /api/latest
   fetch("/api/latest")
     .then((r) => (r.ok ? r.json() : null))
     .then((rel) => {
@@ -57,7 +55,8 @@
             : rel.linux_appimage || rel.linux_deb;
       if (pick && pick.url) {
         cta.setAttribute("href", pick.url);
-        cta.textContent = "Download for " + (os === "macos" ? "macOS" : os === "windows" ? "Windows" : "Linux") + " (" + rel.tag + ")";
+        const osName = os === "macos" ? "macOS" : os === "windows" ? "Windows" : "Linux";
+        cta.textContent = "Download for " + osName + " (" + rel.tag + ")";
       }
     })
     .catch(() => {});
