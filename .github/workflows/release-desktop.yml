@@ -1,29 +1,59 @@
 # Builds cross-platform installers for Harness Ultimatool (CON-243, Tauri v2) on macOS (.dmg),
-# Windows (.msi/.exe), and Linux (.AppImage/.deb), synced with scripts/next-version.sh (CON-193).
+# Windows (.msi/.exe), and Linux (.AppImage/.deb), and publishes all installers atomically into
+# a single immutable GitHub Release (CON-193).
 name: release-desktop
 on:
   workflow_dispatch:
-  release:
-    types: [published]
 permissions:
-  contents: write
+  contents: read
 jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      sha: ${{ steps.v.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - id: v
+        run: |
+          sha="$(git rev-parse HEAD)"
+          max_patch=0
+          while IFS= read -r tag; do
+            if [[ "$tag" =~ ^ultimatool-v0\.1\.([0-9]+)$ ]]; then
+              patch="${BASH_REMATCH[1]}"
+              if (( 10#$patch > max_patch )); then
+                max_patch=$((10#$patch))
+              fi
+            fi
+          done < <(git tag -l 'ultimatool-v0.1.*')
+          v="0.1.$((max_patch + 1))"
+          {
+            echo "version=$v"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+          echo "Harness Ultimatool release version: $v at $sha"
   build-desktop:
+    needs: version
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macos-15
+            target_id: macos-arm64
             args: '--target aarch64-apple-darwin'
           - platform: windows-latest
+            target_id: windows-x64
             args: ''
           - platform: ubuntu-24.04
+            target_id: linux-x64
             args: ''
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          ref: ${{ needs.version.outputs.sha }}
       - name: Setup Node
         uses: actions/setup-node@v4
         with:
@@ -37,9 +67,20 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - name: Install frontend dependencies & test
+      - name: Sync version & test frontend
         working-directory: apps/ultimatool
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        shell: bash
         run: |
+          node -e "
+            const fs = require('fs');
+            for (const p of ['package.json', 'src-tauri/tauri.conf.json']) {
+              const obj = JSON.parse(fs.readFileSync(p, 'utf8'));
+              obj.version = process.env.VERSION;
+              fs.writeFileSync(p, JSON.stringify(obj, null, 2) + '\n');
+            }
+          "
           npm ci
           npm run test
       - name: Build Harness Ultimatool bundles
@@ -51,25 +92,52 @@ jobs:
           tauriScript: npx --yes @tauri-apps/cli@2
           args: ${{ matrix.args }}
           uploadPlainBinary: false
-      - name: Upload desktop installers to latest GitHub Release
+      - name: Collect desktop installers
         shell: bash
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          tag="${{ github.event.release.tag_name }}"
-          if [ -z "$tag" ]; then
-            tag="$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)"
-          fi
+          mkdir -p desktop-dist
           shopt -s nullglob
-          files=(
-            apps/ultimatool/src-tauri/target/release/bundle/dmg/*.dmg
-            apps/ultimatool/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
-            apps/ultimatool/src-tauri/target/release/bundle/msi/*.msi
-            apps/ultimatool/src-tauri/target/release/bundle/nsis/*.exe
-            apps/ultimatool/src-tauri/target/release/bundle/deb/*.deb
-            apps/ultimatool/src-tauri/target/release/bundle/appimage/*.AppImage
-          )
-          echo "Uploading ${#files[@]} desktop installer(s) to $tag: ${files[*]}"
-          if [ "${#files[@]}" -gt 0 ]; then
-            gh release upload "$tag" "${files[@]}" -R "$GITHUB_REPOSITORY" --clobber
-          fi
+          for f in \
+            apps/ultimatool/src-tauri/target/release/bundle/dmg/*.dmg \
+            apps/ultimatool/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/*.dmg \
+            apps/ultimatool/src-tauri/target/release/bundle/msi/*.msi \
+            apps/ultimatool/src-tauri/target/release/bundle/nsis/*.exe \
+            apps/ultimatool/src-tauri/target/release/bundle/deb/*.deb \
+            apps/ultimatool/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            cp "$f" desktop-dist/
+          done
+          ls -la desktop-dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ultimatool-${{ matrix.target_id }}
+          path: desktop-dist/
+          if-no-files-found: error
+  publish-desktop:
+    needs: [version, build-desktop]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      SHA: ${{ needs.version.outputs.sha }}
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: ultimatool-*
+          path: desktop-bundles
+          merge-multiple: true
+      - name: Create atomic GitHub Release for Harness Ultimatool
+        run: |
+          ls -la desktop-bundles
+          (cd desktop-bundles && sha256sum * > SHA256SUMS.txt)
+          tag="ultimatool-v$VERSION"
+          {
+            echo "# Harness Ultimatool $VERSION"
+            echo
+            echo "Native Tauri v2 desktop application (CON-243) — Dark/Light/System themes, Built-In Native Project Dashboard, Knowledge Graph, Message Hooks & Failover Mesh."
+            echo
+            echo "Built from \`${SHA:0:7}\` of \`main\`."
+          } > notes.md
+          gh release create "$tag" desktop-bundles/* -R "$GITHUB_REPOSITORY" --target "$SHA" --title "Harness Ultimatool $VERSION" --notes-file notes.md
+          gh release view "$tag" -R "$GITHUB_REPOSITORY" --json tagName,url,assets --jq '{tagName, url, assets: [.assets[].name]}'
