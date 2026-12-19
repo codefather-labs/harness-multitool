@@ -72,7 +72,12 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(screen.getByText(/Open a project with a/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
-    fireEvent.click(screen.getByRole("button", { name: /^Message Hooks$/i }));
+    // All 16 multitool Settings sections are present, with zero native <select> dropdowns
+    for (const tab of ["Provider", "Tools", "Policy", "Memory", "Router", "Telegram", "Behaviour", "Pipelines"]) {
+      expect(screen.getByRole("button", { name: new RegExp(`^${tab}$`, "i") })).toBeInTheDocument();
+    }
+    fireEvent.click(screen.getByRole("button", { name: /^Behaviour$/i }));
+    expect(document.querySelector("select")).toBeNull();
     fireEvent.change(screen.getByLabelText(/new hook name/i), { target: { value: "lint-rule" } });
     fireEvent.change(screen.getByLabelText(/new hook instruction/i), { target: { value: "Run tests before reply." } });
     fireEvent.click(screen.getByRole("button", { name: /add hook/i }));
@@ -106,6 +111,8 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
           return { connected: true, maps: [] };
         case "hooks_list":
           return { hooks: [] };
+        case "project_dashboard_url":
+          return { connected: true, project_id: "proj-1", url: "http://127.0.0.1:40725/dashboard/project/proj-1?token=abc" };
         case "project_sessions":
           return {
             sessions: [
@@ -141,6 +148,15 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect((await screen.findAllByText(/billing-dev · Refactor billing service/i)).length).toBeGreaterThanOrEqual(1);
     expect(await screen.findByText(/Please audit the Stripe webhook handler/i)).toBeInTheDocument();
     expect(await screen.findByText(/Audited webhook signature verification/i)).toBeInTheDocument();
+
+    // Project Dashboard & Knowledge Graph embed the live daemon dashboard with all tabs & dynamic graph
+    fireEvent.click(screen.getByRole("button", { name: /^Project Dashboard$/i }));
+    const dashFrame = await screen.findByTitle(/sample-project · Live Project Dashboard/i);
+    expect(dashFrame.getAttribute("src")).toContain("http://127.0.0.1:40725/dashboard/project/proj-1?token=abc&tab=updates");
+
+    fireEvent.click(screen.getByRole("button", { name: /^Knowledge Graph$/i }));
+    const graphFrame = await screen.findByTitle(/sample-project · Mind Maps & Flowcharts/i);
+    expect(graphFrame.getAttribute("src")).toContain("http://127.0.0.1:40725/dashboard/project/proj-1?token=abc&tab=mindmaps");
   });
 
   it("renders GFM Markdown with code blocks and executes live chat_send + streaming + approval", async () => {

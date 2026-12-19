@@ -1,16 +1,18 @@
 import { useState } from "react";
 import { FolderOpen, GitBranch } from "lucide-react";
 import type { GraphMapSummary, JournalItem, OpenedProject } from "../lib/ipc";
+import { SelectMenu } from "./SelectMenu";
 
 interface Props {
   project: OpenedProject | null;
+  dashboardUrl: string | null;
   maps: GraphMapSummary[];
   journal: JournalItem[];
   onOpenProject: () => void;
   onOpenInChat: (entry: JournalItem) => void;
 }
 
-export function KnowledgeGraph({ project, maps, journal, onOpenProject, onOpenInChat }: Props) {
+export function KnowledgeGraph({ project, dashboardUrl, maps, journal, onOpenProject, onOpenInChat }: Props) {
   const [selectedMapId, setSelectedMapId] = useState<number | null>(null);
 
   if (!project) {
@@ -19,11 +21,30 @@ export function KnowledgeGraph({ project, maps, journal, onOpenProject, onOpenIn
         <GitBranch size={36} color="var(--text-muted)" />
         <h2 style={{ margin: "6px 0 0", fontSize: 20 }}>Knowledge Graph</h2>
         <p style={{ margin: 0, maxWidth: 460, color: "var(--text-secondary)" }}>
-          Open a project with a <code>.harness</code> folder to browse its live mind maps, flowcharts, and journal entries.
+          Open a project with a <code>.harness</code> folder to browse its live dynamic graph, mind maps, flowcharts, and journal entries.
         </p>
         <button className="primary" onClick={onOpenProject} style={{ marginTop: 8 }}>
           <FolderOpen size={14} /> Open Project…
         </button>
+      </main>
+    );
+  }
+
+  if (dashboardUrl) {
+    const sep = dashboardUrl.includes("?") ? "&" : "?";
+    return (
+      <main style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>
+        <iframe
+          title={`${project.name} · Mind Maps & Flowcharts`}
+          src={`${dashboardUrl}${sep}tab=mindmaps`}
+          style={{
+            flex: 1,
+            width: "100%",
+            height: "100%",
+            border: "none",
+            background: "var(--bg-app)",
+          }}
+        />
       </main>
     );
   }
@@ -40,17 +61,16 @@ export function KnowledgeGraph({ project, maps, journal, onOpenProject, onOpenIn
           </div>
         </div>
         {maps.length > 0 && (
-          <select
-            aria-label="Select map"
-            value={activeMap?.id ?? ""}
-            onChange={(e) => setSelectedMapId(Number(e.target.value))}
-          >
-            {maps.map((m) => (
-              <option key={m.id} value={m.id}>
-                #{m.id} · {m.title} ({m.kind})
-              </option>
-            ))}
-          </select>
+          <SelectMenu
+            ariaLabel="Select map"
+            value={String(activeMap?.id ?? "")}
+            options={maps.map((m) => ({
+              value: String(m.id),
+              label: `#${m.id} · ${m.title} (${m.kind})`,
+            }))}
+            onChange={(val) => setSelectedMapId(Number(val))}
+            minWidth={240}
+          />
         )}
       </div>
 

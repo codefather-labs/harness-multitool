@@ -4,6 +4,7 @@ import type { JournalItem, OpenedProject, VerifierGateStatus } from "../lib/ipc"
 
 interface Props {
   project: OpenedProject | null;
+  dashboardUrl: string | null;
   journal: JournalItem[];
   mapsCount: number;
   monitorsCount: number;
@@ -17,6 +18,7 @@ interface Props {
 
 export function NativeDashboard({
   project,
+  dashboardUrl,
   journal,
   mapsCount,
   monitorsCount,
@@ -35,11 +37,30 @@ export function NativeDashboard({
         <FolderOpen size={36} color="var(--text-muted)" />
         <h2 style={{ margin: "6px 0 0", fontSize: 20 }}>No Project Open</h2>
         <p style={{ margin: 0, maxWidth: 460, color: "var(--text-secondary)" }}>
-          Open any local folder with a <code>.harness</code> directory to view its live Journal Kanban, KPIs, and active Verifier Gates.
+          Open any local folder with a <code>.harness</code> directory to view its live Project Dashboard, dynamic Knowledge Graph, Mind Maps, Flowcharts, and Journal.
         </p>
         <button className="primary" onClick={onOpenProject} style={{ marginTop: 8 }}>
           <FolderOpen size={14} /> Open Project…
         </button>
+      </main>
+    );
+  }
+
+  if (dashboardUrl) {
+    const sep = dashboardUrl.includes("?") ? "&" : "?";
+    return (
+      <main style={{ flex: 1, display: "flex", flexDirection: "column", minHeight: 0, overflow: "hidden" }}>
+        <iframe
+          title={`${project.name} · Live Project Dashboard`}
+          src={`${dashboardUrl}${sep}tab=updates`}
+          style={{
+            flex: 1,
+            width: "100%",
+            height: "100%",
+            border: "none",
+            background: "var(--bg-app)",
+          }}
+        />
       </main>
     );
   }

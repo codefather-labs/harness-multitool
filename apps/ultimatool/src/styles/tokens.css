@@ -748,3 +748,55 @@ select:focus {
   color: var(--text-primary);
   font-weight: 600;
 }
+
+/* Reusable Custom SelectMenu (replaces ugly native WebKitGTK <select>) */
+.custom-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.custom-select-trigger {
+  width: 100%;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-input);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.custom-select-trigger:hover,
+.custom-select-trigger[aria-expanded="true"] {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+}
+
+.custom-select-menu {
+  position: absolute;
+  left: 0;
+  min-width: 100%;
+  max-width: 320px;
+  max-height: 260px;
+  overflow-y: auto;
+  background: var(--bg-card);
+  border: 1px solid var(--border-strong);
+  border-radius: 10px;
+  box-shadow: var(--shadow-modal);
+  padding: 5px;
+  z-index: 45;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.custom-select-menu.down {
+  top: calc(100% + 6px);
+}
+
+.custom-select-menu.up {
+  bottom: calc(100% + 6px);
+}

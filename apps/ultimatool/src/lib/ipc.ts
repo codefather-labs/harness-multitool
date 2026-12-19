@@ -470,6 +470,62 @@ export async function chatPollEvents(
   };
 }
 
+export interface SettingsSnapshot {
+  config_path?: string | null;
+  provider?: { provider?: string; model?: string; prompt_load?: string };
+  tools?: {
+    enabled?: string[];
+    mcp_servers?: string[];
+    mcp_off?: string[];
+    chrome?: Record<string, unknown>;
+  };
+  policy?: {
+    plan_first?: string;
+    max_tokens?: number;
+    max_turns?: number | null;
+    max_cost_usd?: number | null;
+  };
+  memory?: {
+    compact_at_tokens?: number | null;
+    map_max_nodes?: number;
+    search_max_linked?: number;
+  };
+  router?: {
+    connected?: boolean;
+    pid?: number;
+    port?: string | number;
+    rss_mb?: number;
+    memory_ops?: number;
+    socket_clients?: number;
+  };
+  callbacks?: { project_callbacks?: string[] };
+  telegram?: {
+    live?: Record<string, unknown>;
+    configured?: boolean;
+    node?: string;
+    role?: string;
+  };
+  voice?: { configured?: boolean; provider?: string | null; model?: string | null };
+  profiles?: string[];
+  behaviour?: { protocols?: Array<{ name?: string; source?: string; summary?: string }>; prompt_load?: string };
+  journal?: { backend?: string; has_sqlite?: boolean; has_config?: boolean };
+  chats?: { daemon_windows?: number; daemon_busy?: number };
+  pipelines?: {
+    step_debug_windows?: number;
+    verifier_gate?: VerifierGateStatus;
+    monitors?: Array<{ id?: string; name?: string; description?: string; status?: string }>;
+  };
+}
+
+export async function fetchSettingsSnapshot(ctx: BridgeContext): Promise<SettingsSnapshot | null> {
+  return invokeBridge<SettingsSnapshot>("settings_snapshot", { ctx });
+}
+
+export async function fetchProjectDashboardUrl(ctx: BridgeContext): Promise<string | null> {
+  const raw = await invokeBridge<{ connected?: boolean; url?: string | null }>("project_dashboard_url", { ctx });
+  return typeof raw?.url === "string" && raw.url.length > 0 ? raw.url : null;
+}
+
 let nextLocalTabId = 1;
 
 export function createEmptyChat(projectRoot?: string, adapter: AdapterKind = "Antigravity", model?: string): ChatSession {

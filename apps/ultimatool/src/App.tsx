@@ -24,8 +24,10 @@ import {
   fetchDashboardSnapshot,
   fetchGraphMaps,
   fetchHooks,
+  fetchProjectDashboardUrl,
   fetchProjectSessionMessages,
   fetchProjectSessions,
+  fetchSettingsSnapshot,
   getDefaultDataDir,
   inspectProject,
   isTauriRuntime,
@@ -40,6 +42,7 @@ import {
   type JournalItem,
   type MessageHookItem,
   type OpenedProject,
+  type SettingsSnapshot,
   type ToastItem,
   type VerifierGateStatus,
 } from "./lib/ipc";
@@ -88,6 +91,8 @@ export default function App() {
   const [mapsCount, setMapsCount] = useState(0);
   const [monitorsCount, setMonitorsCount] = useState(0);
   const [verifierGate, setVerifierGate] = useState<VerifierGateStatus | undefined>(undefined);
+  const [dashboardUrl, setDashboardUrl] = useState<string | null>(null);
+  const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const activeProject = projects.find((p) => p.root === activeProjectRoot) ?? null;
@@ -114,6 +119,17 @@ export default function App() {
     };
   }, []);
 
+  const refreshSettings = useCallback(async () => {
+    if (!dataDir) return;
+    const root = activeProject?.root || ".";
+    const snap = await fetchSettingsSnapshot({ data_dir: dataDir, root });
+    if (snap) setSettingsSnapshot(snap);
+  }, [dataDir, activeProject]);
+
+  useEffect(() => {
+    void refreshSettings();
+  }, [refreshSettings]);
+
   const refreshProjectData = useCallback(async () => {
     if (!activeProject || !dataDir) {
       setJournal([]);
@@ -121,19 +137,26 @@ export default function App() {
       setMapsCount(0);
       setMonitorsCount(0);
       setVerifierGate(undefined);
+      setDashboardUrl(null);
       return;
     }
     const ctx = { data_dir: dataDir, root: activeProject.root };
-    const [dash, graphMaps, loadedHooks, loadedSessions, authModels] = await Promise.all([
+    const [dash, graphMaps, loadedHooks, loadedSessions, authModels, liveDashUrl, liveSettings] = await Promise.all([
       fetchDashboardSnapshot(ctx),
       fetchGraphMaps(ctx),
       fetchHooks(ctx),
       fetchProjectSessions(ctx),
       fetchAuthorizedModels(ctx),
+      fetchProjectDashboardUrl(ctx),
+      fetchSettingsSnapshot(ctx),
     ]);
     setDaemon((prev) => ({ ...prev, connected: dash.connected || authModels.connected }));
     if (authModels.adapters.length > 0) {
       setAuthorizedAdapters(authModels.adapters);
+    }
+    setDashboardUrl(liveDashUrl);
+    if (liveSettings) {
+      setSettingsSnapshot(liveSettings);
     }
     setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
     setMaps(graphMaps);
@@ -626,6 +649,7 @@ export default function App() {
         {view === "dashboard" && (
           <NativeDashboard
             project={activeProject}
+            dashboardUrl={dashboardUrl}
             journal={journal}
             mapsCount={mapsCount}
             monitorsCount={monitorsCount}
@@ -634,7 +658,7 @@ export default function App() {
             onOpenProject={handleOpenProject}
             onRefresh={() => void refreshProjectData()}
             onOpenInChat={(entry) => {
-              handleSendMessage(activeChatId, `Inspect journal#${entry.id}: ${entry.title}`);
+              void handleSendMessage(activeChatId, `Inspect journal#${entry.id}: ${entry.title}`);
               setView("chat");
             }}
             onOpenGraph={() => setView("graph")}
@@ -644,11 +668,12 @@ export default function App() {
         {view === "graph" && (
           <KnowledgeGraph
             project={activeProject}
+            dashboardUrl={dashboardUrl}
             maps={maps}
             journal={journal}
             onOpenProject={handleOpenProject}
             onOpenInChat={(entry) => {
-              handleSendMessage(activeChatId, `Work on journal#${entry.id}: ${entry.title}`);
+              void handleSendMessage(activeChatId, `Work on journal#${entry.id}: ${entry.title}`);
               setView("chat");
             }}
           />
@@ -660,7 +685,14 @@ export default function App() {
             onThemeChange={setPreference}
             daemon={daemon}
             activeProject={activeProject}
+            authorizedAdapters={authorizedAdapters}
+            settings={settingsSnapshot}
             hooks={hooks}
+            chatsCount={chats.length}
+            onRefresh={() => {
+              void refreshSettings();
+              void refreshProjectData();
+            }}
             onCreateHook={(h) => void handleCreateHook(h)}
             onDeleteHook={(n, s) => void handleDeleteHook(n, s)}
             onOpenProject={handleOpenProject}

@@ -112,6 +112,16 @@ fn chat_poll_events(ctx: BridgeContext, after_seq: u64) -> Value {
 }
 
 #[tauri::command]
+fn settings_snapshot(ctx: BridgeContext) -> Value {
+    harness_desktop_bridge::settings_snapshot(&ctx)
+}
+
+#[tauri::command]
+fn project_dashboard_url(ctx: BridgeContext) -> Value {
+    harness_desktop_bridge::project_dashboard_url(&ctx)
+}
+
+#[tauri::command]
 fn pick_project_folder() -> Option<Value> {
     let picked = rfd::FileDialog::new()
         .set_title("Open Project Folder (.harness or any directory)")
@@ -145,6 +155,8 @@ pub fn run() {
             chat_stop,
             chat_answer,
             chat_poll_events,
+            settings_snapshot,
+            project_dashboard_url,
             pick_project_folder,
         ])
         .run(tauri::generate_context!())

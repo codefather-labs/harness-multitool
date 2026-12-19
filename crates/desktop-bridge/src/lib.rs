@@ -1242,6 +1242,193 @@ pub fn chat_poll_events(ctx: &BridgeContext, after_seq: u64) -> Value {
     })
 }
 
+/// Aggregates real configuration and live daemon state for all 16 `multitool` Settings sections
+/// (`Provider`, `Tools`, `Policy`, `Memory`, `Router`, `Frontend`, `Callbacks`, `Telegram`,
+/// `Voice`, `Profiles`, `Theme`, `Behaviour`, `Journal`, `Chats`, `Games`, `Pipelines`) with
+/// zero hardcoded mocks.
+pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
+    let mut config_path: Option<String> = None;
+    let mut raw_toml: Value = json!({});
+    for path in config_candidates() {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(parsed) = toml::from_str::<Value>(&raw)
+        {
+            config_path = Some(path.to_string_lossy().into_owned());
+            raw_toml = parsed;
+            break;
+        }
+    }
+
+    let settings = load_user_settings();
+    let daemon = daemon_status(&ctx.data_dir);
+    let chrome = chrome_status(&ctx.data_dir);
+    let monitors = monitors_list(&ctx.data_dir);
+    let protocols = protocols_list(ctx);
+    let verifier = verifier_gate_status(ctx);
+
+    // Discover real profiles under ~/.config/harness-multitool/profiles/
+    let mut profiles: Vec<String> = vec!["default".to_string()];
+    if let Ok(home) = std::env::var("HOME") {
+        let pdir = PathBuf::from(home).join(".config/harness-multitool/profiles");
+        for entry in std::fs::read_dir(&pdir).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if !profiles.contains(&name) {
+                    profiles.push(name);
+                }
+            }
+        }
+    }
+    profiles.sort();
+
+    // Discover custom project callbacks under <root>/.harness/callbacks/
+    let mut callbacks: Vec<String> = Vec::new();
+    let cb_dir = ctx.root.join(".harness/callbacks");
+    for entry in std::fs::read_dir(&cb_dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            callbacks.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    callbacks.sort();
+
+    // Inspect .harness/journal.toml if present
+    let journal_toml_path = ctx.root.join(".harness/journal.toml");
+    let journal_backend = std::fs::read_to_string(&journal_toml_path)
+        .ok()
+        .and_then(|s| toml::from_str::<Value>(&s).ok())
+        .and_then(|v| v.get("backend").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "sqlite".to_string());
+
+    let src = raw_toml.get("session").unwrap_or(&raw_toml);
+    let mcp_names: Vec<String> = settings.mcp_servers.keys().cloned().collect();
+    let telegram_cfg = raw_toml.get("telegram").cloned().unwrap_or_else(|| json!({}));
+    let voice_cfg = raw_toml.get("voice").cloned().unwrap_or_else(|| json!({}));
+
+    json!({
+        "config_path": config_path,
+        "provider": {
+            "provider": settings.provider,
+            "model": settings.model,
+            "prompt_load": format!("{:?}", settings.prompt_load).to_ascii_lowercase(),
+        },
+        "tools": {
+            "enabled": settings.tools,
+            "mcp_servers": mcp_names,
+            "mcp_off": settings.mcp_off,
+            "chrome": chrome,
+        },
+        "policy": {
+            "plan_first": settings.plan_first.unwrap_or_else(|| "remind".to_string()),
+            "max_tokens": settings.max_tokens,
+            "max_turns": settings.max_turns,
+            "max_cost_usd": settings.max_cost_usd,
+        },
+        "memory": {
+            "compact_at_tokens": settings.compact_at_tokens,
+            "map_max_nodes": settings.map_max_nodes,
+            "search_max_linked": settings.search_max_linked,
+        },
+        "router": {
+            "connected": daemon["connected"],
+            "pid": daemon["pid"],
+            "port": daemon["port"],
+            "rss_mb": daemon["stats"]["rss_mb"],
+            "memory_ops": daemon["stats"]["memory_ops"],
+            "socket_clients": daemon["stats"]["socket_clients"],
+        },
+        "callbacks": {
+            "project_callbacks": callbacks,
+        },
+        "telegram": {
+            "live": daemon["telegram"],
+            "configured": telegram_cfg.as_object().is_some_and(|m| !m.is_empty()),
+            "node": daemon["telegram"]["node"],
+            "role": daemon["telegram"]["role"],
+        },
+        "voice": {
+            "configured": voice_cfg.as_object().is_some_and(|m| !m.is_empty()),
+            "provider": voice_cfg.get("provider").and_then(Value::as_str),
+            "model": voice_cfg.get("model").and_then(Value::as_str),
+        },
+        "profiles": profiles,
+        "behaviour": {
+            "protocols": protocols["protocols"],
+            "prompt_load": src.get("prompt_load").and_then(Value::as_str).unwrap_or("medium"),
+        },
+        "journal": {
+            "backend": journal_backend,
+            "has_sqlite": ctx.root.join(".harness/journal.sqlite").is_file(),
+            "has_config": journal_toml_path.is_file(),
+        },
+        "chats": {
+            "daemon_windows": daemon["conversations"]["windows"],
+            "daemon_busy": daemon["conversations"]["busy"],
+        },
+        "pipelines": {
+            "step_debug_windows": daemon["stats"]["step_debug_windows"],
+            "verifier_gate": verifier,
+            "monitors": monitors["monitors"],
+        },
+    })
+}
+
+/// Returns the authenticated local HTTP URL of the real `multitool-daemon` Project Dashboard
+/// (`http://127.0.0.1:<port>/dashboard/project/<pid>?token=<token>`, CON-206) for `ctx.root`,
+/// registering `ctx.root` with the daemon first so `project_by_id` resolves immediately.
+pub fn project_dashboard_url(ctx: &BridgeContext) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({ "connected": false, "url": null });
+    };
+    let root_s = ctx.root.to_string_lossy().into_owned();
+    // Touch daemon memory once so `ctx.root` is guaranteed to be in `daemon.roots` for `project_by_id`.
+    let _ = client.memory(&Request {
+        root: root_s.clone(),
+        owner: "ultimatool".into(),
+        call: Call::JournalList {
+            filter: JournalFilter {
+                limit: 1,
+                ..Default::default()
+            },
+        },
+        window: None,
+        tab: None,
+    });
+
+    let addr_raw = std::fs::read_to_string(harness_daemon::address_path(&ctx.data_dir)).ok();
+    let addr_json: Value = addr_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_else(|| json!({}));
+    let port = addr_json["port"].as_u64().or_else(|| {
+        addr_json["url"]
+            .as_str()
+            .and_then(|u| u.rsplit(':').next())
+            .and_then(|p| p.trim_end_matches('/').parse::<u64>().ok())
+    });
+    let Some(port) = port else {
+        return json!({ "connected": true, "url": null });
+    };
+
+    let token = std::fs::read_to_string(harness_daemon::dashboard_token_path(&ctx.data_dir))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| addr_json["token"].as_str().map(str::to_string))
+        .unwrap_or_default();
+
+    let pid = harness_daemon::project_dash::id_of_folder(&ctx.data_dir, &root_s);
+    let url = if token.is_empty() {
+        format!("http://127.0.0.1:{port}/dashboard/project/{pid}")
+    } else {
+        format!("http://127.0.0.1:{port}/dashboard/project/{pid}?token={token}")
+    };
+    json!({
+        "connected": true,
+        "project_id": pid,
+        "url": url,
+    })
+}
+
 /// Live terminal Verifier-Subagent Gate status for the project (CON-244), queried directly from
 /// `multitool-daemon`'s `plan_pipeline_status` (`all_project: true`).
 pub fn verifier_gate_status(ctx: &BridgeContext) -> Value {
