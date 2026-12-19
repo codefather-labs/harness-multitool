@@ -1,12 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  BookOpen,
+  Bot,
   FolderOpen,
+  Gamepad2,
   GitBranch,
-  LayoutDashboard,
   MessageSquare,
   Monitor,
   Moon,
+  Network,
   Settings,
+  Share2,
   Sun,
 } from "lucide-react";
 import { useTheme } from "./lib/theme";
@@ -22,7 +26,6 @@ import {
   fetchAuthorizedModels,
   fetchDaemonStatus,
   fetchDashboardSnapshot,
-  fetchGraphMaps,
   fetchHooks,
   fetchProjectDashboardUrl,
   fetchProjectSessionMessages,
@@ -37,7 +40,6 @@ import {
   type AuthorizedAdapter,
   type ChatSession,
   type DaemonStatus,
-  type GraphMapSummary,
   type HookScope,
   type JournalItem,
   type MessageHookItem,
@@ -48,12 +50,23 @@ import {
 } from "./lib/ipc";
 import { UltimatoolLogo } from "./components/UltimatoolLogo";
 import { Workspace } from "./components/Workspace";
-import { NativeDashboard } from "./components/NativeDashboard";
-import { KnowledgeGraph } from "./components/KnowledgeGraph";
 import { SettingsCenter } from "./components/SettingsCenter";
 import { Notifications } from "./components/Notifications";
 
-export type AppView = "chat" | "dashboard" | "graph" | "settings";
+export type DashboardTab = "updates" | "journal" | "mindmaps" | "flowcharts" | "games" | "agents";
+export type AppView = "chat" | DashboardTab | "settings";
+
+const DASHBOARD_TABS: Array<{ id: DashboardTab; label: string; description: string; Icon: typeof Share2 }> = [
+  { id: "updates", label: "Updates", description: "3D helix knowledge graph, commits, timeline playback & export", Icon: Share2 },
+  { id: "journal", label: "Journal", description: "Full project journal entries, commits, flags & search", Icon: BookOpen },
+  { id: "mindmaps", label: "Mind maps", description: "3D map galaxy, agent-style search & interactive SVG mind maps", Icon: Network },
+  { id: "flowcharts", label: "Flowcharts", description: "Live SVG pipeline & architecture flowcharts with zoom & export", Icon: GitBranch },
+  { id: "games", label: "Games", description: "Live multi-agent games & Texas Hold'em tables", Icon: Gamepad2 },
+  { id: "agents", label: "Agents", description: "Live agent conversations & session logs", Icon: Bot },
+];
+
+const isDashboardTab = (v: AppView): v is DashboardTab =>
+  v === "updates" || v === "journal" || v === "mindmaps" || v === "flowcharts" || v === "games" || v === "agents";
 
 const PROJECTS_KEY = "ultimatool-opened-projects";
 
@@ -87,12 +100,10 @@ export default function App() {
 
   const [hooks, setHooks] = useState<MessageHookItem[]>([]);
   const [journal, setJournal] = useState<JournalItem[]>([]);
-  const [maps, setMaps] = useState<GraphMapSummary[]>([]);
-  const [mapsCount, setMapsCount] = useState(0);
-  const [monitorsCount, setMonitorsCount] = useState(0);
   const [verifierGate, setVerifierGate] = useState<VerifierGateStatus | undefined>(undefined);
   const [dashboardUrl, setDashboardUrl] = useState<string | null>(null);
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
+  const dashFrameRef = useRef<HTMLIFrameElement | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const activeProject = projects.find((p) => p.root === activeProjectRoot) ?? null;
@@ -133,17 +144,13 @@ export default function App() {
   const refreshProjectData = useCallback(async () => {
     if (!activeProject || !dataDir) {
       setJournal([]);
-      setMaps([]);
-      setMapsCount(0);
-      setMonitorsCount(0);
       setVerifierGate(undefined);
       setDashboardUrl(null);
       return;
     }
     const ctx = { data_dir: dataDir, root: activeProject.root };
-    const [dash, graphMaps, loadedHooks, loadedSessions, authModels, liveDashUrl, liveSettings] = await Promise.all([
+    const [dash, loadedHooks, loadedSessions, authModels, liveDashUrl, liveSettings] = await Promise.all([
       fetchDashboardSnapshot(ctx),
-      fetchGraphMaps(ctx),
       fetchHooks(ctx),
       fetchProjectSessions(ctx),
       fetchAuthorizedModels(ctx),
@@ -159,9 +166,6 @@ export default function App() {
       setSettingsSnapshot(liveSettings);
     }
     setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
-    setMaps(graphMaps);
-    setMapsCount(dash.mapsCount || graphMaps.length);
-    setMonitorsCount(dash.monitorsCount);
     setVerifierGate(dash.verifierGate);
     setHooks(loadedHooks);
 
@@ -556,6 +560,26 @@ export default function App() {
     setHooks((prev) => prev.filter((h) => !(h.name === name && h.scope === scope)));
   };
 
+  // Sync active dashboard tab & Dark/Light theme into the persistent live dashboard iframe instantly (0ms, no reload).
+  useEffect(() => {
+    const win = dashFrameRef.current?.contentWindow;
+    if (!win) return;
+    if (isDashboardTab(view)) {
+      win.postMessage({ type: "ultimatool:tab", tab: view }, "*");
+    }
+  }, [view]);
+
+  useEffect(() => {
+    const win = dashFrameRef.current?.contentWindow;
+    if (!win) return;
+    win.postMessage({ type: "ultimatool:theme", theme: resolved }, "*");
+  }, [resolved]);
+
+  const activeDashboardMeta = DASHBOARD_TABS.find((t) => t.id === view);
+  const embeddedDashboardSrc = dashboardUrl
+    ? `${dashboardUrl}${dashboardUrl.includes("?") ? "&" : "?"}embed=shell&tab=updates&theme=${resolved}`
+    : null;
+
   return (
     <div className="app-shell">
       {/* Minimal Classic Titlebar */}
@@ -586,7 +610,7 @@ export default function App() {
       </header>
 
       <div className="main-area">
-        {/* Slim Navigation Rail */}
+        {/* Left Navigation Rail: Chat + All 6 Live multitool Dashboard Tabs + Settings */}
         <nav className="rail" aria-label="Primary navigation">
           <button
             aria-label="Chat"
@@ -596,22 +620,28 @@ export default function App() {
           >
             <MessageSquare size={18} />
           </button>
-          <button
-            aria-label="Project Dashboard"
-            className={view === "dashboard" ? "active" : ""}
-            onClick={() => setView("dashboard")}
-            title="Project Dashboard (.harness)"
-          >
-            <LayoutDashboard size={18} />
-          </button>
-          <button
-            aria-label="Knowledge Graph"
-            className={view === "graph" ? "active" : ""}
-            onClick={() => setView("graph")}
-            title="Knowledge Graph (.harness)"
-          >
-            <GitBranch size={18} />
-          </button>
+
+          <div
+            style={{
+              width: 24,
+              height: 1,
+              background: "var(--border-subtle)",
+              margin: "4px 0",
+            }}
+          />
+
+          {DASHBOARD_TABS.map(({ id, label, description, Icon }) => (
+            <button
+              key={id}
+              aria-label={label}
+              className={view === id ? "active" : ""}
+              onClick={() => setView(id)}
+              title={`${label} — ${description}`}
+            >
+              <Icon size={18} />
+            </button>
+          ))}
+
           <button
             aria-label="Settings"
             className={view === "settings" ? "active" : ""}
@@ -646,37 +676,56 @@ export default function App() {
           />
         )}
 
-        {view === "dashboard" && (
-          <NativeDashboard
-            project={activeProject}
-            dashboardUrl={dashboardUrl}
-            journal={journal}
-            mapsCount={mapsCount}
-            monitorsCount={monitorsCount}
-            daemonConnected={daemon.connected}
-            verifierGate={verifierGate}
-            onOpenProject={handleOpenProject}
-            onRefresh={() => void refreshProjectData()}
-            onOpenInChat={(entry) => {
-              void handleSendMessage(activeChatId, `Inspect journal#${entry.id}: ${entry.title}`);
-              setView("chat");
+        {/* Persistent Live Multitool Dashboard (all 6 tabs: Updates 3D Graph, Journal, Mind maps, Flowcharts, Games, Agents) */}
+        {activeProject && embeddedDashboardSrc && (
+          <main
+            style={{
+              flex: 1,
+              display: isDashboardTab(view) ? "flex" : "none",
+              flexDirection: "column",
+              minHeight: 0,
+              overflow: "hidden",
             }}
-            onOpenGraph={() => setView("graph")}
-          />
+          >
+            <iframe
+              ref={dashFrameRef}
+              title={`${activeProject.name} · Live Project Dashboard`}
+              src={embeddedDashboardSrc}
+              onLoad={() => {
+                const win = dashFrameRef.current?.contentWindow;
+                if (!win) return;
+                win.postMessage({ type: "ultimatool:theme", theme: resolved }, "*");
+                if (isDashboardTab(view)) {
+                  win.postMessage({ type: "ultimatool:tab", tab: view }, "*");
+                }
+              }}
+              style={{
+                flex: 1,
+                width: "100%",
+                height: "100%",
+                border: "none",
+                background: "var(--bg-app)",
+              }}
+            />
+          </main>
         )}
 
-        {view === "graph" && (
-          <KnowledgeGraph
-            project={activeProject}
-            dashboardUrl={dashboardUrl}
-            maps={maps}
-            journal={journal}
-            onOpenProject={handleOpenProject}
-            onOpenInChat={(entry) => {
-              void handleSendMessage(activeChatId, `Work on journal#${entry.id}: ${entry.title}`);
-              setView("chat");
-            }}
-          />
+        {/* Honest Empty State when a Dashboard Tab is selected without an open project / daemon */}
+        {isDashboardTab(view) && (!activeProject || !embeddedDashboardSrc) && activeDashboardMeta && (
+          <main className="empty-state">
+            <activeDashboardMeta.Icon size={36} color="var(--text-muted)" />
+            <h2 style={{ margin: "6px 0 0", fontSize: 20 }}>{activeDashboardMeta.label}</h2>
+            <p style={{ margin: 0, maxWidth: 460, color: "var(--text-secondary)" }}>
+              {activeProject
+                ? `Connect to multitool-daemon to stream live ${activeDashboardMeta.label.toLowerCase()} for ${activeProject.name}.`
+                : `Open a project with a .harness folder to view ${activeDashboardMeta.description.toLowerCase()}.`}
+            </p>
+            {!activeProject && (
+              <button className="primary" onClick={handleOpenProject} style={{ marginTop: 8 }}>
+                <FolderOpen size={14} /> Open Project…
+              </button>
+            )}
+          </main>
         )}
 
         {view === "settings" && (

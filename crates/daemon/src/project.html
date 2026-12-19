@@ -3,7 +3,11 @@
 <head>
 <script>
 // The theme the header's switch chose, applied before the first paint (CON-214).
-try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kept === "dark") document.documentElement.dataset.theme = kept; } catch (e) {}
+try {
+  const qt = new URLSearchParams(location.search).get("theme");
+  const kept = (qt === "light" || qt === "dark") ? qt : localStorage.getItem("mt-theme");
+  if (kept === "light" || kept === "dark") document.documentElement.dataset.theme = kept;
+} catch (e) {}
 </script>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -43,6 +47,8 @@ try { const kept = localStorage.getItem("mt-theme"); if (kept === "light" || kep
   [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13.5px/1.55 var(--mono); }
   body { display: grid; grid-template-columns: 232px 1fr; grid-template-rows: 58px 1fr; height: 100vh; }
+  body.embed-shell { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+  body.embed-shell > header, body.embed-shell > nav { display: none !important; }
   button, input, select { font: inherit; color: inherit; }
 
   /* Header */
@@ -558,6 +564,21 @@ function themeFrames(t) {
   }
 }
 for (const b of document.querySelectorAll("nav button")) b.onclick = () => showTab(b.dataset.tab);
+if (modes.get("embed") === "shell") {
+  document.body.classList.add("embed-shell");
+}
+window.addEventListener("message", (ev) => {
+  const msg = ev && ev.data;
+  if (!msg || typeof msg !== "object") return;
+  if (msg.type === "ultimatool:tab" && typeof msg.tab === "string") {
+    showTab(msg.tab);
+  } else if (msg.type === "ultimatool:theme" && (msg.theme === "dark" || msg.theme === "light")) {
+    document.documentElement.dataset.theme = msg.theme;
+    try { localStorage.setItem("mt-theme", msg.theme); } catch (e) {}
+    themeFrames(msg.theme);
+    try { updates.wake(); graph.wake(); } catch (e) {}
+  }
+});
 function counts() {
   $("n-journal").textContent = store.entries.size || "";
   $("n-mindmaps").textContent = store.maps.size || "";

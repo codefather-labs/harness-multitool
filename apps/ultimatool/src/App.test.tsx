@@ -63,13 +63,13 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(await screen.findByText(/Opened my-app/i)).toBeInTheDocument();
   });
 
-  it("shows clean empty states on Project Dashboard, Knowledge Graph, and Settings when no project is open", () => {
+  it("shows clean empty states on all 6 dashboard tabs and Settings when no project is open", () => {
     render(<App />);
-    fireEvent.click(screen.getByRole("button", { name: /^Project Dashboard$/i }));
-    expect(screen.getByText(/No Project Open/i)).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: /^Knowledge Graph$/i }));
-    expect(screen.getByText(/Open a project with a/i)).toBeInTheDocument();
+    for (const label of ["Updates", "Journal", "Mind maps", "Flowcharts", "Games", "Agents"]) {
+      fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${label}$`, "i") }));
+      expect(screen.getByRole("heading", { name: new RegExp(`^${label}$`, "i") })).toBeInTheDocument();
+      expect(screen.getByText(/Open a project with a \.harness folder/i)).toBeInTheDocument();
+    }
 
     fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
     // All 16 multitool Settings sections are present, with zero native <select> dropdowns
@@ -149,14 +149,15 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(await screen.findByText(/Please audit the Stripe webhook handler/i)).toBeInTheDocument();
     expect(await screen.findByText(/Audited webhook signature verification/i)).toBeInTheDocument();
 
-    // Project Dashboard & Knowledge Graph embed the live daemon dashboard with all tabs & dynamic graph
-    fireEvent.click(screen.getByRole("button", { name: /^Project Dashboard$/i }));
+    // All 6 multitool dashboard tabs live in the left rail and share the persistent embed=shell live dashboard
+    fireEvent.click(screen.getByRole("button", { name: /^Updates$/i }));
     const dashFrame = await screen.findByTitle(/sample-project · Live Project Dashboard/i);
-    expect(dashFrame.getAttribute("src")).toContain("http://127.0.0.1:40725/dashboard/project/proj-1?token=abc&tab=updates");
+    expect(dashFrame.getAttribute("src")).toContain("http://127.0.0.1:40725/dashboard/project/proj-1?token=abc&embed=shell&tab=updates");
 
-    fireEvent.click(screen.getByRole("button", { name: /^Knowledge Graph$/i }));
-    const graphFrame = await screen.findByTitle(/sample-project · Mind Maps & Flowcharts/i);
-    expect(graphFrame.getAttribute("src")).toContain("http://127.0.0.1:40725/dashboard/project/proj-1?token=abc&tab=mindmaps");
+    fireEvent.click(screen.getByRole("button", { name: /^Mind maps$/i }));
+    expect(dashFrame).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: /^Flowcharts$/i }));
+    expect(dashFrame).toBeVisible();
   });
 
   it("renders GFM Markdown with code blocks and executes live chat_send + streaming + approval", async () => {
