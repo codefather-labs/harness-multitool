@@ -7,6 +7,7 @@ use serde_json::json;
 const CSS: &str = include_str!("../static/app.css");
 const JS: &str = include_str!("../static/app.js");
 const LOGO_SVG: &str = include_str!("../static/logo.svg");
+const OG_JPG: &[u8] = include_bytes!("../static/og.jpg");
 
 fn asset_link(asset: &Option<DownloadAsset>, fallback_url: &str, fallback_label: &str) -> String {
     match asset {
@@ -37,6 +38,16 @@ pub fn render_index(rel: &LatestRelease) -> String {
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Harness Ultimatool — Native Constellation Desktop for Autonomous Coding Agents</title>
   <meta name="description" content="Native Tauri v2 desktop control plane for Claude Code, Codex, Antigravity, OpenCode, and Ollama — with Built-In Project Dashboard, Knowledge Graph, Message Hooks, and Verifier-Subagent Gates.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://ultimatool.dev/">
+  <meta property="og:title" content="Harness Ultimatool — Native Constellation Desktop for Autonomous Coding Agents">
+  <meta property="og:description" content="One Rust-powered harness for Claude Code, Codex, Antigravity, OpenCode, and Ollama — Terminal TUI + Native Desktop, Knowledge Graph, and Verifier-Subagent Gates.">
+  <meta property="og:image" content="https://ultimatool.dev/static/og.jpg">
+  <meta property="og:image:type" content="image/jpeg">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Harness Ultimatool — Native Constellation Desktop">
+  <meta name="twitter:description" content="Terminal TUI · Native Desktop · Multi-Agent Knowledge Graph · Verifier-Subagent Gates">
+  <meta name="twitter:image" content="https://ultimatool.dev/static/og.jpg">
   <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
   <link rel="stylesheet" href="/static/app.css">
 </head>
@@ -309,6 +320,13 @@ async fn static_logo() -> impl Responder {
         .body(LOGO_SVG)
 }
 
+async fn static_og() -> impl Responder {
+    HttpResponse::Ok()
+        .content_type("image/jpeg")
+        .insert_header(("Cache-Control", "public, max-age=86400"))
+        .body(OG_JPG)
+}
+
 pub fn security_headers() -> middleware::DefaultHeaders {
     middleware::DefaultHeaders::new()
         .add(("X-Content-Type-Options", "nosniff"))
@@ -326,7 +344,8 @@ pub fn configure(cfg: &mut web::ServiceConfig, cache: ReleaseCache) {
         .route("/health", web::get().to(health))
         .route("/static/app.css", web::get().to(static_css))
         .route("/static/app.js", web::get().to(static_js))
-        .route("/static/logo.svg", web::get().to(static_logo));
+        .route("/static/logo.svg", web::get().to(static_logo))
+        .route("/static/og.jpg", web::get().to(static_og));
 }
 
 pub async fn serve(addr: &str) -> std::io::Result<()> {
@@ -382,5 +401,8 @@ mod tests {
         assert_eq!(js_resp.status(), 200);
         let svg_resp = test::call_service(&app, test::TestRequest::get().uri("/static/logo.svg").to_request()).await;
         assert_eq!(svg_resp.status(), 200);
+        let og_resp = test::call_service(&app, test::TestRequest::get().uri("/static/og.jpg").to_request()).await;
+        assert_eq!(og_resp.status(), 200);
+        assert!(body.contains("https://ultimatool.dev/static/og.jpg"));
     }
 }
