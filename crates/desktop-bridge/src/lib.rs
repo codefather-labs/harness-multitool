@@ -474,6 +474,58 @@ pub fn live_sessions(data_dir: &Path) -> Value {
     }
 }
 
+/// Lists live sessions, falling back to `agent_list` on older daemons that predate `live_sessions`.
+fn live_sessions_for_ctx(ctx: &BridgeContext) -> Vec<Value> {
+    let direct = live_sessions(&ctx.data_dir);
+    if direct.get("error").is_none()
+        && let Some(arr) = direct["sessions"].as_array()
+    {
+        return arr.clone();
+    }
+    if let Ok((_, _, reply)) = window_op_with_reopen(ctx, |w| json!({
+        "window": w,
+        "op": "agent_list",
+        "tab": 0,
+    })) {
+        return reply["agents"].as_array().cloned().unwrap_or_default();
+    }
+    Vec::new()
+}
+
+/// Delivers a user message to a session currently live in another window (e.g. TUI), using
+/// `deliver_user` on new daemons and automatically falling back to `agent_send` on older daemons.
+fn deliver_to_live_session(ctx: &BridgeContext, client: &Client, sid: &str, text: &str) -> Result<Value, String> {
+    match client.conversation_op(&json!({
+        "op": "deliver_user",
+        "session": sid,
+        "label": "ultimatool",
+        "text": text,
+    })) {
+        Ok(delivered) => Ok(json!({
+            "ok": true,
+            "mode": "live_elsewhere",
+            "session_id": sid,
+            "delivered": delivered["delivered"].as_bool().unwrap_or(true),
+        })),
+        Err(err) if err.contains("window is required") => {
+            let (_, _, reply) = window_op_with_reopen(ctx, |w| json!({
+                "window": w,
+                "op": "agent_send",
+                "tab": 0,
+                "to": sid,
+                "text": text,
+            }))?;
+            Ok(json!({
+                "ok": true,
+                "mode": "live_elsewhere",
+                "session_id": sid,
+                "delivered": reply["delivered"].as_bool().unwrap_or(true),
+            }))
+        }
+        Err(err) => Err(err),
+    }
+}
+
 /// Lists real `multitool` conversations stored for `ctx.root` (CON-246 amended, CON-247), using
 /// bounded head+tail reads so 100+ MB session logs load instantaneously without blocking the UI,
 /// enriched with live/running status from `multitool-daemon` and clean human titles.
@@ -491,20 +543,17 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
     }
 
     // Query currently live sessions from the daemon to mark active/running chats.
-    let live_map: HashMap<String, LiveSessionInfo> =
-        live_sessions(&ctx.data_dir)["sessions"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|s| {
-                let id = s["id"].as_str()?.to_string();
-                let running = s["running"].as_bool().unwrap_or(false);
-                let adapter = s["adapter"].as_str().map(str::to_string);
-                let model = s["model"].as_str().map(str::to_string);
-                let nick = s["nick"].as_str().map(str::to_string);
-                Some((id, LiveSessionInfo { running, adapter, model, nick }))
-            })
-            .collect();
+    let live_map: HashMap<String, LiveSessionInfo> = live_sessions_for_ctx(ctx)
+        .into_iter()
+        .filter_map(|s| {
+            let id = s["id"].as_str()?.to_string();
+            let running = s["running"].as_bool().unwrap_or(false);
+            let adapter = s["adapter"].as_str().map(str::to_string);
+            let model = s["model"].as_str().map(str::to_string);
+            let nick = s["nick"].as_str().map(str::to_string);
+            Some((id, LiveSessionInfo { running, adapter, model, nick }))
+        })
+        .collect();
 
     #[derive(Default)]
     struct Summary {
@@ -1073,22 +1122,11 @@ pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, Str
             .get(&(ctx.data_dir.clone(), ctx.root.clone()))
             .is_some_and(|w| w.tab_sessions.lock().expect("tab_sessions").values().any(|s| s == sid));
         if !owned_here {
-            let is_live_elsewhere = live_sessions(&ctx.data_dir)["sessions"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|s| s["id"].as_str() == Some(sid)));
+            let is_live_elsewhere = live_sessions_for_ctx(ctx)
+                .iter()
+                .any(|s| s["id"].as_str() == Some(sid));
             if is_live_elsewhere {
-                let delivered = client.conversation_op(&json!({
-                    "op": "deliver_user",
-                    "session": sid,
-                    "label": "ultimatool",
-                    "text": text,
-                }))?;
-                return Ok(json!({
-                    "ok": true,
-                    "mode": "live_elsewhere",
-                    "session_id": sid,
-                    "delivered": delivered["delivered"].as_bool().unwrap_or(true),
-                }));
+                return deliver_to_live_session(ctx, &client, sid, &text);
             }
         }
     }
@@ -1107,18 +1145,7 @@ pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, Str
                 "text": sid,
             }))?;
             if res["elsewhere"] == true {
-                let delivered = client.conversation_op(&json!({
-                    "op": "deliver_user",
-                    "session": sid,
-                    "label": "ultimatool",
-                    "text": text,
-                }))?;
-                return Ok(json!({
-                    "ok": true,
-                    "mode": "live_elsewhere",
-                    "session_id": sid,
-                    "delivered": delivered["delivered"].as_bool().unwrap_or(true),
-                }));
+                return deliver_to_live_session(ctx, &client, sid, &text);
             }
             state.tab_sessions.lock().expect("tab_sessions").insert(tab, sid.to_string());
         }
