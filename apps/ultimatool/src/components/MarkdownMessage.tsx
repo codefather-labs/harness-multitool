@@ -1,7 +1,44 @@
-import { useState, type ReactNode } from "react";
-import ReactMarkdown from "react-markdown";
+import { memo, useState, type ReactNode } from "react";
+import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { Check, Copy, FileCode } from "lucide-react";
+
+const REMARK_PLUGINS = [remarkGfm];
+
+const MD_COMPONENTS: Components = {
+  pre({ children }) {
+    return <>{children}</>;
+  },
+  code({ className, children, ...rest }) {
+    const match = /language-([\w-]+)/.exec(className || "");
+    const raw = String(children ?? "");
+    const isBlock = Boolean(match) || raw.includes("\n");
+    if (isBlock) {
+      return <CodeBlock language={match?.[1]} code={raw.replace(/\n$/, "")} />;
+    }
+    return (
+      <code className="md-inline-code mono" {...rest}>
+        {children}
+      </code>
+    );
+  },
+  a({ href, children }: { href?: string; children?: ReactNode }) {
+    const url = href ?? "";
+    if (url.startsWith("file://")) {
+      return (
+        <span className="md-file-ref mono" title={url.replace(/^file:\/\//, "")}>
+          <FileCode size={11} />
+          {children}
+        </span>
+      );
+    }
+    return (
+      <a href={url} target="_blank" rel="noreferrer" className="md-link">
+        {children}
+      </a>
+    );
+  },
+};
 
 interface CodeBlockProps {
   language?: string;
@@ -46,48 +83,12 @@ interface Props {
   content: string;
 }
 
-export function MarkdownMessage({ content }: Props) {
+export const MarkdownMessage = memo(function MarkdownMessage({ content }: Props) {
   return (
     <div className="md-body">
-      <ReactMarkdown
-        remarkPlugins={[remarkGfm]}
-        components={{
-          pre({ children }) {
-            return <>{children}</>;
-          },
-          code({ className, children, ...rest }) {
-            const match = /language-([\w-]+)/.exec(className || "");
-            const raw = String(children ?? "");
-            const isBlock = Boolean(match) || raw.includes("\n");
-            if (isBlock) {
-              return <CodeBlock language={match?.[1]} code={raw.replace(/\n$/, "")} />;
-            }
-            return (
-              <code className="md-inline-code mono" {...rest}>
-                {children}
-              </code>
-            );
-          },
-          a({ href, children }: { href?: string; children?: ReactNode }) {
-            const url = href ?? "";
-            if (url.startsWith("file://")) {
-              return (
-                <span className="md-file-ref mono" title={url.replace(/^file:\/\//, "")}>
-                  <FileCode size={11} />
-                  {children}
-                </span>
-              );
-            }
-            return (
-              <a href={url} target="_blank" rel="noreferrer" className="md-link">
-                {children}
-              </a>
-            );
-          },
-        }}
-      >
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MD_COMPONENTS}>
         {content}
       </ReactMarkdown>
     </div>
   );
-}
+});

@@ -859,10 +859,12 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect((screen.getByLabelText(/message composer/i) as HTMLTextAreaElement).value).toBe("");
     fireEvent.change(screen.getByLabelText(/message composer/i), { target: { value: "Second chat draft" } });
 
-    // Persisted in localStorage
-    const saved = JSON.parse(localStorage.getItem("ultimatool-chat-drafts") || "{}");
-    expect(Object.values(saved)).toContain("Long unsent draft text");
-    expect(Object.values(saved)).toContain("Second chat draft");
+    // Persisted in localStorage (after debounced write)
+    await waitFor(() => {
+      const saved = JSON.parse(localStorage.getItem("ultimatool-chat-drafts") || "{}");
+      expect(Object.values(saved)).toContain("Long unsent draft text");
+      expect(Object.values(saved)).toContain("Second chat draft");
+    });
   });
 
   it("renders strictly one in-place InlineMapCard per mapId and keeps Plan Approve/Reject pinned at bottom after turn_finished", async () => {

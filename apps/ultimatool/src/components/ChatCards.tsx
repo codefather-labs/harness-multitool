@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useState } from "react";
 import {
   Activity,
   AlertCircle,
@@ -57,7 +57,7 @@ function pickToolIcon(name: string) {
   return <Wrench size={13} color="var(--accent-amber)" style={{ flexShrink: 0 }} />;
 }
 
-export function ToolCallCard({
+export const ToolCallCard = memo(function ToolCallCard({
   msg,
   ctx,
   showInlineMap = true,
@@ -191,9 +191,9 @@ export function ToolCallCard({
       )}
     </div>
   );
-}
+});
 
-export function HookCard({ msg }: { msg: ChatMessage }) {
+export const HookCard = memo(function HookCard({ msg }: { msg: ChatMessage }) {
   const [open, setOpen] = useState(false);
   const outcome = msg.outcome || "reminder";
   const isBlocked = outcome === "blocked" || outcome === "failed";
@@ -269,7 +269,7 @@ export function HookCard({ msg }: { msg: ChatMessage }) {
       )}
     </div>
   );
-}
+});
 
 const CALLBACK_META: Record<string, { badge: string; Icon: typeof Bell; color: string }> = {
   callback: { badge: "CALLBACK", Icon: Bell, color: "var(--accent-cyan)" },
@@ -284,7 +284,7 @@ const CALLBACK_META: Record<string, { badge: string; Icon: typeof Bell; color: s
   error: { badge: "ERROR", Icon: AlertCircle, color: "var(--accent-crimson)" },
 };
 
-export function CallbackCard({ msg }: { msg: ChatMessage }) {
+export const CallbackCard = memo(function CallbackCard({ msg }: { msg: ChatMessage }) {
   const kind = msg.kind || "callback";
   const cfg = CALLBACK_META[kind] ?? CALLBACK_META.callback;
   const Icon = cfg.Icon;
@@ -323,9 +323,9 @@ export function CallbackCard({ msg }: { msg: ChatMessage }) {
       </div>
     </div>
   );
-}
+});
 
-export function ThinkingBlock({
+export const ThinkingBlock = memo(function ThinkingBlock({
   thinking,
   live = false,
 }: {
@@ -353,7 +353,7 @@ export function ThinkingBlock({
       {open && <div className="thinking-body">{thinking}</div>}
     </div>
   );
-}
+});
 
 export function MessageActionBar({
   text,

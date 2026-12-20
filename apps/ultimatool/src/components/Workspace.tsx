@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
 import {
   AlertCircle,
   Check,
@@ -18,21 +18,16 @@ import {
   Plus,
   RotateCcw,
   Search,
-  Send,
   Shield,
-  Sparkles,
-  Square,
   Trash2,
   X,
 } from "lucide-react";
 import {
-  ADAPTER_MODELS,
   fetchProjectActivePlan,
   formatRelativeTime,
   inspectAttachments,
   isTauriRuntime,
   pickAttachments,
-  providerToAdapterKind,
   saveClipboardImage,
   subscribeNativeDragDrop,
   type ActivePlanData,
@@ -63,25 +58,7 @@ import {
 } from "./ChatCards";
 import { ProjectInspector } from "./ProjectInspector";
 import { PinnedPlanBar } from "./PinnedPlanBar";
-
-const FALLBACK_ADAPTERS: AdapterKind[] = ["Antigravity", "Claude Code", "Codex", "OpenCode", "Ollama"];
-const DRAFTS_STORAGE_KEY = "ultimatool-chat-drafts";
-
-function loadSavedDrafts(): Record<string, string> {
-  try {
-    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
-    if (!raw) return {};
-    const parsed = JSON.parse(raw);
-    if (!parsed || typeof parsed !== "object") return {};
-    const out: Record<string, string> = {};
-    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-      if (typeof v === "string" && v.length > 0) out[k] = v;
-    }
-    return out;
-  } catch {
-    return {};
-  }
-}
+import { ChatComposer } from "./ChatComposer";
 
 interface Props {
   dataDir: string;
@@ -138,10 +115,8 @@ export function Workspace({
   onAdapterChange,
   onOpenDashboardTab,
 }: Props) {
-  const [draftsByChat, setDraftsByChat] = useState<Record<string, string>>(loadSavedDrafts);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
-  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editTitleDraft, setEditTitleDraft] = useState("");
@@ -156,9 +131,6 @@ export function Workspace({
   const messagesContentRef = useRef<HTMLDivElement | null>(null);
   const isNearBottomRef = useRef<boolean>(true);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
-  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
-  const modelPickerRef = useRef<HTMLDivElement | null>(null);
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const dragCounterRef = useRef<number>(0);
 
   const activeChat = chats.find((c) => c.id === activeChatId) ?? chats[0];
@@ -166,39 +138,24 @@ export function Workspace({
   const draftKeyRef = useRef<string>(draftKey);
   draftKeyRef.current = draftKey;
 
-  const draft = draftsByChat[draftKey] ?? "";
   const pendingAttachments = attachmentsByChat[draftKey] ?? [];
 
-  const setDraft = (next: string) => {
-    const key = draftKeyRef.current;
-    setDraftsByChat((prev) => {
-      const updated = { ...prev };
-      if (next.length === 0) delete updated[key];
-      else updated[key] = next;
-      try {
-        localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(updated));
-      } catch {
-        // ignore storage quota errors
-      }
-      return updated;
-    });
-  };
-
-  const setPendingAttachments = (
-    updater: AttachmentItem[] | ((prev: AttachmentItem[]) => AttachmentItem[])
-  ) => {
-    const key = draftKeyRef.current;
-    setAttachmentsByChat((prev) => {
-      const current = prev[key] ?? [];
-      const next = typeof updater === "function" ? updater(current) : updater;
-      if (next.length === 0) {
-        const copy = { ...prev };
-        delete copy[key];
-        return copy;
-      }
-      return { ...prev, [key]: next };
-    });
-  };
+  const setPendingAttachments = useCallback(
+    (updater: AttachmentItem[] | ((prev: AttachmentItem[]) => AttachmentItem[])) => {
+      const key = draftKeyRef.current;
+      setAttachmentsByChat((prev) => {
+        const current = prev[key] ?? [];
+        const next = typeof updater === "function" ? updater(current) : updater;
+        if (next.length === 0) {
+          const copy = { ...prev };
+          delete copy[key];
+          return copy;
+        }
+        return { ...prev, [key]: next };
+      });
+    },
+    []
+  );
 
   // Live active Debug Pipeline plan flowchart pinned at the top of the chat (journal#2938).
   useEffect(() => {
@@ -225,25 +182,6 @@ export function Workspace({
   useEffect(() => {
     setSelectedMsgIds(new Set());
   }, [activeChat?.id]);
-
-  // Close model popover on outside click or Escape.
-  useEffect(() => {
-    if (!modelMenuOpen) return;
-    const onMouseDown = (e: MouseEvent) => {
-      if (modelPickerRef.current && !modelPickerRef.current.contains(e.target as Node)) {
-        setModelMenuOpen(false);
-      }
-    };
-    const onKeyDown = (e: globalThis.KeyboardEvent) => {
-      if (e.key === "Escape") setModelMenuOpen(false);
-    };
-    document.addEventListener("mousedown", onMouseDown);
-    document.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onMouseDown);
-      document.removeEventListener("keydown", onKeyDown);
-    };
-  }, [modelMenuOpen]);
 
   const scrollToBottom = (instant = true) => {
     const el = messagesScrollRef.current;
@@ -298,14 +236,6 @@ export function Workspace({
     observer.observe(content);
     return () => observer.disconnect();
   }, [activeChat?.id, activeChat?.messages.length]);
-
-  // Auto-resize composer textarea cleanly.
-  useEffect(() => {
-    const el = textareaRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
-  }, [draft]);
 
   const filteredChats = useMemo(() => {
     // Show chats belonging to the currently browsed project in the sidebar (or unattached chats when no project is selected).
@@ -385,87 +315,82 @@ export function Workspace({
     return map;
   }, [activeChat?.messages]);
 
-  const submitDraft = () => {
-    const trimmed = draft.trim();
-    if ((!trimmed && pendingAttachments.length === 0) || !activeChat) return;
-    onSendMessage(activeChat.id, trimmed, pendingAttachments);
-    setDraft("");
-    setPendingAttachments([]);
-    isNearBottomRef.current = true;
-    setShowScrollDown(false);
-  };
+  const handleSubmitMessage = useCallback(
+    (trimmed: string) => {
+      if (!activeChat) return;
+      const currentAtts = attachmentsByChat[activeChat.id] ?? [];
+      if (!trimmed && currentAtts.length === 0) return;
+      onSendMessage(activeChat.id, trimmed, currentAtts);
+      setPendingAttachments([]);
+      isNearBottomRef.current = true;
+      setShowScrollDown(false);
+    },
+    [activeChat, attachmentsByChat, onSendMessage, setPendingAttachments]
+  );
 
-  const ingestBrowserFiles = async (files: FileList | File[]) => {
-    const list = Array.from(files);
-    for (const file of list) {
-      const isImg = file.type.startsWith("image/");
-      if (isImg) {
-        const dataUrl = await new Promise<string>((resolve) => {
-          const reader = new FileReader();
-          reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
-          reader.onerror = () => resolve("");
-          reader.readAsDataURL(file);
-        });
-        const ext = file.type.split("/")[1] || "png";
-        if (dataUrl && dataDir && isTauriRuntime()) {
-          const saved = await saveClipboardImage(dataDir, dataUrl, ext);
-          if (saved) {
-            setPendingAttachments((prev) => [...prev, saved]);
-            continue;
+  const ingestBrowserFiles = useCallback(
+    async (files: FileList | File[]) => {
+      const list = Array.from(files);
+      for (const file of list) {
+        const isImg = file.type.startsWith("image/");
+        if (isImg) {
+          const dataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === "string" ? reader.result : "");
+            reader.onerror = () => resolve("");
+            reader.readAsDataURL(file);
+          });
+          const ext = file.type.split("/")[1] || "png";
+          if (dataUrl && dataDir && isTauriRuntime()) {
+            const saved = await saveClipboardImage(dataDir, dataUrl, ext);
+            if (saved) {
+              setPendingAttachments((prev) => [...prev, saved]);
+              continue;
+            }
           }
+          setPendingAttachments((prev) => [
+            ...prev,
+            {
+              path: file.name,
+              name: file.name,
+              size_bytes: file.size,
+              is_image: true,
+              mime: file.type,
+              previewUrl: dataUrl || undefined,
+            },
+          ]);
+        } else {
+          setPendingAttachments((prev) => [
+            ...prev,
+            {
+              path: file.name,
+              name: file.name,
+              size_bytes: file.size,
+              is_image: false,
+              mime: file.type || "application/octet-stream",
+            },
+          ]);
         }
-        setPendingAttachments((prev) => [
-          ...prev,
-          {
-            path: file.name,
-            name: file.name,
-            size_bytes: file.size,
-            is_image: true,
-            mime: file.type,
-            previewUrl: dataUrl || undefined,
-          },
-        ]);
-      } else {
-        setPendingAttachments((prev) => [
-          ...prev,
-          {
-            path: file.name,
-            name: file.name,
-            size_bytes: file.size,
-            is_image: false,
-            mime: file.type || "application/octet-stream",
-          },
-        ]);
       }
-    }
-  };
+    },
+    [dataDir, setPendingAttachments]
+  );
 
-  const handleAttachClick = async () => {
+  const handleAttachClick = useCallback(async () => {
     if (isTauriRuntime()) {
       const picked = await pickAttachments();
       if (picked.length > 0) {
         setPendingAttachments((prev) => [...prev, ...picked]);
       }
-      return;
     }
-    fileInputRef.current?.click();
-  };
+  }, [setPendingAttachments]);
 
-  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const files: File[] = [];
-    for (const item of Array.from(items)) {
-      if (item.kind === "file") {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
-    if (files.length > 0) {
-      e.preventDefault();
-      void ingestBrowserFiles(files);
-    }
-  };
+  const handleRemoveAttachment = useCallback(
+    (idx: number) => {
+      setPendingAttachments((prev) => prev.filter((_, i) => i !== idx));
+    },
+    [setPendingAttachments]
+  );
 
   // Native Tauri v2 OS file drag-and-drop across the entire chat window (Telegram-style).
   useEffect(() => {
@@ -528,18 +453,6 @@ export function Workspace({
     }
   };
 
-  const handleSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    submitDraft();
-  };
-
-  const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      submitDraft();
-    }
-  };
-
   const toggleSelectMsg = (id: string) => {
     setSelectedMsgIds((prev) => {
       const next = new Set(prev);
@@ -565,40 +478,6 @@ export function Workspace({
     );
     setSelectedMsgIds(new Set());
   };
-
-  // Build real adapter/model dropdown options from daemon's authorized_models when available.
-  const modelOptions: Array<{ key: string; label: string; adapter: AdapterKind; provider?: string; model: string }> =
-    authorizedAdapters.length > 0
-      ? authorizedAdapters.flatMap((a) => {
-          const kind = providerToAdapterKind(a.adapter);
-          const list = a.models.length > 0 ? a.models : [ADAPTER_MODELS[kind]];
-          return list.map((m) => ({
-            key: `${a.adapter}::${m}`,
-            label: `${kind} · ${m}`,
-            adapter: kind,
-            provider: a.adapter,
-            model: m,
-          }));
-        })
-      : FALLBACK_ADAPTERS.map((a) => ({
-          key: `${a}::${ADAPTER_MODELS[a]}`,
-          label: `${a} · ${ADAPTER_MODELS[a]}`,
-          adapter: a,
-          provider: undefined,
-          model: ADAPTER_MODELS[a],
-        }));
-
-  const currentSelectValue = (() => {
-    if (!activeChat) return modelOptions[0]?.key ?? "";
-    const exact = modelOptions.find(
-      (o) =>
-        (o.provider && activeChat.provider && o.provider === activeChat.provider && o.model === activeChat.model) ||
-        (o.adapter === activeChat.adapter && o.model === activeChat.model)
-    );
-    if (exact) return exact.key;
-    const byAdapter = modelOptions.find((o) => o.adapter === activeChat.adapter);
-    return byAdapter?.key ?? modelOptions[0]?.key ?? "";
-  })();
 
   const liveActivityLabel = (() => {
     if (!activeChat?.running) return null;
@@ -1117,10 +996,10 @@ export function Workspace({
                   : "Start a conversation right away, or click Open Project to connect any local folder or .harness workspace."}
               </p>
               <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "center", gap: 8, marginTop: 10 }}>
-                <button type="button" onClick={() => setDraft("Explain the architecture of this project")}>
+                <button type="button" onClick={() => handleSubmitMessage("Explain the architecture of this project")}>
                   Explain architecture
                 </button>
-                <button type="button" onClick={() => setDraft("Plan a new feature step by step")}>
+                <button type="button" onClick={() => handleSubmitMessage("Plan a new feature step by step")}>
                   Plan a feature
                 </button>
                 {!activeProject && (
@@ -1429,170 +1308,20 @@ export function Workspace({
             </div>
           )}
 
-          <form
-            onSubmit={handleSubmit}
-            className={`chat-column composer-box ${isDragging ? "drag-active" : ""}`}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              style={{ display: "none" }}
-              onChange={(e) => {
-                if (e.target.files) {
-                  void ingestBrowserFiles(e.target.files);
-                  e.target.value = "";
-                }
-              }}
-            />
-
-            {pendingAttachments.length > 0 && (
-              <div className="attachment-strip" data-testid="pending-attachments">
-                {pendingAttachments.map((att, idx) => (
-                  <div key={`${att.path}-${idx}`} className="attachment-chip">
-                    {att.is_image && att.previewUrl ? (
-                      <img
-                        src={att.previewUrl}
-                        alt={att.name}
-                        className="attachment-thumb"
-                        onClick={() => setLightboxSrc(att.previewUrl!)}
-                      />
-                    ) : (
-                      <FileText size={14} color="var(--accent-cyan)" style={{ flexShrink: 0 }} />
-                    )}
-                    <div style={{ minWidth: 0, overflow: "hidden" }}>
-                      <div style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500 }}>
-                        {att.name}
-                      </div>
-                      {att.size_bytes != null && att.size_bytes > 0 && (
-                        <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                          {(att.size_bytes / 1024).toFixed(1)} KB
-                        </div>
-                      )}
-                    </div>
-                    <button
-                      type="button"
-                      aria-label={`Remove attachment ${att.name}`}
-                      onClick={() => setPendingAttachments((prev) => prev.filter((_, i) => i !== idx))}
-                      style={{ border: "none", background: "transparent", padding: 2, color: "var(--text-muted)" }}
-                    >
-                      <X size={12} />
-                    </button>
-                  </div>
-                ))}
-              </div>
-            )}
-
-            <textarea
-              ref={textareaRef}
-              aria-label="Message composer"
-              rows={1}
-              className="composer-textarea"
-              placeholder={
-                activeProject
-                  ? `Message ${activeChat?.nick || activeChat?.adapter || "assistant"} in ${activeProject.name}… (Ctrl+V to paste image, drag files here)`
-                  : `Message ${activeChat?.adapter ?? "assistant"}…`
-              }
-              value={draft}
-              onPaste={handlePaste}
-              onChange={(e) => setDraft(e.target.value)}
-              onKeyDown={handleComposerKeyDown}
-            />
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                <button
-                  type="button"
-                  aria-label="Attach files or images"
-                  title="Attach images or files (or Ctrl+V / drag & drop)"
-                  onClick={() => void handleAttachClick()}
-                  style={{ padding: "4px 8px", border: "1px solid transparent", background: "transparent", color: "var(--text-secondary)" }}
-                >
-                  <Paperclip size={14} />
-                </button>
-                <div className="model-picker" ref={modelPickerRef}>
-                  <button
-                    type="button"
-                    aria-label="Select model"
-                    aria-haspopup="listbox"
-                    aria-expanded={modelMenuOpen}
-                    className="model-picker-trigger"
-                    onClick={() => setModelMenuOpen((v) => !v)}
-                  >
-                    <Sparkles size={12} color="var(--accent-amber)" style={{ flexShrink: 0 }} />
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {activeChat?.adapter} · {activeChat?.model}
-                    </span>
-                    <ChevronDown size={12} style={{ flexShrink: 0, opacity: 0.7 }} />
-                  </button>
-                  {modelMenuOpen && (
-                    <div className="model-picker-menu" role="listbox" aria-label="Models">
-                      {Array.from(
-                        modelOptions.reduce((map, opt) => {
-                          const list = map.get(opt.adapter) ?? [];
-                          list.push(opt);
-                          map.set(opt.adapter, list);
-                          return map;
-                        }, new Map<AdapterKind, typeof modelOptions>())
-                      ).map(([adapterGroup, opts]) => (
-                        <div key={adapterGroup}>
-                          <div className="model-picker-group">{adapterGroup}</div>
-                          {opts.map((opt) => {
-                            const selected = opt.key === currentSelectValue;
-                            return (
-                              <button
-                                key={opt.key}
-                                type="button"
-                                role="option"
-                                aria-selected={selected}
-                                className={`model-picker-option ${selected ? "selected" : ""}`}
-                                onClick={() => {
-                                  if (activeChat) {
-                                    onAdapterChange(activeChat.id, opt.adapter, opt.provider, opt.model);
-                                  }
-                                  setModelMenuOpen(false);
-                                }}
-                              >
-                                <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                                  {opt.model}
-                                </span>
-                                {selected && <Check size={12} color="var(--accent-amber)" style={{ flexShrink: 0 }} />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-                {activeChat?.lastUsage && (activeChat.lastUsage.input || activeChat.lastUsage.output) ? (
-                  <span className="mono" style={{ fontSize: 10.5, color: "var(--text-muted)" }}>
-                    {((activeChat.lastUsage.input ?? 0) + (activeChat.lastUsage.output ?? 0)).toLocaleString()} tok
-                  </span>
-                ) : null}
-              </div>
-
-              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
-                {activeChat?.running && activeChat.syncMode === "owned" && (
-                  <button
-                    type="button"
-                    className="danger"
-                    onClick={() => onStopChat(activeChat.id)}
-                    style={{ padding: "6px 12px" }}
-                  >
-                    <Square size={12} /> Stop
-                  </button>
-                )}
-                <button
-                  type="submit"
-                  className="primary"
-                  style={{ padding: "6px 14px" }}
-                  disabled={!draft.trim() && pendingAttachments.length === 0}
-                >
-                  <Send size={13} /> Send
-                </button>
-              </div>
-            </div>
-          </form>
+          <ChatComposer
+            activeChat={activeChat}
+            activeProject={activeProject}
+            authorizedAdapters={authorizedAdapters}
+            pendingAttachments={pendingAttachments}
+            isDragging={isDragging}
+            onAttachClick={() => void handleAttachClick()}
+            onIngestFiles={(files) => void ingestBrowserFiles(files)}
+            onRemoveAttachment={handleRemoveAttachment}
+            onOpenLightbox={setLightboxSrc}
+            onSubmitMessage={handleSubmitMessage}
+            onStopChat={onStopChat}
+            onAdapterChange={onAdapterChange}
+          />
         </div>
       </section>
 
