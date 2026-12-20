@@ -332,6 +332,26 @@ pub fn chrome_status(data_dir: &Path) -> Value {
     client.chrome_status().unwrap_or_else(|e| json!({ "connected": false, "error": e }))
 }
 
+/// Queries native Cross-Platform Computer Use status from the daemon (CON-250).
+pub fn computer_status(data_dir: &Path) -> Value {
+    let Some(client) = Client::find(data_dir) else {
+        return json!({ "available": false, "stopped": false });
+    };
+    client.computer_status().unwrap_or_else(|e| json!({ "available": false, "stopped": false, "error": e }))
+}
+
+/// Emergency Kill-Switch: pauses all `computer_act` mutations on the daemon (CON-250).
+pub fn computer_stop(data_dir: &Path) -> Result<Value, String> {
+    let client = Client::find(data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.computer_stop()
+}
+
+/// Resumes `computer_act` mutations on the daemon after an emergency stop (CON-250).
+pub fn computer_resume(data_dir: &Path) -> Result<Value, String> {
+    let client = Client::find(data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.computer_resume()
+}
+
 /// Queries active daemon-hosted background monitors (CON-235).
 pub fn monitors_list(data_dir: &Path) -> Value {
     let Some(client) = Client::find(data_dir) else {
@@ -1976,6 +1996,7 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "mcp_servers": mcp_names,
             "mcp_off": settings.mcp_off,
             "chrome": chrome,
+            "computer": computer_status(&ctx.data_dir),
         },
         "policy": {
             "plan_first": settings.plan_first.unwrap_or_else(|| "remind".to_string()),
@@ -3200,6 +3221,13 @@ mod tests {
             std::thread::sleep(Duration::from_millis(25));
         }
         assert!(saw_user_msg, "expected live user_message from shared session");
+
+        // 7. CON-250: computer_status / computer_stop / computer_resume round-trip cleanly.
+        let c_st = computer_status(&ctx.data_dir);
+        assert_eq!(c_st["stopped"], false, "{c_st}");
+        assert_eq!(computer_stop(&ctx.data_dir).unwrap()["stopped"], true);
+        assert_eq!(computer_status(&ctx.data_dir)["stopped"], true);
+        assert_eq!(computer_resume(&ctx.data_dir).unwrap()["stopped"], false);
 
         reset_desktop_window(&ctx);
         drop(daemon);

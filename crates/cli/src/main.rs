@@ -384,6 +384,28 @@ enum ChromeAction {
 }
 
 #[derive(Subcommand)]
+enum ComputerAction {
+    /// Show native Computer Use OS backend, drivers, display count, and Kill-Switch status (CON-250).
+    Status,
+    /// Emergency Kill-Switch: immediately pause all `computer_act` mutations (CON-250).
+    Stop,
+    /// Resume `computer_act` after an emergency stop (CON-250).
+    Resume,
+    /// Capture an annotated logical-coordinate PNG screenshot (with x/y grid & Set-of-Mark, CON-250).
+    Screenshot {
+        /// Output PNG file path.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Draw x/y coordinate ruler grid (default true).
+        #[arg(long, default_value_t = true)]
+        grid: bool,
+        /// Draw Set-of-Mark [u1]..[uN] Accessibility overlays (default true).
+        #[arg(long, default_value_t = true)]
+        som: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum DesktopAction {
     /// Launch/drive Harness Ultimatool v2 and render real PNG screenshots for automated agent
     /// visual self-debugging (CON-248).
@@ -585,6 +607,11 @@ enum Command {
     Chrome {
         #[command(subcommand)]
         action: ChromeAction,
+    },
+    /// Native Cross-Platform Computer Use (`status`, `stop`, `resume`, `screenshot`, CON-250).
+    Computer {
+        #[command(subcommand)]
+        action: ComputerAction,
     },
     /// Harness Ultimatool v2 desktop visual self-debugging (`screenshot`, `state`, CON-248).
     Desktop {
@@ -1114,6 +1141,40 @@ fn main() -> Result<()> {
             for run in harness_daemon::stepdebug::runs(&root, limit).map_err(|e| anyhow!(e))? {
                 println!("run #{} map {} instance {} steps {}", run.id, run.map, run.instance, run.steps.len());
                 run.steps.iter().for_each(|s| println!("  {} node {} {}{} {}", s.at_ms, s.node, s.state, if s.off_chart { " off-chart" } else { "" }, s.data));
+            }
+            Ok(())
+        }
+        Command::Computer { action } => {
+            let data_dir = config::data_dir()?;
+            let client = harness_daemon::client::Client::find(&data_dir)
+                .ok_or_else(|| anyhow!("multitool-daemon is not running"))?;
+            match action {
+                ComputerAction::Status => {
+                    let st = client.computer_status().map_err(|e| anyhow!(e))?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                ComputerAction::Stop => {
+                    let st = client.computer_stop().map_err(|e| anyhow!(e))?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                ComputerAction::Resume => {
+                    let st = client.computer_resume().map_err(|e| anyhow!(e))?;
+                    println!("{}", serde_json::to_string_pretty(&st)?);
+                }
+                ComputerAction::Screenshot { out, grid, som } => {
+                    use base64::Engine;
+                    let res = client
+                        .computer_call("screenshot", &serde_json::json!({"grid": grid, "som": som}))
+                        .map_err(|e| anyhow!(e))?;
+                    let b64 = res["png_base64"].as_str().ok_or_else(|| anyhow!("no png_base64 returned"))?;
+                    let bytes = base64::engine::general_purpose::STANDARD.decode(b64)?;
+                    let dest = out.unwrap_or_else(|| data_dir.join("computer-screenshots").join("cli-shot.png"));
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&dest, &bytes)?;
+                    println!("saved {} ({} bytes, {}x{})", dest.display(), bytes.len(), res["width"], res["height"]);
+                }
             }
             Ok(())
         }
@@ -6330,6 +6391,18 @@ mod withdraw_tests {
                 action: DesktopAction::State { port: 40729, set: Some(_), .. }
             })
         ));
+    }
+
+    #[test]
+    fn computer_subcommand_parses_all_actions() {
+        let s = Cli::try_parse_from(["multitool", "computer", "status"]).unwrap();
+        assert!(matches!(s.command, Some(Command::Computer { action: ComputerAction::Status })));
+        let st = Cli::try_parse_from(["multitool", "computer", "stop"]).unwrap();
+        assert!(matches!(st.command, Some(Command::Computer { action: ComputerAction::Stop })));
+        let r = Cli::try_parse_from(["multitool", "computer", "resume"]).unwrap();
+        assert!(matches!(r.command, Some(Command::Computer { action: ComputerAction::Resume })));
+        let sh = Cli::try_parse_from(["multitool", "computer", "screenshot"]).unwrap();
+        assert!(matches!(sh.command, Some(Command::Computer { action: ComputerAction::Screenshot { grid: true, som: true, .. } })));
     }
 
     /// CON-143 amended: CLI configures ClickUp/Asana/Jira settings, stores token 0600 locally,

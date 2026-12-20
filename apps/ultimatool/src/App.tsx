@@ -22,6 +22,8 @@ import {
   chatPollEvents,
   chatSend,
   chatStop,
+  computerResume,
+  computerStop,
   createEmptyChat,
   createHookBridge,
   deleteHookBridge,
@@ -1163,6 +1165,12 @@ export default function App() {
             onCreateHook={(h) => void handleCreateHook(h)}
             onDeleteHook={(n, s) => void handleDeleteHook(n, s)}
             onOpenProject={handleOpenProject}
+            onToggleComputerStop={(stop) => {
+              if (!dataDir) return;
+              void (stop ? computerStop(dataDir) : computerResume(dataDir)).then(() => {
+                void refreshSettings();
+              });
+            }}
           />
         )}
       </div>

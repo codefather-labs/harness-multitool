@@ -430,6 +430,7 @@ pub struct Daemon {
     journal_pool: Arc<journal_adapters::WorkerPool>,
     /// Native Chrome extension bridge (CON-233, IF-29).
     chrome: chrome::ChromeBridge,
+    computer: std::sync::RwLock<Arc<harness_computer_use::ComputerService>>,
     /// Cross-adapter daemon-hosted monitors (CON-235, IF-30).
     monitors: Arc<monitors::Monitors>,
 }
@@ -615,6 +616,7 @@ impl Daemon {
             dash_projects: Mutex::new(HashMap::new()),
             journal_pool: Arc::new(journal_adapters::WorkerPool::new()),
             chrome: chrome::ChromeBridge::new(),
+            computer: std::sync::RwLock::new(Arc::new(harness_computer_use::ComputerService::native())),
             monitors: monitors::Monitors::new(data_dir.to_path_buf()),
             wake: Condvar::new(),
             admin,
@@ -761,6 +763,11 @@ impl Daemon {
         *self.conversations.lock().expect("conversations") = Some(host);
         self.flush_sessions();
         self.wake.notify_all();
+    }
+
+    /// Replaces the Computer Use service (used by tests to inject `MockComputerBackend`, CON-250).
+    pub fn set_computer_service(&self, svc: Arc<harness_computer_use::ComputerService>) {
+        *self.computer.write().expect("computer") = svc;
     }
 
     /// The conversations' host. A daemon that is starting plugs it in after unloading any leftover
@@ -2017,6 +2024,32 @@ impl Daemon {
                 },
                 Err(_) => (400, json!({"error": "not JSON"})),
             },
+            // Native Cross-Platform Computer Use (CON-250): local admin only.
+            ("GET", "/computer/status") if admin => {
+                let svc = self.computer.read().expect("computer").clone();
+                (200, serde_json::to_value(svc.status()).unwrap_or_else(|_| json!({})))
+            }
+            ("POST", "/computer/stop") if admin => {
+                let svc = self.computer.read().expect("computer").clone();
+                (200, svc.stop())
+            }
+            ("POST", "/computer/resume") if admin => {
+                let svc = self.computer.read().expect("computer").clone();
+                (200, svc.resume())
+            }
+            ("POST", "/computer/call") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => match input["op"].as_str().filter(|s| !s.is_empty()) {
+                    Some(op) => {
+                        let svc = self.computer.read().expect("computer").clone();
+                        match svc.call(op, &input["params"]) {
+                            Ok(result) => (200, json!({"ok": true, "result": result})),
+                            Err(error) => (400, json!({"error": error})),
+                        }
+                    }
+                    None => (400, json!({"error": "op is required"})),
+                },
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
             ("POST", "/monitors/start") if admin => match serde_json::from_str::<monitors::StartRequest>(&body) {
                 Ok(req) => match self.monitors.start(req, self.monitor_sink()) {
                     Ok(info) => (200, json!(info)),
@@ -3209,5 +3242,38 @@ fn now_ready<T>(mut future: harness_api::BoxFuture<'_, T>) -> T {
     match future.as_mut().poll(&mut cx) {
         std::task::Poll::Ready(value) => value,
         std::task::Poll::Pending => panic!("the journal store answers at once"),
+    }
+}
+
+#[cfg(test)]
+mod computer_tests {
+    use super::*;
+
+    #[test]
+    fn computer_routes_and_kill_switch_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = Daemon::start(dir.path(), 0).unwrap();
+        let mock = Arc::new(harness_computer_use::backend::MockComputerBackend::default());
+        daemon.set_computer_service(Arc::new(harness_computer_use::ComputerService::with_backend(mock)));
+        let client = client::Client::find(dir.path()).unwrap();
+
+        let status = client.computer_status().unwrap();
+        assert_eq!(status["available"], true, "{status}");
+        assert_eq!(status["backend"], "mock", "{status}");
+        assert_eq!(status["stopped"], false, "{status}");
+
+        let read = client.computer_call("read", &json!({})).unwrap();
+        assert_eq!(read["count"], 2, "{read}");
+
+        let shot = client.computer_call("screenshot", &json!({"grid": true, "som": true})).unwrap();
+        assert!(shot["png_base64"].as_str().unwrap().len() > 200);
+
+        let stopped = client.computer_stop().unwrap();
+        assert_eq!(stopped["stopped"], true);
+        assert!(client.computer_call("act", &json!({"action": "click", "ref": "u1"})).is_err());
+
+        let resumed = client.computer_resume().unwrap();
+        assert_eq!(resumed["stopped"], false);
+        assert_eq!(client.computer_call("act", &json!({"action": "click", "ref": "u1"})).unwrap()["ok"], true);
     }
 }

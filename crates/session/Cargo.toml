@@ -45,6 +45,8 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 harness-scenarios = { version = "0.1.0-dev", path = "../scenarios" }
+harness-computer-use = { version = "0.1.0-dev", path = "../computer-use" }
+tempfile = "3"
 
 [features]
 # Claude Code as a delegate agent (ADR 0020); multitool turns it on by default.

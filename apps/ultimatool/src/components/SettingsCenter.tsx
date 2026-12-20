@@ -93,6 +93,7 @@ interface Props {
   onCreateHook: (hook: MessageHookItem) => void;
   onDeleteHook: (name: string, scope: HookScope) => void;
   onOpenProject: () => void;
+  onToggleComputerStop?: (stop: boolean) => void;
 }
 
 function StatRow({ label, value }: { label: string; value: string | number | null | undefined }) {
@@ -139,6 +140,7 @@ export function SettingsCenter({
   onCreateHook,
   onDeleteHook,
   onOpenProject,
+  onToggleComputerStop,
 }: Props) {
   const [internalSection, setInternalSection] = useState<SettingsSection>("Provider");
   const section = activeSection ?? internalSection;
@@ -163,6 +165,8 @@ export function SettingsCenter({
 
   const telegramLive = (settings?.telegram?.live ?? {}) as Record<string, unknown>;
   const chromeLive = (settings?.tools?.chrome ?? {}) as Record<string, unknown>;
+  const computerLive = (settings?.tools?.computer ?? {}) as Record<string, unknown>;
+  const computerStopped = computerLive.stopped === true;
   const protocols = settings?.behaviour?.protocols ?? [];
   const monitors = settings?.pipelines?.monitors ?? [];
 
@@ -265,8 +269,8 @@ export function SettingsCenter({
           {section === "Tools" && (
             <>
               <SectionHeading
-                title="Tools, MCP & Chrome Bridge"
-                subtitle="Inspect built-in tool capabilities, cross-delegate MCP servers, and native Chrome extension status."
+                title="Tools, MCP, Chrome Bridge & Computer Use"
+                subtitle="Inspect built-in tool capabilities, cross-delegate MCP servers, Chrome extension, and native Computer Use."
               />
               <div className="card" style={{ padding: 18 }}>
                 <StatRow
@@ -275,6 +279,34 @@ export function SettingsCenter({
                 />
                 <StatRow label="Enabled Built-in Tools" value={settings?.tools?.enabled?.length ?? 0} />
                 <StatRow label="Configured MCP Servers" value={settings?.tools?.mcp_servers?.length ?? 0} />
+              </div>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }} data-testid="computer-use-card">
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <div>
+                    <strong style={{ fontSize: 13.5 }}>Native Computer Use (CON-250)</strong>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      Hybrid Accessibility Tree ([u1]..[uN]) + annotated x/y coordinate-grid screenshots.
+                    </div>
+                  </div>
+                  {onToggleComputerStop && (
+                    <button
+                      type="button"
+                      className={computerStopped ? "emerald" : "danger"}
+                      onClick={() => onToggleComputerStop(!computerStopped)}
+                      aria-label={computerStopped ? "Resume Computer Use" : "Emergency Stop Computer Use"}
+                    >
+                      {computerStopped ? "Resume Computer Use" : "Emergency Stop"}
+                    </button>
+                  )}
+                </div>
+                <StatRow label="Status" value={computerStopped ? "Paused (Kill-Switch)" : computerLive.available === true ? "Ready" : "Unavailable"} />
+                <StatRow label="OS Backend" value={computerLive.backend as string | undefined} />
+                <StatRow label="Display / Screenshot" value={computerLive.screenshot_driver as string | undefined} />
+                <StatRow label="Input Driver" value={computerLive.input_driver as string | undefined} />
+                <StatRow label="Accessibility Driver" value={computerLive.a11y_driver as string | undefined} />
+                {typeof computerLive.note === "string" && computerLive.note && (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)", paddingTop: 4 }}>{computerLive.note}</div>
+                )}
               </div>
               {(settings?.tools?.mcp_servers?.length ?? 0) > 0 && (
                 <div className="card" style={{ padding: 18 }}>

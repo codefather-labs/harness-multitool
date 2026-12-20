@@ -1209,6 +1209,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "harness-computer-use"
+version = "0.1.0-dev"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "harness-context-default"
 version = "0.1.0-dev"
 dependencies = [
@@ -1231,6 +1241,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "harness-api",
+ "harness-computer-use",
  "harness-games",
  "harness-journal",
  "harness-memory-journal",
@@ -1413,6 +1424,7 @@ dependencies = [
  "harness-backend-claude-code",
  "harness-backend-codex",
  "harness-backend-opencode",
+ "harness-computer-use",
  "harness-context-default",
  "harness-core",
  "harness-daemon",
@@ -1436,6 +1448,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "toml",
  "ureq",
  "uuid",

@@ -207,6 +207,9 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
         for &name in crate::chrome_tools::CHROME_TOOLS {
             out.push(Rc::new(crate::chrome_tools::ChromeTool { name, client: client.clone(), data_dir: serving.data_dir.clone(), root: serving.root.clone() }));
         }
+        for &name in crate::computer_tools::COMPUTER_TOOLS {
+            out.push(Rc::new(crate::computer_tools::ComputerTool { name, client: client.clone(), data_dir: serving.data_dir.clone(), root: serving.root.clone() }));
+        }
         out.push(Rc::new(crate::host_tools::SessionExit(crate::host_tools::ExitTarget::Daemon { client, window: window.clone(), tab: *tab })));
     }
     // Of the two servers, each offers its own.
@@ -230,6 +233,7 @@ fn is_eager_tool(name: &str, in_mode: bool) -> bool {
         || name.starts_with("flowchart_")
         || name.starts_with("map_")
         || name.starts_with("chrome_")
+        || name.starts_with("computer_")
         || matches!(
             name,
             "skill_list"
@@ -463,6 +467,7 @@ mod tests {
             .chain(harness_tools_memory::MORE)
             .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "model_list", "model_switch", "monitor_start", "monitor_stop", "monitor_list", "session_exit", "mode__permission_ask", "mode__ask_user"])
             .chain(crate::chrome_tools::CHROME_TOOLS.iter().copied())
+            .chain(crate::computer_tools::COMPUTER_TOOLS.iter().copied())
             .chain(crate::skills::WRITE_TOOLS)
             .chain(crate::protocols::READ_TOOLS)
             .chain(crate::protocols::WRITE_TOOLS)

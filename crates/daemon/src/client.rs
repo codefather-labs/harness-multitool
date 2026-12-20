@@ -450,6 +450,28 @@ impl Client {
         Ok(reply["result"].clone())
     }
 
+    /// Status of the native cross-platform Computer Use engine (CON-250).
+    pub fn computer_status(&self) -> Result<Value, String> {
+        self.ok("GET", "/computer/status", "")
+    }
+
+    /// Emergency Kill-Switch: pauses all `computer_act` mutations until `computer_resume` (CON-250).
+    pub fn computer_stop(&self) -> Result<Value, String> {
+        self.ok("POST", "/computer/stop", "{}")
+    }
+
+    /// Resumes `computer_act` after an emergency stop (CON-250).
+    pub fn computer_resume(&self) -> Result<Value, String> {
+        self.ok("POST", "/computer/resume", "{}")
+    }
+
+    /// Executes a native Computer Use operation via `POST /computer/call` (CON-250).
+    pub fn computer_call(&self, op: &str, params: &Value) -> Result<Value, String> {
+        let body = json!({"op": op, "params": params});
+        let reply = self.ok("POST", "/computer/call", &body.to_string())?;
+        Ok(reply["result"].clone())
+    }
+
     /// Starts a daemon-hosted monitor for `session` (CON-235, IF-30).
     pub fn monitor_start(&self, req: &Value) -> Result<Value, String> {
         self.ok("POST", "/monitors/start", &req.to_string())

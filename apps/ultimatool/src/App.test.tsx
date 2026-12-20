@@ -631,4 +631,57 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(await screen.findByText("Sent live from TUI!")).toBeInTheDocument();
     expect(await screen.findByText("Mirrored reply in both windows.")).toBeInTheDocument();
   });
+
+  it("displays Native Computer Use status and toggles Emergency Kill-Switch in Settings > Tools (CON-250)", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let stopped = false;
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "settings_snapshot":
+          return {
+            tools: {
+              enabled: ["read", "edit"],
+              mcp_servers: ["harness"],
+              chrome: { connected: true },
+              computer: {
+                available: true,
+                stopped,
+                backend: "native-linux",
+                screenshot_driver: "scrot",
+                input_driver: "xdotool",
+                a11y_driver: "at-spi2",
+              },
+            },
+          };
+        case "computer_stop":
+          stopped = true;
+          return { ok: true, stopped: true };
+        case "computer_resume":
+          stopped = false;
+          return { ok: true, stopped: false };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Tools$/i }));
+
+    expect(await screen.findByTestId("computer-use-card")).toBeInTheDocument();
+    expect(screen.getByText("native-linux")).toBeInTheDocument();
+    expect(screen.getByText("at-spi2")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /emergency stop computer use/i }));
+    expect(await screen.findByText(/Paused \(Kill-Switch\)/i)).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /resume computer use/i }));
+    expect(await screen.findByText(/^Ready$/i)).toBeInTheDocument();
+  });
 });

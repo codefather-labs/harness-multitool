@@ -14,6 +14,7 @@ harness-memory-journal = { version = "0.1.0-dev", path = "../memory-journal" }
 harness-protocols = { version = "0.1.0-dev", path = "../protocols" }
 harness-tools-memory = { version = "0.1.0-dev", path = "../tools-memory" }
 harness-games = { version = "0.1.0-dev", path = "../games" }
+harness-computer-use = { version = "0.1.0-dev", path = "../computer-use" }
 pollster = "0.4"
 rusqlite = { version = "0.31", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

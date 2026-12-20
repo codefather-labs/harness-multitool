@@ -571,6 +571,7 @@ export interface SettingsSnapshot {
     mcp_servers?: string[];
     mcp_off?: string[];
     chrome?: Record<string, unknown>;
+    computer?: Record<string, unknown>;
   };
   policy?: {
     plan_first?: string;
@@ -612,6 +613,16 @@ export interface SettingsSnapshot {
 
 export async function fetchSettingsSnapshot(ctx: BridgeContext): Promise<SettingsSnapshot | null> {
   return invokeBridge<SettingsSnapshot>("settings_snapshot", { ctx });
+}
+
+export async function computerStop(dataDir: string): Promise<boolean> {
+  const res = await invokeBridge<{ ok?: boolean; stopped?: boolean }>("computer_stop", { dataDir });
+  return Boolean(res?.ok || res?.stopped);
+}
+
+export async function computerResume(dataDir: string): Promise<boolean> {
+  const res = await invokeBridge<{ ok?: boolean; stopped?: boolean }>("computer_resume", { dataDir });
+  return Boolean(res?.ok || res?.stopped === false);
 }
 
 export async function fetchProjectDashboardUrl(ctx: BridgeContext): Promise<string | null> {

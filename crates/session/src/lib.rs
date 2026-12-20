@@ -26,6 +26,7 @@ pub mod rooms;
 pub mod chat_archive;
 pub mod chat_edit;
 pub mod chrome_tools;
+pub mod computer_tools;
 
 /// One `[[session.hooks]]` or `.harness/hooks.toml` / Claude Code `settings.json` hook:
 /// a command run on a loop event (every event when it names none).
@@ -958,6 +959,12 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             for &name in chrome_tools::CHROME_TOOLS {
                 let (c, d, r) = (client.clone(), data_dir.clone(), root.clone());
                 registry.tool(name, move |_| Ok(Rc::new(chrome_tools::ChromeTool { name, client: c.clone(), data_dir: d.clone(), root: r.clone() })));
+            }
+            // Native Cross-Platform Computer Use tools (CON-250).
+            selection.tools.extend(computer_tools::COMPUTER_TOOLS.iter().map(|name| name.to_string()));
+            for &name in computer_tools::COMPUTER_TOOLS {
+                let (c, d, r) = (client.clone(), data_dir.clone(), root.clone());
+                registry.tool(name, move |_| Ok(Rc::new(computer_tools::ComputerTool { name, client: c.clone(), data_dir: d.clone(), root: r.clone() })));
             }
             selection.tools.extend(host_tools::MODE_TOOLS.iter().map(|name| name.to_string()));
             // Games between agents (ADR 0029): the daemon holds the tables.

@@ -73,6 +73,21 @@ async fn chrome_status(data_dir: PathBuf) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn computer_status(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::computer_status(&data_dir)).await
+}
+
+#[tauri::command]
+async fn computer_stop(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::computer_stop(&data_dir)).await?
+}
+
+#[tauri::command]
+async fn computer_resume(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::computer_resume(&data_dir)).await?
+}
+
+#[tauri::command]
 async fn monitors_list(data_dir: PathBuf) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::monitors_list(&data_dir)).await
 }
@@ -194,6 +209,9 @@ pub fn run() {
             protocols_list,
             session_op,
             chrome_status,
+            computer_status,
+            computer_stop,
+            computer_resume,
             monitors_list,
             verifier_gate_status,
             default_data_dir,

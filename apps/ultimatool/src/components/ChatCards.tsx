@@ -18,6 +18,7 @@ import {
   Loader2,
   Mic,
   Minimize2,
+  Monitor,
   Network,
   Search,
   Send,
@@ -43,6 +44,9 @@ function pickToolIcon(name: string) {
   }
   if (n.includes("chrome") || n.includes("web") || n.includes("fetch")) {
     return <Globe size={13} color="var(--accent-blue)" style={{ flexShrink: 0 }} />;
+  }
+  if (n.startsWith("computer_") || n.includes("computer_")) {
+    return <Monitor size={13} color="var(--accent-indigo-bright)" style={{ flexShrink: 0 }} />;
   }
   if (n.includes("flowchart")) {
     return <GitBranch size={13} color="var(--accent-emerald)" style={{ flexShrink: 0 }} />;
