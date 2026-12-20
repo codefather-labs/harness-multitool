@@ -106,7 +106,7 @@ export interface ChatSession {
   activityPhase?: LiveActivity["phase"];
   activeTool?: string;
   lastUsage?: LiveActivity["usage"];
-  syncMode?: "owned" | "live_elsewhere";
+  syncMode?: "owned" | "shared" | "live_elsewhere";
   streamingText?: string;
   thinkingText?: string;
   toolCalls?: string[];
@@ -134,7 +134,8 @@ export interface AuthorizedAdapter {
 
 export interface ChatSendResult {
   ok: boolean;
-  mode?: "owned" | "live_elsewhere";
+  mode?: "owned" | "shared" | "live_elsewhere";
+  attached?: boolean;
   session_id?: string;
   tab_id?: number;
   error?: string;
@@ -500,6 +501,15 @@ export async function fetchAuthorizedModels(ctx: BridgeContext): Promise<{
         }))
     : [];
   return { connected: true, current: raw.current, adapters };
+}
+
+export async function chatAttach(
+  ctx: BridgeContext,
+  tabId: number,
+  sessionId: string
+): Promise<ChatSendResult> {
+  const res = await invokeBridge<ChatSendResult>("chat_attach", { ctx, tabId, sessionId });
+  return res ?? { ok: false, error: "chat_attach unavailable" };
 }
 
 export async function chatSend(

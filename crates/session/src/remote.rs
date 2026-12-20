@@ -182,6 +182,10 @@ struct Window {
     handed: HashMap<u64, (String, u64)>,
     /// This window's tabs showing a run that another window started.
     following: HashMap<u64, Follow>,
+    /// Live shared mirrors of this window's tabs (CON-249): owner_tab -> [(mirror_window, mirror_tab)].
+    mirrors: HashMap<u64, Vec<(String, u64)>>,
+    /// This window's tabs mirroring a live session owned by another window (CON-249).
+    mirroring: HashMap<u64, Mirror>,
     /// What each tab's run has said so far: the log has it only as of its last flush, and a window
     /// taking the run over needs all of it.
     said: HashMap<u64, Vec<Value>>,
@@ -205,6 +209,14 @@ struct Follow {
     session: String,
     /// What was asked of the tab meanwhile, in order.
     pending: Vec<Value>,
+}
+
+/// A live co-editing mirror of a session owned by another window (CON-249).
+#[derive(Clone)]
+struct Mirror {
+    window: String,
+    tab: u64,
+    session: String,
 }
 
 impl Window {
@@ -1528,10 +1540,19 @@ impl DaemonHost {
         }
         // A handed-over run speaks to the window that took it.
         let mut handed = Vec::new();
+        let mut mirrored_events: Vec<(String, u64, Value)> = Vec::new();
+        let mut promoted_owners: Vec<(String, u64)> = Vec::new();
         // What a master is to be told of its agents.
         let mut waiting_word: Vec<(String, String)> = Vec::new();
         let mut ended_runs: Vec<(String, String)> = Vec::new();
         let mut interrupted_pasm: HashSet<String> = HashSet::new();
+        // Identify owner tabs that have live mirrors so closing the owner promotes a mirror
+        // instead of killing the active run (CON-249).
+        let open_window_ids: HashSet<String> = windows
+            .iter()
+            .filter(|(_, w)| !w.closed && w.polled.elapsed() <= window_gone())
+            .map(|(id, _)| id.clone())
+            .collect();
         for (id, window) in windows.iter_mut() {
             let messages = window.sessions.drain();
             let reload = window.reload.swap(false, Ordering::SeqCst);
@@ -1540,10 +1561,26 @@ impl DaemonHost {
                 window.closed = true;
                 window.leave = Some(window.on_loss);
             }
+            if window.closed && !window.mirrors.is_empty() {
+                for (&tab, targets) in &window.mirrors {
+                    if targets.iter().any(|(mw, _)| open_window_ids.contains(mw)) {
+                        promoted_owners.push((id.clone(), tab));
+                    }
+                }
+            }
             if window.closed && !window.leave_done {
                 window.leave_done = true;
                 let leave = window.leave.unwrap_or_default();
-                let tabs: Vec<u64> = window.sessions.open().into_iter().map(|(tab, _)| tab).filter(|tab| window.sessions.running(*tab)).collect();
+                let tabs: Vec<u64> = window
+                    .sessions
+                    .open()
+                    .into_iter()
+                    .map(|(tab, _)| tab)
+                    .filter(|tab| {
+                        window.sessions.running(*tab)
+                            && !promoted_owners.iter().any(|(wid, t)| wid == id && t == tab)
+                    })
+                    .collect();
                 for tab in tabs {
                     match leave {
                         Leave::Stop => window.sessions.stop(tab),
@@ -1751,19 +1788,67 @@ impl DaemonHost {
             }
             if window.closed {
                 window.events.clear();
+                for message in own {
+                    if matches!(&message, FromSession::Ask { tab, .. } if window.slave_asks.contains(tab)) {
+                        continue;
+                    }
+                    let wire = to_wire(&message);
+                    if let Some(targets) = window.mirrors.get(&tab_of(&message)) {
+                        for (mw, mt) in targets {
+                            let mut ev = wire.clone();
+                            ev["tab"] = json!(*mt);
+                            mirrored_events.push((mw.clone(), *mt, ev));
+                        }
+                    }
+                }
                 continue;
             }
             for message in own {
                 if matches!(&message, FromSession::Ask { tab, .. } if window.slave_asks.contains(tab)) {
                     continue;
                 }
-                window.say(to_wire(&message));
+                let wire = to_wire(&message);
+                if let Some(targets) = window.mirrors.get(&tab_of(&message)) {
+                    for (mw, mt) in targets {
+                        let mut ev = wire.clone();
+                        ev["tab"] = json!(*mt);
+                        mirrored_events.push((mw.clone(), *mt, ev));
+                    }
+                }
+                window.say(wire);
                 any = true;
             }
             if reload {
                 window.say(json!({"kind": "reload"}));
                 any = true;
             }
+        }
+        for (mw, mt, ev) in mirrored_events {
+            if let Some(window) = windows.get_mut(&mw)
+                && !window.closed
+            {
+                if ev["kind"] == "ask" {
+                    window.asking.insert(mt, ev.clone());
+                } else if ev["kind"] == "ask_withdrawn" {
+                    window.asking.remove(&mt);
+                }
+                window.say(ev);
+                any = true;
+            }
+        }
+        // Clean up mirrors belonging to closed mirror windows, and promote surviving mirrors
+        // when an owner window closes (CON-249).
+        let closed_ids: HashSet<String> = windows.iter().filter(|(_, w)| w.closed).map(|(id, _)| id.clone()).collect();
+        if !closed_ids.is_empty() {
+            for w in windows.values_mut() {
+                for targets in w.mirrors.values_mut() {
+                    targets.retain(|(mw, _)| !closed_ids.contains(mw));
+                }
+                w.mirrors.retain(|_, targets| !targets.is_empty());
+            }
+        }
+        for (owner_id, owner_tab) in promoted_owners {
+            any |= Self::promote_mirror(&mut windows, &owner_id, owner_tab);
         }
         for (from, from_tab, to, tab, message) in handed {
             any |= Self::bring(&mut windows, &from, from_tab, &to, tab, message);
@@ -1862,7 +1947,9 @@ impl DaemonHost {
 
     /// Opening a session some other window holds. One writer to a log (CON-77): a window still
     /// there keeps it; from one that went away, the session comes here, with its run if it is on.
-    fn take_over(windows: &mut HashMap<String, Window>, id: &str, tab: u64, session: &str) -> Option<Value> {
+    /// With `shared == true` (CON-249), a second live window attaches as a live mirror so both
+    /// windows can send messages and stream updates in real time while preserving one writer.
+    fn take_over(windows: &mut HashMap<String, Window>, id: &str, tab: u64, session: &str, shared: bool) -> Option<Value> {
         let root = windows.get(id)?.root.clone();
         let (other, other_tab) = windows.iter().filter(|(other, w)| other.as_str() != id && w.root == root).find_map(|(other, w)| Some((other.clone(), w.sessions.tab_of(session)?)))?;
         let source = &windows[&other];
@@ -1876,7 +1963,32 @@ impl DaemonHost {
             None => !source.silent() && !left_behind,
         };
         if there {
-            return Some(json!({"elsewhere": true}));
+            if !shared {
+                return Some(json!({"elsewhere": true}));
+            }
+            let running = source.sessions.runs(session);
+            let said = source.said.get(&other_tab).cloned().unwrap_or_default();
+            let prompt = source.asking.get(&other_tab).cloned();
+            if let Some(owner) = windows.get_mut(&other) {
+                let entry = owner.mirrors.entry(other_tab).or_default();
+                if !entry.iter().any(|(mw, mt)| mw == id && *mt == tab) {
+                    entry.push((id.to_string(), tab));
+                }
+            }
+            let window = windows.get_mut(id)?;
+            window.sessions.forget(tab);
+            window.following.remove(&tab);
+            window.mirroring.insert(tab, Mirror { window: other, tab: other_tab, session: session.to_string() });
+            for mut entry in said {
+                entry["tab"] = json!(tab);
+                window.say(entry);
+            }
+            if let Some(mut prompt) = prompt {
+                prompt["tab"] = json!(tab);
+                window.asking.insert(tab, prompt.clone());
+                window.say(prompt);
+            }
+            return Some(json!({"ok": true, "attached": running, "shared": true}));
         }
         let running = source.sessions.runs(session);
         if let Some(window) = shown_by.as_ref().and_then(|window| windows.get_mut(window)) {
@@ -1911,6 +2023,145 @@ impl DaemonHost {
             window.say(prompt);
         }
         Some(json!({"ok": true, "attached": true}))
+    }
+
+    /// Detach a mirror tab from its owner window, if any (CON-249).
+    fn detach_mirror(windows: &mut HashMap<String, Window>, id: &str, tab: u64) {
+        let Some(m) = windows.get_mut(id).and_then(|w| w.mirroring.remove(&tab)) else {
+            return;
+        };
+        if let Some(owner) = windows.get_mut(&m.window)
+            && let Some(list) = owner.mirrors.get_mut(&m.tab)
+        {
+            list.retain(|(mw, mt)| !(mw == id && *mt == tab));
+            if list.is_empty() {
+                owner.mirrors.remove(&m.tab);
+            }
+        }
+    }
+
+    /// Promote the first surviving live mirror to own the session when the owner window closes (CON-249).
+    fn promote_mirror(windows: &mut HashMap<String, Window>, owner_id: &str, owner_tab: u64) -> bool {
+        let Some(mut targets) = windows.get_mut(owner_id).and_then(|w| w.mirrors.remove(&owner_tab)) else {
+            return false;
+        };
+        targets.retain(|(mw, _)| windows.get(mw).is_some_and(|w| !w.closed));
+        if targets.is_empty() {
+            return false;
+        }
+        let (new_owner, new_tab) = targets.remove(0);
+        let Some(session) = windows.get(owner_id).and_then(|w| w.sessions.session_of(owner_tab)).map(str::to_string) else {
+            return false;
+        };
+        let running = windows.get(owner_id).is_some_and(|w| w.sessions.runs(&session));
+        if let Some(nw) = windows.get_mut(&new_owner) {
+            nw.mirroring.remove(&new_tab);
+        }
+        if !running {
+            if let Some(old) = windows.get_mut(owner_id) {
+                old.sessions.forget(owner_tab);
+            }
+            if let Some(nw) = windows.get_mut(&new_owner) {
+                nw.sessions.resume(new_tab, &session);
+                if !targets.is_empty() {
+                    nw.mirrors.insert(new_tab, targets.clone());
+                }
+            }
+            for (mw, mt) in targets {
+                if let Some(w) = windows.get_mut(&mw) {
+                    w.mirroring.insert(mt, Mirror { window: new_owner.clone(), tab: new_tab, session: session.clone() });
+                }
+            }
+            return true;
+        }
+        // Active run: hand over the running turn to the promoted mirror via `handed`/`following`.
+        let waiting = windows.get_mut(owner_id).map(|w| w.sessions.hand_over(owner_tab)).unwrap_or_default();
+        if let Some(old) = windows.get_mut(owner_id) {
+            old.handed.insert(owner_tab, (new_owner.clone(), new_tab));
+        }
+        if let Some(nw) = windows.get_mut(&new_owner) {
+            let pending = waiting.into_iter().map(|message| match message {
+                PendingMessage::User { text } => json!({"op": "prompt", "tab": new_tab, "text": text}),
+                PendingMessage::Inbound { label, text } => json!({"op": "inbound", "tab": new_tab, "label": label, "text": text}),
+            }).collect();
+            nw.following.insert(new_tab, Follow { window: owner_id.to_string(), tab: owner_tab, session: session.clone(), pending });
+        }
+        true
+    }
+
+    /// An operation on a tab mirroring a live session owned by another window (CON-249).
+    fn on_mirrored(&self, windows: &mut HashMap<String, Window>, id: &str, tab: u64, name: &str, op: &Value) -> Result<Value, String> {
+        let mirror = windows.get(id).and_then(|w| w.mirroring.get(&tab)).cloned().ok_or("not mirroring")?;
+        match name {
+            "session_of" => Ok(json!({"session": mirror.session})),
+            "close_tab" => {
+                if let Some(w) = windows.get_mut(id) {
+                    w.asking.remove(&tab);
+                }
+                Self::detach_mirror(windows, id, tab);
+                Ok(json!({"ok": true}))
+            }
+            "note" | "close" | "on_loss" => {
+                if name == "close" {
+                    let tabs: Vec<u64> = windows.get(id).map(|w| w.mirroring.keys().copied().collect()).unwrap_or_default();
+                    for t in tabs {
+                        Self::detach_mirror(windows, id, t);
+                    }
+                }
+                let window = windows.get_mut(id).ok_or("this window is not open here")?;
+                window.apply(name, op)
+            }
+            "answer" => {
+                if let Some(w) = windows.get_mut(id) {
+                    w.asking.remove(&tab);
+                }
+                let ans = answer_from_json(&op["answer"]);
+                let approved = !matches!(ans, Answer::Deny);
+                let (call_id, siblings) = {
+                    let owner = windows.get_mut(&mirror.window).ok_or("the owner window is gone")?;
+                    let cid = owner
+                        .asking
+                        .remove(&mirror.tab)
+                        .and_then(|a| a["call"]["id"].as_str().map(str::to_string))
+                        .unwrap_or_default();
+                    if let Some(ask) = owner.protocol_asks.remove(&mirror.tab) {
+                        self.decide_protocol(owner, mirror.tab, &ask, approved, false);
+                    } else if let Some(ask) = owner.plan_asks.remove(&mirror.tab) {
+                        self.decide_plan(owner, mirror.tab, &ask.session, approved, false, &ask.plan);
+                        self.plan_done(&ask.session, approved);
+                    } else {
+                        owner.sessions.answer(mirror.tab, ans);
+                    }
+                    let mut targets: Vec<(String, u64)> = vec![(mirror.window.clone(), mirror.tab)];
+                    if let Some(ms) = owner.mirrors.get(&mirror.tab) {
+                        for (mw, mt) in ms {
+                            if !(mw == id && *mt == tab) {
+                                targets.push((mw.clone(), *mt));
+                            }
+                        }
+                    }
+                    (cid, targets)
+                };
+                for (w_id, w_tab) in siblings {
+                    if let Some(w) = windows.get_mut(&w_id)
+                        && !w.closed
+                    {
+                        w.asking.remove(&w_tab);
+                        w.say(json!({"kind": "ask_withdrawn", "tab": w_tab, "call_id": call_id, "approved": approved}));
+                    }
+                }
+                self.wake.notify_all();
+                Ok(json!({"ok": true}))
+            }
+            _ => {
+                let mut forwarded = op.clone();
+                forwarded["tab"] = json!(mirror.tab);
+                let owner = windows.get_mut(&mirror.window).ok_or("the owner window is gone")?;
+                let reply = owner.apply(name, &forwarded);
+                self.wake.notify_all();
+                reply
+            }
+        }
     }
 
     /// An operation on a tab showing another window's run.
@@ -1976,7 +2227,7 @@ impl DaemonHost {
             None => {
                 let sessions = Sessions::new(factory, root.clone()).with_data_dir(&self.data_dir.to_string_lossy());
                 let next = self.ended_seq.lock().expect("ended seq").remove(id).unwrap_or(0);
-                windows.insert(id.to_string(), Window { sessions, root, events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
+                windows.insert(id.to_string(), Window { sessions, root, events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), mirrors: HashMap::new(), mirroring: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
             }
         }
         if let Some(window) = windows.get_mut(id) {
@@ -2528,13 +2779,19 @@ impl ConversationHost for DaemonHost {
         }
         if name == "resume" {
             let session = op["text"].as_str().unwrap_or_default();
-            self.settle(window, tab, session);
-            if let Some(reply) = Self::take_over(&mut windows, id, tab, session) {
+            let shared = op["shared"].as_bool().unwrap_or(false);
+            Self::detach_mirror(&mut windows, id, tab);
+            if let Some(window) = windows.get_mut(id) {
+                self.settle(window, tab, session);
+            }
+            if let Some(reply) = Self::take_over(&mut windows, id, tab, session, shared) {
                 self.wake.notify_all();
                 return Ok(reply);
             }
         } else if window.following.contains_key(&tab) {
             return Self::on_followed(&mut windows, id, tab, name, op);
+        } else if window.mirroring.contains_key(&tab) {
+            return self.on_mirrored(&mut windows, id, tab, name, op);
         }
         let window = windows.get_mut(id).ok_or("this window is not open here")?;
         // The answer to a protocol's card (CON-223): it decides here, and Telegram's message follows.
@@ -2609,10 +2866,34 @@ impl ConversationHost for DaemonHost {
             }
             return Ok(json!({"ok": true}));
         }
+        let answer_broadcast = if name == "answer" {
+            let ans = answer_from_json(&op["answer"]);
+            let approved = !matches!(ans, Answer::Deny);
+            let call_id = window
+                .asking
+                .remove(&tab)
+                .and_then(|a| a["call"]["id"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            let targets = window.mirrors.get(&tab).cloned().unwrap_or_default();
+            Some((call_id, approved, targets))
+        } else {
+            None
+        };
         let reply = window.apply(name, op);
         // A first message made it a conversation.
         if let Some(session) = window.sessions.session_of(tab).map(str::to_string) {
             self.settle(window, tab, &session);
+        }
+        if let Some((call_id, approved, targets)) = answer_broadcast {
+            for (mw, mt) in targets {
+                if let Some(w) = windows.get_mut(&mw)
+                    && !w.closed
+                {
+                    w.asking.remove(&mt);
+                    w.say(json!({"kind": "ask_withdrawn", "tab": mt, "call_id": call_id, "approved": approved}));
+                }
+            }
+            self.wake.notify_all();
         }
         reply
     }
@@ -2992,11 +3273,11 @@ impl SessionLink {
                 // The other window may have just gone: its silence shows within seconds.
                 let deadline = Instant::now() + WAIT_FOR_OTHER;
                 loop {
-                    let Some(reply) = r.call("resume", tab, json!({"text": session})) else { return Opened::Ready };
+                    let Some(reply) = r.call("resume", tab, json!({"text": session, "shared": true})) else { return Opened::Ready };
                     if reply["attached"] == true {
                         return Opened::Attached;
                     }
-                    if reply["elsewhere"] != true {
+                    if reply["shared"] == true || reply["elsewhere"] != true {
                         return Opened::Ready;
                     }
                     if Instant::now() >= deadline {

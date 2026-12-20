@@ -561,4 +561,74 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.click(screen.getByRole("button", { name: /open full canvas/i }));
     expect(await screen.findByRole("heading", { name: /flowcharts/i })).toBeInTheDocument();
   });
+
+  it("attaches to a shared TUI session via chat_attach and streams bidirectional user_message + assistant replies live (CON-249)", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let attachedTabId = 0;
+    let pollCount = 0;
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/shared-app",
+            name: "shared-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: false,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 0, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium"] }] };
+        case "project_sessions":
+          return {
+            sessions: [
+              { id: "shared-s1", title: "Co-edit session", nick: "arch", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: false, last_ms: Date.now() },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "shared-s1",
+            messages: [{ id: "u-init", role: "user", content: "Initial message", at_ms: Date.now() - 5000 }],
+            activity: { running: false, phase: "idle" },
+            truncated: false,
+          };
+        case "chat_attach":
+          attachedTabId = Number(args?.tabId ?? 100);
+          return { ok: true, mode: "shared", attached: false, session_id: "shared-s1", tab_id: attachedTabId };
+        case "chat_poll_events":
+          pollCount += 1;
+          if (pollCount === 1 && attachedTabId > 0) {
+            return {
+              last_seq: 3,
+              events: [
+                { seq: 1, event: { kind: "user_message", tab: attachedTabId, text: "Sent live from TUI!" } },
+                { seq: 2, event: { kind: "text", tab: attachedTabId, text: "Mirrored reply in both windows." } },
+                { seq: 3, event: { kind: "turn_finished", tab: attachedTabId } },
+              ],
+            };
+          }
+          return { last_seq: 3, events: [] };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+
+    expect(await screen.findByText(/Live · Shared/i)).toBeInTheDocument();
+    expect(await screen.findByText("Sent live from TUI!")).toBeInTheDocument();
+    expect(await screen.findByText("Mirrored reply in both windows.")).toBeInTheDocument();
+  });
 });

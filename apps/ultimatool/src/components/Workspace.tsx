@@ -725,7 +725,11 @@ export function Workspace({
             {activeChat?.live && (
               <span className="pill emerald" style={{ fontSize: 11 }}>
                 <span className={`live-dot ${activeChat.running ? "running" : ""}`} />
-                {activeChat.syncMode === "live_elsewhere" ? "Live in TUI" : "Live"}
+                {activeChat.syncMode === "shared"
+                  ? "Live · Shared"
+                  : activeChat.syncMode === "live_elsewhere"
+                    ? "Live in TUI"
+                    : "Live"}
               </span>
             )}
             {activeProject && (

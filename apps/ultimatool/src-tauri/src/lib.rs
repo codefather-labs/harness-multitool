@@ -117,6 +117,11 @@ async fn authorized_models(ctx: BridgeContext) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn chat_attach(ctx: BridgeContext, tab_id: u64, session_id: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_attach(&ctx, tab_id, &session_id)).await?
+}
+
+#[tauri::command]
 async fn chat_send(ctx: BridgeContext, req: ChatSendRequest) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::chat_send(&ctx, req)).await?
 }
@@ -197,6 +202,7 @@ pub fn run() {
             project_session_messages,
             live_sessions,
             authorized_models,
+            chat_attach,
             chat_send,
             chat_stop,
             chat_answer,

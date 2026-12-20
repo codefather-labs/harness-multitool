@@ -18,6 +18,7 @@ import { useTheme } from "./lib/theme";
 import {
   ADAPTER_MODELS,
   chatAnswer,
+  chatAttach,
   chatPollEvents,
   chatSend,
   chatStop,
@@ -297,6 +298,20 @@ export default function App() {
         }
         return `session:${firstSession.id}`;
       });
+      // Attach the first opened session via CON-249 shared mirroring so TUI & Ultimatool stream live.
+      const firstMapped = mapped[0];
+      if (firstMapped?.sessionId) {
+        void chatAttach(ctx, firstMapped.tabId, firstMapped.sessionId).then((res) => {
+          if (!res.ok || !res.mode) return;
+          setChats((prev) =>
+            prev.map((c) =>
+              c.id === firstMapped.id
+                ? { ...c, syncMode: res.mode, running: res.attached ? true : c.running }
+                : c
+            )
+          );
+        });
+      }
     }
   }, [activeProject, dataDir]);
 
@@ -304,29 +319,40 @@ export default function App() {
     async (chatId: string) => {
       setActiveChatId(chatId);
       const target = chats.find((c) => c.id === chatId);
-      if (!target?.sessionId || target.loaded || !activeProject || !dataDir) return;
-      const loaded = await fetchProjectSessionMessages(
-        { data_dir: dataDir, root: activeProject.root },
-        target.sessionId,
-        150
-      );
-      setChats((prev) =>
-        prev.map((c) =>
-          c.id === chatId
-            ? {
-                ...c,
-                messages: mergeWithOptimistic(loaded.messages, c.messages),
-                loaded: true,
-                running: loaded.activity.running,
-                activityPhase: loaded.activity.phase,
-                activeTool: loaded.activity.active_tool ?? undefined,
-                thinkingText: loaded.activity.live_thinking ?? undefined,
-                streamingText: loaded.activity.live_text ?? undefined,
-                lastUsage: loaded.activity.usage ?? c.lastUsage,
-              }
-            : c
-        )
-      );
+      if (!target?.sessionId || !activeProject || !dataDir) return;
+      const ctx = { data_dir: dataDir, root: activeProject.root };
+      if (!target.loaded) {
+        const loaded = await fetchProjectSessionMessages(ctx, target.sessionId, 150);
+        setChats((prev) =>
+          prev.map((c) =>
+            c.id === chatId
+              ? {
+                  ...c,
+                  messages: mergeWithOptimistic(loaded.messages, c.messages),
+                  loaded: true,
+                  running: loaded.activity.running,
+                  activityPhase: loaded.activity.phase,
+                  activeTool: loaded.activity.active_tool ?? undefined,
+                  thinkingText: loaded.activity.live_thinking ?? undefined,
+                  streamingText: loaded.activity.live_text ?? undefined,
+                  lastUsage: loaded.activity.usage ?? c.lastUsage,
+                }
+              : c
+          )
+        );
+      }
+      if (target.syncMode !== "shared" && target.syncMode !== "owned") {
+        const attached = await chatAttach(ctx, target.tabId, target.sessionId);
+        if (attached.ok && attached.mode) {
+          setChats((prev) =>
+            prev.map((c) =>
+              c.id === chatId
+                ? { ...c, syncMode: attached.mode, running: attached.attached ? true : c.running }
+                : c
+            )
+          );
+        }
+      }
     },
     [chats, activeProject, dataDir]
   );
@@ -414,10 +440,15 @@ export default function App() {
     });
   };
 
-  // Poll streamed daemon conversation events for owned chats (CON-247 amended).
-  const hasOwnedActive = chats.some((c) => c.syncMode === "owned" && (c.running || c.pendingAsk));
+  // Poll streamed daemon conversation events for owned & shared mirrored chats (CON-247, CON-249).
+  const hasStreamActive = chats.some(
+    (c) =>
+      c.syncMode === "shared" ||
+      (c.syncMode === "owned" && (c.running || c.pendingAsk || Boolean(c.sessionId)))
+  );
+  const anyChatRunning = chats.some((c) => c.running || c.pendingAsk);
   useEffect(() => {
-    if (!hasOwnedActive || !dataDir) return;
+    if (!hasStreamActive || !dataDir) return;
     const root = activeProject?.root || ".";
     let cancelled = false;
     const tick = async () => {
@@ -432,7 +463,27 @@ export default function App() {
           let updated = { ...chat, messages: [...chat.messages] };
           for (const { event } of relevant) {
             const kind = String(event.kind ?? "");
-            if (kind === "turn_started") {
+            if (kind === "user_message") {
+              const text = String(event.text ?? "").trim();
+              if (text) {
+                const optIdx = updated.messages.findIndex(
+                  (m) => m.id.startsWith("u-opt-") && m.text.trim() === text
+                );
+                if (optIdx >= 0) {
+                  updated.messages[optIdx] = {
+                    ...updated.messages[optIdx],
+                    id: `u-live-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  };
+                } else {
+                  updated.messages.push({
+                    id: `u-live-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                    role: "user",
+                    time: now,
+                    text,
+                  });
+                }
+              }
+            } else if (kind === "turn_started") {
               updated.running = true;
               updated.activityPhase = "waiting";
               updated.error = undefined;
@@ -571,20 +622,21 @@ export default function App() {
         })
       );
     };
-    const timer = setInterval(() => void tick(), 200);
+    const timer = setInterval(() => void tick(), anyChatRunning ? 200 : 450);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [hasOwnedActive, activeProject, dataDir]);
+  }, [hasStreamActive, anyChatRunning, activeProject, dataDir]);
 
-  // Tail live transcript & live activity for sessions currently open in another window (e.g. TUI, CON-247 amended).
+  // Tail disk JSONL only for fallback `live_elsewhere` sessions on older daemons (CON-247).
+  // CON-249 `shared` sessions stream directly via `chatPollEvents` above.
   const activeChatObj = chats.find((c) => c.id === activeChatId);
   const shouldTailActive = Boolean(
     activeProject &&
       dataDir &&
       activeChatObj?.sessionId &&
-      (activeChatObj.syncMode === "live_elsewhere" || activeChatObj.live)
+      activeChatObj.syncMode === "live_elsewhere"
   );
   const activeRunning = Boolean(activeChatObj?.running);
   useEffect(() => {

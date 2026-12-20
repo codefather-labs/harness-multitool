@@ -1309,6 +1309,11 @@ fn normalize_daemon_event(payload: Value) -> Vec<Value> {
                 return Vec::new();
             };
             match entry["event"].as_str().unwrap_or_default() {
+                "user_message" => vec![json!({
+                    "kind": "user_message",
+                    "tab": tab,
+                    "text": entry["text"].as_str().unwrap_or_default(),
+                })],
                 "turn_started" => vec![json!({
                     "kind": "turn_started",
                     "tab": tab,
@@ -1445,7 +1450,7 @@ fn normalize_daemon_event(payload: Value) -> Vec<Value> {
             }));
             out
         }
-        "turn_started" | "text" | "text_delta" | "thinking" | "thinking_delta" | "tool_call" | "tool" | "ask" | "ask_withdrawn" | "error" | "turn_finished" | "done" | "progress" => {
+        "user_message" | "turn_started" | "text" | "text_delta" | "thinking" | "thinking_delta" | "tool_call" | "tool" | "ask" | "ask_withdrawn" | "error" | "turn_finished" | "done" | "progress" => {
             vec![payload]
         }
         _ => Vec::new(),
@@ -1701,39 +1706,60 @@ pub fn save_clipboard_image(data_dir: &Path, base64_data: &str, ext: &str) -> Re
     Ok(inspect_attachment(&file_path))
 }
 
-/// Sends a user chat message through `multitool-daemon` (CON-247).
-/// - If `req.session_id` is currently open in another live window (e.g. TUI), delivers directly
-///   via `deliver_user` (`label: "ultimatool"`) and returns `mode: "live_elsewhere"`.
-/// - Otherwise runs the turn in Ultimatool's own daemon conversation window (`choose`, `resume`,
-///   `plan`/`step_debug`, `prompt`) so streaming events flow to `chat_poll_events`.
+/// Attaches Ultimatool's persistent daemon window to `session_id` on `tab_id` with
+/// `shared: true` (CON-249) so both `multitool` (TUI) and Harness Ultimatool stream live events
+/// and co-edit the same conversation simultaneously. Falls back gracefully to `live_elsewhere` on
+/// older daemons that predate CON-249.
+pub fn chat_attach(ctx: &BridgeContext, tab_id: u64, session_id: &str) -> Result<Value, String> {
+    let sid = session_id.trim();
+    if sid.is_empty() {
+        return Err("session_id is required".to_string());
+    }
+    let (client, state) = ensure_desktop_window(ctx)?;
+    let res = client.conversation_op(&json!({
+        "window": state.window,
+        "op": "resume",
+        "tab": tab_id,
+        "text": sid,
+        "shared": true,
+    }))?;
+    if res["elsewhere"] == true {
+        return Ok(json!({
+            "ok": true,
+            "mode": "live_elsewhere",
+            "attached": false,
+            "window": state.window,
+            "tab_id": tab_id,
+            "session_id": sid,
+        }));
+    }
+    let shared = res["shared"] == true;
+    state.tab_sessions.lock().expect("tab_sessions").insert(tab_id, sid.to_string());
+    Ok(json!({
+        "ok": true,
+        "mode": if shared { "shared" } else { "owned" },
+        "attached": res["attached"] == true,
+        "window": state.window,
+        "tab_id": tab_id,
+        "session_id": sid,
+    }))
+}
+
+/// Sends a user chat message through `multitool-daemon` (CON-247, CON-249).
+/// - Attaches with `shared: true` when `req.session_id` is open in another live window (e.g. TUI)
+///   so `op: "prompt"` runs as a real `Event::UserMessage` mirrored in both TUI and Ultimatool.
+/// - Gracefully falls back to `deliver_user` (`mode: "live_elsewhere"`) on older daemons that
+///   return `{"elsewhere": true}`.
 pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, String> {
     let text = compose_message_with_attachments(&req.text, &req.attachments);
     if text.is_empty() {
         return Err("message text or attachment is required".to_string());
     }
-    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
-
-    // Check if the target session is already live in another window (e.g. TUI).
-    if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let owned_here = desktop_windows()
-            .lock()
-            .expect("desktop windows")
-            .get(&(ctx.data_dir.clone(), ctx.root.clone()))
-            .is_some_and(|w| w.tab_sessions.lock().expect("tab_sessions").values().any(|s| s == sid));
-        if !owned_here {
-            let is_live_elsewhere = live_sessions_for_ctx(ctx)
-                .iter()
-                .any(|s| s["id"].as_str() == Some(sid));
-            if is_live_elsewhere {
-                return deliver_to_live_session(ctx, &client, sid, &text);
-            }
-        }
-    }
-
     let (client, state) = ensure_desktop_window(ctx)?;
     let tab = req.tab_id;
+    let mut mode = "owned";
 
-    // Resume an existing closed/persisted session into this tab if not yet bound.
+    // Resume or attach to an existing session into this tab if not yet bound.
     if let Some(sid) = req.session_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         let already = state.tab_sessions.lock().expect("tab_sessions").get(&tab).cloned();
         if already.as_deref() != Some(sid) {
@@ -1742,19 +1768,25 @@ pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, Str
                 "op": "resume",
                 "tab": tab,
                 "text": sid,
+                "shared": true,
             }))?;
             if res["elsewhere"] == true {
                 return deliver_to_live_session(ctx, &client, sid, &text);
+            }
+            if res["shared"] == true {
+                mode = "shared";
             }
             state.tab_sessions.lock().expect("tab_sessions").insert(tab, sid.to_string());
         }
     }
 
-    // Apply adapter/model choice if provided and changed.
-    if let (Some(raw_adapter), Some(model)) = (
-        req.adapter.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-        req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
-    ) {
+    // Apply adapter/model choice if provided and changed (only on owned tabs).
+    if mode == "owned"
+        && let (Some(raw_adapter), Some(model)) = (
+            req.adapter.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+            req.model.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        )
+    {
         let provider = normalize_provider(raw_adapter);
         let desired = (provider.clone(), model.to_string());
         let same = state.tab_choices.lock().expect("tab_choices").get(&tab) == Some(&desired);
@@ -1770,23 +1802,25 @@ pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, Str
         }
     }
 
-    // Sync plan/debug mode if changed.
-    if let Some(mode) = req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+    // Sync plan/debug mode if changed (only on owned tabs).
+    if mode == "owned"
+        && let Some(desired_mode) = req.mode.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    {
         let prev = state.tab_modes.lock().expect("tab_modes").get(&tab).cloned();
-        if prev.as_deref() != Some(mode) {
+        if prev.as_deref() != Some(desired_mode) {
             let _ = client.conversation_op(&json!({
                 "window": state.window,
                 "op": "plan",
                 "tab": tab,
-                "on": mode == "plan",
+                "on": desired_mode == "plan",
             }));
             let _ = client.conversation_op(&json!({
                 "window": state.window,
                 "op": "step_debug",
                 "tab": tab,
-                "on": mode == "debug",
+                "on": desired_mode == "debug",
             }));
-            state.tab_modes.lock().expect("tab_modes").insert(tab, mode.to_string());
+            state.tab_modes.lock().expect("tab_modes").insert(tab, desired_mode.to_string());
         }
     }
 
@@ -1813,7 +1847,7 @@ pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, Str
 
     Ok(json!({
         "ok": true,
-        "mode": "owned",
+        "mode": mode,
         "window": state.window,
         "tab_id": tab,
         "session_id": session_id,
@@ -2957,6 +2991,21 @@ mod tests {
                             {"adapter": "claude-code", "models": ["claude-sonnet-4-5"]}
                         ]
                     })),
+                    "resume" => {
+                        let sid = op["text"].as_str().unwrap_or_default();
+                        if sid == "tui-live-1" {
+                            // Simulate older daemon returning `elsewhere: true` to test fallback.
+                            Ok(json!({"elsewhere": true}))
+                        } else if sid == "tui-shared-1" && op["shared"] == true {
+                            let tab = op["tab"].as_u64().unwrap_or(0);
+                            let mut evs = self.events.lock().unwrap();
+                            evs.push((10, json!({"kind": "entry", "tab": tab, "line": r#"{"seq":1,"at_ms":1700000001000,"event":"user_message","text":"Hello from TUI"}"#})));
+                            self.wake.notify_all();
+                            Ok(json!({"ok": true, "shared": true, "attached": false}))
+                        } else {
+                            Ok(json!({"ok": true}))
+                        }
+                    }
                     "choose" | "plan" | "step_debug" | "stop" | "answer" => Ok(json!({"ok": true})),
                     "session_of" => Ok(json!({"session": "owned-sess-1"})),
                     "prompt" => {
@@ -3134,6 +3183,23 @@ mod tests {
         // 5. chat_stop and chat_answer succeed cleanly.
         assert_eq!(chat_stop(&ctx, 2).unwrap()["ok"], true);
         assert_eq!(chat_answer(&ctx, 2, "once").unwrap()["ok"], true);
+
+        // 6. CON-249: chat_attach joins a shared live session and streams `user_message` live.
+        let attached = chat_attach(&ctx, 5, "tui-shared-1").unwrap();
+        assert_eq!(attached["mode"], "shared", "{attached}");
+        let mut saw_user_msg = false;
+        for _ in 0..25 {
+            let p = chat_poll_events(&ctx, 0);
+            if p["events"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|e| e["event"]["kind"] == "user_message" && e["event"]["text"] == "Hello from TUI"))
+            {
+                saw_user_msg = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(saw_user_msg, "expected live user_message from shared session");
 
         reset_desktop_window(&ctx);
         drop(daemon);

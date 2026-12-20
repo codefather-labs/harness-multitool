@@ -1830,6 +1830,98 @@ fn a_window_takes_over_a_run_from_one_that_went_away() {
     assert!(seen.lock().unwrap()[2].contains("Rest of the run"), "the session went on with all of it");
 }
 
+/// CON-249: two live windows (e.g. `multitool` TUI and Harness Ultimatool Desktop) open the same
+/// conversation simultaneously with `shared: true`, send prompts from both sides, share approvals,
+/// stream live events to both windows, promote the survivor on owner close, and preserve CON-77
+/// single-writer monotonic log numbering.
+#[test]
+fn shared_coedit_mirrors_events_and_prompts_both_ways() {
+    use harness_session::remote::{DaemonHost, MakeHost};
+    let root = temp_dir("shared-coedit");
+    let data = temp_dir("shared-coedit-data");
+    let (url, _seen) = fake_endpoint(vec![
+        anthropic_turn(Some(("s1", "shell", json!({"command": "echo shared"}))), "Checking."),
+        anthropic_turn(None, "First reply."),
+        anthropic_turn(None, "Second reply from ultimatool."),
+        anthropic_turn(None, "Third reply after owner closed."),
+    ]);
+    let daemon = harness_daemon::Daemon::start(std::path::Path::new(&data), 0).unwrap();
+    let make_host: MakeHost = Arc::new(|_, note, reload| Host {
+        note,
+        plugins: Arc::new(|| json!({})),
+        reload,
+        environment: None,
+        window: None,
+        choices: Default::default(),
+    });
+    daemon.host_conversations(DaemonHost::new(std::path::Path::new(&data), make_host));
+    let client = harness_daemon::client::Client::find(std::path::Path::new(&data)).unwrap();
+
+    let op = |window: &str, mut body: serde_json::Value| {
+        body["window"] = json!(window);
+        client.conversation_op(&body).unwrap()
+    };
+    let wait_for = |window: &str, after: &mut u64, kind: &str| -> serde_json::Value {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            for e in client.conversation_events(window, *after).unwrap() {
+                *after = e["seq"].as_u64().unwrap();
+                if e["event"]["kind"] == kind {
+                    return e["event"].clone();
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("window {window} never saw {kind}");
+    };
+
+    let s = settings(&url, "k");
+    let (tui, desktop) = ("tui-111-a", "ultimatool-222-b");
+    for w in [tui, desktop] {
+        op(w, json!({"op": "open", "root": root, "settings": s}));
+    }
+
+    // 1. TUI starts conversation and hits a permission ask.
+    op(tui, json!({"op": "prompt", "tab": 1, "text": "from tui"}));
+    let mut after_tui = 0;
+    wait_for(tui, &mut after_tui, "ask");
+    let session = op(tui, json!({"op": "session_of", "tab": 1}))["session"].as_str().unwrap().to_string();
+
+    // 2. Legacy resume without `shared: true` still returns `elsewhere: true`.
+    assert_eq!(op(desktop, json!({"op": "resume", "tab": 9, "text": session}))["elsewhere"], true);
+
+    // 3. Desktop joins the live session with `shared: true` and receives the pending ask on tab 9.
+    let joined = op(desktop, json!({"op": "resume", "tab": 9, "text": session, "shared": true}));
+    assert_eq!(joined["shared"], true, "{joined}");
+    assert_eq!(joined["attached"], true, "{joined}");
+    let mut after_desktop = 0;
+    let desk_ask = wait_for(desktop, &mut after_desktop, "ask");
+    assert_eq!(desk_ask["tab"], 9);
+
+    // 4. Desktop approves the ask -> TUI gets `ask_withdrawn`, and BOTH windows receive `ended`.
+    op(desktop, json!({"op": "answer", "tab": 9, "answer": "once"}));
+    assert_eq!(wait_for(tui, &mut after_tui, "ask_withdrawn")["tab"], 1);
+    assert_eq!(wait_for(tui, &mut after_tui, "ended")["tab"], 1);
+    assert_eq!(wait_for(desktop, &mut after_desktop, "ended")["tab"], 9);
+
+    // 5. Desktop sends a real user prompt -> BOTH TUI and Desktop stream the turn & end cleanly.
+    op(desktop, json!({"op": "prompt", "tab": 9, "text": "from ultimatool"}));
+    assert_eq!(wait_for(tui, &mut after_tui, "ended")["tab"], 1);
+    assert_eq!(wait_for(desktop, &mut after_desktop, "ended")["tab"], 9);
+
+    // 6. TUI closes -> Desktop is promoted seamlessly to owner and continues the conversation.
+    op(tui, json!({"op": "close"}));
+    // Give pump a tick to promote the surviving mirror.
+    std::thread::sleep(Duration::from_millis(120));
+    op(desktop, json!({"op": "prompt", "tab": 9, "text": "after owner closed"}));
+    assert_eq!(wait_for(desktop, &mut after_desktop, "ended")["tab"], 9);
+
+    // 7. Single-writer CON-77 invariant: monotonic seq and all 3 user messages in order.
+    let log: Vec<LogEntry> = read_log(&data, &root, &session);
+    assert_eq!(log.iter().map(|e| e.seq).collect::<Vec<_>>(), (0..log.len() as u64).collect::<Vec<_>>(), "one writer: one numbering");
+    assert_eq!(user_texts(&log), ["from tui", "from ultimatool", "after owner closed"]);
+}
+
 /// CON-181 (replacing CON-76's rule that a gone window's queue never starts): a window that leaves
 /// saying stop has its run stopped, its question denied, and what it had queued not started. That
 /// waits for whoever opens the session next.

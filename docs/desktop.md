@@ -87,3 +87,8 @@ Harness Ultimatool surfaces live CON-244 Verifier Gate state directly from `mult
   multitool desktop state --port 40729
   multitool desktop state --port 40729 --set '{"action":"switch_tab","tab":"flowcharts","theme":"light"}'
   ```
+
+## Simultaneous Bidirectional Co-Editing (`multitool` TUI + Harness Ultimatool, CON-249)
+
+- **Open the Same Conversation in Both Windows Simultaneously:** Open any conversation in `multitool` (TUI) and **Harness Ultimatool** (Desktop) in either order. `DaemonHost` keeps a single `Session` writer (preserving `CON-77` monotonic log numbering) and attaches the second window as a live shared mirror (`op: "resume"` with `"shared": true`, `chat_attach`).
+- **Real-Time Two-Way Sync:** Messages sent from either `multitool` or Ultimatool run as real `Event::UserMessage` turns and stream token-by-token (`thinking`, `text`, `tool_call`, `hook`, `callback`, `ask`, `ask_withdrawn`, `ended`) to both windows simultaneously (`Live · Shared`). Answering a permission/plan/protocol card or clicking Stop on one side immediately updates the other, and closing the original owner window seamlessly promotes the surviving window.
