@@ -615,6 +615,20 @@ export async function fetchSettingsSnapshot(ctx: BridgeContext): Promise<Setting
   return invokeBridge<SettingsSnapshot>("settings_snapshot", { ctx });
 }
 
+export interface SettingsDefaultsPatch {
+  provider?: string;
+  model?: string;
+  prompt_load?: string;
+  plan_first?: string;
+}
+
+export async function saveSettingsDefaults(
+  ctx: BridgeContext,
+  patch: SettingsDefaultsPatch
+): Promise<SettingsSnapshot | null> {
+  return invokeBridge<SettingsSnapshot>("save_settings_defaults", { ctx, patch });
+}
+
 export async function computerStop(dataDir: string): Promise<boolean> {
   const res = await invokeBridge<{ ok?: boolean; stopped?: boolean }>("computer_stop", { dataDir });
   return Boolean(res?.ok || res?.stopped);

@@ -5,7 +5,7 @@
 
 use std::path::PathBuf;
 
-use harness_desktop_bridge::{BridgeContext, ChatSendRequest, CreateHookRequest};
+use harness_desktop_bridge::{BridgeContext, ChatSendRequest, CreateHookRequest, SettingsDefaultsPatch};
 use serde_json::Value;
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -233,6 +233,14 @@ async fn settings_snapshot(ctx: BridgeContext) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn save_settings_defaults(
+    ctx: BridgeContext,
+    patch: SettingsDefaultsPatch,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::save_settings_defaults(&ctx, patch)).await?
+}
+
+#[tauri::command]
 async fn project_dashboard_url(ctx: BridgeContext) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::project_dashboard_url(&ctx)).await
 }
@@ -317,6 +325,7 @@ pub fn run() {
             chat_answer,
             chat_poll_events,
             settings_snapshot,
+            save_settings_defaults,
             project_dashboard_url,
             save_clipboard_image,
             pick_attachments,

@@ -2162,6 +2162,69 @@ pub fn chat_poll_events(ctx: &BridgeContext, after_seq: u64) -> Value {
 /// (`Provider`, `Tools`, `Policy`, `Memory`, `Router`, `Frontend`, `Callbacks`, `Telegram`,
 /// `Voice`, `Profiles`, `Theme`, `Behaviour`, `Journal`, `Chats`, `Games`, `Pipelines`) with
 /// zero hardcoded mocks.
+/// Patch payload for editing default Provider / Model / Prompt Load / Plan First in Settings (journal#2946).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SettingsDefaultsPatch {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub prompt_load: Option<String>,
+    #[serde(default)]
+    pub plan_first: Option<String>,
+}
+
+/// Safely updates targeted default keys in `config.toml` while preserving all other sections/keys.
+pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> Result<(), String> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut doc: toml::Table = if existing.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(&existing).map_err(|e| format!("parse {}: {e}", path.display()))?
+    };
+
+    // Determine whether keys live under `[session]` or at top-level.
+    let target = if let Some(toml::Value::Table(sess)) = doc.get_mut("session") {
+        sess
+    } else {
+        &mut doc
+    };
+
+    if let Some(p) = patch.provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        target.insert("provider".to_string(), toml::Value::String(p.to_string()));
+    }
+    if let Some(m) = patch.model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        target.insert("model".to_string(), toml::Value::String(m.to_string()));
+    }
+    if let Some(pl) = patch.prompt_load.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        target.insert("prompt_load".to_string(), toml::Value::String(pl.to_string()));
+    }
+    if let Some(pf) = patch.plan_first.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        target.insert("plan_first".to_string(), toml::Value::String(pf.to_string()));
+    }
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let rendered = toml::to_string_pretty(&doc).map_err(|e| format!("serialize toml: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+/// Persists Settings defaults into the active `config.toml` and returns the refreshed snapshot.
+pub fn save_settings_defaults(ctx: &BridgeContext, patch: SettingsDefaultsPatch) -> Result<Value, String> {
+    let target_path = config_candidates()
+        .into_iter()
+        .find(|p| p.is_file())
+        .or_else(|| config_candidates().into_iter().next())
+        .ok_or_else(|| "could not resolve config.toml path".to_string())?;
+    save_settings_defaults_at(&target_path, &patch)?;
+    Ok(settings_snapshot(ctx))
+}
+
 pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
     let mut config_path: Option<String> = None;
     let mut raw_toml: Value = json!({});
@@ -3158,6 +3221,35 @@ mod tests {
         assert_eq!(res["activity"]["phase"], "idle", "{res}");
         assert!(res["activity"]["live_thinking"].is_null(), "{res}");
         assert!(res["activity"]["live_text"].is_null(), "{res}");
+    }
+
+    #[test]
+    fn save_settings_defaults_updates_toml_preserving_other_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            "provider = \"chatgpt\"\nmodel = \"gpt-6.1-sol\"\nprompt_load = \"medium\"\n\n[telegram]\ntoken = \"keep-me\"\n",
+        )
+        .unwrap();
+
+        save_settings_defaults_at(
+            &cfg,
+            &SettingsDefaultsPatch {
+                provider: Some("agy".into()),
+                model: Some("gemini-4-neon-medium".into()),
+                prompt_load: Some("light".into()),
+                plan_first: Some("always".into()),
+            },
+        )
+        .unwrap();
+
+        let saved: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(saved["provider"].as_str(), Some("agy"));
+        assert_eq!(saved["model"].as_str(), Some("gemini-4-neon-medium"));
+        assert_eq!(saved["prompt_load"].as_str(), Some("light"));
+        assert_eq!(saved["plan_first"].as_str(), Some("always"));
+        assert_eq!(saved["telegram"]["token"].as_str(), Some("keep-me"));
     }
 
     #[test]

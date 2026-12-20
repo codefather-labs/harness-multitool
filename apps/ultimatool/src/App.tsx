@@ -41,6 +41,7 @@ import {
   notifyRelaunchCallback,
   pickProjectFolder,
   providerToAdapterKind,
+  saveSettingsDefaults,
   takeRelaunchState,
   type AdapterKind,
   type AttachmentItem,
@@ -52,6 +53,7 @@ import {
   type MessageHookItem,
   type OpenedProject,
   type RelaunchState,
+  type SettingsDefaultsPatch,
   type SettingsSnapshot,
   type ToastItem,
   type VerifierGateStatus,
@@ -233,6 +235,53 @@ export default function App() {
       alive = false;
     };
   }, [setPreference]);
+
+  const handleSaveSettingsDefaults = useCallback(
+    async (patch: SettingsDefaultsPatch) => {
+      const root = activeProject?.root || ".";
+      if (!dataDir) {
+        setSettingsSnapshot((prev) => ({
+          ...prev,
+          provider: {
+            ...prev?.provider,
+            ...(patch.provider ? { provider: patch.provider } : {}),
+            ...(patch.model ? { model: patch.model } : {}),
+            ...(patch.prompt_load ? { prompt_load: patch.prompt_load } : {}),
+          },
+          policy: {
+            ...prev?.policy,
+            ...(patch.plan_first ? { plan_first: patch.plan_first } : {}),
+          },
+        }));
+        return;
+      }
+      const updated = await saveSettingsDefaults({ data_dir: dataDir, root }, patch);
+      if (updated) {
+        setSettingsSnapshot(updated);
+      } else {
+        setSettingsSnapshot((prev) => ({
+          ...prev,
+          provider: {
+            ...prev?.provider,
+            ...(patch.provider ? { provider: patch.provider } : {}),
+            ...(patch.model ? { model: patch.model } : {}),
+            ...(patch.prompt_load ? { prompt_load: patch.prompt_load } : {}),
+          },
+          policy: {
+            ...prev?.policy,
+            ...(patch.plan_first ? { plan_first: patch.plan_first } : {}),
+          },
+        }));
+      }
+      const tid = `cfg-${Date.now()}`;
+      setToasts((prev) => [
+        ...prev.slice(-2),
+        { id: tid, kind: "system", title: "Defaults saved", text: "Updated config.toml defaults." },
+      ]);
+      setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== tid)), 2500);
+    },
+    [activeProject?.root, dataDir]
+  );
 
   // Load live settings snapshot lazily when Settings view is active.
   const refreshSettings = useCallback(async () => {
@@ -577,7 +626,11 @@ export default function App() {
   };
 
   const handleNewChat = () => {
-    const next = createEmptyChat(activeProject?.root);
+    const defProvider = settingsSnapshot?.provider?.provider;
+    const defAdapter = defProvider ? providerToAdapterKind(defProvider) : "Antigravity";
+    const defModel = settingsSnapshot?.provider?.model || undefined;
+    const next = createEmptyChat(activeProject?.root, defAdapter, defModel);
+    if (defProvider) next.provider = defProvider;
     setChats((prev) => [next, ...prev]);
     setOpenTabIds((prev) => [...prev, next.id]);
     setActiveChatId(next.id);
@@ -1348,6 +1401,7 @@ export default function App() {
                 void refreshSettings();
               });
             }}
+            onSaveDefaults={(patch) => void handleSaveSettingsDefaults(patch)}
           />
         )}
       </div>

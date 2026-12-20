@@ -360,7 +360,10 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.click(screen.getByRole("button", { name: /^Select message$/i }));
     expect(screen.getByTestId("multi-select-bar")).toBeInTheDocument();
 
-    // Sidebar search & Pin work
+    // Sidebar auto-collapses when a real session opens — expand it to verify search & Pin
+    if (!screen.queryByLabelText(/search chats/i)) {
+      fireEvent.click(screen.getByRole("button", { name: /Toggle chats sidebar/i }));
+    }
     const search = screen.getByLabelText(/search chats/i);
     fireEvent.change(search, { target: { value: "Debug auth" } });
     expect(screen.getAllByText(/Debug auth flow/i).length).toBeGreaterThanOrEqual(1);
@@ -1130,10 +1133,12 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     render(<App />);
     await screen.findByText(/^Connected$/i);
 
-    // Open proj-alpha
+    // Open proj-alpha -> auto-collapses sidebar on session open; expand to pick Alpha second chat
     fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
     expect(await screen.findByText(/Messages for alpha-1/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("chats-sidebar")).not.toBeInTheDocument();
 
+    fireEvent.click(screen.getByRole("button", { name: /Toggle chats sidebar/i }));
     // Click Alpha second chat in sidebar -> opens in a new tab AND auto-collapses the sidebar!
     fireEvent.click(screen.getAllByRole("button", { name: /Alpha second chat/i })[0]);
     expect(await screen.findByText(/Messages for alpha-2/i)).toBeInTheDocument();
@@ -1344,5 +1349,53 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(activeNode.getAttribute("data-active")).toBe("true");
     expect(activeNode.textContent).toContain("ACTIVE");
     expect(screen.getByTestId("plan-node-2375").getAttribute("data-active")).toBe("false");
+  });
+
+  it("allows editing default Provider/Model/PromptLoad in Settings via custom SelectMenu with 0 native selects", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const savedPatches: Array<Record<string, unknown>> = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "settings_snapshot":
+          return {
+            config_path: "/home/dev/.config/harness-multitool/config.toml",
+            provider: { provider: "chatgpt", model: "gpt-6.1-sol", prompt_load: "medium" },
+            policy: { plan_first: "remind" },
+          };
+        case "save_settings_defaults": {
+          const patch = (args?.patch as Record<string, unknown>) ?? {};
+          savedPatches.push(patch);
+          return {
+            config_path: "/home/dev/.config/harness-multitool/config.toml",
+            provider: {
+              provider: String(patch.provider ?? "chatgpt"),
+              model: String(patch.model ?? "gpt-6.1-sol"),
+              prompt_load: String(patch.prompt_load ?? "medium"),
+            },
+            policy: { plan_first: String(patch.plan_first ?? "remind") },
+          };
+        }
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    const providerTrigger = await screen.findByRole("button", { name: /^Default Provider$/i });
+    expect(document.querySelectorAll("select").length).toBe(0);
+
+    fireEvent.click(providerTrigger);
+    fireEvent.click(screen.getByRole("option", { name: /agy \(Antigravity\)/i }));
+    await waitFor(() => {
+      expect(savedPatches.some((p) => p.provider === "agy")).toBe(true);
+    });
   });
 });

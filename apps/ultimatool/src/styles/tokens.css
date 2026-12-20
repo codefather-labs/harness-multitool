@@ -856,17 +856,18 @@ textarea:focus {
 .model-picker-menu {
   position: absolute;
   bottom: calc(100% + 8px);
-  right: 0;
+  left: 0;
   min-width: 260px;
   max-width: 340px;
   max-height: 300px;
   overflow-y: auto;
-  background: var(--bg-card);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
-  box-shadow: var(--shadow-modal);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(12px);
   padding: 5px;
-  z-index: 40;
+  z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -918,34 +919,36 @@ textarea:focus {
   width: 100%;
   justify-content: space-between;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 6px 11px;
   border-radius: 8px;
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-input);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-elevated);
   color: var(--text-primary);
   font-size: 12.5px;
   font-weight: 500;
+  transition: border-color 120ms ease, background 120ms ease;
 }
 
 .custom-select-trigger:hover,
 .custom-select-trigger[aria-expanded="true"] {
   background: var(--bg-hover);
-  border-color: var(--border-strong);
+  border-color: var(--accent-indigo);
 }
 
 .custom-select-menu {
   position: absolute;
-  left: 0;
+  right: 0;
   min-width: 100%;
-  max-width: 320px;
+  max-width: 340px;
   max-height: 260px;
   overflow-y: auto;
-  background: var(--bg-card);
+  background: var(--bg-elevated);
   border: 1px solid var(--border-strong);
   border-radius: 10px;
-  box-shadow: var(--shadow-modal);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+  backdrop-filter: blur(12px);
   padding: 5px;
-  z-index: 45;
+  z-index: 60;
   display: flex;
   flex-direction: column;
   gap: 2px;

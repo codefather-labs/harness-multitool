@@ -115,7 +115,16 @@ export function Workspace({
   onAdapterChange,
   onOpenDashboardTab,
 }: Props) {
-  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarOpen, setSidebarOpen] = useState(() => !activeChatId.startsWith("session:"));
+  const prevActiveChatIdRef = useRef<string>(activeChatId);
+  useEffect(() => {
+    if (activeChatId !== prevActiveChatIdRef.current) {
+      prevActiveChatIdRef.current = activeChatId;
+      if (activeChatId.startsWith("session:")) {
+        setSidebarOpen(false);
+      }
+    }
+  }, [activeChatId]);
   const [showInspector, setShowInspector] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
@@ -1133,13 +1142,9 @@ export function Workspace({
                 );
               })}
 
-              {/* Live Activity & Streaming Bubble (works for BOTH owned & live_elsewhere TUI sessions) */}
+              {/* Live Activity & Streaming Bubble (activity indicator ALWAYS pinned below streaming text!) */}
               {(activeChat.running || activeChat.streamingText || activeChat.thinkingText) && (
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }} data-testid="streaming-bubble">
-                  <div className="activity-bar" data-testid="live-activity-bar">
-                    <Loader2 size={14} color="var(--accent-amber)" className="spin" style={{ flexShrink: 0 }} />
-                    <span style={{ color: "var(--accent-amber)", fontWeight: 500 }}>{liveActivityLabel}</span>
-                  </div>
                   {activeChat.thinkingText && <ThinkingBlock thinking={activeChat.thinkingText} live />}
                   {activeChat.streamingText && (
                     <div
@@ -1152,6 +1157,12 @@ export function Workspace({
                       }}
                     >
                       <MarkdownMessage content={activeChat.streamingText} />
+                    </div>
+                  )}
+                  {activeChat.running && liveActivityLabel && (
+                    <div className="activity-bar" data-testid="live-activity-bar">
+                      <Loader2 size={14} color="var(--accent-amber)" className="spin" style={{ flexShrink: 0 }} />
+                      <span style={{ color: "var(--accent-amber)", fontWeight: 500 }}>{liveActivityLabel}</span>
                     </div>
                   )}
                 </div>

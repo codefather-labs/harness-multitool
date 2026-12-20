@@ -20,14 +20,17 @@ import {
   Users,
   Wrench,
 } from "lucide-react";
-import type {
-  AuthorizedAdapter,
-  DaemonStatus,
-  HookEventKind,
-  HookScope,
-  MessageHookItem,
-  OpenedProject,
-  SettingsSnapshot,
+import {
+  ADAPTER_MODELS,
+  providerToAdapterKind,
+  type AuthorizedAdapter,
+  type DaemonStatus,
+  type HookEventKind,
+  type HookScope,
+  type MessageHookItem,
+  type OpenedProject,
+  type SettingsDefaultsPatch,
+  type SettingsSnapshot,
 } from "../lib/ipc";
 import type { ThemePreference } from "../lib/theme";
 import { SelectMenu } from "./SelectMenu";
@@ -94,6 +97,7 @@ interface Props {
   onDeleteHook: (name: string, scope: HookScope) => void;
   onOpenProject: () => void;
   onToggleComputerStop?: (stop: boolean) => void;
+  onSaveDefaults?: (patch: SettingsDefaultsPatch) => void;
 }
 
 function StatRow({ label, value }: { label: string; value: string | number | null | undefined }) {
@@ -141,6 +145,7 @@ export function SettingsCenter({
   onDeleteHook,
   onOpenProject,
   onToggleComputerStop,
+  onSaveDefaults,
 }: Props) {
   const [internalSection, setInternalSection] = useState<SettingsSection>("Provider");
   const section = activeSection ?? internalSection;
@@ -225,16 +230,89 @@ export function SettingsCenter({
       {/* Spacious Engineering Dot-Grid Settings Canvas */}
       <section className="dot-canvas" style={{ flex: 1, padding: "28px 36px", overflowY: "auto" }}>
         <div style={{ maxWidth: 740, display: "flex", flexDirection: "column", gap: 18 }}>
-          {section === "Provider" && (
+          {section === "Provider" && (() => {
+            const currentProvider = settings?.provider?.provider ?? "agy";
+            const currentModel = settings?.provider?.model ?? "";
+            const currentPromptLoad = settings?.provider?.prompt_load ?? "medium";
+            const knownProviders = Array.from(
+              new Set([
+                currentProvider,
+                ...authorizedAdapters.map((a) => a.adapter),
+                "agy",
+                "claude-code",
+                "codex",
+                "opencode",
+                "ollama",
+                "chatgpt",
+                "anthropic",
+                "openai",
+              ].filter(Boolean))
+            );
+            const providerOptions = knownProviders.map((p) => ({
+              value: p,
+              label: `${p} (${providerToAdapterKind(p)})`,
+            }));
+            const activeAdapterEntry = authorizedAdapters.find((a) => a.adapter === currentProvider);
+            const fallbackModel = ADAPTER_MODELS[providerToAdapterKind(currentProvider)];
+            const knownModels = Array.from(
+              new Set([
+                currentModel,
+                ...(activeAdapterEntry?.models ?? []),
+                fallbackModel,
+              ].filter(Boolean))
+            );
+            const modelOptions = knownModels.map((m) => ({ value: m, label: m }));
+            const promptLoadOptions = [
+              { value: "light", label: "light — minimal prompt" },
+              { value: "medium", label: "medium — balanced (default)" },
+              { value: "full", label: "full — complete docs & specs" },
+            ];
+
+            return (
             <>
               <SectionHeading
                 title="Provider & Models"
                 subtitle="Configure default model adapter, prompt load tier, and inspect live authorized providers."
               />
-              <div className="card" style={{ padding: 18 }}>
-                <StatRow label="Default Provider" value={settings?.provider?.provider ?? "—"} />
-                <StatRow label="Default Model" value={settings?.provider?.model ?? "—"} />
-                <StatRow label="Harness Prompt Load" value={settings?.provider?.prompt_load ?? "medium"} />
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 4 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Default Provider</span>
+                  <SelectMenu
+                    ariaLabel="Default Provider"
+                    value={currentProvider}
+                    options={providerOptions}
+                    minWidth={230}
+                    onChange={(nextProvider) => {
+                      const entry = authorizedAdapters.find((a) => a.adapter === nextProvider);
+                      const nextModel = entry?.models?.[0] || ADAPTER_MODELS[providerToAdapterKind(nextProvider)];
+                      onSaveDefaults?.({ provider: nextProvider, model: nextModel });
+                    }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Default Model</span>
+                  <SelectMenu
+                    ariaLabel="Default Model"
+                    value={currentModel || fallbackModel}
+                    options={modelOptions}
+                    minWidth={230}
+                    onChange={(nextModel) => {
+                      onSaveDefaults?.({ model: nextModel });
+                    }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Harness Prompt Load</span>
+                  <SelectMenu
+                    ariaLabel="Harness Prompt Load"
+                    value={currentPromptLoad}
+                    options={promptLoadOptions}
+                    minWidth={230}
+                    onChange={(nextLoad) => {
+                      onSaveDefaults?.({ prompt_load: nextLoad });
+                    }}
+                  />
+                </div>
                 <StatRow label="Config File" value={settings?.config_path ?? "default"} />
               </div>
               <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
@@ -264,7 +342,8 @@ export function SettingsCenter({
                 )}
               </div>
             </>
-          )}
+            );
+          })()}
 
           {section === "Tools" && (
             <>
@@ -328,7 +407,23 @@ export function SettingsCenter({
                 subtitle="Guardrails governing plan-first behavior, output token limits, and per-run caps."
               />
               <div className="card" style={{ padding: 18 }}>
-                <StatRow label="Plan First Guard" value={settings?.policy?.plan_first ?? "remind"} />
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Plan First Guard</span>
+                  <SelectMenu
+                    ariaLabel="Plan First Guard"
+                    value={settings?.policy?.plan_first ?? "remind"}
+                    options={[
+                      { value: "remind", label: "remind — remind before edits" },
+                      { value: "always", label: "always — enforce plan mode" },
+                      { value: "auto", label: "auto — enter plan automatically" },
+                      { value: "never", label: "never — disabled" },
+                    ]}
+                    minWidth={230}
+                    onChange={(nextPlan) => {
+                      onSaveDefaults?.({ plan_first: nextPlan });
+                    }}
+                  />
+                </div>
                 <StatRow label="Max Output Tokens" value={settings?.policy?.max_tokens ?? 64000} />
                 <StatRow label="Max Turns per Run" value={settings?.policy?.max_turns ?? "Unlimited"} />
                 <StatRow
