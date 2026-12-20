@@ -684,4 +684,85 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.click(screen.getByRole("button", { name: /resume computer use/i }));
     expect(await screen.findByText(/^Ready$/i)).toBeInTheDocument();
   });
+
+  it("auto-restores project, session, theme and notifies callback_url on one-shot relaunch handoff (CON-251)", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const callbacks: Array<{ callbackUrl: string; label: string; text: string }> = [];
+    const attached: string[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "take_relaunch_state":
+          return {
+            project_root: "/workspace/reloaded-app",
+            session_id: "sess-target-2",
+            active_tab: "chat",
+            theme: "light",
+            callback_url: "http://127.0.0.1:40725/callback/test-cb",
+            created_at_ms: Date.now(),
+          };
+        case "inspect_project":
+          return {
+            root: "/workspace/reloaded-app",
+            name: "reloaded-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: false,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 0, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [] };
+        case "project_dashboard_url":
+          return { connected: true, url: null };
+        case "project_sessions":
+          return {
+            sessions: [
+              { id: "sess-other-1", title: "Other chat", last_ms: 1700000001000, size_bytes: 100 },
+              { id: "sess-target-2", title: "Reload target session", nick: "arch", live: true, last_ms: 1700000002000, size_bytes: 200 },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: String(args?.sessionId ?? ""),
+            messages: [
+              { id: "u-r1", role: "user", content: "Rebuild Ultimatool and auto-attach", at_ms: 1700000001000 },
+            ],
+            truncated: false,
+          };
+        case "chat_attach":
+          attached.push(String(args?.sessionId ?? ""));
+          return { ok: true, mode: "shared", attached: false, session_id: String(args?.sessionId ?? "") };
+        case "chat_poll_events":
+          return { last_seq: 0, events: [] };
+        case "notify_relaunch_callback":
+          callbacks.push({
+            callbackUrl: String(args?.callbackUrl ?? ""),
+            label: String(args?.label ?? ""),
+            text: String(args?.text ?? ""),
+          });
+          return { ok: true, status: "HTTP/1.1 200 OK" };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    expect(await screen.findByText(/Rebuild Ultimatool and auto-attach/i)).toBeInTheDocument();
+    expect(document.documentElement.dataset.theme).toBe("light");
+    expect(attached).toContain("sess-target-2");
+    expect(callbacks.length).toBe(1);
+    expect(callbacks[0].callbackUrl).toBe("http://127.0.0.1:40725/callback/test-cb");
+    expect(callbacks[0].label).toBe("ultimatool-reload");
+    expect(callbacks[0].text).toContain("sess-target-2");
+  });
 });

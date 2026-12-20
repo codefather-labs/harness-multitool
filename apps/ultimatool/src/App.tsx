@@ -38,8 +38,10 @@ import {
   getDefaultDataDir,
   inspectProject,
   isTauriRuntime,
+  notifyRelaunchCallback,
   pickProjectFolder,
   providerToAdapterKind,
+  takeRelaunchState,
   type AdapterKind,
   type AttachmentItem,
   type AuthorizedAdapter,
@@ -49,6 +51,7 @@ import {
   type JournalItem,
   type MessageHookItem,
   type OpenedProject,
+  type RelaunchState,
   type SettingsSnapshot,
   type ToastItem,
   type VerifierGateStatus,
@@ -148,6 +151,7 @@ export default function App() {
   const [authorizedAdapters, setAuthorizedAdapters] = useState<AuthorizedAdapter[]>([]);
   const lastEventSeqRef = useRef<number>(0);
   const nextSessionTabRef = useRef<number>(100);
+  const pendingRelaunchRef = useRef<RelaunchState | null>(null);
 
   const [hooks, setHooks] = useState<MessageHookItem[]>([]);
   const [journal, setJournal] = useState<JournalItem[]>([]);
@@ -177,13 +181,57 @@ export default function App() {
       const dir = await getDefaultDataDir();
       if (!alive || !dir) return;
       setDataDir(dir);
-      const st = await fetchDaemonStatus(dir);
-      if (alive) setDaemon(st);
+      const [st, handoff] = await Promise.all([
+        fetchDaemonStatus(dir),
+        takeRelaunchState(dir),
+      ]);
+      if (!alive) return;
+      setDaemon(st);
+      if (handoff) {
+        if (handoff.theme === "dark" || handoff.theme === "light" || handoff.theme === "system") {
+          setPreference(handoff.theme);
+        }
+        const tab = handoff.active_tab;
+        if (
+          tab === "chat" ||
+          tab === "settings" ||
+          tab === "updates" ||
+          tab === "journal" ||
+          tab === "mindmaps" ||
+          tab === "flowcharts" ||
+          tab === "games" ||
+          tab === "agents"
+        ) {
+          setView(tab);
+          if (isDashboardTab(tab)) {
+            setInitialDashTab(tab);
+            setDashboardMounted(true);
+          }
+        }
+        if (handoff.project_root) {
+          pendingRelaunchRef.current = handoff;
+          const inspected = await inspectProject(handoff.project_root);
+          if (!alive) return;
+          setProjects((prev) => {
+            const exists = prev.some((p) => p.root === inspected.root);
+            return exists
+              ? prev.map((p) => (p.root === inspected.root ? inspected : p))
+              : [inspected, ...prev];
+          });
+          setActiveProjectRoot(inspected.root);
+        } else if (handoff.callback_url) {
+          void notifyRelaunchCallback(
+            handoff.callback_url,
+            "ultimatool-reload",
+            "Harness Ultimatool relaunched (no project_root specified)."
+          );
+        }
+      }
     })();
     return () => {
       alive = false;
     };
-  }, []);
+  }, [setPreference]);
 
   // Load live settings snapshot lazily when Settings view is active.
   const refreshSettings = useCallback(async () => {
@@ -228,11 +276,23 @@ export default function App() {
     setVerifierGate(dash.verifierGate);
     setHooks(loadedHooks);
 
+    const relaunch = pendingRelaunchRef.current;
+    const relaunchMatches =
+      relaunch !== null &&
+      (!relaunch.project_root || relaunch.project_root === activeProject.root);
+
     if (loadedSessions.length > 0) {
       const pinnedSet = loadStringSet(PINNED_CHATS_KEY);
       const renamedMap = loadStringMap(RENAMED_CHATS_KEY);
-      const firstSession = loadedSessions[0];
-      const firstLoaded = await fetchProjectSessionMessages(ctx, firstSession.id, 150);
+      const preferredIdx =
+        relaunchMatches && relaunch?.session_id
+          ? Math.max(
+              0,
+              loadedSessions.findIndex((s) => s.id === relaunch.session_id)
+            )
+          : 0;
+      const targetSession = loadedSessions[preferredIdx];
+      const targetLoaded = await fetchProjectSessionMessages(ctx, targetSession.id, 150);
       const mapped: ChatSession[] = loadedSessions.map((s, idx) => {
         const chatKey = `session:${s.id}`;
         const adapter = providerToAdapterKind(s.adapter, s.model);
@@ -243,7 +303,7 @@ export default function App() {
               ? `${s.nick} · ${s.title}`
               : s.nick
             : s.title);
-        const act = idx === 0 ? firstLoaded.activity : undefined;
+        const act = idx === preferredIdx ? targetLoaded.activity : undefined;
         return {
           id: chatKey,
           tabId: nextSessionTabRef.current++,
@@ -255,8 +315,8 @@ export default function App() {
           provider: s.adapter,
           model: s.model || ADAPTER_MODELS[adapter],
           mode: "chat",
-          messages: idx === 0 ? firstLoaded.messages : [],
-          loaded: idx === 0,
+          messages: idx === preferredIdx ? targetLoaded.messages : [],
+          loaded: idx === preferredIdx,
           live: Boolean(s.live),
           running: act ? act.running : Boolean(s.running),
           pinned: pinnedSet.has(chatKey),
@@ -295,24 +355,47 @@ export default function App() {
         return [...merged, ...localOnly];
       });
       setActiveChatId((current) => {
+        if (relaunchMatches && relaunch?.session_id) {
+          return `session:${targetSession.id}`;
+        }
         if (current.startsWith("session:") && loadedSessions.some((s) => `session:${s.id}` === current)) {
           return current;
         }
-        return `session:${firstSession.id}`;
+        return `session:${targetSession.id}`;
       });
-      // Attach the first opened session via CON-249 shared mirroring so TUI & Ultimatool stream live.
-      const firstMapped = mapped[0];
-      if (firstMapped?.sessionId) {
-        void chatAttach(ctx, firstMapped.tabId, firstMapped.sessionId).then((res) => {
-          if (!res.ok || !res.mode) return;
-          setChats((prev) =>
-            prev.map((c) =>
-              c.id === firstMapped.id
-                ? { ...c, syncMode: res.mode, running: res.attached ? true : c.running }
-                : c
-            )
-          );
+      // Attach the target session via CON-249 shared mirroring so TUI & Ultimatool stream live.
+      const targetMapped = mapped[preferredIdx];
+      if (targetMapped?.sessionId) {
+        if (relaunchMatches) {
+          pendingRelaunchRef.current = null;
+        }
+        void chatAttach(ctx, targetMapped.tabId, targetMapped.sessionId).then((res) => {
+          if (res.ok && res.mode) {
+            setChats((prev) =>
+              prev.map((c) =>
+                c.id === targetMapped.id
+                  ? { ...c, syncMode: res.mode, running: res.attached ? true : c.running }
+                  : c
+              )
+            );
+          }
+          if (relaunchMatches && relaunch?.callback_url) {
+            void notifyRelaunchCallback(
+              relaunch.callback_url,
+              "ultimatool-reload",
+              `Harness Ultimatool reloaded and attached session ${targetMapped.sessionId} (${res.mode ?? "ready"}) in ${activeProject.root}`
+            );
+          }
         });
+      }
+    } else if (relaunchMatches) {
+      pendingRelaunchRef.current = null;
+      if (relaunch?.callback_url) {
+        void notifyRelaunchCallback(
+          relaunch.callback_url,
+          "ultimatool-reload",
+          `Harness Ultimatool reloaded and opened project ${activeProject.root}`
+        );
       }
     }
   }, [activeProject, dataDir]);

@@ -98,6 +98,26 @@ async fn verifier_gate_status(ctx: BridgeContext) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn take_relaunch_state(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::take_relaunch_state(&data_dir)
+            .and_then(|s| serde_json::to_value(s).ok())
+            .unwrap_or(Value::Null)
+    })
+    .await
+}
+
+#[tauri::command]
+async fn notify_relaunch_callback(
+    callback_url: String,
+    label: String,
+    text: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::notify_relaunch_callback(&callback_url, &label, &text))
+        .await?
+}
+
+#[tauri::command]
 fn default_data_dir() -> String {
     harness_desktop_bridge::default_data_dir().to_string_lossy().into_owned()
 }
@@ -214,6 +234,8 @@ pub fn run() {
             computer_resume,
             monitors_list,
             verifier_gate_status,
+            take_relaunch_state,
+            notify_relaunch_callback,
             default_data_dir,
             inspect_project,
             project_sessions,

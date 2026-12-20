@@ -58,6 +58,104 @@ impl Tool for Reload {
     }
 }
 
+/// Rebuilds Harness Ultimatool locally from source and hot-swaps only `harness-ultimatool`
+/// (never `multitool-daemon` or other open sessions), auto-reopening this project & session
+/// and waking this conversation via its `callback_url` (CON-251).
+struct UltimatoolReload {
+    client: Client,
+    window: String,
+    tab: u64,
+    root: PathBuf,
+}
+
+impl Tool for UltimatoolReload {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "ultimatool_reload".into(),
+            description: "Rebuild Harness Ultimatool locally from source and hot-swap it without touching multitool-daemon or other sessions, automatically reopening this project and session and sending [callback:ultimatool-reload] when ready (CON-251).".into(),
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "project": {"type": "string", "description": "Optional project root to reopen; defaults to this session's project root."},
+                    "tab": {"type": "string", "description": "Optional Ultimatool tab to restore (chat, updates, journal, mindmaps, flowcharts, games, agents, settings)."},
+                    "theme": {"type": "string", "enum": ["dark", "light", "system"], "description": "Optional theme to restore."},
+                    "no_build": {"type": "boolean", "description": "Skip rebuilding frontend + Tauri binary and immediately relaunch with the handoff file."},
+                    "install_deb": {"type": "boolean", "description": "Also build and install the Linux .deb package."}
+                }
+            }),
+        }
+    }
+
+    fn capabilities(&self, _input: &Value) -> Result<Vec<Capability>, String> {
+        Ok(vec![Capability::Command("rebuild and hot-reload Harness Ultimatool".into())])
+    }
+
+    fn execute<'a>(&'a self, input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        let project = input["project"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.root.clone());
+        let cb_info = self
+            .client
+            .conversation_op(&json!({
+                "window": self.window,
+                "op": "callback_url",
+                "tab": self.tab,
+                "root": project.to_string_lossy(),
+            }))
+            .ok();
+        let session_id = cb_info
+            .as_ref()
+            .and_then(|v| v["session"].as_str())
+            .map(str::to_string);
+        let callback_url = cb_info
+            .as_ref()
+            .and_then(|v| v["url"].as_str())
+            .map(str::to_string);
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => return Box::pin(std::future::ready(ToolOutput::error(format!("locate multitool binary: {e}")))),
+        };
+        let mut cmd = std::process::Command::new(exe);
+        cmd.current_dir(&project)
+            .args(["desktop", "reload", "--project"])
+            .arg(&project);
+        if let Some(ref sid) = session_id {
+            cmd.args(["--session", sid]);
+        }
+        if let Some(ref url) = callback_url {
+            cmd.args(["--callback-url", url]);
+        }
+        if let Some(tab) = input["tab"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--tab", tab]);
+        }
+        if let Some(theme) = input["theme"].as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            cmd.args(["--theme", theme]);
+        }
+        if input["no_build"].as_bool().unwrap_or(false) {
+            cmd.arg("--no-build");
+        }
+        if input["install_deb"].as_bool().unwrap_or(false) {
+            cmd.arg("--install-deb");
+        }
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let answer = match cmd.spawn() {
+            Ok(child) => ToolOutput::ok(format!(
+                "Started detached Harness Ultimatool reload (pid {}, project {}, session {}). You will receive [callback:ultimatool-reload] once the new build opens and attaches (or if the build fails, with the current window untouched).",
+                child.id(),
+                project.display(),
+                session_id.as_deref().unwrap_or("none"),
+            )),
+            Err(error) => ToolOutput::error(format!("failed to spawn multitool desktop reload: {error}")),
+        };
+        Box::pin(std::future::ready(answer))
+    }
+}
+
 /// The agent names itself: the name it goes by above its messages and in the Telegram channel.
 struct SetNick {
     client: Client,
@@ -199,6 +297,7 @@ fn tools_with_env(serving: &Serving, client: Option<Client>, read_env: &dyn Fn(&
             out.push(Rc::new(crate::host_tools::RoomTool { name, client: client.clone(), window: window.clone(), tab: *tab }));
         }
         out.push(Rc::new(Reload { client: client.clone(), window: window.clone(), tab: *tab }));
+        out.push(Rc::new(UltimatoolReload { client: client.clone(), window: window.clone(), tab: *tab, root: PathBuf::from(&serving.root) }));
         out.push(Rc::new(crate::host_tools::ModelList { client: client.clone(), window: window.clone(), tab: *tab }));
         out.push(Rc::new(crate::host_tools::ModelSwitch { client: client.clone(), window: window.clone(), tab: *tab }));
         for name in crate::host_tools::MONITOR_TOOLS {
@@ -249,6 +348,7 @@ fn is_eager_tool(name: &str, in_mode: bool) -> bool {
                 | "callback_check"
                 | "callback_handlers"
                 | "plugins_reload"
+                | "ultimatool_reload"
                 | "model_list"
                 | "model_switch"
                 | "monitor_start"
@@ -465,7 +565,7 @@ mod tests {
         let expected = harness_tools_memory::NAMES
             .into_iter()
             .chain(harness_tools_memory::MORE)
-            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "model_list", "model_switch", "monitor_start", "monitor_stop", "monitor_list", "session_exit", "mode__permission_ask", "mode__ask_user"])
+            .chain(["telegram_send", "debug_contract", "debug_runs", "skill_list", "skill_load", "agent_list", "agent_send", "callback_url", "callback_check", "callback_handlers", "set_nick", "plugins_reload", "ultimatool_reload", "model_list", "model_switch", "monitor_start", "monitor_stop", "monitor_list", "session_exit", "mode__permission_ask", "mode__ask_user"])
             .chain(crate::chrome_tools::CHROME_TOOLS.iter().copied())
             .chain(crate::computer_tools::COMPUTER_TOOLS.iter().copied())
             .chain(crate::skills::WRITE_TOOLS)

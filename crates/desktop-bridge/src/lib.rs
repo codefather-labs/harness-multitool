@@ -7,10 +7,11 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{SocketAddr, TcpListener};
+use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use harness_api::JournalFilter;
 use harness_daemon::client::Client;
@@ -1726,6 +1727,108 @@ pub fn save_clipboard_image(data_dir: &Path, base64_data: &str, ext: &str) -> Re
     Ok(inspect_attachment(&file_path))
 }
 
+/// One-shot handoff payload written by `multitool desktop reload` and consumed atomically by
+/// Harness Ultimatool on startup so a rebuilt desktop binary reopens the exact project, attaches
+/// the active session, restores tab/theme, and wakes the agent via `callback_url` (CON-251).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RelaunchState {
+    #[serde(default)]
+    pub project_root: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub active_tab: Option<String>,
+    #[serde(default)]
+    pub theme: Option<String>,
+    #[serde(default)]
+    pub callback_url: Option<String>,
+    pub created_at_ms: u64,
+}
+
+const RELAUNCH_FILE: &str = "ultimatool-relaunch.json";
+const RELAUNCH_TTL_MS: u64 = 120_000;
+
+fn now_unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+/// Atomically writes `<data_dir>/ultimatool-relaunch.json` for a single upcoming launch (CON-251).
+pub fn write_relaunch_state(data_dir: &Path, state: &RelaunchState) -> Result<PathBuf, String> {
+    std::fs::create_dir_all(data_dir).map_err(|e| format!("create data_dir: {e}"))?;
+    let path = data_dir.join(RELAUNCH_FILE);
+    let tmp = data_dir.join(format!("{RELAUNCH_FILE}.tmp"));
+    let body = serde_json::to_vec_pretty(state).map_err(|e| format!("encode relaunch state: {e}"))?;
+    std::fs::write(&tmp, &body).map_err(|e| format!("write relaunch temp file: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("commit relaunch file: {e}"))?;
+    Ok(path)
+}
+
+/// Atomically reads and removes `<data_dir>/ultimatool-relaunch.json` (CON-251).
+/// Returns `None` if absent, invalid, or older than 120 seconds so normal cold starts remain
+/// 100% zero-auto-scan (CON-246).
+pub fn take_relaunch_state(data_dir: &Path) -> Option<RelaunchState> {
+    let path = data_dir.join(RELAUNCH_FILE);
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    let state: RelaunchState = serde_json::from_str(&raw).ok()?;
+    if state.created_at_ms == 0 {
+        return None;
+    }
+    let age_ms = now_unix_ms().saturating_sub(state.created_at_ms);
+    if age_ms > RELAUNCH_TTL_MS {
+        return None;
+    }
+    Some(state)
+}
+
+/// Posts a JSON notification (`{"uuid", "type": "notification", "label", "text"}`) to a
+/// harness session `callback_url` over HTTP/1.1 without external HTTP client dependencies (CON-251).
+pub fn notify_relaunch_callback(callback_url: &str, label: &str, text: &str) -> Result<Value, String> {
+    let url = callback_url.trim();
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("unsupported callback_url scheme (expected http://): {url}"))?;
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let addr = authority
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve callback host {authority}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("no address for callback host {authority}"))?;
+    let seq = WINDOW_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let uuid = format!("ultimatool-reload-{}-{seq}", now_unix_ms());
+    let payload = serde_json::to_string(&json!({
+        "uuid": uuid,
+        "type": "notification",
+        "label": label,
+        "text": text,
+    }))
+    .map_err(|e| format!("encode callback payload: {e}"))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("connect callback {authority}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write callback request: {e}"))?;
+    let mut resp = String::new();
+    let _ = stream.read_to_string(&mut resp);
+    let status_line = resp.lines().next().unwrap_or_default().to_string();
+    let ok = status_line.contains(" 200 ") || status_line.contains(" 201 ") || status_line.contains(" 202 ");
+    Ok(json!({
+        "ok": ok,
+        "status": status_line,
+    }))
+}
+
 /// Attaches Ultimatool's persistent daemon window to `session_id` on `tab_id` with
 /// `shared: true` (CON-249) so both `multitool` (TUI) and Harness Ultimatool stream live events
 /// and co-edit the same conversation simultaneously. Falls back gracefully to `live_elsewhere` on
@@ -3231,6 +3334,57 @@ mod tests {
 
         reset_desktop_window(&ctx);
         drop(daemon);
+    }
+
+    #[test]
+    fn relaunch_state_roundtrip_one_shot_and_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        // Absent file returns None (preserves CON-246 zero-auto-scan).
+        assert!(take_relaunch_state(dir.path()).is_none());
+
+        // Fresh state roundtrips once and is atomically deleted.
+        let fresh = RelaunchState {
+            project_root: Some("/workspace/demo".into()),
+            session_id: Some("sess-42".into()),
+            active_tab: Some("chat".into()),
+            theme: Some("dark".into()),
+            callback_url: Some("http://127.0.0.1:40725/callback/abc".into()),
+            created_at_ms: now_unix_ms(),
+        };
+        let written = write_relaunch_state(dir.path(), &fresh).unwrap();
+        assert!(written.exists());
+        let taken = take_relaunch_state(dir.path()).expect("fresh handoff must be returned");
+        assert_eq!(taken, fresh);
+        assert!(!written.exists(), "handoff file must be removed after consume");
+        assert!(take_relaunch_state(dir.path()).is_none(), "second consume must return None");
+
+        // Expired state (> 120s) is rejected and still cleaned up.
+        let stale = RelaunchState {
+            created_at_ms: now_unix_ms().saturating_sub(RELAUNCH_TTL_MS + 10_000),
+            ..fresh.clone()
+        };
+        let stale_path = write_relaunch_state(dir.path(), &stale).unwrap();
+        assert!(take_relaunch_state(dir.path()).is_none());
+        assert!(!stale_path.exists());
+
+        // notify_relaunch_callback delivers valid JSON notification over loopback HTTP/1.1.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+            req
+        });
+        let url = format!("http://{addr}/callback/test-uuid");
+        let res = notify_relaunch_callback(&url, "ultimatool-reload", "reloaded ok").unwrap();
+        assert_eq!(res["ok"], true, "{res}");
+        let raw_req = server.join().unwrap();
+        assert!(raw_req.starts_with("POST /callback/test-uuid HTTP/1.1"), "{raw_req}");
+        assert!(raw_req.contains("\"label\":\"ultimatool-reload\""), "{raw_req}");
+        assert!(raw_req.contains("\"text\":\"reloaded ok\""), "{raw_req}");
     }
 
     /// Manual live E2E test against the host's real running `multitool-daemon` (CON-247 L3).

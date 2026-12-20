@@ -722,6 +722,36 @@ export async function saveClipboardImage(
   };
 }
 
+export interface RelaunchState {
+  project_root?: string | null;
+  session_id?: string | null;
+  active_tab?: string | null;
+  theme?: string | null;
+  callback_url?: string | null;
+  created_at_ms: number;
+}
+
+export async function takeRelaunchState(dataDir: string): Promise<RelaunchState | null> {
+  if (!dataDir) return null;
+  const raw = await invokeBridge<RelaunchState | null>("take_relaunch_state", { dataDir });
+  if (!raw || typeof raw !== "object" || !raw.created_at_ms) return null;
+  return raw;
+}
+
+export async function notifyRelaunchCallback(
+  callbackUrl: string,
+  label: string,
+  text: string
+): Promise<boolean> {
+  if (!callbackUrl) return false;
+  const raw = await invokeBridge<{ ok?: boolean }>("notify_relaunch_callback", {
+    callbackUrl,
+    label,
+    text,
+  });
+  return Boolean(raw?.ok);
+}
+
 let nextLocalTabId = 1;
 
 export function createEmptyChat(projectRoot?: string, adapter: AdapterKind = "Antigravity", model?: string): ChatSession {

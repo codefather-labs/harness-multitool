@@ -437,6 +437,32 @@ enum DesktopAction {
         #[arg(long)]
         set: Option<String>,
     },
+    /// Rebuild Harness Ultimatool locally from source, write the one-shot relaunch handoff
+    /// (`ultimatool-relaunch.json`), swap only `harness-ultimatool` (never `multitool-daemon`
+    /// or other sessions), and auto-reopen the project + session (CON-251).
+    Reload {
+        /// Project folder to auto-open after relaunch (defaults to current working directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+        /// Session id to auto-select and attach via CON-249 shared mirroring.
+        #[arg(long)]
+        session: Option<String>,
+        /// Active tab to restore after relaunch (chat, updates, journal, mindmaps, flowcharts, games, agents, settings).
+        #[arg(long)]
+        tab: Option<String>,
+        /// Theme to restore after relaunch (dark, light, system).
+        #[arg(long)]
+        theme: Option<String>,
+        /// Optional harness session callback URL notified on reload completion or build failure.
+        #[arg(long)]
+        callback_url: Option<String>,
+        /// Skip rebuilding frontend + Tauri binary and immediately relaunch with the handoff file.
+        #[arg(long, default_value_t = false)]
+        no_build: bool,
+        /// Also build and install the Linux `.deb` package (`npx tauri build --bundles deb` + `sudo -n dpkg -i`).
+        #[arg(long, default_value_t = false)]
+        install_deb: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1238,6 +1264,20 @@ fn main() -> Result<()> {
             }
             println!("{resp_body}");
             Ok(())
+        }
+        Command::Desktop {
+            action:
+                DesktopAction::Reload {
+                    project,
+                    session,
+                    tab,
+                    theme,
+                    callback_url,
+                    no_build,
+                    install_deb,
+                },
+        } => {
+            run_desktop_reload(project, session, tab, theme, callback_url, no_build, install_deb)
         }
         Command::Run { prompt, yes, verify, task, plan, step_debug } => {
             let ran = run_once(&prompt, yes, plan, step_debug, (task || !verify.is_empty()).then_some(verify));
@@ -6304,6 +6344,224 @@ fn graphics_terminal() -> bool {
         || ["WezTerm", "ghostty", "iTerm.app", "rio"].contains(&program.as_str())
 }
 
+fn post_reload_callback(callback_url: Option<&str>, label: &str, text: &str) {
+    use std::io::{Read, Write};
+    use std::net::{TcpStream, ToSocketAddrs};
+    let Some(url) = callback_url.map(str::trim).filter(|u| !u.is_empty()) else {
+        return;
+    };
+    let Some(rest) = url.strip_prefix("http://") else {
+        return;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let Ok(mut addrs) = authority.to_socket_addrs() else {
+        return;
+    };
+    let Some(addr) = addrs.next() else {
+        return;
+    };
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let payload = serde_json::json!({
+        "uuid": format!("ultimatool-reload-cli-{ts}-{}", std::process::id()),
+        "type": "notification",
+        "label": label,
+        "text": text,
+    })
+    .to_string();
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    );
+    if let Ok(mut stream) = TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(2)) {
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(2)));
+        let _ = stream.write_all(req.as_bytes());
+        let mut sink = [0u8; 512];
+        let _ = stream.read(&mut sink);
+    }
+}
+
+fn run_desktop_reload(
+    project: Option<PathBuf>,
+    session: Option<String>,
+    tab: Option<String>,
+    theme: Option<String>,
+    callback_url: Option<String>,
+    no_build: bool,
+    install_deb: bool,
+) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project_root = match project {
+        Some(p) if p.is_absolute() => p,
+        Some(p) => cwd.join(p),
+        None => cwd.clone(),
+    };
+    let repo_root = git_toplevel(&project_root).unwrap_or_else(|| project_root.clone());
+    let app_dir = repo_root.join("apps/ultimatool");
+    let data_dir = config::data_dir()?;
+
+    if !no_build {
+        if !app_dir.join("package.json").is_file() {
+            let msg = format!("Harness Ultimatool source not found at {}", app_dir.display());
+            post_reload_callback(callback_url.as_deref(), "ultimatool-reload", &format!("BUILD FAILED: {msg}"));
+            bail!("{msg}");
+        }
+        let npm_bin = if cfg!(windows) { "npm.cmd" } else { "npm" };
+        let web_out = std::process::Command::new(npm_bin)
+            .current_dir(&app_dir)
+            .args(["run", "build"])
+            .output()
+            .with_context(|| "failed to run npm run build")?;
+        if !web_out.status.success() {
+            let stderr = String::from_utf8_lossy(&web_out.stderr);
+            let snippet: String = stderr.chars().take(600).collect();
+            let msg = format!("npm run build failed ({}): {}", web_out.status, snippet.trim());
+            post_reload_callback(callback_url.as_deref(), "ultimatool-reload", &format!("BUILD FAILED (current window kept alive): {msg}"));
+            bail!("{msg}");
+        }
+
+        if install_deb {
+            let npx_bin = if cfg!(windows) { "npx.cmd" } else { "npx" };
+            let deb_out = std::process::Command::new(npx_bin)
+                .current_dir(&app_dir)
+                .args(["tauri", "build", "--bundles", "deb"])
+                .output()
+                .with_context(|| "failed to run npx tauri build --bundles deb")?;
+            if !deb_out.status.success() {
+                let stderr = String::from_utf8_lossy(&deb_out.stderr);
+                let snippet: String = stderr.chars().take(600).collect();
+                let msg = format!("tauri deb build failed ({}): {}", deb_out.status, snippet.trim());
+                post_reload_callback(callback_url.as_deref(), "ultimatool-reload", &format!("BUILD FAILED (current window kept alive): {msg}"));
+                bail!("{msg}");
+            }
+            let deb_dir = app_dir.join("src-tauri/target/release/bundle/deb");
+            let mut debs: Vec<PathBuf> = std::fs::read_dir(&deb_dir)
+                .with_context(|| format!("read {}", deb_dir.display()))?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("deb"))
+                .collect();
+            debs.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+            let Some(newest_deb) = debs.pop() else {
+                let msg = format!("no .deb produced in {}", deb_dir.display());
+                post_reload_callback(callback_url.as_deref(), "ultimatool-reload", &format!("BUILD FAILED: {msg}"));
+                bail!("{msg}");
+            };
+            let inst = std::process::Command::new("sudo")
+                .args(["-n", "dpkg", "-i"])
+                .arg(&newest_deb)
+                .output()
+                .with_context(|| "failed to run sudo -n dpkg -i")?;
+            if !inst.status.success() {
+                let stderr = String::from_utf8_lossy(&inst.stderr);
+                let msg = format!("dpkg -i failed ({}): {}", inst.status, stderr.trim());
+                post_reload_callback(callback_url.as_deref(), "ultimatool-reload", &format!("INSTALL FAILED (current window kept alive): {msg}"));
+                bail!("{msg}");
+            }
+        } else {
+            let manifest = app_dir.join("src-tauri/Cargo.toml");
+            let cargo_out = std::process::Command::new("cargo")
+                .args(["build", "--manifest-path"])
+                .arg(&manifest)
+                .arg("--release")
+                .output()
+                .with_context(|| "failed to run cargo build --release for Ultimatool")?;
+            if !cargo_out.status.success() {
+                let stderr = String::from_utf8_lossy(&cargo_out.stderr);
+                let hint = if stderr.contains("glib-2.0") || stderr.contains("webkit2gtk") {
+                    " (hint: install Linux Tauri dev deps: sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf)"
+                } else {
+                    ""
+                };
+                let snippet: String = stderr.chars().take(600).collect();
+                let msg = format!("cargo build --release failed ({}): {}{hint}", cargo_out.status, snippet.trim());
+                post_reload_callback(callback_url.as_deref(), "ultimatool-reload", &format!("BUILD FAILED (current window kept alive): {msg}"));
+                bail!("{msg}");
+            }
+        }
+    }
+
+    // Write one-shot relaunch handoff atomically (CON-251).
+    std::fs::create_dir_all(&data_dir)?;
+    let created_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64);
+    let handoff = serde_json::json!({
+        "project_root": project_root.to_string_lossy(),
+        "session_id": session,
+        "active_tab": tab,
+        "theme": theme,
+        "callback_url": callback_url,
+        "created_at_ms": created_at_ms,
+    });
+    let handoff_path = data_dir.join("ultimatool-relaunch.json");
+    let handoff_tmp = data_dir.join("ultimatool-relaunch.json.tmp");
+    std::fs::write(&handoff_tmp, serde_json::to_vec_pretty(&handoff)?)?;
+    std::fs::rename(&handoff_tmp, &handoff_path)?;
+
+    // Resolve target binary: installed /usr/bin/harness-ultimatool when --install-deb,
+    // otherwise prefer freshly built local release binary, falling back to system binary.
+    let local_bin_name = if cfg!(windows) { "harness-ultimatool.exe" } else { "harness-ultimatool" };
+    let local_release_bin = app_dir.join("src-tauri/target/release").join(local_bin_name);
+    let system_bin = PathBuf::from("/usr/bin/harness-ultimatool");
+    let bin = if install_deb && system_bin.is_file() {
+        system_bin
+    } else if local_release_bin.is_file() {
+        local_release_bin
+    } else if system_bin.is_file() {
+        system_bin
+    } else {
+        PathBuf::from(local_bin_name)
+    };
+
+    // Stop ONLY harness-ultimatool (never multitool-daemon or other sessions).
+    #[cfg(unix)]
+    {
+        let _ = std::process::Command::new("pkill")
+            .args(["-x", "harness-ultimatool"])
+            .status();
+        for _ in 0..15 {
+            let still = std::process::Command::new("pgrep")
+                .args(["-x", "harness-ultimatool"])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !still {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/IM", "harness-ultimatool.exe", "/F"])
+            .status();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+    }
+
+    let child = std::process::Command::new(&bin)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .with_context(|| format!("failed to launch {}", bin.display()))?;
+    println!(
+        "Harness Ultimatool relaunched (pid={}, bin={}, handoff={})",
+        child.id(),
+        bin.display(),
+        handoff_path.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod withdraw_tests {
     use super::*;
@@ -6390,6 +6648,46 @@ mod withdraw_tests {
             Some(Command::Desktop {
                 action: DesktopAction::State { port: 40729, set: Some(_), .. }
             })
+        ));
+    }
+
+    #[test]
+    fn desktop_reload_parses_flags() {
+        let rel = Cli::try_parse_from([
+            "multitool",
+            "desktop",
+            "reload",
+            "--project",
+            "/workspace/demo",
+            "--session",
+            "sess-123",
+            "--tab",
+            "flowcharts",
+            "--theme",
+            "light",
+            "--callback-url",
+            "http://127.0.0.1:40725/callback/abc",
+            "--no-build",
+            "--install-deb",
+        ])
+        .expect("desktop reload parses all flags");
+        assert!(matches!(
+            rel.command,
+            Some(Command::Desktop {
+                action: DesktopAction::Reload {
+                    project: Some(ref p),
+                    session: Some(ref s),
+                    tab: Some(ref t),
+                    theme: Some(ref th),
+                    callback_url: Some(ref cb),
+                    no_build: true,
+                    install_deb: true,
+                }
+            }) if p == std::path::Path::new("/workspace/demo")
+                && s == "sess-123"
+                && t == "flowcharts"
+                && th == "light"
+                && cb == "http://127.0.0.1:40725/callback/abc"
         ));
     }
 
