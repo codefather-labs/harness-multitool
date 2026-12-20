@@ -1372,9 +1372,91 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
     })
 }
 
+/// Bundled up-to-date `project.html` (with `embed=shell` & `postMessage` tab/theme sync) so
+/// Harness Ultimatool NEVER shows duplicate tabs even if the user's running `multitool-daemon`
+/// has not yet been restarted after an upgrade.
+const BUNDLED_PROJECT_HTML: &str = include_str!("../../daemon/src/project.html");
+
+static DASHBOARD_PROXIES: OnceLock<Mutex<HashMap<u16, u16>>> = OnceLock::new();
+
+fn ensure_dashboard_proxy(daemon_port: u16) -> Option<u16> {
+    let map = DASHBOARD_PROXIES.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(&local_port) = map.lock().expect("dashboard proxies").get(&daemon_port) {
+        return Some(local_port);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    let local_port = listener.local_addr().ok()?.port();
+    map.lock().expect("dashboard proxies").insert(daemon_port, local_port);
+
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            std::thread::spawn(move || handle_dashboard_proxy_conn(stream, daemon_port));
+        }
+    });
+    Some(local_port)
+}
+
+fn is_dashboard_html_request(first_line: &str) -> bool {
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let target = parts.next().unwrap_or_default();
+    if method != "GET" {
+        return false;
+    }
+    let path = target.split('?').next().unwrap_or(target);
+    let Some(rest) = path.strip_prefix("/dashboard/project/") else {
+        return false;
+    };
+    !rest.is_empty() && !rest.trim_end_matches('/').contains('/')
+}
+
+fn handle_dashboard_proxy_conn(mut client: std::net::TcpStream, daemon_port: u16) {
+    let mut head = Vec::with_capacity(2048);
+    let mut buf = [0u8; 2048];
+    loop {
+        let Ok(n) = client.read(&mut buf) else { return };
+        if n == 0 {
+            return;
+        }
+        head.extend_from_slice(&buf[..n]);
+        if head.windows(4).any(|w| w == b"\r\n\r\n") || head.len() > 32 * 1024 {
+            break;
+        }
+    }
+    let head_str = String::from_utf8_lossy(&head);
+    let first_line = head_str.lines().next().unwrap_or_default();
+    if is_dashboard_html_request(first_line) {
+        let body = BUNDLED_PROJECT_HTML.as_bytes();
+        let resp_head = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/html; charset=utf-8\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _ = client.write_all(resp_head.as_bytes());
+        let _ = client.write_all(body);
+        return;
+    }
+
+    let Ok(mut upstream) = std::net::TcpStream::connect(("127.0.0.1", daemon_port)) else {
+        let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+        return;
+    };
+    if upstream.write_all(&head).is_err() {
+        return;
+    }
+    let Ok(mut client_r) = client.try_clone() else { return };
+    let Ok(mut upstream_w) = upstream.try_clone() else { return };
+    let t = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut client_r, &mut upstream_w);
+        let _ = upstream_w.shutdown(std::net::Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut upstream, &mut client);
+    let _ = client.shutdown(std::net::Shutdown::Write);
+    let _ = t.join();
+}
+
 /// Returns the authenticated local HTTP URL of the real `multitool-daemon` Project Dashboard
-/// (`http://127.0.0.1:<port>/dashboard/project/<pid>?token=<token>`, CON-206) for `ctx.root`,
-/// registering `ctx.root` with the daemon first so `project_by_id` resolves immediately.
+/// served through Ultimatool's same-origin shell proxy (`embed=shell` guaranteed even against
+/// older running daemons), registering `ctx.root` with the daemon first so `project_by_id` resolves.
 pub fn project_dashboard_url(ctx: &BridgeContext) -> Value {
     let Some(client) = Client::find(&ctx.data_dir) else {
         return json!({ "connected": false, "url": null });
@@ -1405,7 +1487,7 @@ pub fn project_dashboard_url(ctx: &BridgeContext) -> Value {
             .and_then(|u| u.rsplit(':').next())
             .and_then(|p| p.trim_end_matches('/').parse::<u64>().ok())
     });
-    let Some(port) = port else {
+    let Some(port) = port.and_then(|p| u16::try_from(p).ok()) else {
         return json!({ "connected": true, "url": null });
     };
 
@@ -1416,11 +1498,12 @@ pub fn project_dashboard_url(ctx: &BridgeContext) -> Value {
         .or_else(|| addr_json["token"].as_str().map(str::to_string))
         .unwrap_or_default();
 
+    let serve_port = ensure_dashboard_proxy(port).unwrap_or(port);
     let pid = harness_daemon::project_dash::id_of_folder(&ctx.data_dir, &root_s);
     let url = if token.is_empty() {
-        format!("http://127.0.0.1:{port}/dashboard/project/{pid}")
+        format!("http://127.0.0.1:{serve_port}/dashboard/project/{pid}")
     } else {
-        format!("http://127.0.0.1:{port}/dashboard/project/{pid}?token={token}")
+        format!("http://127.0.0.1:{serve_port}/dashboard/project/{pid}?token={token}")
     };
     json!({
         "connected": true,

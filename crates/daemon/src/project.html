@@ -577,6 +577,13 @@ window.addEventListener("message", (ev) => {
     try { localStorage.setItem("mt-theme", msg.theme); } catch (e) {}
     themeFrames(msg.theme);
     try { updates.wake(); graph.wake(); } catch (e) {}
+  } else if (msg.type === "ultimatool:visible") {
+    if (msg.visible) {
+      if (tab === "updates") { try { updates.resize(); updates.wake(); } catch (e) {} }
+      if (tab === "mindmaps") { try { graph.resize(); graph.wake(); } catch (e) {} }
+    } else {
+      try { if (typeof updates.pause === "function") updates.pause(); } catch (e) {}
+    }
   }
 });
 function counts() {

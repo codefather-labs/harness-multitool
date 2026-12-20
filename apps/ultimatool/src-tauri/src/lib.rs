@@ -1,64 +1,80 @@
 //! Thin Tauri v2 native shell for **Harness Ultimatool** (CON-243).
 //! Delegates 100% of business logic to `harness-desktop-bridge` (zero duplicated logic).
+//! Every I/O and daemon RPC command runs off the UI thread via `spawn_blocking` so the
+//! WebView stays 60fps responsive at all times.
 
 use std::path::PathBuf;
 
 use harness_desktop_bridge::{BridgeContext, ChatSendRequest, CreateHookRequest};
 use serde_json::Value;
 
-#[tauri::command]
-fn daemon_status(data_dir: PathBuf) -> Value {
-    harness_desktop_bridge::daemon_status(&data_dir)
+async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(f)
+        .await
+        .map_err(|e| format!("background task failed: {e}"))
 }
 
 #[tauri::command]
-fn project_dashboard_snapshot(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::project_dashboard_snapshot(&ctx)
+async fn daemon_status(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::daemon_status(&data_dir)).await
 }
 
 #[tauri::command]
-fn graph_snapshot(ctx: BridgeContext, map_id: Option<u64>, query: Option<String>, also: Option<Vec<String>>) -> Value {
-    harness_desktop_bridge::graph_snapshot(&ctx, map_id, query.as_deref(), also.unwrap_or_default())
+async fn project_dashboard_snapshot(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_dashboard_snapshot(&ctx)).await
 }
 
 #[tauri::command]
-fn hooks_list(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::hooks_list(&ctx)
+async fn graph_snapshot(
+    ctx: BridgeContext,
+    map_id: Option<u64>,
+    query: Option<String>,
+    also: Option<Vec<String>>,
+) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::graph_snapshot(&ctx, map_id, query.as_deref(), also.unwrap_or_default())
+    })
+    .await
 }
 
 #[tauri::command]
-fn hooks_create(ctx: BridgeContext, req: CreateHookRequest) -> Result<Value, String> {
-    harness_desktop_bridge::hooks_create(&ctx, req)
+async fn hooks_list(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::hooks_list(&ctx)).await
 }
 
 #[tauri::command]
-fn hooks_delete(ctx: BridgeContext, name: String, scope: String) -> Result<Value, String> {
-    harness_desktop_bridge::hooks_delete(&ctx, &name, &scope)
+async fn hooks_create(ctx: BridgeContext, req: CreateHookRequest) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::hooks_create(&ctx, req)).await?
 }
 
 #[tauri::command]
-fn protocols_list(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::protocols_list(&ctx)
+async fn hooks_delete(ctx: BridgeContext, name: String, scope: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::hooks_delete(&ctx, &name, &scope)).await?
 }
 
 #[tauri::command]
-fn session_op(data_dir: PathBuf, op: Value) -> Result<Value, String> {
-    harness_desktop_bridge::session_op(&data_dir, &op)
+async fn protocols_list(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::protocols_list(&ctx)).await
 }
 
 #[tauri::command]
-fn chrome_status(data_dir: PathBuf) -> Value {
-    harness_desktop_bridge::chrome_status(&data_dir)
+async fn session_op(data_dir: PathBuf, op: Value) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::session_op(&data_dir, &op)).await?
 }
 
 #[tauri::command]
-fn monitors_list(data_dir: PathBuf) -> Value {
-    harness_desktop_bridge::monitors_list(&data_dir)
+async fn chrome_status(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chrome_status(&data_dir)).await
 }
 
 #[tauri::command]
-fn verifier_gate_status(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::verifier_gate_status(&ctx)
+async fn monitors_list(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::monitors_list(&data_dir)).await
+}
+
+#[tauri::command]
+async fn verifier_gate_status(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::verifier_gate_status(&ctx)).await
 }
 
 #[tauri::command]
@@ -67,58 +83,62 @@ fn default_data_dir() -> String {
 }
 
 #[tauri::command]
-fn inspect_project(root: PathBuf) -> Value {
-    harness_desktop_bridge::inspect_project(&root)
+async fn inspect_project(root: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::inspect_project(&root)).await
 }
 
 #[tauri::command]
-fn project_sessions(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::project_sessions(&ctx)
+async fn project_sessions(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_sessions(&ctx)).await
 }
 
 #[tauri::command]
-fn project_session_messages(ctx: BridgeContext, session_id: String, limit: Option<usize>) -> Value {
-    harness_desktop_bridge::project_session_messages(&ctx, &session_id, limit.unwrap_or(150))
+async fn project_session_messages(
+    ctx: BridgeContext,
+    session_id: String,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_session_messages(&ctx, &session_id, limit.unwrap_or(150))).await
 }
 
 #[tauri::command]
-fn live_sessions(data_dir: PathBuf) -> Value {
-    harness_desktop_bridge::live_sessions(&data_dir)
+async fn live_sessions(data_dir: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::live_sessions(&data_dir)).await
 }
 
 #[tauri::command]
-fn authorized_models(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::authorized_models(&ctx)
+async fn authorized_models(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::authorized_models(&ctx)).await
 }
 
 #[tauri::command]
-fn chat_send(ctx: BridgeContext, req: ChatSendRequest) -> Result<Value, String> {
-    harness_desktop_bridge::chat_send(&ctx, req)
+async fn chat_send(ctx: BridgeContext, req: ChatSendRequest) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_send(&ctx, req)).await?
 }
 
 #[tauri::command]
-fn chat_stop(ctx: BridgeContext, tab_id: u64) -> Result<Value, String> {
-    harness_desktop_bridge::chat_stop(&ctx, tab_id)
+async fn chat_stop(ctx: BridgeContext, tab_id: u64) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_stop(&ctx, tab_id)).await?
 }
 
 #[tauri::command]
-fn chat_answer(ctx: BridgeContext, tab_id: u64, answer: String) -> Result<Value, String> {
-    harness_desktop_bridge::chat_answer(&ctx, tab_id, &answer)
+async fn chat_answer(ctx: BridgeContext, tab_id: u64, answer: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_answer(&ctx, tab_id, &answer)).await?
 }
 
 #[tauri::command]
-fn chat_poll_events(ctx: BridgeContext, after_seq: u64) -> Value {
-    harness_desktop_bridge::chat_poll_events(&ctx, after_seq)
+async fn chat_poll_events(ctx: BridgeContext, after_seq: u64) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_poll_events(&ctx, after_seq)).await
 }
 
 #[tauri::command]
-fn settings_snapshot(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::settings_snapshot(&ctx)
+async fn settings_snapshot(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::settings_snapshot(&ctx)).await
 }
 
 #[tauri::command]
-fn project_dashboard_url(ctx: BridgeContext) -> Value {
-    harness_desktop_bridge::project_dashboard_url(&ctx)
+async fn project_dashboard_url(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_dashboard_url(&ctx)).await
 }
 
 #[tauri::command]

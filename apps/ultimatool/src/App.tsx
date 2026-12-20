@@ -102,6 +102,8 @@ export default function App() {
   const [journal, setJournal] = useState<JournalItem[]>([]);
   const [verifierGate, setVerifierGate] = useState<VerifierGateStatus | undefined>(undefined);
   const [dashboardUrl, setDashboardUrl] = useState<string | null>(null);
+  const [dashboardMounted, setDashboardMounted] = useState<boolean>(false);
+  const [initialDashTab, setInitialDashTab] = useState<DashboardTab>("updates");
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
   const dashFrameRef = useRef<HTMLIFrameElement | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
@@ -130,6 +132,7 @@ export default function App() {
     };
   }, []);
 
+  // Load live settings snapshot lazily when Settings view is active.
   const refreshSettings = useCallback(async () => {
     if (!dataDir) return;
     const root = activeProject?.root || ".";
@@ -138,8 +141,15 @@ export default function App() {
   }, [dataDir, activeProject]);
 
   useEffect(() => {
-    void refreshSettings();
-  }, [refreshSettings]);
+    if (view === "settings") {
+      void refreshSettings();
+    }
+  }, [view, refreshSettings]);
+
+  // Reset lazy dashboard mount when active project changes.
+  useEffect(() => {
+    setDashboardMounted(false);
+  }, [activeProject?.root]);
 
   const refreshProjectData = useCallback(async () => {
     if (!activeProject || !dataDir) {
@@ -149,22 +159,18 @@ export default function App() {
       return;
     }
     const ctx = { data_dir: dataDir, root: activeProject.root };
-    const [dash, loadedHooks, loadedSessions, authModels, liveDashUrl, liveSettings] = await Promise.all([
+    const [dash, loadedHooks, loadedSessions, authModels, liveDashUrl] = await Promise.all([
       fetchDashboardSnapshot(ctx),
       fetchHooks(ctx),
       fetchProjectSessions(ctx),
       fetchAuthorizedModels(ctx),
       fetchProjectDashboardUrl(ctx),
-      fetchSettingsSnapshot(ctx),
     ]);
     setDaemon((prev) => ({ ...prev, connected: dash.connected || authModels.connected }));
     if (authModels.adapters.length > 0) {
       setAuthorizedAdapters(authModels.adapters);
     }
     setDashboardUrl(liveDashUrl);
-    if (liveSettings) {
-      setSettingsSnapshot(liveSettings);
-    }
     setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
     setVerifierGate(dash.verifierGate);
     setHooks(loadedHooks);
@@ -261,17 +267,22 @@ export default function App() {
         }
       });
     }
+    const toastId = `proj-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    const toastTitle = `Opened ${proj.name}`;
     setToasts((prev) => [
-      ...prev,
+      ...prev.filter((t) => t.title !== toastTitle).slice(-2),
       {
-        id: `proj-${Date.now()}`,
+        id: toastId,
         kind: "system",
-        title: `Opened ${proj.name}`,
+        title: toastTitle,
         text: proj.has_harness
           ? "Connected via shared .harness project contract."
           : "Opened folder (no .harness directory yet).",
       },
     ]);
+    setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== toastId));
+    }, 3500);
   };
 
   const handleOpenProject = async () => {
@@ -560,14 +571,20 @@ export default function App() {
     setHooks((prev) => prev.filter((h) => !(h.name === name && h.scope === scope)));
   };
 
-  // Sync active dashboard tab & Dark/Light theme into the persistent live dashboard iframe instantly (0ms, no reload).
+  // Lazily mount the live dashboard iframe on first dashboard tab click, and sync tab + visibility + theme (0ms).
   useEffect(() => {
+    if (isDashboardTab(view) && !dashboardMounted) {
+      setInitialDashTab(view);
+      setDashboardMounted(true);
+    }
     const win = dashFrameRef.current?.contentWindow;
     if (!win) return;
-    if (isDashboardTab(view)) {
+    const visible = isDashboardTab(view);
+    win.postMessage({ type: "ultimatool:visible", visible }, "*");
+    if (visible) {
       win.postMessage({ type: "ultimatool:tab", tab: view }, "*");
     }
-  }, [view]);
+  }, [view, dashboardMounted]);
 
   useEffect(() => {
     const win = dashFrameRef.current?.contentWindow;
@@ -577,7 +594,7 @@ export default function App() {
 
   const activeDashboardMeta = DASHBOARD_TABS.find((t) => t.id === view);
   const embeddedDashboardSrc = dashboardUrl
-    ? `${dashboardUrl}${dashboardUrl.includes("?") ? "&" : "?"}embed=shell&tab=updates&theme=${resolved}`
+    ? `${dashboardUrl}${dashboardUrl.includes("?") ? "&" : "?"}embed=shell&tab=${initialDashTab}&theme=${resolved}`
     : null;
 
   return (
@@ -676,8 +693,8 @@ export default function App() {
           />
         )}
 
-        {/* Persistent Live Multitool Dashboard (all 6 tabs: Updates 3D Graph, Journal, Mind maps, Flowcharts, Games, Agents) */}
-        {activeProject && embeddedDashboardSrc && (
+        {/* Lazy-Mounted Persistent Live Multitool Dashboard (all 6 tabs: Updates 3D Graph, Journal, Mind maps, Flowcharts, Games, Agents) */}
+        {activeProject && embeddedDashboardSrc && dashboardMounted && (
           <main
             style={{
               flex: 1,

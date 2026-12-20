@@ -13,7 +13,7 @@ export function Notifications({ toasts, onDismiss }: Props) {
       style={{
         position: "fixed",
         right: 16,
-        bottom: 16,
+        top: 52,
         display: "flex",
         flexDirection: "column",
         gap: 8,
