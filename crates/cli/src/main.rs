@@ -6468,7 +6468,7 @@ fn run_desktop_reload(
             let cargo_out = std::process::Command::new("cargo")
                 .args(["build", "--manifest-path"])
                 .arg(&manifest)
-                .arg("--release")
+                .args(["--release", "--features", "custom-protocol"])
                 .output()
                 .with_context(|| "failed to run cargo build --release for Ultimatool")?;
             if !cargo_out.status.success() {
@@ -6523,11 +6523,11 @@ fn run_desktop_reload(
     #[cfg(unix)]
     {
         let _ = std::process::Command::new("pkill")
-            .args(["-x", "harness-ultimatool"])
+            .args(["-f", "/harness-ultimatool$"])
             .status();
         for _ in 0..15 {
             let still = std::process::Command::new("pgrep")
-                .args(["-x", "harness-ultimatool"])
+                .args(["-f", "/harness-ultimatool$"])
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .status()
