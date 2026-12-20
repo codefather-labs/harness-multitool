@@ -142,6 +142,26 @@ async fn project_dashboard_url(ctx: BridgeContext) -> Result<Value, String> {
 }
 
 #[tauri::command]
+async fn save_clipboard_image(
+    data_dir: PathBuf,
+    base64_data: String,
+    ext: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::save_clipboard_image(&data_dir, &base64_data, &ext)).await?
+}
+
+#[tauri::command]
+fn pick_attachments() -> Vec<Value> {
+    rfd::FileDialog::new()
+        .set_title("Attach Images or Files")
+        .pick_files()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| harness_desktop_bridge::inspect_attachment(&p))
+        .collect()
+}
+
+#[tauri::command]
 fn pick_project_folder() -> Option<Value> {
     let picked = rfd::FileDialog::new()
         .set_title("Open Project Folder (.harness or any directory)")
@@ -177,6 +197,8 @@ pub fn run() {
             chat_poll_events,
             settings_snapshot,
             project_dashboard_url,
+            save_clipboard_image,
+            pick_attachments,
             pick_project_folder,
         ])
         .run(tauri::generate_context!())

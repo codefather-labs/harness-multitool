@@ -262,4 +262,171 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.click(screen.getByRole("button", { name: /allow once/i }));
     expect(answers).toContain("once");
   });
+
+  it("renders expandable tool cards, framed hook/callback cards, collapsible thinking, live activity & sidebar search/pin/rename", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/rich-app",
+            name: "rich-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: true,
+            has_hooks: true,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 1, active_monitors: 1 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium"] }] };
+        case "project_sessions":
+          return {
+            sessions: [
+              {
+                id: "rich-s1",
+                title: "Debug auth flow",
+                nick: "arch",
+                adapter: "agy",
+                model: "gemini-4-neon-medium",
+                live: true,
+                running: true,
+                last_ms: Date.now(),
+                size_bytes: 4096,
+              },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "rich-s1",
+            messages: [
+              { id: "h-1", role: "hook", point: "SessionStart", label: "workflow-spec", outcome: "reminder", content: "Read agent_workflow.md" },
+              { id: "u-1", role: "user", content: "Inspect auth.rs", at_ms: Date.now() },
+              {
+                id: "t-c1",
+                call_id: "c1",
+                role: "tool",
+                label: "flowchart_add",
+                content: "Step 1",
+                input: '{"map": 321, "text": "Step 1"}',
+                output: "node added",
+                status: "done",
+                map_tab: "flowcharts",
+                map_id: 321,
+              },
+              { id: "cb-1", role: "callback", kind: "monitor", label: "monitor:ci", content: "CI passed" },
+              { id: "cb-2", role: "callback", kind: "telegram", label: "telegram", content: "Looks great" },
+              { id: "a-1", role: "assistant", content: "Done checking auth.", thinking: "Verified token signature." },
+            ],
+            activity: {
+              running: true,
+              phase: "thinking",
+              live_thinking: "Planning next verification step…",
+            },
+            truncated: false,
+          };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/Daemon connected/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+
+    // Framed hook & color-coded callback cards
+    expect(await screen.findByTestId("hook-card")).toBeInTheDocument();
+    expect(screen.getByTestId("callback-card-monitor")).toBeInTheDocument();
+    expect(screen.getByTestId("callback-card-telegram")).toBeInTheDocument();
+
+    // Expandable tool call card shows Input & Output on click
+    const toolBtn = screen.getByRole("button", { name: /tool call flowchart_add/i });
+    fireEvent.click(toolBtn);
+    expect(screen.getByText(/node added/i)).toBeInTheDocument();
+    expect(screen.getByText(/Open Flowchart #321/i)).toBeInTheDocument();
+
+    // Live activity bar shows Thinking…
+    expect(screen.getByTestId("live-activity-bar")).toHaveTextContent(/Thinking/i);
+
+    // Multi-select message bar works
+    fireEvent.click(screen.getByRole("button", { name: /^Select message$/i }));
+    expect(screen.getByTestId("multi-select-bar")).toBeInTheDocument();
+
+    // Sidebar search & Pin work
+    const search = screen.getByLabelText(/search chats/i);
+    fireEvent.change(search, { target: { value: "Debug auth" } });
+    expect(screen.getAllByText(/Debug auth flow/i).length).toBeGreaterThanOrEqual(1);
+    fireEvent.click(screen.getByRole("button", { name: /pin chat/i }));
+    expect(screen.getByText(/^Pinned$/i)).toBeInTheDocument();
+  });
+
+  it("attaches images and files via paperclip picker, removes chips, and sends attachments via chat_send", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let sentAttachments: string[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_attachments":
+          return [
+            {
+              path: "/tmp/screen.png",
+              name: "screen.png",
+              size_bytes: 2048,
+              is_image: true,
+              mime: "image/png",
+              preview_url: "data:image/png;base64,iVBORw0KGgo=",
+            },
+            {
+              path: "/tmp/spec.md",
+              name: "spec.md",
+              size_bytes: 512,
+              is_image: false,
+              mime: "text/markdown",
+            },
+          ];
+        case "chat_send": {
+          const req = args?.req as { attachments?: string[] };
+          sentAttachments = req.attachments ?? [];
+          return { ok: true, mode: "owned", tab_id: 1, session_id: "att-s1" };
+        }
+        case "chat_poll_events":
+          return { events: [], last_seq: 0 };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/Daemon connected/i);
+
+    // Click paperclip button to attach files
+    fireEvent.click(screen.getByRole("button", { name: /attach files or images/i }));
+    expect(await screen.findByTestId("pending-attachments")).toBeInTheDocument();
+    expect(screen.getByText("screen.png")).toBeInTheDocument();
+    expect(screen.getByText("spec.md")).toBeInTheDocument();
+
+    // Remove spec.md chip
+    fireEvent.click(screen.getByRole("button", { name: /remove attachment spec\.md/i }));
+    expect(screen.queryByText("spec.md")).not.toBeInTheDocument();
+
+    // Send with remaining image attachment
+    const composer = screen.getByLabelText(/message composer/i);
+    fireEvent.change(composer, { target: { value: "Review this screenshot" } });
+    fireEvent.submit(composer.closest("form")!);
+
+    expect((await screen.findAllByText("Review this screenshot")).length).toBeGreaterThanOrEqual(1);
+    expect(sentAttachments).toEqual(["/tmp/screen.png"]);
+  });
 });

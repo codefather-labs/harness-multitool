@@ -693,95 +693,412 @@ pub fn project_sessions(ctx: &BridgeContext) -> Value {
     })
 }
 
-/// Reads the recent conversation transcript for a specific `session_id` of `ctx.root` (CON-246
-/// amended, CON-247), reusing `harness_daemon::project_dash::conversation_items` with a bounded tail read.
+fn classify_inbound_kind(label: &str) -> &'static str {
+    match label {
+        "telegram" => "telegram",
+        "telegram_voice" => "voice",
+        l if l.starts_with("agent:") => "agent",
+        l if l.starts_with("pipeline:") => "pipeline",
+        l if l.starts_with("monitor:") => "monitor",
+        _ => "callback",
+    }
+}
+
+fn truncate_chars(s: &str, max: usize) -> String {
+    let trimmed = s.trim();
+    let cut: String = trimmed.chars().take(max).collect();
+    if cut.chars().count() < trimmed.chars().count() {
+        format!("{cut}…")
+    } else {
+        cut
+    }
+}
+
+fn compact_tool_summary(input: &Value) -> String {
+    if let Some(obj) = input.as_object() {
+        for key in [
+            "Path",
+            "path",
+            "CommandLine",
+            "command",
+            "cmd",
+            "query",
+            "url",
+            "title",
+            "text",
+            "toolSummary",
+            "name",
+            "id",
+            "map",
+        ] {
+            if let Some(v) = obj.get(key) {
+                if let Some(s) = v.as_str().filter(|s| !s.trim().is_empty()) {
+                    return truncate_chars(&s.split_whitespace().collect::<Vec<_>>().join(" "), 120);
+                }
+                if let Some(n) = v.as_u64() {
+                    return format!("{key}={n}");
+                }
+            }
+        }
+    }
+    let raw = input.to_string();
+    if raw == "{}" || raw == "null" {
+        String::new()
+    } else {
+        truncate_chars(&raw, 120)
+    }
+}
+
+fn extract_map_target(tool_name: &str, input: &Value) -> Option<(&'static str, Option<u64>)> {
+    let lower = tool_name.to_ascii_lowercase();
+    if lower.contains("mindmap") {
+        Some(("mindmaps", input.get("map").and_then(Value::as_u64)))
+    } else if lower.contains("flowchart") {
+        Some(("flowcharts", input.get("map").and_then(Value::as_u64)))
+    } else if lower.contains("map_") {
+        Some(("mindmaps", input.get("map").and_then(Value::as_u64)))
+    } else {
+        None
+    }
+}
+
+/// Reads the rich conversation transcript for a specific `session_id` of `ctx.root` (CON-246
+/// amended, CON-247 amended), parsing real JSONL `Event` entries (user, assistant with collapsible
+/// thinking, expandable tool calls with Input/Output/Decision, framed hook cards, color-coded
+/// callback/monitor/agent/telegram/pipeline cards, verification & compaction notices) plus live
+/// `activity` telemetry (`running`, `phase`, `active_tool`, `live_thinking`, `live_text`).
 pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: usize) -> Value {
+    use harness_api::event::{Event, HookOutcome};
+    use harness_api::state::TaskState;
+
     if session_id.is_empty() || session_id.contains(['/', '\\']) || session_id.contains("..") {
-        return json!({ "session_id": session_id, "messages": [], "truncated": false });
+        return json!({
+            "session_id": session_id,
+            "messages": [],
+            "truncated": false,
+            "activity": { "running": false, "phase": "idle" }
+        });
     }
     let root_s = ctx.root.to_string_lossy();
     let path = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &root_s)
         .join(format!("{session_id}.jsonl"));
     if !path.is_file() {
-        return json!({ "session_id": session_id, "messages": [], "truncated": false });
+        return json!({
+            "session_id": session_id,
+            "messages": [],
+            "truncated": false,
+            "activity": { "running": false, "phase": "idle" }
+        });
     }
 
     let (lines, file_truncated) = read_tail_lines(&path, 2 * 1024 * 1024);
-    let items = harness_daemon::project_dash::conversation_items(&lines);
     let cap = limit.clamp(1, 500);
 
     let mut messages: Vec<Value> = Vec::new();
-    for (idx, item) in items.into_iter().enumerate() {
-        let kind = item["k"].as_str().unwrap_or_default();
-        match kind {
-            "user" => {
-                let text = item["t"].as_str().unwrap_or_default().trim();
-                if !text.is_empty() {
+    let mut tool_index_by_id: HashMap<String, usize> = HashMap::new();
+    let mut pending_text = String::new();
+    let mut pending_thinking = String::new();
+    let mut pending_text_at: u64 = 0;
+
+    let mut state_running = false;
+    let mut active_tool: Option<String> = None;
+    let mut last_activity_kind: &str = "idle";
+    let mut last_usage: Option<Value> = None;
+
+    let flush_assistant = |messages: &mut Vec<Value>,
+                           pending_text: &mut String,
+                           pending_thinking: &mut String,
+                           pending_text_at: &mut u64| {
+        let text = pending_text.trim().to_string();
+        let thinking = pending_thinking.trim().to_string();
+        pending_text.clear();
+        pending_thinking.clear();
+        if text.is_empty() && thinking.is_empty() {
+            return;
+        }
+        let idx = messages.len();
+        let mut msg = json!({
+            "id": format!("a-{idx}"),
+            "role": "assistant",
+            "content": text,
+            "at_ms": *pending_text_at,
+        });
+        if !thinking.is_empty() {
+            msg["thinking"] = json!(thinking);
+        }
+        messages.push(msg);
+        *pending_text_at = 0;
+    };
+
+    for (line_idx, line) in lines.iter().enumerate() {
+        let Ok(entry) = harness_api::event::from_line(line) else {
+            continue;
+        };
+        let at_ms = entry.at_ms;
+        match entry.event {
+            Event::UserMessage { text } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
                     messages.push(json!({
-                        "id": format!("u-{idx}"),
+                        "id": format!("u-{line_idx}"),
                         "role": "user",
-                        "content": text,
-                        "at_ms": item["at"].as_u64().unwrap_or(0),
+                        "content": trimmed,
+                        "at_ms": at_ms,
                     }));
                 }
             }
-            "text" => {
-                let text = item["t"].as_str().unwrap_or_default().trim();
-                if !text.is_empty() {
+            Event::Inbound { label, text } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    if label == "ultimatool" {
+                        messages.push(json!({
+                            "id": format!("u-{line_idx}"),
+                            "role": "user",
+                            "label": label,
+                            "content": trimmed,
+                            "at_ms": at_ms,
+                        }));
+                    } else {
+                        messages.push(json!({
+                            "id": format!("cb-{line_idx}"),
+                            "role": "callback",
+                            "kind": classify_inbound_kind(&label),
+                            "label": label,
+                            "content": trimmed,
+                            "at_ms": at_ms,
+                        }));
+                    }
+                }
+            }
+            Event::Notice { label, text } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
                     messages.push(json!({
-                        "id": format!("a-{idx}"),
-                        "role": "assistant",
-                        "content": text,
-                        "at_ms": 0,
+                        "id": format!("n-{line_idx}"),
+                        "role": "callback",
+                        "kind": "notice",
+                        "label": label,
+                        "content": trimmed,
+                        "at_ms": at_ms,
                     }));
                 }
             }
-            "tool" => {
-                let name = item["name"].as_str().unwrap_or("tool");
-                let summary = item["t"].as_str().unwrap_or_default().trim();
+            Event::TaskState { to, .. } => {
+                state_running = matches!(to, TaskState::Running | TaskState::Verifying);
+                if !state_running {
+                    active_tool = None;
+                    last_activity_kind = "idle";
+                    flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                } else if last_activity_kind == "idle" {
+                    last_activity_kind = "waiting";
+                }
+            }
+            Event::TurnStarted { .. } => {
+                state_running = true;
+                last_activity_kind = "waiting";
+            }
+            Event::ThinkingDelta { text } => {
+                if pending_text_at == 0 {
+                    pending_text_at = at_ms;
+                }
+                pending_thinking.push_str(&text);
+                state_running = true;
+                last_activity_kind = "thinking";
+            }
+            Event::TextDelta { text } => {
+                if pending_text_at == 0 {
+                    pending_text_at = at_ms;
+                }
+                pending_text.push_str(&text);
+                state_running = true;
+                last_activity_kind = "typing";
+            }
+            Event::ModelToolCall { call } | Event::ToolRequested { call, .. } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                active_tool = Some(call.name.clone());
+                last_activity_kind = "tool";
+                state_running = true;
+
+                if let Some(&existing_idx) = tool_index_by_id.get(&call.id) {
+                    if let Some(existing) = messages.get_mut(existing_idx) {
+                        if existing["input"].is_null() && !call.input.is_null() {
+                            existing["input"] = call.input.clone();
+                        }
+                        if existing["content"].as_str().unwrap_or_default().is_empty() {
+                            existing["content"] = json!(compact_tool_summary(&call.input));
+                        }
+                    }
+                } else {
+                    let summary = compact_tool_summary(&call.input);
+                    let input_preview = truncate_chars(
+                        &serde_json::to_string_pretty(&call.input).unwrap_or_else(|_| call.input.to_string()),
+                        4096,
+                    );
+                    let mut item = json!({
+                        "id": format!("t-{}", call.id),
+                        "call_id": call.id,
+                        "role": "tool",
+                        "label": call.name,
+                        "content": summary,
+                        "input": input_preview,
+                        "status": "running",
+                        "at_ms": at_ms,
+                    });
+                    if let Some((tab, map_id)) = extract_map_target(&call.name, &call.input) {
+                        item["map_tab"] = json!(tab);
+                        if let Some(mid) = map_id {
+                            item["map_id"] = json!(mid);
+                        }
+                    }
+                    let pos = messages.len();
+                    tool_index_by_id.insert(call.id, pos);
+                    messages.push(item);
+                }
+            }
+            Event::ToolDecision { id, allowed, by, reason } => {
+                if let Some(&pos) = tool_index_by_id.get(&id)
+                    && let Some(item) = messages.get_mut(pos)
+                {
+                    item["decided_by"] = json!(format!("{by:?}").to_ascii_lowercase());
+                    if !allowed {
+                        item["status"] = json!("denied");
+                        if let Some(r) = reason {
+                            item["output"] = json!(r);
+                        }
+                        active_tool = None;
+                    }
+                }
+            }
+            Event::ToolResult { id, output, is_error } => {
+                if let Some(&pos) = tool_index_by_id.get(&id)
+                    && let Some(item) = messages.get_mut(pos)
+                {
+                    item["status"] = json!(if is_error { "error" } else { "done" });
+                    item["output"] = json!(truncate_chars(&output, 4096));
+                }
+                active_tool = None;
+                if state_running {
+                    last_activity_kind = "thinking";
+                }
+            }
+            Event::HookRan { point, hook, outcome, .. } => {
+                let (outcome_kind, body) = match outcome {
+                    HookOutcome::Ok => continue,
+                    HookOutcome::Context { lines } => ("context", lines.join("\n")),
+                    HookOutcome::Reminder { lines } => ("reminder", lines.join("\n")),
+                    HookOutcome::Continue { lines } => ("continue", lines.join("\n")),
+                    HookOutcome::Blocked { reason } => ("blocked", reason),
+                    HookOutcome::Failed { message } => ("failed", message),
+                };
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
                 messages.push(json!({
-                    "id": format!("t-{idx}"),
-                    "role": "tool",
-                    "label": name,
-                    "content": summary,
-                    "at_ms": 0,
+                    "id": format!("h-{line_idx}"),
+                    "role": "hook",
+                    "point": format!("{point:?}"),
+                    "label": hook,
+                    "outcome": outcome_kind,
+                    "content": truncate_chars(&body, 2048),
+                    "at_ms": at_ms,
                 }));
             }
-            "inbound" | "notice" => {
-                let text = item["t"].as_str().unwrap_or_default().trim();
-                let label = item["label"].as_str().unwrap_or(kind);
-                if !text.is_empty() {
-                    // Messages sent from Ultimatool to a live TUI session arrive as inbound(label="ultimatool").
-                    let role = if label == "ultimatool" { "user" } else { "system" };
-                    let content = if role == "user" {
-                        text.to_string()
-                    } else {
-                        format!("[{label}] {text}")
-                    };
-                    messages.push(json!({
-                        "id": format!("s-{idx}"),
-                        "role": role,
-                        "label": label,
-                        "content": content,
-                        "at_ms": item["at"].as_u64().unwrap_or(0),
-                    }));
-                }
+            Event::TurnFinished { usage, cost_micro_usd, .. } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                active_tool = None;
+                last_usage = Some(json!({
+                    "input": usage.input,
+                    "output": usage.output,
+                    "cache_read": usage.cache_read,
+                    "cost_micro_usd": cost_micro_usd,
+                }));
             }
-            "error" => {
-                let text = item["t"].as_str().unwrap_or_default().trim();
-                if !text.is_empty() {
-                    messages.push(json!({
-                        "id": format!("e-{idx}"),
-                        "role": "system",
-                        "label": "error",
-                        "content": format!("[error] {text}"),
-                        "at_ms": 0,
-                    }));
-                }
+            Event::Verification { pass, evidence } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                messages.push(json!({
+                    "id": format!("v-{line_idx}"),
+                    "role": "callback",
+                    "kind": if pass { "verification_pass" } else { "error" },
+                    "label": if pass { "Verification Passed" } else { "Verification Failed" },
+                    "content": truncate_chars(&evidence, 2048),
+                    "at_ms": at_ms,
+                }));
+            }
+            Event::ContextSummary { text } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                messages.push(json!({
+                    "id": format!("c-{line_idx}"),
+                    "role": "callback",
+                    "kind": "compaction",
+                    "label": "Context Compacted",
+                    "content": truncate_chars(&text, 600),
+                    "at_ms": at_ms,
+                }));
+            }
+            Event::BackendCompacted => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                messages.push(json!({
+                    "id": format!("c-{line_idx}"),
+                    "role": "callback",
+                    "kind": "compaction",
+                    "label": "Context Compacted",
+                    "content": "Conversation context was compacted.",
+                    "at_ms": at_ms,
+                }));
+            }
+            Event::Error { source, message } => {
+                flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                state_running = false;
+                active_tool = None;
+                last_activity_kind = "idle";
+                messages.push(json!({
+                    "id": format!("e-{line_idx}"),
+                    "role": "callback",
+                    "kind": "error",
+                    "label": source,
+                    "content": message,
+                    "at_ms": at_ms,
+                }));
             }
             _ => {}
         }
     }
+
+    // Check daemon's live_sessions_for_ctx to confirm whether the session is currently running.
+    let daemon_running = live_sessions_for_ctx(ctx)
+        .iter()
+        .find(|s| s["id"].as_str() == Some(session_id))
+        .and_then(|s| s["running"].as_bool());
+    let is_running = daemon_running.unwrap_or(state_running);
+
+    let live_thinking = if is_running && !pending_thinking.trim().is_empty() {
+        Some(truncate_chars(&pending_thinking, 2000))
+    } else {
+        None
+    };
+    let live_text = if is_running && !pending_text.trim().is_empty() {
+        Some(pending_text.clone())
+    } else {
+        None
+    };
+
+    // If not currently running, flush any remaining partial assistant text into messages.
+    if !is_running {
+        flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+    }
+
+    let phase = if !is_running {
+        "idle"
+    } else if active_tool.is_some() {
+        "tool"
+    } else if live_text.is_some() {
+        "typing"
+    } else if live_thinking.is_some() || last_activity_kind == "thinking" {
+        "thinking"
+    } else {
+        "waiting"
+    };
 
     let extra_truncated = messages.len() > cap;
     if extra_truncated {
@@ -793,6 +1110,14 @@ pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: us
         "session_id": session_id,
         "messages": messages,
         "truncated": file_truncated || extra_truncated,
+        "activity": {
+            "running": is_running,
+            "phase": phase,
+            "active_tool": active_tool,
+            "live_thinking": live_thinking,
+            "live_text": live_text,
+            "usage": last_usage,
+        },
     })
 }
 
@@ -809,6 +1134,8 @@ pub struct ChatSendRequest {
     pub model: Option<String>,
     #[serde(default)]
     pub mode: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 const MAX_BUFFERED_EVENTS: usize = 1000;
@@ -955,7 +1282,93 @@ fn normalize_daemon_event(payload: Value) -> Vec<Value> {
                 "tool_call" => vec![json!({
                     "kind": "tool_call",
                     "tab": tab,
+                    "id": entry["id"].as_str().unwrap_or_default(),
                     "name": entry["name"].as_str().unwrap_or("tool"),
+                    "summary": compact_tool_summary(&entry["input"]),
+                    "input": truncate_chars(&serde_json::to_string_pretty(&entry["input"]).unwrap_or_default(), 4096),
+                })],
+                "model_tool_call" | "tool_requested" => {
+                    let call = &entry["call"];
+                    let name = call["name"].as_str().unwrap_or("tool");
+                    let mut ev = json!({
+                        "kind": "tool_call",
+                        "tab": tab,
+                        "id": call["id"].as_str().unwrap_or_default(),
+                        "name": name,
+                        "summary": compact_tool_summary(&call["input"]),
+                        "input": truncate_chars(&serde_json::to_string_pretty(&call["input"]).unwrap_or_default(), 4096),
+                    });
+                    if let Some((map_tab, map_id)) = extract_map_target(name, &call["input"]) {
+                        ev["map_tab"] = json!(map_tab);
+                        if let Some(mid) = map_id {
+                            ev["map_id"] = json!(mid);
+                        }
+                    }
+                    vec![ev]
+                }
+                "tool_decision" => vec![json!({
+                    "kind": "tool_decision",
+                    "tab": tab,
+                    "id": entry["id"].as_str().unwrap_or_default(),
+                    "allowed": entry["allowed"].as_bool().unwrap_or(true),
+                    "by": entry["by"].as_str().unwrap_or_default(),
+                    "reason": entry["reason"],
+                })],
+                "tool_result" => vec![json!({
+                    "kind": "tool_result",
+                    "tab": tab,
+                    "id": entry["id"].as_str().unwrap_or_default(),
+                    "is_error": entry["is_error"].as_bool().unwrap_or(false),
+                    "output": truncate_chars(entry["output"].as_str().unwrap_or_default(), 4096),
+                })],
+                "hook_ran" => {
+                    let outcome = &entry["outcome"];
+                    let kind_str = outcome["kind"].as_str().unwrap_or("ok");
+                    if kind_str == "ok" {
+                        Vec::new()
+                    } else {
+                        let body = outcome["lines"]
+                            .as_array()
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            })
+                            .or_else(|| outcome["reason"].as_str().map(str::to_string))
+                            .or_else(|| outcome["message"].as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        vec![json!({
+                            "kind": "hook",
+                            "tab": tab,
+                            "point": entry["point"].as_str().unwrap_or_default(),
+                            "hook": entry["hook"].as_str().unwrap_or("hook"),
+                            "outcome": kind_str,
+                            "text": truncate_chars(&body, 2048),
+                        })]
+                    }
+                }
+                "inbound" => {
+                    let label = entry["label"].as_str().unwrap_or("callback");
+                    vec![json!({
+                        "kind": "inbound",
+                        "tab": tab,
+                        "inbound_kind": classify_inbound_kind(label),
+                        "label": label,
+                        "text": entry["text"].as_str().unwrap_or_default(),
+                    })]
+                }
+                "notice" => vec![json!({
+                    "kind": "inbound",
+                    "tab": tab,
+                    "inbound_kind": "notice",
+                    "label": entry["label"].as_str().unwrap_or("notice"),
+                    "text": entry["text"].as_str().unwrap_or_default(),
+                })],
+                "task_state" => vec![json!({
+                    "kind": "task_state",
+                    "tab": tab,
+                    "to": entry["to"].as_str().unwrap_or_default(),
                 })],
                 "error" => vec![json!({
                     "kind": "error",
@@ -965,6 +1378,8 @@ fn normalize_daemon_event(payload: Value) -> Vec<Value> {
                 "turn_finished" => vec![json!({
                     "kind": "turn_finished",
                     "tab": tab,
+                    "usage": entry["usage"],
+                    "cost_micro_usd": entry["cost_micro_usd"],
                 })],
                 _ => Vec::new(),
             }
@@ -1102,15 +1517,153 @@ pub fn authorized_models(ctx: &BridgeContext) -> Value {
     }
 }
 
+fn compose_message_with_attachments(raw_text: &str, attachments: &[String]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for p in attachments {
+        let trimmed = p.trim();
+        if !trimmed.is_empty() {
+            parts.push(format!("'{trimmed}'"));
+        }
+    }
+    let body = raw_text.trim();
+    if !body.is_empty() {
+        parts.push(body.to_string());
+    }
+    parts.join("\n")
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((n >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(n & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
+    let cleaned: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if !cleaned.len().is_multiple_of(4) {
+        return Err("invalid base64 length".to_string());
+    }
+    let val = |c: u8| -> Result<u32, String> {
+        match c {
+            b'A'..=b'Z' => Ok((c - b'A') as u32),
+            b'a'..=b'z' => Ok((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Ok((c - b'0' + 52) as u32),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err(format!("invalid base64 byte: {}", c as char)),
+        }
+    };
+    let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);
+    for chunk in cleaned.chunks_exact(4) {
+        let v0 = val(chunk[0])?;
+        let v1 = val(chunk[1])?;
+        let pad2 = chunk[2] == b'=';
+        let pad3 = chunk[3] == b'=';
+        let v2 = if pad2 { 0 } else { val(chunk[2])? };
+        let v3 = if pad3 { 0 } else { val(chunk[3])? };
+        let n = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+        out.push(((n >> 16) & 0xff) as u8);
+        if !pad2 {
+            out.push(((n >> 8) & 0xff) as u8);
+        }
+        if !pad3 {
+            out.push((n & 0xff) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Inspects a local file selected or pasted as a chat attachment, returning metadata and an
+/// inline `preview_url` data URI for raster images up to 4 MB (CON-247 amended).
+pub fn inspect_attachment(path: &Path) -> Value {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string_lossy().into_owned());
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+    let mime = match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "pdf" => "application/pdf",
+        "json" => "application/json",
+        "md" => "text/markdown",
+        "txt" | "log" | "rs" | "ts" | "tsx" | "js" | "py" | "toml" | "yaml" | "yml" => "text/plain",
+        _ => "application/octet-stream",
+    };
+    let is_image = mime.starts_with("image/");
+    let size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let preview_url = if is_image && size_bytes > 0 && size_bytes <= 4 * 1024 * 1024 {
+        std::fs::read(path)
+            .ok()
+            .map(|bytes| format!("data:{mime};base64,{}", base64_encode(&bytes)))
+    } else {
+        None
+    };
+    json!({
+        "path": path.to_string_lossy(),
+        "name": name,
+        "size_bytes": size_bytes,
+        "is_image": is_image,
+        "mime": mime,
+        "preview_url": preview_url,
+    })
+}
+
+/// Saves a pasted/dropped image (base64 payload) into `<data_dir>/attachments/paste-<ts>.<ext>`
+/// and returns its `inspect_attachment` metadata so agents can read it natively via `read_file`.
+pub fn save_clipboard_image(data_dir: &Path, base64_data: &str, ext: &str) -> Result<Value, String> {
+    let safe_ext = match ext.trim().trim_start_matches('.').to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" => "jpg",
+        "webp" => "webp",
+        "gif" => "gif",
+        _ => "png",
+    };
+    let stripped = base64_data
+        .split_once(',')
+        .map(|(_, b64)| b64)
+        .unwrap_or(base64_data);
+    let bytes = base64_decode(stripped)?;
+    if bytes.is_empty() || bytes.len() > 20 * 1024 * 1024 {
+        return Err("image attachment must be between 1 byte and 20 MB".to_string());
+    }
+    let dir = data_dir.join("attachments");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create attachments dir: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis());
+    let seq = WINDOW_COUNTER.fetch_add(1, Ordering::SeqCst);
+    let file_path = dir.join(format!("paste-{ts}-{seq}.{safe_ext}"));
+    std::fs::write(&file_path, &bytes).map_err(|e| format!("write attachment: {e}"))?;
+    Ok(inspect_attachment(&file_path))
+}
+
 /// Sends a user chat message through `multitool-daemon` (CON-247).
 /// - If `req.session_id` is currently open in another live window (e.g. TUI), delivers directly
 ///   via `deliver_user` (`label: "ultimatool"`) and returns `mode: "live_elsewhere"`.
 /// - Otherwise runs the turn in Ultimatool's own daemon conversation window (`choose`, `resume`,
 ///   `plan`/`step_debug`, `prompt`) so streaming events flow to `chat_poll_events`.
 pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, String> {
-    let text = req.text.trim().to_string();
+    let text = compose_message_with_attachments(&req.text, &req.attachments);
     if text.is_empty() {
-        return Err("message text cannot be empty".to_string());
+        return Err("message text or attachment is required".to_string());
     }
     let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
 
@@ -1919,12 +2472,89 @@ mod tests {
         assert_eq!(msgs[0]["content"], "Build the auth module");
         assert_eq!(msgs[1]["role"], "assistant");
         assert_eq!(msgs[1]["content"], "Implementing auth module now.");
-        assert_eq!(msgs[2]["role"], "system");
+        assert_eq!(msgs[2]["role"], "callback");
+        assert_eq!(msgs[2]["kind"], "callback");
+        assert_eq!(msgs[2]["label"], "ci");
         assert!(msgs[2]["content"].as_str().unwrap().contains("tests passed"));
 
         // Path traversal must be rejected safely.
         let bad = project_session_messages(&ctx, "../evil", 50);
         assert!(bad["messages"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn rich_session_transcript_emits_tools_hooks_callbacks_thinking_and_live_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-rich");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+
+        let log = [
+            r#"{"seq":1,"at_ms":1700000001000,"event":"hook_ran","point":"SessionStart","hook":"workflow-spec","outcome":{"kind":"reminder","lines":["Read agent_workflow.md"]},"detail":null}"#,
+            r#"{"seq":2,"at_ms":1700000002000,"event":"user_message","text":"Fix login bug"}"#,
+            r#"{"seq":3,"at_ms":1700000003000,"event":"task_state","to":"running","reason":null}"#,
+            r#"{"seq":4,"at_ms":1700000004000,"event":"thinking_delta","text":"Checking auth handler first."}"#,
+            r#"{"seq":5,"at_ms":1700000005000,"event":"model_tool_call","call":{"id":"c1","name":"read_file","input":{"Path":"/src/auth.rs"}}}"#,
+            r#"{"seq":6,"at_ms":1700000006000,"event":"tool_result","id":"c1","output":"fn login() {}","is_error":false}"#,
+            r#"{"seq":7,"at_ms":1700000007000,"event":"model_tool_call","call":{"id":"c2","name":"flowchart_add","input":{"map":321,"text":"Step 1"}}}"#,
+            r#"{"seq":8,"at_ms":1700000008000,"event":"tool_result","id":"c2","output":"added node","is_error":false}"#,
+            r#"{"seq":9,"at_ms":1700000009000,"event":"text_delta","text":"Fixed login bug."}"#,
+            r#"{"seq":10,"at_ms":1700000010000,"event":"turn_finished","turn":1,"stop":"end_turn","usage":{"input":100,"output":50,"cache_read":0,"cache_write":0},"cost_micro_usd":120}"#,
+            r#"{"seq":11,"at_ms":1700000011000,"event":"inbound","label":"monitor:ci","text":"CI passed"}"#,
+            r#"{"seq":12,"at_ms":1700000012000,"event":"inbound","label":"telegram","text":"Looks good"}"#,
+            r#"{"seq":13,"at_ms":1700000013000,"event":"inbound","label":"agent:verifier","text":"Approved"}"#,
+            r#"{"seq":14,"at_ms":1700000014000,"event":"thinking_delta","text":"Still reasoning on next step..."}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(sdir.join("rich-1.jsonl"), log).unwrap();
+
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+        let res = project_session_messages(&ctx, "rich-1", 100);
+        let msgs = res["messages"].as_array().unwrap();
+
+        // Hook card
+        assert!(msgs.iter().any(|m| m["role"] == "hook" && m["label"] == "workflow-spec" && m["outcome"] == "reminder"), "{res}");
+        // Tool call correlated with ToolResult + input/output
+        let t1 = msgs.iter().find(|m| m["role"] == "tool" && m["label"] == "read_file").unwrap();
+        assert_eq!(t1["status"], "done");
+        assert_eq!(t1["content"], "/src/auth.rs");
+        assert_eq!(t1["output"], "fn login() {}");
+        // Flowchart tool tagged with map_tab & map_id
+        let t2 = msgs.iter().find(|m| m["role"] == "tool" && m["label"] == "flowchart_add").unwrap();
+        assert_eq!(t2["map_tab"], "flowcharts");
+        assert_eq!(t2["map_id"], 321);
+        // Semantic inbound kinds
+        assert!(msgs.iter().any(|m| m["role"] == "callback" && m["kind"] == "monitor" && m["label"] == "monitor:ci"));
+        assert!(msgs.iter().any(|m| m["role"] == "callback" && m["kind"] == "telegram" && m["label"] == "telegram"));
+        assert!(msgs.iter().any(|m| m["role"] == "callback" && m["kind"] == "agent" && m["label"] == "agent:verifier"));
+        // Live activity reports running + thinking phase + live_thinking text
+        assert_eq!(res["activity"]["running"], true, "{res}");
+        assert_eq!(res["activity"]["phase"], "thinking", "{res}");
+        assert!(res["activity"]["live_thinking"].as_str().unwrap().contains("Still reasoning"), "{res}");
+    }
+
+    #[test]
+    fn save_clipboard_image_and_compose_attachments() {
+        let dir = tempfile::tempdir().unwrap();
+        // 1x1 transparent PNG in base64
+        let png_b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+        let saved = save_clipboard_image(dir.path(), &format!("data:image/png;base64,{png_b64}"), "png").unwrap();
+        let saved_path = saved["path"].as_str().unwrap();
+        assert!(Path::new(saved_path).is_file(), "{saved}");
+        assert_eq!(saved["is_image"], true);
+        assert_eq!(saved["mime"], "image/png");
+        assert!(saved["preview_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+
+        let composed = compose_message_with_attachments("Check this screenshot", &[saved_path.to_string()]);
+        assert_eq!(composed, format!("'{saved_path}'\nCheck this screenshot"));
     }
 
     #[test]
@@ -2083,6 +2713,7 @@ mod tests {
                 adapter: None,
                 model: None,
                 mode: None,
+                attachments: vec![],
             },
         )
         .unwrap();
@@ -2100,6 +2731,7 @@ mod tests {
                 adapter: Some("Antigravity".into()),
                 model: Some("gemini-4-neon-medium".into()),
                 mode: Some("chat".into()),
+                attachments: vec![],
             },
         )
         .unwrap();
@@ -2196,6 +2828,7 @@ mod tests {
                 adapter: Some(adapter),
                 model: Some(model),
                 mode: Some("chat".into()),
+                attachments: vec![],
             },
         )
         .unwrap();

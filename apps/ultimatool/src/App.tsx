@@ -37,6 +37,7 @@ import {
   pickProjectFolder,
   providerToAdapterKind,
   type AdapterKind,
+  type AttachmentItem,
   type AuthorizedAdapter,
   type ChatSession,
   type DaemonStatus,
@@ -69,6 +70,51 @@ const isDashboardTab = (v: AppView): v is DashboardTab =>
   v === "updates" || v === "journal" || v === "mindmaps" || v === "flowcharts" || v === "games" || v === "agents";
 
 const PROJECTS_KEY = "ultimatool-opened-projects";
+const PINNED_CHATS_KEY = "ultimatool-pinned-chats";
+const RENAMED_CHATS_KEY = "ultimatool-renamed-chats";
+
+function loadStringSet(key: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.map(String)) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
+function loadStringMap(key: string): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const obj = JSON.parse(raw);
+    return obj && typeof obj === "object" ? (obj as Record<string, string>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * Merges persisted transcript messages with any pending optimistic user messages (`u-opt-*`)
+ * so messages sent by the user NEVER vanish before the daemon flushes them to JSONL (journal#2861).
+ */
+function mergeWithOptimistic(
+  persisted: import("./lib/ipc").ChatMessage[],
+  prevMessages: import("./lib/ipc").ChatMessage[]
+): import("./lib/ipc").ChatMessage[] {
+  const optimistic = prevMessages.filter((m) => m.id.startsWith("u-opt-"));
+  if (optimistic.length === 0) return persisted;
+  const recentPersistedTexts = new Set(
+    persisted
+      .slice(-15)
+      .filter((m) => m.role === "user" || m.role === "callback")
+      .map((m) => m.text.trim())
+  );
+  const stillPending = optimistic.filter((m) => !recentPersistedTexts.has(m.text.trim()));
+  if (stillPending.length === 0) return persisted;
+  return [...persisted, ...stillPending];
+}
 
 function loadSavedProjects(): OpenedProject[] {
   try {
@@ -176,17 +222,23 @@ export default function App() {
     setHooks(loadedHooks);
 
     if (loadedSessions.length > 0) {
+      const pinnedSet = loadStringSet(PINNED_CHATS_KEY);
+      const renamedMap = loadStringMap(RENAMED_CHATS_KEY);
       const firstSession = loadedSessions[0];
-      const firstMessages = await fetchProjectSessionMessages(ctx, firstSession.id, 150);
+      const firstLoaded = await fetchProjectSessionMessages(ctx, firstSession.id, 150);
       const mapped: ChatSession[] = loadedSessions.map((s, idx) => {
+        const chatKey = `session:${s.id}`;
         const adapter = providerToAdapterKind(s.adapter, s.model);
-        const displayTitle = s.nick
-          ? s.title && s.title !== s.nick
-            ? `${s.nick} · ${s.title}`
-            : s.nick
-          : s.title;
+        const displayTitle =
+          renamedMap[chatKey] ||
+          (s.nick
+            ? s.title && s.title !== s.nick
+              ? `${s.nick} · ${s.title}`
+              : s.nick
+            : s.title);
+        const act = idx === 0 ? firstLoaded.activity : undefined;
         return {
-          id: `session:${s.id}`,
+          id: chatKey,
           tabId: nextSessionTabRef.current++,
           sessionId: s.id,
           nick: s.nick,
@@ -196,10 +248,16 @@ export default function App() {
           provider: s.adapter,
           model: s.model || ADAPTER_MODELS[adapter],
           mode: "chat",
-          messages: idx === 0 ? firstMessages : [],
+          messages: idx === 0 ? firstLoaded.messages : [],
           loaded: idx === 0,
           live: Boolean(s.live),
-          running: Boolean(s.running),
+          running: act ? act.running : Boolean(s.running),
+          pinned: pinnedSet.has(chatKey),
+          activityPhase: act?.phase,
+          activeTool: act?.active_tool ?? undefined,
+          thinkingText: act?.live_thinking ?? undefined,
+          streamingText: act?.live_text ?? undefined,
+          lastUsage: act?.usage ?? undefined,
           syncMode: s.live ? "live_elsewhere" : undefined,
           lastMs: s.last_ms,
         };
@@ -213,12 +271,15 @@ export default function App() {
             return {
               ...m,
               tabId: existing.tabId,
+              pinned: existing.pinned ?? m.pinned,
               syncMode: existing.syncMode ?? m.syncMode,
-              streamingText: existing.streamingText,
-              thinkingText: existing.thinkingText,
+              streamingText: m.streamingText ?? existing.streamingText,
+              thinkingText: m.thinkingText ?? existing.thinkingText,
               toolCalls: existing.toolCalls,
               pendingAsk: existing.pendingAsk,
-              messages: existing.loaded && !m.loaded ? existing.messages : m.messages,
+              messages: existing.loaded && !m.loaded
+                ? existing.messages
+                : mergeWithOptimistic(m.messages, existing.messages),
               loaded: existing.loaded || m.loaded,
             };
           }
@@ -240,13 +301,27 @@ export default function App() {
       setActiveChatId(chatId);
       const target = chats.find((c) => c.id === chatId);
       if (!target?.sessionId || target.loaded || !activeProject || !dataDir) return;
-      const msgs = await fetchProjectSessionMessages(
+      const loaded = await fetchProjectSessionMessages(
         { data_dir: dataDir, root: activeProject.root },
         target.sessionId,
         150
       );
       setChats((prev) =>
-        prev.map((c) => (c.id === chatId ? { ...c, messages: msgs, loaded: true } : c))
+        prev.map((c) =>
+          c.id === chatId
+            ? {
+                ...c,
+                messages: mergeWithOptimistic(loaded.messages, c.messages),
+                loaded: true,
+                running: loaded.activity.running,
+                activityPhase: loaded.activity.phase,
+                activeTool: loaded.activity.active_tool ?? undefined,
+                thinkingText: loaded.activity.live_thinking ?? undefined,
+                streamingText: loaded.activity.live_text ?? undefined,
+                lastUsage: loaded.activity.usage ?? c.lastUsage,
+              }
+            : c
+        )
       );
     },
     [chats, activeProject, dataDir]
@@ -335,7 +410,7 @@ export default function App() {
     });
   };
 
-  // Poll streamed daemon conversation events for owned chats (CON-247).
+  // Poll streamed daemon conversation events for owned chats (CON-247 amended).
   const hasOwnedActive = chats.some((c) => c.syncMode === "owned" && (c.running || c.pendingAsk));
   useEffect(() => {
     if (!hasOwnedActive || !dataDir) return;
@@ -350,24 +425,105 @@ export default function App() {
         prev.map((chat) => {
           const relevant = res.events.filter((e) => Number(e.event.tab ?? -1) === chat.tabId);
           if (relevant.length === 0) return chat;
-          let updated = { ...chat };
+          let updated = { ...chat, messages: [...chat.messages] };
           for (const { event } of relevant) {
             const kind = String(event.kind ?? "");
             if (kind === "turn_started") {
               updated.running = true;
+              updated.activityPhase = "waiting";
               updated.error = undefined;
               if (typeof event.model === "string" && event.model) {
                 updated.model = event.model;
               }
+            } else if (kind === "task_state") {
+              const to = String(event.to ?? "");
+              if (to === "running" || to === "verifying") {
+                updated.running = true;
+              } else if (to === "done" || to === "failed" || to === "abandoned") {
+                updated.running = false;
+                updated.activityPhase = "idle";
+              }
             } else if (kind === "text" || kind === "text_delta") {
               const chunk = String(event.text ?? "");
               updated.streamingText = (updated.streamingText ?? "") + chunk;
+              updated.activityPhase = "typing";
             } else if (kind === "thinking" || kind === "thinking_delta") {
               const chunk = String(event.text ?? "");
               updated.thinkingText = (updated.thinkingText ?? "") + chunk;
+              updated.activityPhase = "thinking";
             } else if (kind === "tool_call" || kind === "tool") {
               const name = String(event.name ?? event.tool ?? "tool");
+              const callId = String(event.id ?? `tc-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`);
+              const summary = String(event.summary ?? "");
+              const input = typeof event.input === "string" ? event.input : undefined;
+              const mapTab = event.map_tab === "mindmaps" || event.map_tab === "flowcharts" ? event.map_tab : undefined;
+              const mapId = typeof event.map_id === "number" ? event.map_id : undefined;
+              updated.activeTool = name;
+              updated.activityPhase = "tool";
               updated.toolCalls = [...(updated.toolCalls ?? []), name];
+              if (!updated.messages.some((m) => m.callId === callId)) {
+                updated.messages.push({
+                  id: `t-${callId}`,
+                  callId,
+                  role: "tool",
+                  time: now,
+                  meta: name,
+                  text: summary,
+                  input,
+                  status: "running",
+                  mapTab,
+                  mapId,
+                });
+              }
+            } else if (kind === "tool_decision") {
+              const callId = String(event.id ?? "");
+              const allowed = Boolean(event.allowed);
+              const by = String(event.by ?? "");
+              const reason = typeof event.reason === "string" ? event.reason : undefined;
+              updated.messages = updated.messages.map((m) =>
+                m.callId === callId
+                  ? {
+                      ...m,
+                      decidedBy: by || m.decidedBy,
+                      status: allowed ? m.status : "denied",
+                      output: !allowed && reason ? reason : m.output,
+                    }
+                  : m
+              );
+            } else if (kind === "tool_result") {
+              const callId = String(event.id ?? "");
+              const isErr = Boolean(event.is_error);
+              const output = typeof event.output === "string" ? event.output : "";
+              updated.messages = updated.messages.map((m) =>
+                m.callId === callId
+                  ? { ...m, status: isErr ? "error" : "done", output }
+                  : m
+              );
+              updated.activeTool = undefined;
+              if (updated.running) updated.activityPhase = "thinking";
+            } else if (kind === "hook") {
+              updated.messages.push({
+                id: `h-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                role: "hook",
+                time: now,
+                point: String(event.point ?? ""),
+                meta: String(event.hook ?? "hook"),
+                outcome: String(event.outcome ?? "reminder"),
+                text: String(event.text ?? ""),
+              });
+            } else if (kind === "inbound") {
+              const label = String(event.label ?? "callback");
+              const text = String(event.text ?? "");
+              if (text.trim()) {
+                updated.messages.push({
+                  id: `cb-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  role: label === "ultimatool" ? "user" : "callback",
+                  kind: String(event.inbound_kind ?? "callback"),
+                  meta: label,
+                  time: now,
+                  text,
+                });
+              }
             } else if (kind === "ask") {
               const call = (event.call as Record<string, unknown>) ?? {};
               const toolName = String(call.name ?? "Approval required");
@@ -382,19 +538,29 @@ export default function App() {
             } else if (kind === "error") {
               updated.error = String(event.message ?? event.text ?? "Daemon error");
               updated.running = false;
+              updated.activityPhase = "idle";
             } else if (kind === "turn_finished" || kind === "done") {
               const finalText = (updated.streamingText ?? "").trim();
-              if (finalText) {
-                updated.messages = [
-                  ...updated.messages,
-                  { id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`, role: "assistant", time: now, text: finalText },
-                ];
+              const finalThinking = (updated.thinkingText ?? "").trim();
+              if (finalText || finalThinking) {
+                updated.messages.push({
+                  id: `a-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  role: "assistant",
+                  time: now,
+                  text: finalText,
+                  thinking: finalThinking || undefined,
+                });
+              }
+              if (event.usage && typeof event.usage === "object") {
+                updated.lastUsage = event.usage as ChatSession["lastUsage"];
               }
               updated.streamingText = undefined;
               updated.thinkingText = undefined;
               updated.toolCalls = undefined;
+              updated.activeTool = undefined;
               updated.pendingAsk = undefined;
               updated.running = false;
+              updated.activityPhase = "idle";
             }
           }
           return updated;
@@ -408,7 +574,7 @@ export default function App() {
     };
   }, [hasOwnedActive, activeProject, dataDir]);
 
-  // Tail live transcript for sessions currently open in another window (e.g. TUI, CON-247).
+  // Tail live transcript & live activity for sessions currently open in another window (e.g. TUI, CON-247 amended).
   const activeChatObj = chats.find((c) => c.id === activeChatId);
   const shouldTailActive = Boolean(
     activeProject &&
@@ -416,63 +582,72 @@ export default function App() {
       activeChatObj?.sessionId &&
       (activeChatObj.syncMode === "live_elsewhere" || activeChatObj.live)
   );
+  const activeRunning = Boolean(activeChatObj?.running);
   useEffect(() => {
     if (!shouldTailActive || !activeProject || !dataDir || !activeChatObj?.sessionId) return;
     const sessionId = activeChatObj.sessionId;
     const chatId = activeChatObj.id;
     let cancelled = false;
     const pollTranscript = async () => {
-      const msgs = await fetchProjectSessionMessages(
+      const loaded = await fetchProjectSessionMessages(
         { data_dir: dataDir, root: activeProject.root },
         sessionId,
         150
       );
-      if (cancelled || msgs.length === 0) return;
+      if (cancelled) return;
       setChats((prev) =>
         prev.map((c) => {
           if (c.id !== chatId) return c;
-          const prevLast = c.messages[c.messages.length - 1];
-          const nextLast = msgs[msgs.length - 1];
-          if (
-            c.messages.length === msgs.length &&
-            prevLast?.text === nextLast?.text &&
-            prevLast?.role === nextLast?.role
-          ) {
-            return c;
-          }
-          const gotAssistantReply = nextLast?.role === "assistant" && prevLast?.text !== nextLast.text;
+          const merged = mergeWithOptimistic(loaded.messages, c.messages);
+          const act = loaded.activity;
           return {
             ...c,
-            messages: msgs,
+            messages: merged,
             loaded: true,
-            running: gotAssistantReply ? false : c.running,
+            running: act.running,
+            activityPhase: act.phase,
+            activeTool: act.active_tool ?? undefined,
+            thinkingText: act.live_thinking ?? undefined,
+            streamingText: act.live_text ?? undefined,
+            lastUsage: act.usage ?? c.lastUsage,
           };
         })
       );
     };
-    const timer = setInterval(() => void pollTranscript(), 1200);
+    const intervalMs = activeRunning ? 600 : 1500;
+    const timer = setInterval(() => void pollTranscript(), intervalMs);
     return () => {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [shouldTailActive, activeProject, dataDir, activeChatObj?.sessionId, activeChatObj?.id]);
+  }, [shouldTailActive, activeRunning, activeProject, dataDir, activeChatObj?.sessionId, activeChatObj?.id]);
 
-  const handleSendMessage = async (chatId: string, text: string) => {
+  const handleSendMessage = async (chatId: string, text: string, attachments: AttachmentItem[] = []) => {
     const target = chats.find((c) => c.id === chatId);
     if (!target) return;
     const now = new Date().toTimeString().slice(0, 5);
     const optimisticId = `u-opt-${Date.now()}`;
+    const displayText = text.trim() || (attachments.length > 0 ? attachments.map((a) => a.name).join(", ") : "");
     setChats((prev) =>
       prev.map((c) => {
         if (c.id !== chatId) return c;
-        const title = c.messages.length === 0 && !c.sessionId ? text.slice(0, 48) : c.title;
+        const title = c.messages.length === 0 && !c.sessionId ? displayText.slice(0, 48) : c.title;
         return {
           ...c,
           title,
           running: true,
           error: undefined,
           streamingText: "",
-          messages: [...c.messages, { id: optimisticId, role: "user", time: now, text }],
+          messages: [
+            ...c.messages,
+            {
+              id: optimisticId,
+              role: "user",
+              time: now,
+              text: displayText,
+              attachments: attachments.length > 0 ? attachments : undefined,
+            },
+          ],
         };
       })
     );
@@ -497,6 +672,7 @@ export default function App() {
         text,
         adapter: target.provider || target.adapter,
         model: target.model,
+        attachments: attachments.map((a) => a.path),
       }
     );
 
@@ -545,6 +721,40 @@ export default function App() {
     setChats((prev) =>
       prev.map((c) => (c.id === chatId ? { ...c, pendingAsk: undefined } : c))
     );
+  };
+
+  const handleRenameChat = (chatId: string, newTitle: string) => {
+    const trimmed = newTitle.trim();
+    if (!trimmed) return;
+    const map = loadStringMap(RENAMED_CHATS_KEY);
+    map[chatId] = trimmed;
+    try {
+      localStorage.setItem(RENAMED_CHATS_KEY, JSON.stringify(map));
+    } catch {
+      // ignore
+    }
+    setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, title: trimmed } : c)));
+  };
+
+  const handleTogglePinChat = (chatId: string) => {
+    const set = loadStringSet(PINNED_CHATS_KEY);
+    if (set.has(chatId)) set.delete(chatId);
+    else set.add(chatId);
+    try {
+      localStorage.setItem(PINNED_CHATS_KEY, JSON.stringify(Array.from(set)));
+    } catch {
+      // ignore
+    }
+    setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, pinned: set.has(chatId) } : c)));
+  };
+
+  const handleRetryLastMessage = (chatId: string) => {
+    const target = chats.find((c) => c.id === chatId);
+    if (!target) return;
+    const lastUser = [...target.messages].reverse().find((m) => m.role === "user");
+    if (lastUser?.text) {
+      void handleSendMessage(chatId, lastUser.text);
+    }
   };
 
   const handleAdapterChange = (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => {
@@ -672,6 +882,7 @@ export default function App() {
 
         {view === "chat" && (
           <Workspace
+            dataDir={dataDir}
             chats={chats}
             activeChatId={activeChatId}
             projects={projects}
@@ -683,13 +894,17 @@ export default function App() {
             onSelectChat={(id) => void handleSelectChat(id)}
             onNewChat={handleNewChat}
             onDeleteChat={handleDeleteChat}
+            onRenameChat={handleRenameChat}
+            onTogglePinChat={handleTogglePinChat}
             onOpenProject={handleOpenProject}
             onSelectProject={setActiveProjectRoot}
             onCloseProject={handleCloseProject}
-            onSendMessage={(id, text) => void handleSendMessage(id, text)}
+            onSendMessage={(id, text, atts) => void handleSendMessage(id, text, atts)}
+            onRetryLastMessage={handleRetryLastMessage}
             onStopChat={(id) => void handleStopChat(id)}
             onAnswerAsk={(id, ans) => void handleAnswerAsk(id, ans)}
             onAdapterChange={handleAdapterChange}
+            onOpenDashboardTab={(tab) => setView(tab)}
           />
         )}
 

@@ -38,12 +38,47 @@ export interface MessageHookItem {
   enabled?: boolean;
 }
 
+export interface AttachmentItem {
+  path: string;
+  name: string;
+  size_bytes?: number;
+  is_image?: boolean;
+  mime?: string;
+  previewUrl?: string;
+}
+
 export interface ChatMessage {
   id: string;
-  role: "user" | "assistant" | "system" | "tool";
+  role: "user" | "assistant" | "system" | "tool" | "hook" | "callback";
   time: string;
   text: string;
   meta?: string;
+  kind?: string;
+  point?: string;
+  outcome?: string;
+  thinking?: string;
+  callId?: string;
+  input?: string;
+  output?: string;
+  status?: "running" | "done" | "error" | "denied";
+  decidedBy?: string;
+  mapTab?: "mindmaps" | "flowcharts";
+  mapId?: number;
+  attachments?: AttachmentItem[];
+}
+
+export interface LiveActivity {
+  running: boolean;
+  phase: "idle" | "thinking" | "typing" | "tool" | "waiting";
+  active_tool?: string | null;
+  live_thinking?: string | null;
+  live_text?: string | null;
+  usage?: {
+    input?: number;
+    output?: number;
+    cache_read?: number;
+    cost_micro_usd?: number | null;
+  } | null;
 }
 
 export interface PendingAsk {
@@ -67,6 +102,10 @@ export interface ChatSession {
   loaded?: boolean;
   live?: boolean;
   running?: boolean;
+  pinned?: boolean;
+  activityPhase?: LiveActivity["phase"];
+  activeTool?: string;
+  lastUsage?: LiveActivity["usage"];
   syncMode?: "owned" | "live_elsewhere";
   streamingText?: string;
   thinkingText?: string;
@@ -375,25 +414,68 @@ export async function fetchProjectSessionMessages(
   ctx: BridgeContext,
   sessionId: string,
   limit = 150
-): Promise<ChatMessage[]> {
+): Promise<{ messages: ChatMessage[]; activity: LiveActivity }> {
   const raw = await invokeBridge<{
-    messages?: Array<{ id?: string; role?: string; content?: string; label?: string; at_ms?: number }>;
+    messages?: Array<{
+      id?: string;
+      call_id?: string;
+      role?: string;
+      content?: string;
+      label?: string;
+      kind?: string;
+      point?: string;
+      outcome?: string;
+      thinking?: string;
+      input?: string;
+      output?: string;
+      status?: string;
+      decided_by?: string;
+      map_tab?: string;
+      map_id?: number;
+      at_ms?: number;
+    }>;
+    activity?: LiveActivity;
   }>("project_session_messages", { ctx, sessionId, limit });
-  if (!Array.isArray(raw?.messages)) return [];
-  return raw.messages.map((m, idx) => ({
-    id: String(m.id ?? `msg-${idx}`),
-    role:
+  const activity: LiveActivity = raw?.activity ?? { running: false, phase: "idle" };
+  if (!Array.isArray(raw?.messages)) return { messages: [], activity };
+  const messages: ChatMessage[] = raw.messages.map((m, idx) => {
+    const role: ChatMessage["role"] =
       m.role === "user"
         ? "user"
         : m.role === "assistant"
           ? "assistant"
           : m.role === "tool"
             ? "tool"
-            : "system",
-    time: formatMsTime(m.at_ms),
-    text: String(m.content ?? ""),
-    meta: m.label ? String(m.label) : undefined,
-  }));
+            : m.role === "hook"
+              ? "hook"
+              : m.role === "callback"
+                ? "callback"
+                : "system";
+    const status =
+      m.status === "running" || m.status === "done" || m.status === "error" || m.status === "denied"
+        ? m.status
+        : undefined;
+    const mapTab = m.map_tab === "mindmaps" || m.map_tab === "flowcharts" ? m.map_tab : undefined;
+    return {
+      id: String(m.id ?? `msg-${idx}`),
+      callId: m.call_id ? String(m.call_id) : undefined,
+      role,
+      time: formatMsTime(m.at_ms),
+      text: String(m.content ?? ""),
+      meta: m.label ? String(m.label) : undefined,
+      kind: m.kind ? String(m.kind) : undefined,
+      point: m.point ? String(m.point) : undefined,
+      outcome: m.outcome ? String(m.outcome) : undefined,
+      thinking: m.thinking ? String(m.thinking) : undefined,
+      input: m.input ? String(m.input) : undefined,
+      output: m.output ? String(m.output) : undefined,
+      status,
+      decidedBy: m.decided_by ? String(m.decided_by) : undefined,
+      mapTab,
+      mapId: typeof m.map_id === "number" ? m.map_id : undefined,
+    };
+  });
+  return { messages, activity };
 }
 
 export async function fetchAuthorizedModels(ctx: BridgeContext): Promise<{
@@ -429,6 +511,7 @@ export async function chatSend(
     adapter?: string;
     model?: string;
     mode?: ActiveMode;
+    attachments?: string[];
   }
 ): Promise<ChatSendResult> {
   if (!isTauriRuntime()) {
@@ -524,6 +607,52 @@ export async function fetchSettingsSnapshot(ctx: BridgeContext): Promise<Setting
 export async function fetchProjectDashboardUrl(ctx: BridgeContext): Promise<string | null> {
   const raw = await invokeBridge<{ connected?: boolean; url?: string | null }>("project_dashboard_url", { ctx });
   return typeof raw?.url === "string" && raw.url.length > 0 ? raw.url : null;
+}
+
+export async function pickAttachments(): Promise<AttachmentItem[]> {
+  const raw = await invokeBridge<Array<{
+    path?: string;
+    name?: string;
+    size_bytes?: number;
+    is_image?: boolean;
+    mime?: string;
+    preview_url?: string | null;
+  }>>("pick_attachments");
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((a) => typeof a?.path === "string" && a.path.length > 0)
+    .map((a) => ({
+      path: String(a.path),
+      name: String(a.name ?? a.path),
+      size_bytes: typeof a.size_bytes === "number" ? a.size_bytes : undefined,
+      is_image: Boolean(a.is_image),
+      mime: a.mime ? String(a.mime) : undefined,
+      previewUrl: typeof a.preview_url === "string" ? a.preview_url : undefined,
+    }));
+}
+
+export async function saveClipboardImage(
+  dataDir: string,
+  base64Data: string,
+  ext = "png"
+): Promise<AttachmentItem | null> {
+  const raw = await invokeBridge<{
+    path?: string;
+    name?: string;
+    size_bytes?: number;
+    is_image?: boolean;
+    mime?: string;
+    preview_url?: string | null;
+  }>("save_clipboard_image", { dataDir, base64Data, ext });
+  if (!raw?.path) return null;
+  return {
+    path: String(raw.path),
+    name: String(raw.name ?? raw.path),
+    size_bytes: typeof raw.size_bytes === "number" ? raw.size_bytes : undefined,
+    is_image: Boolean(raw.is_image),
+    mime: raw.mime ? String(raw.mime) : undefined,
+    previewUrl: typeof raw.preview_url === "string" ? raw.preview_url : undefined,
+  };
 }
 
 let nextLocalTabId = 1;
