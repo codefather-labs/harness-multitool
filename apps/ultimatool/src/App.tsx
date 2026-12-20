@@ -9,6 +9,7 @@ import {
   Monitor,
   Moon,
   Network,
+  Search,
   Settings,
   Share2,
   Sun,
@@ -51,7 +52,8 @@ import {
 } from "./lib/ipc";
 import { UltimatoolLogo } from "./components/UltimatoolLogo";
 import { Workspace } from "./components/Workspace";
-import { SettingsCenter } from "./components/SettingsCenter";
+import { SettingsCenter, SETTINGS_SECTIONS, type SettingsSection } from "./components/SettingsCenter";
+import { CommandPalette } from "./components/CommandPalette";
 import { Notifications } from "./components/Notifications";
 
 export type DashboardTab = "updates" | "journal" | "mindmaps" | "flowcharts" | "games" | "agents";
@@ -151,6 +153,8 @@ export default function App() {
   const [dashboardMounted, setDashboardMounted] = useState<boolean>(false);
   const [initialDashTab, setInitialDashTab] = useState<DashboardTab>("updates");
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>("Provider");
+  const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const dashFrameRef = useRef<HTMLIFrameElement | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -802,6 +806,121 @@ export default function App() {
     win.postMessage({ type: "ultimatool:theme", theme: resolved }, "*");
   }, [resolved]);
 
+  // Global ⌘K / Ctrl+K shortcut for Command Palette (CON-248)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  // Live UI Debug Bridge (CON-248): exposes `window.__ULTIMATOOL_DEBUG__` for CLI visual QA and
+  // optionally polls `/debug/ui/report` when debug mode is enabled via `?debug=1` or storage.
+  const applyDebugCommand = useCallback(
+    (cmd: Record<string, unknown>) => {
+      const action = String(cmd.action ?? "");
+      if (typeof cmd.theme === "string" && (cmd.theme === "dark" || cmd.theme === "light" || cmd.theme === "system")) {
+        setPreference(cmd.theme);
+      }
+      if (action === "set_theme" && typeof cmd.value === "string" && (cmd.value === "dark" || cmd.value === "light" || cmd.value === "system")) {
+        setPreference(cmd.value);
+      }
+      const nextTab = (cmd.tab ?? cmd.activeTab ?? cmd.view) as string | undefined;
+      if (
+        nextTab &&
+        (nextTab === "chat" || nextTab === "settings" || isDashboardTab(nextTab as AppView))
+      ) {
+        setView(nextTab as AppView);
+      }
+      const nextSec = (cmd.settingsSection ?? cmd.section) as string | undefined;
+      if (nextSec && (SETTINGS_SECTIONS as readonly string[]).includes(nextSec)) {
+        setSettingsSection(nextSec as SettingsSection);
+        if (!nextTab) setView("settings");
+      }
+      if (action === "open_settings") {
+        setView("settings");
+      }
+      if (action === "toggle_command_palette" || typeof cmd.commandPaletteOpen === "boolean") {
+        setPaletteOpen((prev) =>
+          typeof cmd.commandPaletteOpen === "boolean" ? cmd.commandPaletteOpen : !prev
+        );
+      }
+      if (typeof cmd.chatId === "string" && cmd.chatId) {
+        void handleSelectChat(cmd.chatId);
+      }
+      if (typeof cmd.projectRoot === "string" && cmd.projectRoot) {
+        void inspectProject(cmd.projectRoot).then((proj) => attachProject(proj));
+      }
+    },
+    [setPreference, handleSelectChat]
+  );
+
+  useEffect(() => {
+    const win = window as unknown as Record<string, unknown>;
+    win.__ULTIMATOOL_DEBUG__ = {
+      getState: () => ({
+        theme: resolved,
+        active_tab: view,
+        project_root: activeProject?.root ?? null,
+        active_session_id: activeChatObj?.sessionId ?? null,
+        settings_section: settingsSection,
+        command_palette_open: paletteOpen,
+      }),
+      apply: (cmd: Record<string, unknown>) => applyDebugCommand(cmd),
+    };
+    return () => {
+      delete win.__ULTIMATOOL_DEBUG__;
+    };
+  }, [resolved, view, activeProject?.root, activeChatObj?.sessionId, settingsSection, paletteOpen, applyDebugCommand]);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const debugEnabled = params.get("debug") === "1" || Boolean(localStorage.getItem("ultimatool-debug-url"));
+    if (!debugEnabled) return;
+    const baseUrl = params.get("debug_url") || localStorage.getItem("ultimatool-debug-url") || "http://127.0.0.1:40729";
+    const token = params.get("debug_token") || localStorage.getItem("ultimatool-debug-token") || "dev-debug-token";
+    let ackSeq = 0;
+    let alive = true;
+    const sync = async () => {
+      try {
+        const res = await fetch(`${baseUrl}/debug/ui/report`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({
+            theme: resolved,
+            active_tab: view,
+            project_root: activeProject?.root ?? null,
+            active_session_id: activeChatObj?.sessionId ?? null,
+            settings_section: settingsSection,
+            command_palette_open: paletteOpen,
+            ack_seq: ackSeq,
+          }),
+        });
+        if (!alive || !res.ok) return;
+        const data = (await res.json()) as { pending_commands?: Array<Record<string, unknown>> };
+        for (const cmd of data.pending_commands ?? []) {
+          applyDebugCommand(cmd);
+          const seq = Number(cmd.seq ?? 0);
+          if (seq > ackSeq) ackSeq = seq;
+        }
+      } catch {
+        // debug router offline
+      }
+    };
+    const timer = setInterval(() => void sync(), 800);
+    return () => {
+      alive = false;
+      clearInterval(timer);
+    };
+  }, [resolved, view, activeProject?.root, activeChatObj?.sessionId, settingsSection, paletteOpen, applyDebugCommand]);
+
   const activeDashboardMeta = DASHBOARD_TABS.find((t) => t.id === view);
   const embeddedDashboardSrc = dashboardUrl
     ? `${dashboardUrl}${dashboardUrl.includes("?") ? "&" : "?"}embed=shell&tab=${initialDashTab}&theme=${resolved}`
@@ -809,22 +928,39 @@ export default function App() {
 
   return (
     <div className="app-shell">
-      {/* Minimal Classic Titlebar */}
+      {/* Ultra-slim 44px AGY v2 Titlebar */}
       <header className="titlebar">
         <div className="titlebar-group">
-          <UltimatoolLogo size={24} />
-          <strong style={{ letterSpacing: "-0.01em" }}>Harness Ultimatool</strong>
+          <UltimatoolLogo size={22} />
+          <strong style={{ letterSpacing: "-0.015em", fontSize: 13.5 }}>Harness Ultimatool</strong>
+          <span className="v2-badge">v2</span>
           {activeProject && (
-            <span className="pill">
+            <span className="pill" style={{ maxWidth: 200, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
               <FolderOpen size={11} /> {activeProject.name}
             </span>
           )}
         </div>
-        <div className="titlebar-group">
-          <span className={`pill ${daemon.connected ? "emerald" : ""}`}>
-            {daemon.connected ? "Daemon connected" : "Standalone"}
+
+        <button
+          type="button"
+          className="cmd-trigger"
+          aria-label="Open Command Palette"
+          onClick={() => setPaletteOpen(true)}
+        >
+          <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
+            <Search size={12.5} />
+            <span>Search chats, maps, settings…</span>
+          </span>
+          <span className="kbd-hint">⌘K</span>
+        </button>
+
+        <div className="titlebar-group titlebar-right">
+          <span className="status-pill">
+            <span className={`status-dot ${daemon.connected ? "connected" : ""}`} />
+            <span>{daemon.connected ? "Connected" : "Standalone"}</span>
           </span>
           <button
+            type="button"
             aria-label="Switch theme"
             onClick={cycleTheme}
             title={`Theme: ${preference} (${resolved})`}
@@ -837,46 +973,42 @@ export default function App() {
       </header>
 
       <div className="main-area">
-        {/* Left Navigation Rail: Chat + All 6 Live multitool Dashboard Tabs + Settings */}
+        {/* Single 48px Far-Left Icon Rail: Chat + All 6 Live Dashboard Tabs + Settings */}
         <nav className="rail" aria-label="Primary navigation">
           <button
+            type="button"
             aria-label="Chat"
             className={view === "chat" ? "active" : ""}
             onClick={() => setView("chat")}
             title="Chat"
           >
-            <MessageSquare size={18} />
+            <MessageSquare size={17} />
           </button>
 
-          <div
-            style={{
-              width: 24,
-              height: 1,
-              background: "var(--border-subtle)",
-              margin: "4px 0",
-            }}
-          />
+          <div className="rail-divider" />
 
           {DASHBOARD_TABS.map(({ id, label, description, Icon }) => (
             <button
               key={id}
+              type="button"
               aria-label={label}
               className={view === id ? "active" : ""}
               onClick={() => setView(id)}
               title={`${label} — ${description}`}
             >
-              <Icon size={18} />
+              <Icon size={17} />
             </button>
           ))}
 
           <button
+            type="button"
             aria-label="Settings"
             className={view === "settings" ? "active" : ""}
             onClick={() => setView("settings")}
             title="Settings"
             style={{ marginTop: "auto" }}
           >
-            <Settings size={18} />
+            <Settings size={17} />
           </button>
         </nav>
 
@@ -970,6 +1102,8 @@ export default function App() {
             settings={settingsSnapshot}
             hooks={hooks}
             chatsCount={chats.length}
+            activeSection={settingsSection}
+            onSectionChange={setSettingsSection}
             onRefresh={() => {
               void refreshSettings();
               void refreshProjectData();
@@ -980,6 +1114,22 @@ export default function App() {
           />
         )}
       </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        chats={chats}
+        resolvedTheme={resolved}
+        onClose={() => setPaletteOpen(false)}
+        onNavigate={(next) => setView(next)}
+        onOpenSettingsSection={(sec) => {
+          setSettingsSection(sec);
+          setView("settings");
+        }}
+        onSelectChat={(id) => void handleSelectChat(id)}
+        onNewChat={handleNewChat}
+        onOpenProject={handleOpenProject}
+        onToggleTheme={cycleTheme}
+      />
 
       {/* Explicit Open Project Modal (fallback when native OS picker is unavailable) */}
       {showOpenModal && (

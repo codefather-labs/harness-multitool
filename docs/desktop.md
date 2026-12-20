@@ -72,3 +72,18 @@ Harness Ultimatool surfaces live CON-244 Verifier Gate state directly from `mult
 - **Image & File Attachments:** attach via Paperclip picker (`pick_attachments`), `Ctrl+V` clipboard screenshot paste (`save_clipboard_image`), or drag-and-drop; preview thumbnails with full-screen Lightbox and forward file paths directly to the agent.
 - **Commercial Sidebar & Export UX:** date-grouped sidebar (`Pinned`, `Today`, `Yesterday`, `Last 7 days`, `Older`), live search, Pin/Unpin, inline Rename, collapsible sidebar, per-message Copy & `.md` export, and multi-select batch `.md` export.
 - **Full `multitool` Dashboard & Settings Parity + CLI Visual QA:** all 6 live dashboard tabs (`Updates` 3D helix graph, `Journal`, `Mind maps` 3D galaxy, `Flowcharts` live SVG, `Games`, `Agents`) via same-origin `embed=shell` proxy (zero duplicate navbars), all 16 Settings tabs with custom `<SelectMenu />` (0 native `<select>`), and an interactive headless Chrome CLI visual QA suite (`cd apps/ultimatool && npm run qa:screenshots` -> `target/qa/desktop/`).
+
+## Harness Ultimatool v2 — AGY Engineering UI, Inline Visual Maps & CLI Self-Debugging (CON-248)
+
+- **Approved v2 Visual Reference Library (`docs/design/desktop-v2/`):** 7 owner-approved concepts (`01-chat-workspace-dark.jpg` through `07-settings-control-center.jpg`) establishing the Matte Graphite Dark (`#0d0f12` / `#12151a` / `#161a21` / `#6366f1`) & Daylight Alabaster Light (`#f8f9fb` / `#f1f3f6` / `#ffffff` / `#4f46e5`) design system with the signature engineering dot grid (`.dot-canvas`).
+- **AGY Shell, `⌘K` Command Palette & Grouped 16-Tab Settings Control Center:** 44px top bar with centered `⌘K` fuzzy Command Palette (`CommandPalette.tsx`), single 48px far-left icon rail, and grouped Settings sidebar (`CORE`, `INTERFACE`, `WORKSPACE`) with toggle switches and zero native `<select>` elements.
+- **Inline Live Flowcharts & Radial Mind Maps in Chat:** `project_map_preview` streams live map nodes/edges from `multitool-daemon` into `InlineMapCard.tsx` right inside the chat stream, with one-click `Open Full Canvas ↗` / `Open 3D Galaxy ↗` jumps to the seamlessly themed (`body.embed-shell`) live Dashboard canvases.
+- **CLI Visual Self-Debugging & Live State Control:**
+  ```bash
+  # Render PNG screenshots of every v2 screen (or a specific view/theme/state)
+  multitool desktop screenshot --view all --theme both --out target/qa/desktop-v2
+
+  # Query or mutate a live Ultimatool window started with MULTITOOL_DEBUG_MODE=1
+  multitool desktop state --port 40729
+  multitool desktop state --port 40729 --set '{"action":"switch_tab","tab":"flowcharts","theme":"light"}'
+  ```

@@ -201,6 +201,52 @@ pub fn graph_snapshot(ctx: &BridgeContext, map_id: Option<u64>, query: Option<&s
     })
 }
 
+/// Returns a structured live preview (`{ id, kind, title, direction, root, nodes, edges, links }`)
+/// for a single Flowchart or Mind Map from `multitool-daemon` so Harness Ultimatool v2 can render
+/// inline SVG Flowcharts & radial Mind Maps directly inside chat threads (CON-248).
+pub fn project_map_preview(ctx: &BridgeContext, map_id: u64) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({
+            "connected": false,
+            "found": false,
+            "id": map_id,
+            "kind": "flowchart",
+            "title": "",
+            "direction": "right",
+            "root": 0,
+            "nodes": [],
+            "edges": [],
+            "links": [],
+        });
+    };
+    match memory_call(&client, &ctx.root, Call::MapRead { map: map_id }) {
+        Ok(val) if val.is_object() => json!({
+            "connected": true,
+            "found": true,
+            "id": val["id"].as_u64().unwrap_or(map_id),
+            "kind": val["kind"].as_str().unwrap_or("flowchart"),
+            "title": val["title"].as_str().unwrap_or(""),
+            "direction": val["direction"].as_str().unwrap_or(""),
+            "root": val["root"].as_u64().unwrap_or(0),
+            "nodes": val["nodes"].as_array().cloned().unwrap_or_default(),
+            "edges": val["edges"].as_array().cloned().unwrap_or_default(),
+            "links": val["links"].as_array().cloned().unwrap_or_default(),
+        }),
+        Ok(_) | Err(_) => json!({
+            "connected": true,
+            "found": false,
+            "id": map_id,
+            "kind": "flowchart",
+            "title": "",
+            "direction": "",
+            "root": 0,
+            "nodes": [],
+            "edges": [],
+            "links": [],
+        }),
+    }
+}
+
 /// Lists all active behavioral-protocol and text-instruction message hooks (CON-242).
 pub fn hooks_list(ctx: &BridgeContext) -> Value {
     let places = hook_places(ctx);
@@ -2153,17 +2199,40 @@ pub fn verifier_gate_status(ctx: &BridgeContext) -> Value {
     })
 }
 
+/// Live UI state snapshot & command queue for env-gated CLI self-debugging (CON-248).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DesktopUiDebugState {
+    pub theme: String,
+    pub active_tab: String,
+    pub project_root: Option<String>,
+    pub active_session_id: Option<String>,
+    pub settings_section: Option<String>,
+    pub command_palette_open: bool,
+    pub last_updated_ms: u64,
+    #[serde(default)]
+    pub extra: Value,
+    #[serde(default)]
+    pub pending_commands: Vec<Value>,
+    #[serde(default)]
+    pub last_command_seq: u64,
+}
+
 /// Env-gated anti-flood debug router (`MULTITOOL_DEBUG_MODE=1`, `debug_contract`) for Harness
-/// Ultimatool automated verification (CON-226). Never binds unless `MULTITOOL_DEBUG_MODE=1`.
+/// Ultimatool automated verification (CON-226, CON-248). Never binds unless `MULTITOOL_DEBUG_MODE=1`.
 pub struct DebugRouterHandle {
     pub addr: SocketAddr,
     stop: Arc<AtomicBool>,
     approved: Arc<Mutex<u64>>,
+    ui_state: Arc<Mutex<DesktopUiDebugState>>,
 }
 
 impl DebugRouterHandle {
     pub fn approved_count(&self) -> u64 {
         *self.approved.lock().expect("approved")
+    }
+
+    pub fn ui_state(&self) -> DesktopUiDebugState {
+        self.ui_state.lock().expect("ui_state").clone()
     }
 
     pub fn stop(&self) {
@@ -2176,6 +2245,57 @@ impl Drop for DebugRouterHandle {
     fn drop(&mut self) {
         self.stop();
     }
+}
+
+fn read_http_request(stream: &mut std::net::TcpStream) -> Option<(String, String, Vec<u8>)> {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+    let mut buf = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let end = pos + 4;
+                    header_end = Some(end);
+                    let headers_str = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers_str.lines() {
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.trim().eq_ignore_ascii_case("content-length")
+                        {
+                            content_len = v.trim().parse::<usize>().unwrap_or(0).min(256 * 1024);
+                        }
+                    }
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_len
+                {
+                    break;
+                }
+                if buf.len() > 300 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    let end = header_end?;
+    let header_text = String::from_utf8_lossy(&buf[..end - 4]).into_owned();
+    let first = header_text.lines().next().unwrap_or_default().to_string();
+    let body_end = (end + content_len).min(buf.len());
+    let body = buf[end..body_end].to_vec();
+    Some((first, header_text, body))
+}
+
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 /// Starts the debug router ONLY when `MULTITOOL_DEBUG_MODE=1` (returns `Ok(None)` in production).
@@ -2195,40 +2315,127 @@ pub fn start_debug_router(listen: &str, expected_token: String) -> Result<DebugR
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let stop = Arc::new(AtomicBool::new(false));
     let approved = Arc::new(Mutex::new(0u64));
+    let ui_state = Arc::new(Mutex::new(DesktopUiDebugState {
+        theme: "dark".into(),
+        active_tab: "chat".into(),
+        ..Default::default()
+    }));
     let stop_bg = stop.clone();
     let approved_bg = approved.clone();
+    let ui_bg = ui_state.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
             if stop_bg.load(Ordering::SeqCst) {
                 break;
             }
-            let mut buf = [0u8; 4096];
-            let Ok(n) = stream.read(&mut buf) else { continue };
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let first = req.lines().next().unwrap_or_default();
-            let auth_ok = req.lines().any(|l| {
+            let Some((first, headers, body_bytes)) = read_http_request(&mut stream) else {
+                continue;
+            };
+            let cors = "access-control-allow-origin: *\r\naccess-control-allow-headers: authorization, content-type\r\naccess-control-allow-methods: GET, POST, OPTIONS\r\n";
+            if first.starts_with("OPTIONS ") {
+                let _ = write!(stream, "HTTP/1.1 204 No Content\r\n{cors}content-length: 0\r\nconnection: close\r\n\r\n");
+                continue;
+            }
+            let auth_ok = headers.lines().any(|l| {
                 l.to_ascii_lowercase().starts_with("authorization:")
                     && l.split_once(':').map(|(_, v)| v.trim()) == Some(format!("Bearer {expected_token}").as_str())
             });
             if !auth_ok {
                 let body = r#"{"error":"unauthorized"}"#;
-                let _ = write!(stream, "HTTP/1.1 401 Unauthorized\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+                let _ = write!(stream, "HTTP/1.1 401 Unauthorized\r\n{cors}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
                 continue;
             }
-            let (status, body) = if first.starts_with("GET /debug/status") {
+            let path = first.split_whitespace().nth(1).unwrap_or_default();
+            let path_clean = path.split('?').next().unwrap_or(path);
+            let (status, body) = if first.starts_with("GET ") && path_clean == "/debug/status" {
                 let count = *approved_bg.lock().expect("approved");
-                ("200 OK", json!({"ok": true, "app": "harness-ultimatool", "approved": count, "breakpoints": ["verifier_gate"]}).to_string())
-            } else if first.starts_with("POST /debug/approve") {
+                let st = ui_bg.lock().expect("ui_state");
+                (
+                    "200 OK",
+                    json!({
+                        "ok": true,
+                        "app": "harness-ultimatool",
+                        "approved": count,
+                        "breakpoints": ["verifier_gate"],
+                        "ui_state_updated_ms": st.last_updated_ms,
+                        "pending_commands": st.pending_commands.len(),
+                    })
+                    .to_string(),
+                )
+            } else if first.starts_with("POST ") && path_clean == "/debug/approve" {
                 let mut count = approved_bg.lock().expect("approved");
                 *count += 1;
                 ("200 OK", json!({"ok": true, "approved": *count}).to_string())
+            } else if first.starts_with("GET ") && path_clean == "/debug/ui/state" {
+                let st = ui_bg.lock().expect("ui_state").clone();
+                ("200 OK", json!({"ok": true, "state": st}).to_string())
+            } else if first.starts_with("POST ") && path_clean == "/debug/ui/command" {
+                match serde_json::from_slice::<Value>(&body_bytes) {
+                    Ok(mut cmd) => {
+                        let mut st = ui_bg.lock().expect("ui_state");
+                        st.last_command_seq += 1;
+                        let seq = st.last_command_seq;
+                        if let Some(obj) = cmd.as_object_mut() {
+                            obj.insert("seq".into(), json!(seq));
+                            obj.insert("queued_at_ms".into(), json!(now_epoch_ms()));
+                        } else {
+                            cmd = json!({ "seq": seq, "payload": cmd, "queued_at_ms": now_epoch_ms() });
+                        }
+                        st.pending_commands.push(cmd);
+                        if st.pending_commands.len() > 64 {
+                            let excess = st.pending_commands.len() - 64;
+                            st.pending_commands.drain(0..excess);
+                        }
+                        (
+                            "200 OK",
+                            json!({"ok": true, "seq": seq, "pending_commands": st.pending_commands.len()}).to_string(),
+                        )
+                    }
+                    Err(e) => ("400 Bad Request", json!({"error": format!("invalid json: {e}")}).to_string()),
+                }
+            } else if first.starts_with("POST ") && path_clean == "/debug/ui/report" {
+                match serde_json::from_slice::<Value>(&body_bytes) {
+                    Ok(report) => {
+                        let mut st = ui_bg.lock().expect("ui_state");
+                        if let Some(v) = report["theme"].as_str() {
+                            st.theme = v.to_string();
+                        }
+                        if let Some(v) = report["active_tab"].as_str() {
+                            st.active_tab = v.to_string();
+                        }
+                        if report.get("project_root").is_some() {
+                            st.project_root = report["project_root"].as_str().map(str::to_string);
+                        }
+                        if report.get("active_session_id").is_some() {
+                            st.active_session_id = report["active_session_id"].as_str().map(str::to_string);
+                        }
+                        if report.get("settings_section").is_some() {
+                            st.settings_section = report["settings_section"].as_str().map(str::to_string);
+                        }
+                        if let Some(v) = report["command_palette_open"].as_bool() {
+                            st.command_palette_open = v;
+                        }
+                        if let Some(extra) = report.get("extra") {
+                            st.extra = extra.clone();
+                        }
+                        if let Some(ack_seq) = report["ack_seq"].as_u64() {
+                            st.pending_commands.retain(|c| c["seq"].as_u64().unwrap_or(0) > ack_seq);
+                        }
+                        st.last_updated_ms = now_epoch_ms();
+                        (
+                            "200 OK",
+                            json!({"ok": true, "pending_commands": st.pending_commands}).to_string(),
+                        )
+                    }
+                    Err(e) => ("400 Bad Request", json!({"error": format!("invalid json: {e}")}).to_string()),
+                }
             } else {
                 ("404 Not Found", r#"{"error":"not found"}"#.to_string())
             };
-            let _ = write!(stream, "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let _ = write!(stream, "HTTP/1.1 {status}\r\n{cors}content-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
         }
     });
-    Ok(DebugRouterHandle { addr, stop, approved })
+    Ok(DebugRouterHandle { addr, stop, approved, ui_state })
 }
 
 #[cfg(test)]
@@ -2555,6 +2762,173 @@ mod tests {
 
         let composed = compose_message_with_attachments("Check this screenshot", &[saved_path.to_string()]);
         assert_eq!(composed, format!("'{saved_path}'\nCheck this screenshot"));
+    }
+
+    #[test]
+    fn project_map_preview_and_ui_debug_router_roundtrip() {
+        use harness_api::{MapKind, NewMapNode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-maps");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+
+        let daemon = harness_daemon::Daemon::start(&data_dir, 0).unwrap();
+        let client = Client::find(&data_dir).unwrap();
+
+        // Create a real flowchart with 3 nodes and 2 edges.
+        let fc_id = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapNew {
+                    title: "CON-248 Release Pipeline".into(),
+                    kind: MapKind::Flowchart,
+                    direction: Some("right".into()),
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let add_fc = |kind: &str, text: &str, after: Option<u64>, label: &str| {
+            let r = client
+                .memory(&Request {
+                    root: root_s.clone(),
+                    owner: "ult".into(),
+                    call: Call::MapAdd {
+                        map: fc_id,
+                        node: NewMapNode {
+                            parent: None,
+                            kind: kind.into(),
+                            text: text.into(),
+                            after,
+                            label: label.into(),
+                            refs: vec![],
+                        },
+                    },
+                    window: None,
+                    tab: None,
+                })
+                .unwrap();
+            r["nodes"].as_array().unwrap().iter().map(|n| n["id"].as_u64().unwrap()).max().unwrap()
+        };
+        let n_start = add_fc("start", "Start", None, "");
+        let n_proc = add_fc("process", "Build v2", Some(n_start), "");
+        let _n_end = add_fc("end", "Release", Some(n_proc), "ok");
+
+        // Create a real mindmap with child nodes.
+        let mm_id = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapNew {
+                    title: "Ultimatool v2 Architecture".into(),
+                    kind: MapKind::MindMap,
+                    direction: None,
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let _ = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapAdd {
+                    map: mm_id,
+                    node: NewMapNode {
+                        parent: None,
+                        kind: "decision".into(),
+                        text: "AGY Graphite Theme".into(),
+                        after: None,
+                        label: String::new(),
+                        refs: vec![],
+                    },
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap();
+
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+
+        // 1. project_map_preview returns structured flowchart nodes + edges.
+        let fc_preview = project_map_preview(&ctx, fc_id);
+        assert_eq!(fc_preview["connected"], true, "{fc_preview}");
+        assert_eq!(fc_preview["found"], true, "{fc_preview}");
+        assert_eq!(fc_preview["kind"], "flowchart", "{fc_preview}");
+        assert_eq!(fc_preview["title"], "CON-248 Release Pipeline", "{fc_preview}");
+        assert_eq!(fc_preview["nodes"].as_array().unwrap().len(), 4, "{fc_preview}");
+        assert_eq!(fc_preview["edges"].as_array().unwrap().len(), 2, "{fc_preview}");
+
+        // 2. project_map_preview returns structured mindmap nodes.
+        let mm_preview = project_map_preview(&ctx, mm_id);
+        assert_eq!(mm_preview["found"], true, "{mm_preview}");
+        assert_eq!(mm_preview["kind"], "mindmap", "{mm_preview}");
+        assert!(mm_preview["nodes"].as_array().unwrap().len() >= 2, "{mm_preview}");
+
+        // 3. Missing map returns found=false cleanly.
+        let missing = project_map_preview(&ctx, 999999);
+        assert_eq!(missing["connected"], true, "{missing}");
+        assert_eq!(missing["found"], false, "{missing}");
+
+        // 4. Env-gated UI debug router round-trip (/debug/ui/state, /debug/ui/command, /debug/ui/report).
+        let router = start_debug_router("127.0.0.1:0", "v2-token".into()).unwrap();
+        let http_call = |method: &str, path: &str, token: Option<&str>, body: Option<&str>| -> String {
+            let mut s = std::net::TcpStream::connect(router.addr).unwrap();
+            let auth = token.map(|t| format!("Authorization: Bearer {t}\r\n")).unwrap_or_default();
+            let payload = body.unwrap_or("");
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost\r\n{auth}Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{payload}",
+                payload.len()
+            );
+            s.write_all(req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).unwrap();
+            resp
+        };
+
+        // Unauthorized rejected.
+        assert!(http_call("GET", "/debug/ui/state", None, None).contains("401 Unauthorized"));
+
+        // Queue a UI mutation command.
+        let cmd_resp = http_call(
+            "POST",
+            "/debug/ui/command",
+            Some("v2-token"),
+            Some(r#"{"action":"switch_tab","tab":"flowcharts","theme":"light"}"#),
+        );
+        assert!(cmd_resp.contains("200 OK") && cmd_resp.contains(r#""seq":1"#), "{cmd_resp}");
+
+        // GET /debug/ui/state returns the queued command.
+        let st_resp = http_call("GET", "/debug/ui/state", Some("v2-token"), None);
+        assert!(st_resp.contains("200 OK") && st_resp.contains(r#""action":"switch_tab""#), "{st_resp}");
+
+        // Frontend reports executed state and acks seq=1.
+        let rep_resp = http_call(
+            "POST",
+            "/debug/ui/report",
+            Some("v2-token"),
+            Some(r#"{"theme":"light","active_tab":"flowcharts","command_palette_open":false,"ack_seq":1}"#),
+        );
+        assert!(rep_resp.contains("200 OK") && rep_resp.contains(r#""pending_commands":[]"#), "{rep_resp}");
+        let snapshot = router.ui_state();
+        assert_eq!(snapshot.theme, "light");
+        assert_eq!(snapshot.active_tab, "flowcharts");
+        assert!(snapshot.pending_commands.is_empty());
+
+        drop(router);
+        drop(daemon);
     }
 
     #[test]

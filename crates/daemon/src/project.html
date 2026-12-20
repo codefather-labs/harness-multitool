@@ -47,7 +47,22 @@ try {
   [hidden] { display: none !important; }
   html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 13.5px/1.55 var(--mono); }
   body { display: grid; grid-template-columns: 232px 1fr; grid-template-rows: 58px 1fr; height: 100vh; }
-  body.embed-shell { grid-template-columns: 1fr; grid-template-rows: 1fr; }
+  body.embed-shell {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr;
+    --bg: #0d0f12; --surface: #12151a; --raised: #161a21; --border: #242933;
+    --text: #eceef2; --muted: #98a2b3; --accent: #818cf8; --accent-text: #ffffff;
+    --success: #34d399; --danger: #f87171; --info: #60a5fa; --violet: #a78bfa; --cyan: #38bdf8;
+    --selection: rgba(99, 102, 241, 0.25); --glass: rgba(18, 21, 26, 0.88);
+    --canvas-bg: radial-gradient(rgba(148, 163, 184, 0.11) 1.15px, transparent 1.15px) 0 0 / 20px 20px, #0d0f12;
+  }
+  :root[data-theme=light] body.embed-shell {
+    --bg: #f8f9fb; --surface: #f1f3f6; --raised: #ffffff; --border: #e2e6ee;
+    --text: #111827; --muted: #4b5563; --accent: #4f46e5; --accent-text: #ffffff;
+    --success: #10b981; --danger: #dc2626; --info: #2563eb; --violet: #7c3aed; --cyan: #0284c7;
+    --selection: rgba(79, 70, 229, 0.18); --glass: rgba(255, 255, 255, 0.92);
+    --canvas-bg: radial-gradient(rgba(100, 116, 139, 0.18) 1.15px, transparent 1.15px) 0 0 / 20px 20px, #f8f9fb;
+  }
   body.embed-shell > header, body.embed-shell > nav { display: none !important; }
   button, input, select { font: inherit; color: inherit; }
 

@@ -27,7 +27,8 @@ import {
   Wrench,
   XCircle,
 } from "lucide-react";
-import type { ChatMessage } from "../lib/ipc";
+import type { BridgeContext, ChatMessage } from "../lib/ipc";
+import { InlineMapCard } from "./InlineMapCard";
 
 function pickToolIcon(name: string) {
   const n = name.toLowerCase();
@@ -54,9 +55,11 @@ function pickToolIcon(name: string) {
 
 export function ToolCallCard({
   msg,
+  ctx,
   onOpenDashboardTab,
 }: {
   msg: ChatMessage;
+  ctx?: BridgeContext | null;
   onOpenDashboardTab?: (tab: "mindmaps" | "flowcharts") => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -65,99 +68,117 @@ export function ToolCallCard({
   const hasDetails = Boolean(msg.input || msg.output || msg.decidedBy);
 
   return (
-    <div className={`tool-card status-${status}`} data-testid="tool-call-card">
-      <button
-        type="button"
-        className="tool-card-head"
-        onClick={() => hasDetails && setOpen((v) => !v)}
-        aria-expanded={open}
-        aria-label={`Tool call ${toolName}`}
-      >
-        {status === "running" ? (
-          <Loader2 size={13} color="var(--accent-amber)" className="spin" style={{ flexShrink: 0 }} />
-        ) : status === "error" || status === "denied" ? (
-          <XCircle size={13} color="var(--accent-crimson)" style={{ flexShrink: 0 }} />
-        ) : (
-          <CheckCircle2 size={13} color="var(--accent-emerald)" style={{ flexShrink: 0 }} />
-        )}
-        {pickToolIcon(toolName)}
-        <strong className="mono" style={{ flexShrink: 0 }}>{toolName}</strong>
-        {msg.text && (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div className={`tool-card status-${status}`} data-testid="tool-call-card">
+        <button
+          type="button"
+          className="tool-card-head"
+          onClick={() => hasDetails && setOpen((v) => !v)}
+          aria-expanded={open}
+          aria-label={`Tool call ${toolName}`}
+        >
+          {status === "running" ? (
+            <Loader2 size={13} color="var(--accent-indigo-bright)" className="spin" style={{ flexShrink: 0 }} />
+          ) : status === "error" || status === "denied" ? (
+            <XCircle size={13} color="var(--accent-crimson)" style={{ flexShrink: 0 }} />
+          ) : (
+            <CheckCircle2 size={13} color="var(--accent-emerald)" style={{ flexShrink: 0 }} />
+          )}
+          {pickToolIcon(toolName)}
+          <strong className="mono" style={{ flexShrink: 0 }}>{toolName}</strong>
           <span
-            className="mono"
-            style={{
-              color: "var(--text-muted)",
-              fontSize: 11.5,
-              overflow: "hidden",
-              textOverflow: "ellipsis",
-              whiteSpace: "nowrap",
-              flex: 1,
-            }}
-            title={msg.text}
+            className={`pill ${status === "done" ? "emerald" : status === "error" || status === "denied" ? "crimson" : "indigo"}`}
+            style={{ fontSize: 10, padding: "1px 6px", flexShrink: 0 }}
           >
-            {msg.text}
+            {status === "done" ? "Done" : status === "running" ? "Running" : status === "denied" ? "Denied" : "Error"}
           </span>
-        )}
-        {msg.mapTab && onOpenDashboardTab && (
-          <span
-            role="button"
-            tabIndex={0}
-            className="pill"
-            style={{ fontSize: 10.5, padding: "1px 7px", marginLeft: "auto", cursor: "pointer" }}
-            onClick={(e) => {
-              e.stopPropagation();
-              onOpenDashboardTab(msg.mapTab!);
-            }}
-            onKeyDown={(e) => {
-              if (e.key === "Enter" || e.key === " ") {
+          {msg.text && (
+            <span
+              className="mono"
+              style={{
+                color: "var(--text-muted)",
+                fontSize: 11.5,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                flex: 1,
+              }}
+              title={msg.text}
+            >
+              {msg.text}
+            </span>
+          )}
+          {msg.mapTab && onOpenDashboardTab && (
+            <span
+              role="button"
+              tabIndex={0}
+              className="pill indigo"
+              style={{ fontSize: 10.5, padding: "2px 8px", marginLeft: "auto", cursor: "pointer" }}
+              onClick={(e) => {
                 e.stopPropagation();
                 onOpenDashboardTab(msg.mapTab!);
-              }
-            }}
-          >
-            Open {msg.mapTab === "flowcharts" ? "Flowchart" : "Mind map"}
-            {msg.mapId ? ` #${msg.mapId}` : ""}
-          </span>
-        )}
-        {msg.decidedBy && (
-          <span className="pill" style={{ fontSize: 10, padding: "1px 6px" }}>
-            {msg.decidedBy}
-          </span>
-        )}
-        {hasDetails && (
-          <span style={{ color: "var(--text-muted)", marginLeft: msg.mapTab ? 4 : "auto", display: "inline-flex" }}>
-            {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-          </span>
-        )}
-      </button>
+              }}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === " ") {
+                  e.stopPropagation();
+                  onOpenDashboardTab(msg.mapTab!);
+                }
+              }}
+            >
+              Open {msg.mapTab === "flowcharts" ? "Flowchart" : "Mind map"}
+              {msg.mapId ? ` #${msg.mapId}` : ""} ↗
+            </span>
+          )}
+          {msg.decidedBy && (
+            <span className="pill" style={{ fontSize: 10, padding: "1px 6px" }}>
+              {msg.decidedBy}
+            </span>
+          )}
+          {hasDetails && (
+            <span style={{ color: "var(--text-muted)", marginLeft: msg.mapTab ? 4 : "auto", display: "inline-flex" }}>
+              {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+            </span>
+          )}
+        </button>
 
-      {open && hasDetails && (
-        <div className="tool-card-body">
-          {msg.input && (
-            <div>
-              <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase", marginBottom: 4 }}>
-                Arguments
+        {open && hasDetails && (
+          <div className="tool-card-body">
+            {msg.input && (
+              <div>
+                <div style={{ fontSize: 10.5, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase", marginBottom: 4 }}>
+                  Arguments
+                </div>
+                <pre className="tool-card-pre mono">{msg.input}</pre>
               </div>
-              <pre className="tool-card-pre mono">{msg.input}</pre>
-            </div>
-          )}
-          {msg.output && (
-            <div>
-              <div
-                style={{
-                  fontSize: 10.5,
-                  fontWeight: 700,
-                  color: status === "error" || status === "denied" ? "var(--accent-crimson)" : "var(--text-muted)",
-                  textTransform: "uppercase",
-                  marginBottom: 4,
-                }}
-              >
-                {status === "denied" ? "Blocked Reason" : status === "error" ? "Error Output" : "Output"}
+            )}
+            {msg.output && (
+              <div>
+                <div
+                  style={{
+                    fontSize: 10.5,
+                    fontWeight: 700,
+                    color: status === "error" || status === "denied" ? "var(--accent-crimson)" : "var(--text-muted)",
+                    textTransform: "uppercase",
+                    marginBottom: 4,
+                  }}
+                >
+                  {status === "denied" ? "Blocked Reason" : status === "error" ? "Error Output" : "Output"}
+                </div>
+                <pre className="tool-card-pre mono">{msg.output}</pre>
               </div>
-              <pre className="tool-card-pre mono">{msg.output}</pre>
-            </div>
-          )}
-        </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {ctx && msg.mapId && msg.mapTab && (
+        <InlineMapCard
+          ctx={ctx}
+          mapId={msg.mapId}
+          mapTab={msg.mapTab}
+          fallbackTitle={msg.text}
+          onOpenDashboardTab={onOpenDashboardTab}
+        />
       )}
     </div>
   );
@@ -172,11 +193,7 @@ export function HookCard({ msg }: { msg: ChatMessage }) {
     <div
       className="hook-card"
       data-testid="hook-card"
-      style={
-        isBlocked
-          ? { borderColor: "rgba(239, 68, 68, 0.5)", background: "var(--accent-crimson-soft)" }
-          : undefined
-      }
+      style={isBlocked ? { borderLeftColor: "var(--accent-crimson)" } : undefined}
     >
       <button
         type="button"

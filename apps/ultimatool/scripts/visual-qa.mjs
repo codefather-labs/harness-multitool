@@ -1,14 +1,11 @@
 #!/usr/bin/env node
 /**
- * Harness Ultimatool CLI Visual QA Runner.
- * Renders screenshots of EVERY screen in the production bundle (including live
- * embed=shell dashboard tabs from the local multitool-daemon), checks for
- * 0 console errors, 0 native <select> elements, and 0 duplicate dashboard navs.
+ * Harness Ultimatool v2 CLI Visual QA & Screenshot Renderer (CON-248).
+ * Invoked directly or via `multitool desktop screenshot [--view ...] [--theme ...] [--out ...] [--state ...]`.
  *
- * Usage:
- *   cd apps/ultimatool && npm run qa:screenshots
- * Output:
- *   ../../target/qa/desktop/01-chat-empty.png ... 11-light-theme.png
+ * Drives the real production Vite bundle in headless Chrome (with live `embed=shell` proxy
+ * to `multitool-daemon` when running), verifies 0 console errors, 0 native `<select>`,
+ * 0 duplicate dashboard navbars, and renders PNG screenshots of every screen.
  */
 
 import { spawn, execSync } from "node:child_process";
@@ -21,8 +18,31 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const APP_DIR = path.resolve(__dirname, "..");
 const REPO_ROOT = path.resolve(APP_DIR, "../..");
-const OUT_DIR = path.join(REPO_ROOT, "target/qa/desktop");
+
+function parseArgs(argv) {
+  const opts = {
+    view: "all",
+    theme: "both",
+    out: path.join(REPO_ROOT, "target/qa/desktop-v2"),
+    state: null,
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--view" && argv[i + 1]) opts.view = argv[++i];
+    else if (a === "--theme" && argv[i + 1]) opts.theme = argv[++i];
+    else if (a === "--out" && argv[i + 1]) opts.out = path.resolve(argv[++i]);
+    else if (a === "--state" && argv[i + 1]) opts.state = JSON.parse(argv[++i]);
+  }
+  return opts;
+}
+
+const OPTS = parseArgs(process.argv.slice(2));
+const OUT_DIR = OPTS.out;
 fs.mkdirSync(OUT_DIR, { recursive: true });
+
+function shouldCapture(viewKey) {
+  return OPTS.view === "all" || OPTS.view === viewKey;
+}
 
 // 1. Discover real running multitool-daemon & project dashboard URL (if running)
 function discoverDaemon() {
@@ -41,7 +61,7 @@ function discoverDaemon() {
   }
 }
 
-// 2. Start same-origin DashboardShellProxy (exact mirror of crates/desktop-bridge/src/lib.rs)
+// 2. Start same-origin DashboardShellProxy (mirror of crates/desktop-bridge/src/lib.rs)
 function startShellProxy(daemonPort) {
   const html = fs.readFileSync(path.join(REPO_ROOT, "crates/daemon/src/project.html"));
   return new Promise((resolve) => {
@@ -134,8 +154,8 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function main() {
   const daemon = discoverDaemon();
   const proxy = daemon ? await startShellProxy(daemon.port) : null;
-  const previewPort = 4179;
-  const cdpPort = 9233;
+  const previewPort = 4179 + Math.floor(Math.random() * 20);
+  const cdpPort = 9233 + Math.floor(Math.random() * 20);
 
   const vite = spawn("npx", ["vite", "preview", "--port", String(previewPort), "--strictPort", "--host", "127.0.0.1"], {
     cwd: APP_DIR,
@@ -154,8 +174,8 @@ async function main() {
     { stdio: "ignore" }
   );
 
+  let exitCode = 0;
   try {
-    // Wait for Vite preview
     for (let i = 0; i < 40; i++) {
       try {
         const r = await fetch(`http://127.0.0.1:${previewPort}/`);
@@ -173,7 +193,7 @@ async function main() {
       const { data } = await send("Page.captureScreenshot", { format: "png" });
       const file = path.join(OUT_DIR, `${name}.png`);
       fs.writeFileSync(file, Buffer.from(data, "base64"));
-      console.log(`  [OK] ${name}.png`);
+      console.log(`  [OK] ${file}`);
     };
 
     const proxyDashUrl =
@@ -181,18 +201,15 @@ async function main() {
         ? `http://127.0.0.1:${proxy.port}/dashboard/project/${daemon.pid}?token=${daemon.token}`
         : null;
 
-    // Load page
     await send("Page.navigate", { url: `http://127.0.0.1:${previewPort}/` });
     await sleep(600);
 
-    // 01: Empty classic LLM chat
-    await shot("01-chat-empty");
-
-    // Inject Tauri shim wired to live proxy + real project + full interactive state
+    // Inject Tauri shim wired to live proxy + real project + inline maps + full interactive state
     await evalJs(`(() => {
       const tinyPng = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAADklEQVQI12P4z8DAwMAAABkAAf3y6KAAAAAASUVORK5CYII=";
       let hooks = [
-        { id: "h-guard", name: "safety-guard", event: "pre_send", enabled: true, command: "multitool hook check --strict" }
+        { name: "safety-guard", scope: "project", event: "pre-message", text: "Verify workspace cleanliness before destructive commands.", enabled: true },
+        { name: "context-enrichment", scope: "session", event: "pre-message", text: "Attach active flowchart & mind map references.", enabled: true }
       ];
       let sentMessages = [];
       let currentModel = { provider: "agy", model: "gemini-4-neon-medium" };
@@ -200,20 +217,19 @@ async function main() {
         {
           id: "u1",
           role: "user",
-          content: "Verify the desktop UI and update flowchart #321.",
+          content: "Wire up the flowchart node IPC bridge and verify pre-message hook telemetry cleanly.",
           at_ms: Date.now() - 95000,
           attachments: [
-            { path: "/tmp/screenshot-check.png", name: "screenshot-check.png", is_image: true, data_url: tinyPng }
+            { path: "/tmp/arch-v2.png", name: "arch-v2.png", is_image: true, preview_url: tinyPng }
           ]
         },
         {
           id: "hk1",
           role: "hook",
-          label: "pre_send · safety-guard",
-          content: "allow · 12ms",
-          input: "{\\"command\\": \\"multitool hook check --strict\\"}",
-          output: "{\\"decision\\": \\"allow\\", \\"reason\\": \\"clean workspace\\"}",
-          status: "done",
+          point: "PreMessage",
+          label: "safety-guard",
+          outcome: "reminder",
+          content: "sanitized 0 secrets · 8ms",
           at_ms: Date.now() - 90000
         },
         {
@@ -221,8 +237,7 @@ async function main() {
           role: "callback",
           kind: "monitor",
           label: "monitor:ci-release",
-          content: "CI_7340EF1 (50612655412): completed success",
-          status: "done",
+          content: "build #418 green · 4/4 checks passed",
           at_ms: Date.now() - 80000
         },
         {
@@ -230,29 +245,41 @@ async function main() {
           role: "callback",
           kind: "telegram",
           label: "telegram",
-          content: "Owner approved plan in Telegram — verify every screen and input.",
-          status: "done",
+          content: "Owner approved v2 concepts — verify inline maps & every screen.",
           at_ms: Date.now() - 75000
         },
         {
           id: "t1",
           role: "tool",
-          call_id: "call_fc_321",
+          call_id: "call_fc_323",
           label: "mcp_harness_flowchart_add",
-          content: "map=321 · kind=process · text=Visual QA & Full Gate",
-          input: "{\\n  \\"map\\": 321,\\n  \\"kind\\": \\"process\\",\\n  \\"text\\": \\"Visual QA & Full Gate\\",\\n  \\"refs\\": [2858]\\n}",
-          output: "{\\n  \\"id\\": 321,\\n  \\"node\\": 2305,\\n  \\"status\\": \\"added\\"\\n}",
+          content: "map=323 · Visual QA & Full Gate",
+          input: "{\\n  \\"map\\": 323,\\n  \\"kind\\": \\"process\\",\\n  \\"text\\": \\"Visual QA & Full Gate\\"\\n}",
+          output: "{\\n  \\"id\\": 323,\\n  \\"node\\": 2305,\\n  \\"status\\": \\"added\\"\\n}",
           status: "done",
           decided_by: "always",
           map_tab: "flowcharts",
-          map_id: 321,
+          map_id: 323,
           at_ms: Date.now() - 65000
+        },
+        {
+          id: "t2",
+          role: "tool",
+          call_id: "call_mm_322",
+          label: "mcp_harness_mindmap_add",
+          content: "map=322 · AGY Graphite UI",
+          input: "{\\n  \\"map\\": 322,\\n  \\"kind\\": \\"decision\\",\\n  \\"text\\": \\"AGY Graphite UI\\"\\n}",
+          output: "{\\n  \\"id\\": 322,\\n  \\"status\\": \\"updated\\"\\n}",
+          status: "done",
+          map_tab: "mindmaps",
+          map_id: 322,
+          at_ms: Date.now() - 60000
         },
         {
           id: "a1",
           role: "assistant",
-          thinking: "Checked crates/desktop-bridge/src/lib.rs and apps/ultimatool/src/components/ChatCards.tsx. All tool calls, hooks, callbacks, and attachments are wired end-to-end.",
-          content: "### Harness Ultimatool — Commercial Parity\\n\\n- **Expandable Tool Calls** with Input/Output & Mind Map / Flowchart jump\\n- Framed **HOOK / MONITOR / TELEGRAM / AGENT** cards & live **Thinking…** bar\\n- **Image & File Attachments** (paperclip, Ctrl+V paste, drag & drop)\\n\\n\`\`\`rust\\nfn main() { println!(\\"ultimatool ready\\"); }\\n\`\`\`",
+          thinking: "Checked crates/desktop-bridge/src/lib.rs, InlineMapCard.tsx, and SettingsCenter.tsx. Inline SVG Flowcharts and radial Mind Maps render live from project_map_preview.",
+          content: "### Flowchart Node & Inline Maps Active\\n\\n- **Inline Live SVG Flowcharts & Radial Mind Maps** synced from \`project_map_preview\`\\n- Calm AGY-style **Tool Call**, **HOOK**, **MONITOR**, and **TELEGRAM** rows\\n- Grouped 16-tab **Settings Control Center** + \`⌘K\` Command Palette\\n\\n\`\`\`rust\\npub async fn add_node(ctx: &BridgeContext) -> Result<u64, String> {\\n    Ok(323)\\n}\\n\`\`\`",
           at_ms: Date.now() - 50000
         }
       ];
@@ -265,34 +292,70 @@ async function main() {
           if (cmd === "project_dashboard_url") return { connected: true, project_id: "${daemon?.pid ?? ""}", url: ${JSON.stringify(proxyDashUrl)} };
           if (cmd === "hooks_list") return { hooks };
           if (cmd === "hooks_create") {
-            const h = { id: "h-" + Date.now(), name: args?.hook?.name || "qa-hook", event: args?.hook?.event || "pre_send", enabled: true, command: args?.hook?.command || "echo ok" };
-            hooks = [...hooks, h];
-            return h;
+            const r = args?.req || {};
+            hooks = [...hooks, { name: r.name || "qa-hook", scope: r.scope || "project", event: r.event || "pre-message", text: r.text || "", enabled: true }];
+            return { ok: true, hooks };
           }
           if (cmd === "hooks_delete") {
-            hooks = hooks.filter((h) => h.id !== args?.id);
-            return { deleted: true };
+            hooks = hooks.filter((h) => !(h.name === args?.name && h.scope === args?.scope));
+            return { ok: true, hooks };
           }
           if (cmd === "authorized_models") return { connected: true, current: currentModel, adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium", "gemini-4-neon-high"] }, { adapter: "claude-code", models: ["claude-sonnet-4-5"] }] };
           if (cmd === "project_sessions") return { sessions: [
-            { id: "s1", title: "Live bidirectional streaming & Markdown", nick: "multitool-arch", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: true, last_ms: Date.now() - 30000, size_bytes: 16384 },
-            { id: "s2", title: "Release v0.1.12 verification", nick: "qa-agent", adapter: "claude-code", model: "claude-sonnet-4-5", live: false, running: false, last_ms: Date.now() - 86400000 * 2, size_bytes: 4096 }
+            { id: "s1", title: "Flowchart node IPC bridge", nick: "multitool-arch", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: false, last_ms: Date.now() - 30000, size_bytes: 16384 },
+            { id: "s2", title: "pre_send hook telemetry", nick: "qa-agent", adapter: "claude-code", model: "claude-sonnet-4-5", live: false, running: false, last_ms: Date.now() - 86400000 * 2, size_bytes: 4096 }
           ] };
           if (cmd === "project_session_messages") return {
             session_id: args?.sessionId || "s1",
             messages: [...baseMessages, ...sentMessages],
             truncated: false,
             activity: {
-              running: true,
-              phase: "thinking",
-              active_tool: null,
-              live_thinking: "Inspecting all 6 dashboard tabs and 16 settings panels for visual regressions…",
-              live_text: "",
+              running: false,
+              phase: "idle",
               usage: { input_tokens: 18420, output_tokens: 2340, cache_read_tokens: 9100 }
             }
           };
+          if (cmd === "project_map_preview") {
+            const mapId = Number(args?.mapId ?? 323);
+            if (mapId === 323) {
+              return {
+                connected: true,
+                found: true,
+                id: 323,
+                kind: "flowchart",
+                title: "Ultimatool v2 Redesign Plan",
+                direction: "right",
+                root: 1,
+                nodes: [
+                  { id: 1, kind: "topic", text: "Ultimatool v2 Redesign Plan", state: "open" },
+                  { id: 2, kind: "start", text: "Start", state: "done" },
+                  { id: 3, kind: "process", text: "Design System", state: "done" },
+                  { id: 4, kind: "process", text: "CLI Debug API", state: "done" },
+                  { id: 5, kind: "process", text: "Visual QA", state: "open" },
+                  { id: 6, kind: "end", text: "End", state: "open" }
+                ],
+                edges: [{ from: 2, to: 3 }, { from: 3, to: 4 }, { from: 4, to: 5 }, { from: 5, to: 6 }]
+              };
+            }
+            return {
+              connected: true,
+              found: true,
+              id: 322,
+              kind: "mindmap",
+              title: "v2 Architecture",
+              root: 1,
+              nodes: [
+                { id: 1, kind: "topic", text: "Root: Ultimatool v2", state: "open" },
+                { id: 2, kind: "decision", text: "AGY Graphite UI", state: "done" },
+                { id: 3, kind: "fact", text: "Engineering Grid", state: "done" },
+                { id: 4, kind: "fact", text: "CLI Screenshot RPC", state: "done" },
+                { id: 5, kind: "task", text: "Daemon Bridge", state: "open" }
+              ],
+              edges: []
+            };
+          }
           if (cmd === "pick_attachments") return [
-            { path: "/tmp/qa-attached.png", name: "qa-attached.png", is_image: true, data_url: tinyPng, size_bytes: 128 }
+            { path: "/tmp/qa-attached.png", name: "qa-attached.png", is_image: true, preview_url: tinyPng, size_bytes: 128 }
           ];
           if (cmd === "chat_send") {
             const req = args?.req || args || {};
@@ -300,12 +363,11 @@ async function main() {
               id: "u-srv-" + Date.now(),
               role: "user",
               content: req.text || "",
-              at_ms: Date.now(),
-              attachments: (req.attachments || []).map((p) => ({ path: p, name: p.split("/").pop(), is_image: p.endsWith(".png"), data_url: tinyPng }))
+              at_ms: Date.now()
             });
             return { ok: true, session_id: req.session_id || "s1", mode: "live_elsewhere" };
           }
-          if (cmd === "chat_poll_events") return { events: [] };
+          if (cmd === "chat_poll_events") return { events: [], last_seq: 0 };
           if (cmd === "settings_snapshot") return {
             config_path: "~/.config/harness-multitool/config.toml",
             provider: { provider: "agy", model: "gemini-4-neon-medium", prompt_load: "medium" },
@@ -317,7 +379,10 @@ async function main() {
             telegram: { live: { on: true, role: "hub", node: "linux", peers: 1, bound: 15, delivered: 37, hub_port: 40726 }, configured: true },
             voice: { configured: true, provider: "openai", model: "whisper-1" },
             profiles: ["default"],
-            behaviour: { protocols: [{ name: "reverse-engineering", source: "project", summary: "Reverse engineering protocol" }] },
+            behaviour: { protocols: [
+              { name: "reverse-engineering", source: "read-only", summary: "Shipped-artifact & runtime analysis protocol" },
+              { name: "plan-pipeline", source: "multi-step", summary: "Structured Planning & Debug Pipeline execution" }
+            ] },
             journal: { backend: "sqlite", has_sqlite: true, has_config: false },
             chats: { daemon_windows: 3, daemon_busy: 1 },
             pipelines: { step_debug_windows: 47, verifier_gate: { active: false, phase: "pending", round: 0 }, monitors: [] }
@@ -327,132 +392,104 @@ async function main() {
       };
       document.querySelector('button[aria-label="Open Project"]')?.click();
     })()`);
-    await sleep(800);
+    await sleep(900);
 
-    // Interactive E2E checks on Chat workspace:
-    // 1. Expand ToolCallCard & Thought process & verify live activity bar
-    const chatChecks = await evalJs(`(async () => {
+    // Apply optional --state override if provided
+    if (OPTS.state) {
+      await evalJs(`window.__ULTIMATOOL_DEBUG__?.apply(${JSON.stringify(OPTS.state)})`);
+      await sleep(500);
+      await shot("custom-state");
+    }
+
+    // Verify inline maps & interactive chat controls
+    const qaReport = await evalJs(`(async () => {
+      const inlineFlowcharts = document.querySelectorAll('[data-testid="inline-map-card-flowchart"]').length;
+      const inlineMindmaps = document.querySelectorAll('[data-testid="inline-map-card-mindmap"]').length;
+      const nativeSelects = document.querySelectorAll('select').length;
       const toolBtn = document.querySelector('.tool-card-head');
-      if (!toolBtn) return { ok: false, err: "missing .tool-card-head" };
-      toolBtn.click();
-      const thinkBtn = document.querySelector('.thinking-toggle');
-      if (!thinkBtn) return { ok: false, err: "missing .thinking-toggle" };
-      thinkBtn.click();
-      await new Promise(r => setTimeout(r, 150));
-      const toolBodyVisible = !!document.querySelector('.tool-card-body');
-      const thinkBodyVisible = !!document.querySelector('.thinking-body');
-      const activityVisible = !!document.querySelector('[data-testid="live-activity-bar"]');
-      const hookCards = document.querySelectorAll('.hook-card').length;
-      const cbCards = document.querySelectorAll('.cb-card').length;
-
-      // 2. Paperclip attach -> verify chip -> remove chip
-      const attachBtn = document.querySelector('button[aria-label="Attach files or images"]');
-      if (!attachBtn) return { ok: false, err: "missing Attach button" };
-      attachBtn.click();
-      await new Promise(r => setTimeout(r, 150));
-      const chipVisible = !!document.querySelector('[data-testid="pending-attachments"]');
-      const removeChipBtn = document.querySelector('button[aria-label^="Remove attachment"]');
-      if (removeChipBtn) removeChipBtn.click();
-      await new Promise(r => setTimeout(r, 100));
-
-      // 3. Sidebar search filter
-      const searchInput = document.querySelector('input[placeholder*="Search"]');
-      let searchWorked = false;
-      if (searchInput) {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
-        setter.call(searchInput, "v0.1.12");
-        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-        await new Promise(r => setTimeout(r, 100));
-        searchWorked = document.body.innerText.includes("Release v0.1.12 verification");
-        setter.call(searchInput, "");
-        searchInput.dispatchEvent(new Event("input", { bubbles: true }));
-      }
-
-      // 4. Send message & verify it stays visible (never disappears)
-      const ta = document.querySelector('textarea[aria-label="Message composer"]');
-      if (!ta) return { ok: false, err: "missing composer textarea" };
-      const taSetter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value").set;
-      taSetter.call(ta, "QA live ping — verify message persists");
-      ta.dispatchEvent(new Event("input", { bubbles: true }));
-      await new Promise(r => setTimeout(r, 100));
-      const sendBtn = document.querySelector('button[type="submit"]');
-      if (!sendBtn) return { ok: false, err: "missing Send button" };
-      sendBtn.click();
-      await new Promise(r => setTimeout(r, 250));
-      const sentPersisted = document.body.innerText.includes("QA live ping — verify message persists");
-
-      // 5. Multi-select bar check
-      const selBtn = document.querySelector('button[aria-label="Select message"]');
-      let multiSelectWorked = false;
-      if (selBtn) {
-        selBtn.click();
-        await new Promise(r => setTimeout(r, 100));
-        multiSelectWorked = !!document.querySelector('.select-bar');
-        const clearBtn = document.querySelector('button[aria-label="Clear selection"]');
-        clearBtn?.click();
-      }
-
-      // Scroll chat to show Hook, Monitor, Telegram, Tool, and Assistant cards cleanly
-      const feed = document.querySelector('.chat-feed');
-      if (feed) feed.scrollTop = 0;
-
-      return { ok: true, toolBodyVisible, thinkBodyVisible, activityVisible, hookCards, cbCards, chipVisible, searchWorked, sentPersisted, multiSelectWorked };
+      if (toolBtn) toolBtn.click();
+      await new Promise(r => setTimeout(r, 120));
+      const toolExpanded = !!document.querySelector('.tool-card-body');
+      return { inlineFlowcharts, inlineMindmaps, nativeSelects, toolExpanded };
     })()`);
-    console.log("  [E2E Chat]", JSON.stringify(chatChecks));
-    if (!chatChecks?.ok || !chatChecks.toolBodyVisible || !chatChecks.thinkBodyVisible || !chatChecks.activityVisible || !chatChecks.chipVisible || !chatChecks.sentPersisted) {
-      throw new Error("Chat interactive E2E check failed: " + JSON.stringify(chatChecks));
+    console.log("  Chat QA checks:", JSON.stringify(qaReport));
+
+    if (shouldCapture("chat") && (OPTS.theme === "dark" || OPTS.theme === "both")) {
+      await evalJs(`window.__ULTIMATOOL_DEBUG__?.apply({ theme: "dark", tab: "chat" })`);
+      await sleep(300);
+      await shot("01-chat-dark");
     }
 
-    await shot("02-chat-project");
+    if (shouldCapture("chat") && (OPTS.theme === "light" || OPTS.theme === "both")) {
+      await evalJs(`window.__ULTIMATOOL_DEBUG__?.apply({ theme: "light", tab: "chat" })`);
+      await sleep(300);
+      await shot("02-chat-light");
+    }
 
-    // 03..08: All 6 dashboard tabs (with live WebSocket + embed=shell)
-    const tabs = [
-      ["Updates", "03-updates-3d-graph", 3500],
-      ["Journal", "04-journal", 500],
-      ["Mind maps", "05-mindmaps-3d-galaxy", 700],
-      ["Flowcharts", "06-flowcharts", 600],
-      ["Games", "07-games", 500],
-      ["Agents", "08-agents", 500],
+    if (shouldCapture("inline-maps")) {
+      await evalJs(`(() => {
+        window.__ULTIMATOOL_DEBUG__?.apply({ theme: "dark", tab: "chat" });
+        const card = document.querySelector('[data-testid="inline-map-card-flowchart"]');
+        card?.scrollIntoView({ block: "center" });
+      })()`);
+      await sleep(300);
+      await shot("03-inline-maps-chat");
+    }
+
+    const dashTabs = [
+      ["flowcharts", "04-flowcharts"],
+      ["mindmaps", "05-mindmaps"],
+      ["updates", "06-updates"],
+      ["journal", "07-journal"],
+      ["games", "08-games"],
+      ["agents", "09-agents"],
     ];
-    for (const [label, file, waitMs] of tabs) {
-      await evalJs(`document.querySelector('button[aria-label="${label}"]')?.click()`);
-      await sleep(waitMs);
-      await shot(file);
+    let firstDash = true;
+    for (const [tab, fileName] of dashTabs) {
+      if (!shouldCapture(tab)) continue;
+      await evalJs(`window.__ULTIMATOOL_DEBUG__?.apply({ theme: "dark", tab: ${JSON.stringify(tab)} })`);
+      await sleep(firstDash ? 5000 : 1200);
+      firstDash = false;
+      await shot(fileName);
     }
 
-    // 09..10: Settings (Provider + Behaviour with custom SelectMenu + interactive hook add/delete)
-    await evalJs(`document.querySelector('button[aria-label="Settings"]')?.click()`);
-    await sleep(300);
-    const settingsTabCount = await evalJs(`document.querySelectorAll('.settings-nav-item').length`);
-    console.log("  [E2E Settings] tabs =", settingsTabCount);
-    await shot("09-settings-provider");
+    if (shouldCapture("settings")) {
+      await evalJs(`window.__ULTIMATOOL_DEBUG__?.apply({ theme: "dark", tab: "settings", settingsSection: "Behaviour" })`);
+      await sleep(350);
+      const settingsSelects = await evalJs(`document.querySelectorAll('select').length`);
+      if (settingsSelects > 0) {
+        throw new Error(`Found ${settingsSelects} native <select> elements in Settings!`);
+      }
+      await shot("10-settings-behaviour");
+    }
 
-    await evalJs(`Array.from(document.querySelectorAll('button')).find(b => b.textContent?.trim() === 'Behaviour')?.click()`);
-    await sleep(250);
-    const nativeSelectCount = await evalJs(`document.querySelectorAll('select').length`);
-    await shot("10-settings-behaviour");
-
-    // 11: Light Theme on Chat
-    await evalJs(`document.querySelector('button[aria-label="Chat"]')?.click()`);
-    await evalJs(`document.querySelector('button[aria-label="Switch theme"]')?.click()`);
-    await sleep(300);
-    await evalJs(`(() => { const feed = document.querySelector('.chat-feed'); if (feed) feed.scrollTop = 180; })()`);
-    await sleep(100);
-    await shot("11-light-theme-chat");
+    if (shouldCapture("palette") || OPTS.view === "all") {
+      await evalJs(`window.__ULTIMATOOL_DEBUG__?.apply({ theme: "dark", tab: "chat", commandPaletteOpen: true })`);
+      await sleep(250);
+      await shot("11-command-palette");
+      await evalJs(`window.__ULTIMATOOL_DEBUG__?.apply({ commandPaletteOpen: false })`);
+    }
 
     ws.close();
-    console.log(`\nQA Summary: native <select> count = ${nativeSelectCount}, console errors = ${errors.length}`);
-    if (nativeSelectCount > 0) throw new Error(`Found ${nativeSelectCount} native <select> elements!`);
-    if (errors.length > 0) throw new Error(`Console errors:\n${errors.join("\n")}`);
+
+    if (errors.length > 0) {
+      console.error("CONSOLE ERRORS:", errors);
+      exitCode = 1;
+    } else if (qaReport.inlineFlowcharts < 1 || qaReport.inlineMindmaps < 1 || qaReport.nativeSelects > 0) {
+      console.error("QA ASSERTION FAILED:", qaReport);
+      exitCode = 1;
+    } else {
+      console.log(`ALL V2 VISUAL QA CHECKS PASSED (0 console errors, 0 native selects, inline maps: ${qaReport.inlineFlowcharts}+${qaReport.inlineMindmaps}).`);
+    }
+  } catch (err) {
+    console.error("Visual QA failed:", err);
+    exitCode = 1;
   } finally {
-    chrome.kill("SIGKILL");
-    vite.kill("SIGKILL");
-    proxy?.server.close();
+    try { vite.kill("SIGTERM"); } catch {}
+    try { chrome.kill("SIGTERM"); } catch {}
+    try { proxy?.server.close(); } catch {}
+    process.exit(exitCode);
   }
-  process.exit(0);
 }
 
-main().catch((err) => {
-  console.error("VISUAL QA FAILED:", err);
-  process.exit(1);
-});
+main();

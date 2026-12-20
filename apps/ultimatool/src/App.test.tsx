@@ -141,7 +141,7 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     });
 
     render(<App />);
-    await screen.findByText(/Daemon connected/i);
+    await screen.findByText(/^Connected$/i);
     fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
 
     expect(await screen.findByText(/Opened sample-project/i)).toBeInTheDocument();
@@ -246,7 +246,7 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     });
 
     render(<App />);
-    await screen.findByText(/Daemon connected/i);
+    await screen.findByText(/^Connected$/i);
     fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
     await screen.findByText(/Opened live-app/i);
 
@@ -339,7 +339,7 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     });
 
     render(<App />);
-    await screen.findByText(/Daemon connected/i);
+    await screen.findByText(/^Connected$/i);
     fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
 
     // Framed hook & color-coded callback cards
@@ -409,7 +409,7 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     });
 
     render(<App />);
-    await screen.findByText(/Daemon connected/i);
+    await screen.findByText(/^Connected$/i);
 
     // Click paperclip button to attach files
     fireEvent.click(screen.getByRole("button", { name: /attach files or images/i }));
@@ -428,5 +428,137 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
 
     expect((await screen.findAllByText("Review this screenshot")).length).toBeGreaterThanOrEqual(1);
     expect(sentAttachments).toEqual(["/tmp/screen.png"]);
+  });
+
+  it("supports v2 ⌘K Command Palette, grouped 16-tab Settings Control Center with 0 native selects, and live __ULTIMATOOL_DEBUG__ control", async () => {
+    const { container } = render(<App />);
+
+    // Open Command Palette via titlebar trigger
+    fireEvent.click(screen.getByRole("button", { name: /open command palette/i }));
+    const searchInput = screen.getByLabelText(/search commands, chats, maps, settings/i);
+    fireEvent.change(searchInput, { target: { value: "Behaviour" } });
+    fireEvent.keyDown(searchInput, { key: "Enter" });
+
+    // Landed on Settings -> Behaviour with grouped CORE / INTERFACE / WORKSPACE sidebar
+    expect(await screen.findByText("CORE")).toBeInTheDocument();
+    expect(screen.getByText("INTERFACE")).toBeInTheDocument();
+    expect(screen.getByText("WORKSPACE")).toBeInTheDocument();
+    expect(screen.getByText(/Add Message Hook/i)).toBeInTheDocument();
+
+    // Zero native <select> elements anywhere in the v2 Control Center
+    expect(container.querySelectorAll("select").length).toBe(0);
+
+    // Live __ULTIMATOOL_DEBUG__ state inspection & mutation
+    const dbg = (window as unknown as {
+      __ULTIMATOOL_DEBUG__: {
+        getState: () => Record<string, unknown>;
+        apply: (cmd: Record<string, unknown>) => void;
+      };
+    }).__ULTIMATOOL_DEBUG__;
+    expect(dbg).toBeDefined();
+    expect(dbg.getState().active_tab).toBe("settings");
+    expect(dbg.getState().settings_section).toBe("Behaviour");
+
+    dbg.apply({ theme: "light", tab: "flowcharts" });
+    expect(await screen.findByRole("heading", { name: /flowcharts/i })).toBeInTheDocument();
+    expect(document.documentElement.getAttribute("data-theme")).toBe("light");
+  });
+
+  it("renders live inline SVG Flowchart and radial Mind Map previews inside chat and jumps to full canvas", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/maps-app",
+            name: "maps-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: true,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 2, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium"] }] };
+        case "project_sessions":
+          return {
+            sessions: [
+              { id: "map-s1", title: "Ultimatool v2 Architecture", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: false, last_ms: Date.now() },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "map-s1",
+            messages: [
+              { id: "t-fc", call_id: "c-fc", role: "tool", label: "flowchart_add", content: "Visual QA", status: "done", map_tab: "flowcharts", map_id: 323 },
+              { id: "t-mm", call_id: "c-mm", role: "tool", label: "mindmap_add", content: "AGY Graphite UI", status: "done", map_tab: "mindmaps", map_id: 322 },
+            ],
+            activity: { running: false, phase: "idle" },
+            truncated: false,
+          };
+        case "project_map_preview": {
+          const mapId = Number(args?.mapId ?? 0);
+          if (mapId === 323) {
+            return {
+              connected: true,
+              found: true,
+              id: 323,
+              kind: "flowchart",
+              title: "CON-248 Redesign Plan",
+              direction: "right",
+              root: 1,
+              nodes: [
+                { id: 1, kind: "topic", text: "CON-248 Redesign Plan", state: "open" },
+                { id: 2, kind: "start", text: "Start", state: "done" },
+                { id: 3, kind: "process", text: "Design System", state: "done" },
+                { id: 4, kind: "process", text: "Visual QA", state: "open" },
+                { id: 5, kind: "end", text: "End", state: "open" },
+              ],
+              edges: [{ from: 2, to: 3 }, { from: 3, to: 4 }, { from: 4, to: 5 }],
+            };
+          }
+          return {
+            connected: true,
+            found: true,
+            id: 322,
+            kind: "mindmap",
+            title: "v2 Architecture",
+            root: 1,
+            nodes: [
+              { id: 1, kind: "topic", text: "Ultimatool v2", state: "open" },
+              { id: 2, kind: "decision", text: "AGY Graphite UI", state: "done" },
+              { id: 3, kind: "fact", text: "Engineering Grid", state: "done" },
+              { id: 4, kind: "task", text: "CLI Screenshot", state: "open" },
+            ],
+            edges: [],
+          };
+        }
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+
+    // Both inline SVG Flowchart and inline radial Mind Map render inside chat
+    expect(await screen.findByTestId("inline-map-card-flowchart")).toBeInTheDocument();
+    expect(await screen.findByTestId("inline-map-card-mindmap")).toBeInTheDocument();
+    expect(screen.getByText(/Flowchart #323 · CON-248 Redesign Plan/i)).toBeInTheDocument();
+    expect(screen.getByText(/Mind Map #322 · v2 Architecture/i)).toBeInTheDocument();
+
+    // Clicking "Open Full Canvas" switches directly to the Flowcharts tab
+    fireEvent.click(screen.getByRole("button", { name: /open full canvas/i }));
+    expect(await screen.findByRole("heading", { name: /flowcharts/i })).toBeInTheDocument();
   });
 });

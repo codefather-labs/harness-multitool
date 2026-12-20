@@ -38,6 +38,11 @@ async fn graph_snapshot(
 }
 
 #[tauri::command]
+async fn project_map_preview(ctx: BridgeContext, map_id: u64) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_map_preview(&ctx, map_id)).await
+}
+
+#[tauri::command]
 async fn hooks_list(ctx: BridgeContext) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::hooks_list(&ctx)).await
 }
@@ -177,6 +182,7 @@ pub fn run() {
             daemon_status,
             project_dashboard_snapshot,
             graph_snapshot,
+            project_map_preview,
             hooks_list,
             hooks_create,
             hooks_delete,

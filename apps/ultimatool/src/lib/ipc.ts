@@ -609,6 +609,52 @@ export async function fetchProjectDashboardUrl(ctx: BridgeContext): Promise<stri
   return typeof raw?.url === "string" && raw.url.length > 0 ? raw.url : null;
 }
 
+export interface MapPreviewNode {
+  id: number;
+  parent?: number | null;
+  kind: string;
+  text: string;
+  state: string;
+  refs?: number[];
+}
+
+export interface MapPreviewEdge {
+  from: number;
+  to: number;
+  label?: string;
+}
+
+export interface MapPreviewData {
+  connected: boolean;
+  found: boolean;
+  id: number;
+  kind: "flowchart" | "mindmap";
+  title: string;
+  direction?: string;
+  root?: number;
+  nodes: MapPreviewNode[];
+  edges: MapPreviewEdge[];
+}
+
+export async function fetchProjectMapPreview(
+  ctx: BridgeContext,
+  mapId: number
+): Promise<MapPreviewData | null> {
+  const raw = await invokeBridge<MapPreviewData>("project_map_preview", { ctx, mapId });
+  if (!raw || !raw.found) return null;
+  return {
+    connected: Boolean(raw.connected),
+    found: Boolean(raw.found),
+    id: Number(raw.id ?? mapId),
+    kind: raw.kind === "mindmap" ? "mindmap" : "flowchart",
+    title: String(raw.title ?? `Map #${mapId}`),
+    direction: raw.direction ? String(raw.direction) : "right",
+    root: typeof raw.root === "number" ? raw.root : undefined,
+    nodes: Array.isArray(raw.nodes) ? raw.nodes : [],
+    edges: Array.isArray(raw.edges) ? raw.edges : [],
+  };
+}
+
 export async function pickAttachments(): Promise<AttachmentItem[]> {
   const raw = await invokeBridge<Array<{
     path?: string;

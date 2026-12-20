@@ -384,6 +384,40 @@ enum ChromeAction {
 }
 
 #[derive(Subcommand)]
+enum DesktopAction {
+    /// Launch/drive Harness Ultimatool v2 and render real PNG screenshots for automated agent
+    /// visual self-debugging (CON-248).
+    Screenshot {
+        /// View(s) to capture: all, chat, inline-maps, flowcharts, mindmaps, updates, journal,
+        /// games, agents, settings, palette.
+        #[arg(long, default_value = "all")]
+        view: String,
+        /// Theme to capture: dark, light, or both.
+        #[arg(long, default_value = "both")]
+        theme: String,
+        /// Output directory for rendered PNG screenshots.
+        #[arg(long, default_value = "target/qa/desktop-v2")]
+        out: PathBuf,
+        /// Optional JSON state override passed to the renderer.
+        #[arg(long)]
+        state: Option<String>,
+    },
+    /// Query or mutate a running Ultimatool debug window (`MULTITOOL_DEBUG_MODE=1`) via
+    /// `/debug/ui/state` and `/debug/ui/command` (CON-248).
+    State {
+        /// Debug router port on 127.0.0.1 (default 40729).
+        #[arg(long, default_value_t = 40729)]
+        port: u16,
+        /// Bearer token (defaults to `MULTITOOL_DEBUG_TOKEN` or `dev-debug-token`).
+        #[arg(long)]
+        token: Option<String>,
+        /// Optional JSON command to send via `POST /debug/ui/command`; omit to query `GET /debug/ui/state`.
+        #[arg(long)]
+        set: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum JournalAction {
     /// Bring in a journal and maps from a stream of JSON documents, keeping their ids. Run again it
     /// updates what changed.
@@ -551,6 +585,11 @@ enum Command {
     Chrome {
         #[command(subcommand)]
         action: ChromeAction,
+    },
+    /// Harness Ultimatool v2 desktop visual self-debugging (`screenshot`, `state`, CON-248).
+    Desktop {
+        #[command(subcommand)]
+        action: DesktopAction,
     },
     /// The harness's tools over MCP, on standard input and output: an agent backend starts this.
     #[command(hide = true)]
@@ -1076,6 +1115,67 @@ fn main() -> Result<()> {
                 println!("run #{} map {} instance {} steps {}", run.id, run.map, run.instance, run.steps.len());
                 run.steps.iter().for_each(|s| println!("  {} node {} {}{} {}", s.at_ms, s.node, s.state, if s.off_chart { " off-chart" } else { "" }, s.data));
             }
+            Ok(())
+        }
+        Command::Desktop { action: DesktopAction::Screenshot { view, theme, out, state } } => {
+            let cwd = std::env::current_dir()?;
+            let repo_root = git_toplevel(&cwd).unwrap_or_else(|| cwd.clone());
+            let script = repo_root.join("apps/ultimatool/scripts/visual-qa.mjs");
+            if !script.is_file() {
+                bail!("Ultimatool visual QA runner not found at {}", script.display());
+            }
+            let out_abs = if out.is_absolute() { out } else { cwd.join(out) };
+            let mut cmd = std::process::Command::new("node");
+            cmd.current_dir(repo_root.join("apps/ultimatool"))
+                .arg(&script)
+                .arg("--view")
+                .arg(&view)
+                .arg("--theme")
+                .arg(&theme)
+                .arg("--out")
+                .arg(&out_abs);
+            if let Some(st) = state {
+                let _: serde_json::Value = serde_json::from_str(&st)
+                    .with_context(|| "invalid JSON for --state")?;
+                cmd.arg("--state").arg(st);
+            }
+            let status = cmd.status().context("failed to launch node visual-qa.mjs")?;
+            if !status.success() {
+                bail!("ultimatool visual-qa exited with {status}");
+            }
+            Ok(())
+        }
+        Command::Desktop { action: DesktopAction::State { port, token, set } } => {
+            use std::io::{Read, Write};
+            let tok = token
+                .or_else(|| std::env::var("MULTITOOL_DEBUG_TOKEN").ok())
+                .filter(|t| !t.is_empty())
+                .unwrap_or_else(|| "dev-debug-token".to_string());
+            let (method, path, body) = match set {
+                Some(raw) => {
+                    let _: serde_json::Value = serde_json::from_str(&raw)
+                        .with_context(|| "invalid JSON for --set")?;
+                    ("POST", "/debug/ui/command", raw)
+                }
+                None => ("GET", "/debug/ui/state", String::new()),
+            };
+            let addr = format!("127.0.0.1:{port}");
+            let mut stream = std::net::TcpStream::connect(&addr)
+                .with_context(|| format!("connect Ultimatool debug router at {addr} (start app with MULTITOOL_DEBUG_MODE=1)"))?;
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+            let req = format!(
+                "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {tok}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(req.as_bytes())?;
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp)?;
+            let status_line = resp.lines().next().unwrap_or_default();
+            let resp_body = resp.split_once("\r\n\r\n").map_or("", |(_, b)| b).trim();
+            if !status_line.contains("200 OK") {
+                bail!("debug router returned {status_line}: {resp_body}");
+            }
+            println!("{resp_body}");
             Ok(())
         }
         Command::Run { prompt, yes, verify, task, plan, step_debug } => {
@@ -6188,6 +6288,48 @@ mod withdraw_tests {
         ])
         .expect("chrome native-host accepts Chrome's caller origin and --parent-window");
         assert!(matches!(parsed.command, Some(Command::Chrome { action: ChromeAction::NativeHost { .. } })));
+    }
+
+    /// CON-248: `multitool desktop screenshot` & `multitool desktop state` CLI parsing.
+    #[test]
+    fn desktop_subcommand_parses_screenshot_and_state() {
+        let shot = Cli::try_parse_from([
+            "multitool",
+            "desktop",
+            "screenshot",
+            "--view",
+            "inline-maps",
+            "--theme",
+            "dark",
+            "--out",
+            "/tmp/v2-qa",
+            "--state",
+            r#"{"activeTab":"chat"}"#,
+        ])
+        .expect("desktop screenshot parses all flags");
+        assert!(matches!(
+            shot.command,
+            Some(Command::Desktop {
+                action: DesktopAction::Screenshot { ref view, ref theme, .. }
+            }) if view == "inline-maps" && theme == "dark"
+        ));
+
+        let st = Cli::try_parse_from([
+            "multitool",
+            "desktop",
+            "state",
+            "--port",
+            "40729",
+            "--set",
+            r#"{"action":"switch_tab","tab":"flowcharts"}"#,
+        ])
+        .expect("desktop state parses --port and --set");
+        assert!(matches!(
+            st.command,
+            Some(Command::Desktop {
+                action: DesktopAction::State { port: 40729, set: Some(_), .. }
+            })
+        ));
     }
 
     /// CON-143 amended: CLI configures ClickUp/Asana/Jira settings, stores token 0600 locally,

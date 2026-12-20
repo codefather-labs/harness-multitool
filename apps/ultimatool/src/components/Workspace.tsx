@@ -369,14 +369,14 @@ export function Workspace({
       {sidebarOpen && (
         <aside
           style={{
-            width: 276,
-            minWidth: 276,
+            width: 256,
+            minWidth: 256,
             borderRight: "1px solid var(--border-subtle)",
             background: "var(--bg-surface)",
             display: "flex",
             flexDirection: "column",
-            padding: 12,
-            gap: 12,
+            padding: 10,
+            gap: 10,
             overflowY: "auto",
           }}
         >
@@ -762,8 +762,11 @@ export function Workspace({
           </div>
         </div>
 
-        {/* Messages or Classic Empty State */}
-        <div style={{ flex: 1, overflowY: "auto", padding: "22px 20px", display: "flex", flexDirection: "column" }}>
+        {/* Messages or Classic Empty State over Signature Engineering Dot Grid */}
+        <div
+          className="dot-canvas"
+          style={{ flex: 1, overflowY: "auto", padding: "24px 20px", display: "flex", flexDirection: "column" }}
+        >
           {!activeChat || (activeChat.messages.length === 0 && !activeChat.running && !activeChat.streamingText) ? (
             <div className="empty-state chat-column">
               <UltimatoolLogo size={44} />
@@ -797,6 +800,7 @@ export function Workspace({
                     <ToolCallCard
                       key={msg.id}
                       msg={msg}
+                      ctx={activeProject && dataDir ? { data_dir: dataDir, root: activeProject.root } : null}
                       onOpenDashboardTab={onOpenDashboardTab}
                     />
                   );
