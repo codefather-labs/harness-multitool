@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
@@ -764,5 +764,583 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(callbacks[0].callbackUrl).toBe("http://127.0.0.1:40725/callback/test-cb");
     expect(callbacks[0].label).toBe("ultimatool-reload");
     expect(callbacks[0].text).toContain("sess-target-2");
+  });
+
+  it("keeps idle sessions free of false Thinking/Stop indicators and supports Telegram-style full-chat drag-and-drop", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/idle-app",
+            name: "idle-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: false,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 0, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [] };
+        case "project_dashboard_url":
+          return { connected: true, url: null };
+        case "project_sessions":
+          return {
+            sessions: [
+              { id: "idle-s1", title: "Finished chat", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: false, last_ms: Date.now(), size_bytes: 512 },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "idle-s1",
+            messages: [
+              { id: "u-1", role: "user", content: "Hi", at_ms: Date.now() },
+              { id: "a-1", role: "assistant", content: "Finished reply!", at_ms: Date.now() },
+            ],
+            activity: { running: false, phase: "idle" },
+            truncated: false,
+          };
+        case "chat_attach":
+          return { ok: true, mode: "owned", attached: false, session_id: "idle-s1" };
+        case "chat_poll_events":
+          return { last_seq: 0, events: [] };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+    expect(await screen.findByText(/Finished reply!/i)).toBeInTheDocument();
+
+    // Idle session must NOT display Thinking... banner or Stop button
+    expect(screen.queryByTestId("live-activity-bar")).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^Stop$/i })).not.toBeInTheDocument();
+
+    // Drag & drop onto the full chat pane (outside the composer) shows overlay & attaches file
+    const chatPane = screen.getByTestId("chat-workspace-pane");
+    const droppedFile = new File(["hello world"], "notes.txt", { type: "text/plain" });
+    fireEvent.dragEnter(chatPane, { dataTransfer: { files: [droppedFile] } });
+    expect(screen.getByTestId("chat-drop-overlay")).toBeInTheDocument();
+
+    fireEvent.drop(chatPane, { dataTransfer: { files: [droppedFile] } });
+    expect(screen.queryByTestId("chat-drop-overlay")).not.toBeInTheDocument();
+    expect(await screen.findByTestId("pending-attachments")).toBeInTheDocument();
+    expect(screen.getByText("notes.txt")).toBeInTheDocument();
+  });
+
+  it("preserves per-chat composer drafts across sidebar/rail navigation and persists them in localStorage", async () => {
+    render(<App />);
+    const composer = screen.getByLabelText(/message composer/i) as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "Long unsent draft text" } });
+    expect(composer.value).toBe("Long unsent draft text");
+
+    // Navigate away to Settings and Journal via the left rail
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    expect(screen.getByRole("button", { name: /^Provider$/i })).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: /^Journal$/i })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /^Chat$/i }));
+
+    // Draft must still be intact!
+    expect((screen.getByLabelText(/message composer/i) as HTMLTextAreaElement).value).toBe("Long unsent draft text");
+
+    // Create a second chat, verify its draft is empty, then switch back to first chat
+    fireEvent.click(screen.getAllByRole("button", { name: /^New Chat$/i })[0]);
+    expect((screen.getByLabelText(/message composer/i) as HTMLTextAreaElement).value).toBe("");
+    fireEvent.change(screen.getByLabelText(/message composer/i), { target: { value: "Second chat draft" } });
+
+    // Persisted in localStorage
+    const saved = JSON.parse(localStorage.getItem("ultimatool-chat-drafts") || "{}");
+    expect(Object.values(saved)).toContain("Long unsent draft text");
+    expect(Object.values(saved)).toContain("Second chat draft");
+  });
+
+  it("renders strictly one in-place InlineMapCard per mapId and keeps Plan Approve/Reject pinned at bottom after turn_finished", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let pollCount = 0;
+    const answers: string[] = [];
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/map-dedup",
+            name: "map-dedup",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: true,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 1, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [] };
+        case "project_dashboard_url":
+          return { connected: true, url: null };
+        case "project_sessions":
+          return {
+            sessions: [
+              { id: "plan-s1", title: "Plan session", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: false, last_ms: Date.now(), size_bytes: 512 },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "plan-s1",
+            messages: [
+              { id: "t-1", call_id: "c1", role: "tool", label: "flowchart_new", content: "Plan", status: "done", map_tab: "flowcharts", map_id: 332 },
+              { id: "t-2", call_id: "c2", role: "tool", label: "flowchart_add", content: "Step 1", status: "done", map_tab: "flowcharts", map_id: 332 },
+              { id: "t-3", call_id: "c3", role: "tool", label: "flowchart_add", content: "Step 2", status: "done", map_tab: "flowcharts", map_id: 332 },
+            ],
+            activity: { running: false, phase: "idle" },
+            truncated: false,
+          };
+        case "project_map_preview":
+          return {
+            connected: true,
+            found: true,
+            id: 332,
+            kind: "flowchart",
+            title: "Plan #332",
+            nodes: [
+              { id: 1, kind: "start", text: "Start", state: "done" },
+              { id: 2, kind: "process", text: "Step 1", state: "open" },
+            ],
+            edges: [{ from: 1, to: 2 }],
+          };
+        case "chat_attach":
+          return { ok: true, mode: "shared", attached: false, session_id: "plan-s1" };
+        case "chat_poll_events": {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return {
+              last_seq: 2,
+              events: [
+                {
+                  seq: 1,
+                  event: {
+                    kind: "ask",
+                    tab: 100,
+                    call: { id: "plan-ask-1", name: "mcp_mode_plan_exit", input: { flowchart: 332, plan: "Fix 4 UX items" } },
+                  },
+                },
+                { seq: 2, event: { kind: "turn_finished", tab: 100 } },
+              ],
+            };
+          }
+          return { last_seq: 2, events: [] };
+        }
+        case "chat_answer":
+          answers.push(String(args?.answer ?? ""));
+          return { ok: true };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+
+    // Wait for the single InlineMapCard to load — strictly 1 card even with 3 tool calls on map 332!
+    const cards = await screen.findAllByTestId("inline-map-card-flowchart");
+    expect(cards.length).toBe(1);
+
+    // Pinned plan approval bar survives turn_finished and exposes Approve Plan / Reject
+    const askCard = await screen.findByTestId("pending-ask-card");
+    expect(askCard).toBeInTheDocument();
+    const approveBtn = screen.getByRole("button", { name: /Approve Plan/i });
+    expect(approveBtn).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Reject$/i })).toBeInTheDocument();
+
+    fireEvent.click(approveBtn);
+    expect(answers).toContain("once");
+  });
+
+  it("renders inline deduplicated Telegram callback cards, clean Thinking… without adapter name, and respects free-scroll when scrolled up", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/ux-polish",
+            name: "ux-polish",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: false,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 0, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [] };
+        case "project_dashboard_url":
+          return { connected: true, url: null };
+        case "project_sessions":
+          return {
+            sessions: [
+              { id: "ux-s1", title: "UX session", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: true, last_ms: Date.now(), size_bytes: 512 },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "ux-s1",
+            messages: [
+              { id: "cb-tg", role: "callback", kind: "telegram", label: "telegram", content: "тест", at_ms: Date.now() },
+            ],
+            activity: { running: true, phase: "thinking", live_thinking: "Checking…" },
+            truncated: false,
+          };
+        case "chat_attach":
+          return { ok: true, mode: "shared", attached: true, session_id: "ux-s1" };
+        case "chat_poll_events":
+          return { last_seq: 0, events: [] };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+
+    // Telegram callback card renders inline without duplicating "telegram" next to "TELEGRAM"
+    const tgCard = await screen.findByTestId("callback-card-telegram");
+    expect(tgCard.textContent).toContain("TELEGRAM");
+    expect(tgCard.textContent).toContain("тест");
+    expect(tgCard.textContent).not.toMatch(/TELEGRAM\s*telegram/i);
+
+    // Activity bar shows clean "Thinking…" with NO adapter/CLI name ("Antigravity")
+    const actBar = screen.getByTestId("live-activity-bar");
+    expect(actBar.textContent).toContain("Thinking");
+    expect(actBar.textContent).not.toContain("Antigravity");
+
+    // Scrolling up shows the "Jump to bottom" button and stops auto-yanking
+    const scroller = screen.getByTestId("messages-scroll-container");
+    Object.defineProperty(scroller, "scrollHeight", { value: 2000, configurable: true });
+    Object.defineProperty(scroller, "clientHeight", { value: 600, configurable: true });
+    scroller.scrollTop = 200;
+    fireEvent.scroll(scroller);
+    expect(screen.getByTestId("jump-to-bottom")).toBeInTheDocument();
+  });
+
+  it("auto-collapses sidebar after selecting a chat and aggregates multi-project open chat tabs", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let pickStep = 0;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder": {
+          pickStep += 1;
+          if (pickStep === 1) {
+            return {
+              root: "/workspace/proj-alpha",
+              name: "proj-alpha",
+              exists: true,
+              has_harness: true,
+              has_journal: true,
+              has_maps: false,
+              has_hooks: false,
+              has_protocols: false,
+            };
+          }
+          return {
+            root: "/workspace/proj-beta",
+            name: "proj-beta",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: false,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        }
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 0, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [] };
+        case "project_dashboard_url":
+          return { connected: true, url: null };
+        case "project_sessions": {
+          const ctx = args?.ctx as { root?: string } | undefined;
+          if (ctx?.root === "/workspace/proj-beta") {
+            return {
+              sessions: [
+                { id: "beta-1", title: "Beta sync chat", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: false, last_ms: Date.now(), size_bytes: 256 },
+              ],
+            };
+          }
+          return {
+            sessions: [
+              { id: "alpha-1", title: "Alpha main chat", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: false, last_ms: Date.now(), size_bytes: 256 },
+              { id: "alpha-2", title: "Alpha second chat", adapter: "agy", model: "gemini-4-neon-medium", live: false, running: false, last_ms: Date.now() - 1000, size_bytes: 128 },
+            ],
+          };
+        }
+        case "project_session_messages": {
+          const sid = String(args?.sessionId ?? "");
+          return {
+            session_id: sid,
+            messages: [{ id: `m-${sid}`, role: "assistant", content: `Messages for ${sid}`, at_ms: Date.now() }],
+            activity: { running: false, phase: "idle" },
+            truncated: false,
+          };
+        }
+        case "chat_attach":
+          return { ok: true, mode: "shared", attached: false, session_id: String(args?.sessionId ?? "") };
+        case "chat_poll_events":
+          return { last_seq: 0, events: [] };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+
+    // Open proj-alpha
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+    expect(await screen.findByText(/Messages for alpha-1/i)).toBeInTheDocument();
+
+    // Click Alpha second chat in sidebar -> opens in a new tab AND auto-collapses the sidebar!
+    fireEvent.click(screen.getAllByRole("button", { name: /Alpha second chat/i })[0]);
+    expect(await screen.findByText(/Messages for alpha-2/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("chats-sidebar")).not.toBeInTheDocument();
+
+    // Expand sidebar, open proj-beta, and click Beta sync chat -> opens in a 3rd tab under a 2nd project group
+    fireEvent.click(screen.getByRole("button", { name: /Toggle chats sidebar/i }));
+    expect(screen.getByTestId("chats-sidebar")).toBeInTheDocument();
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+    const betaChatBtns = await screen.findAllByRole("button", { name: /Beta sync chat/i });
+    fireEvent.click(betaChatBtns[0]);
+    expect(await screen.findByText(/Messages for beta-1/i)).toBeInTheDocument();
+    expect(screen.queryByTestId("chats-sidebar")).not.toBeInTheDocument();
+
+    // Verify top tab bar aggregates open tabs into 2 project groups (proj-alpha & proj-beta)
+    const groups = screen.getAllByTestId("tab-project-group");
+    expect(groups.length).toBe(2);
+    expect(groups[0].textContent).toContain("proj-alpha");
+    expect(groups[1].textContent).toContain("proj-beta");
+
+    // Close Beta sync chat tab -> switches back to Alpha tab
+    fireEvent.click(screen.getByRole("button", { name: /Close tab Beta sync chat/i }));
+    expect(screen.getAllByTestId("tab-project-group").length).toBe(1);
+    expect(await screen.findByText(/Messages for alpha-2/i)).toBeInTheDocument();
+  });
+
+  it("renders utilitarian Project Inspector with Todos browsing, full expand, inline Edit and Delete", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    let todos = [
+      {
+        id: 2936,
+        category: "todo",
+        body: "Redesign Project Inspector\nFull detailed multi-line specification here.",
+        tags: ["ultimatool", "inspector"],
+        flags: [{ flag: "todo", open: true }],
+        open: true,
+      },
+      {
+        id: 2938,
+        category: "todo",
+        body: "Pin active plan flowchart at top of chat",
+        tags: ["flowcharts"],
+        flags: [{ flag: "todo", open: true }],
+        open: true,
+      },
+    ];
+    const editedCalls: Array<{ id: number; body: string }> = [];
+    const deletedIds: number[] = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/insp-app",
+            name: "insp-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: false,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 0, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [] };
+        case "project_dashboard_url":
+          return { connected: true, url: null };
+        case "project_sessions":
+          return { sessions: [] };
+        case "journal_browse":
+          return { connected: true, total: todos.length, entries: todos };
+        case "journal_get_entry": {
+          const id = Number(args?.id ?? 0);
+          return todos.find((t) => t.id === id) ?? null;
+        }
+        case "journal_edit_entry": {
+          const id = Number(args?.id ?? 0);
+          const body = String(args?.body ?? "");
+          editedCalls.push({ id, body });
+          todos = todos.map((t) => (t.id === id ? { ...t, body } : t));
+          return todos.find((t) => t.id === id) ?? null;
+        }
+        case "journal_delete_entry": {
+          const id = Number(args?.id ?? 0);
+          deletedIds.push(id);
+          todos = todos.filter((t) => t.id !== id);
+          return { id, deleted: true };
+        }
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+    await screen.findByText(/Opened insp-app/i);
+
+    // Open Project Inspector
+    fireEvent.click(screen.getByRole("button", { name: /Toggle project inspector/i }));
+    expect(await screen.findByTestId("inspector-todo-2936")).toBeInTheDocument();
+
+    // Click todo #2936 to expand its full multi-line description
+    fireEvent.click(screen.getByText(/Redesign Project Inspector/i));
+    expect(await screen.findByText(/Full detailed multi-line specification here/i)).toBeInTheDocument();
+
+    // Inline Edit todo #2936 and Save
+    fireEvent.click(screen.getByRole("button", { name: /Edit todo #2936/i }));
+    const editArea = await screen.findByLabelText(/Edit body for todo #2936/i);
+    fireEvent.change(editArea, { target: { value: "Updated Inspector Todo Body" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Save$/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole("button", { name: /^Save$/i })).not.toBeInTheDocument();
+    });
+    expect(screen.getByText(/Updated Inspector Todo Body/i)).toBeInTheDocument();
+    expect(editedCalls[0]).toEqual({ id: 2936, body: "Updated Inspector Todo Body" });
+
+    // Delete todo #2938
+    fireEvent.click(screen.getByRole("button", { name: /Delete todo #2938/i }));
+    expect(deletedIds).toContain(2938);
+  });
+
+  it("pins the active Debug Pipeline plan flowchart at the top of the chat and highlights the executing node", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/workspace/planbar-app",
+            name: "planbar-app",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: true,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_dashboard_snapshot":
+          return { connected: true, kanban: { pending: [], in_progress: [], verified: [] }, kpis: { maps_count: 1, active_monitors: 0 } };
+        case "hooks_list":
+          return { hooks: [] };
+        case "authorized_models":
+          return { connected: true, adapters: [] };
+        case "project_dashboard_url":
+          return { connected: true, url: null };
+        case "project_sessions":
+          return {
+            sessions: [
+              { id: "pb-s1", title: "Active plan run", adapter: "agy", model: "gemini-4-neon-medium", live: true, running: true, last_ms: Date.now(), size_bytes: 256 },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "pb-s1",
+            messages: [{ id: "u-1", role: "user", content: "Run plan", at_ms: Date.now() }],
+            activity: { running: true, phase: "thinking" },
+            truncated: false,
+          };
+        case "project_active_plan":
+          return {
+            connected: true,
+            active: true,
+            map_id: 336,
+            title: "Ultimatool v2.1 UX Plan",
+            state: "running",
+            step_index: 2,
+            step_total: 3,
+            active_node_id: 2376,
+            nodes: [
+              { id: 2374, kind: "start", text: "Start", state: "done" },
+              { id: 2375, kind: "process", text: "1. Project Tabs", state: "done" },
+              { id: 2376, kind: "process", text: "2. Project Inspector", state: "open", active: true },
+              { id: 2378, kind: "process", text: "3. Pinned Plan Bar", state: "open" },
+              { id: 2379, kind: "end", text: "Done", state: "open" },
+            ],
+            edges: [],
+          };
+        case "chat_attach":
+          return { ok: true, mode: "shared", attached: true, session_id: "pb-s1" };
+        case "chat_poll_events":
+          return { last_seq: 0, events: [] };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+
+    const bar = await screen.findByTestId("pinned-plan-bar");
+    expect(bar).toBeInTheDocument();
+    expect(bar.textContent).toContain("Flowchart #336");
+    expect(bar.textContent).toContain("Step 2 of 3 active");
+
+    const activeNode = screen.getByTestId("plan-node-2376");
+    expect(activeNode.getAttribute("data-active")).toBe("true");
+    expect(activeNode.textContent).toContain("ACTIVE");
+    expect(screen.getByTestId("plan-node-2375").getAttribute("data-active")).toBe("false");
   });
 });

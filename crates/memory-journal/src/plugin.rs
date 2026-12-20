@@ -309,6 +309,11 @@ impl JournalMemory {
             },
             MemoryOp::JournalLink { from, to, kind } => json!({"linked": journal::link(&mut conn, from as i64, to as i64, &kind)?}),
             MemoryOp::JournalTags { category } => json!({"tags": journal::tags(&conn, category.as_deref())?, "categories": journal::categories(&conn)?}),
+            MemoryOp::JournalEdit { id, body, tags } => match journal::edit(&mut conn, id as i64, &body, tags.as_deref())? {
+                Some(entry) => serde_json::to_value(entry)?,
+                None => anyhow::bail!("no entry #{id}"),
+            },
+            MemoryOp::JournalDelete { id } => json!({"id": id, "deleted": journal::delete(&conn, id as i64)?}),
             MemoryOp::MapEdit { map, node, text, kind } => {
                 mindmap::edit_node(&mut conn, map as i64, node as i64, text.as_deref(), kind.as_deref(), now())?;
                 json!({"map": map, "node": node})

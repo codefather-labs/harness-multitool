@@ -6,6 +6,7 @@ interface Props {
   ctx: BridgeContext | null;
   mapId: number;
   mapTab: "flowcharts" | "mindmaps";
+  revision?: number;
   fallbackTitle?: string;
   onOpenDashboardTab?: (tab: "mindmaps" | "flowcharts") => void;
 }
@@ -245,7 +246,7 @@ function MindMapMiniSvg({ data }: { data: MapPreviewData }) {
   );
 }
 
-export function InlineMapCard({ ctx, mapId, mapTab, fallbackTitle, onOpenDashboardTab }: Props) {
+export function InlineMapCard({ ctx, mapId, mapTab, revision = 1, fallbackTitle, onOpenDashboardTab }: Props) {
   const [preview, setPreview] = useState<MapPreviewData | null>(null);
 
   useEffect(() => {
@@ -257,7 +258,7 @@ export function InlineMapCard({ ctx, mapId, mapTab, fallbackTitle, onOpenDashboa
     return () => {
       alive = false;
     };
-  }, [ctx?.data_dir, ctx?.root, mapId]);
+  }, [ctx?.data_dir, ctx?.root, mapId, revision]);
 
   if (!preview) return null;
 

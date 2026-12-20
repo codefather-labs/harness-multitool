@@ -176,6 +176,129 @@ pub fn project_dashboard_snapshot(ctx: &BridgeContext) -> Value {
     })
 }
 
+/// Browses or searches project journal entries (e.g. `flag: "todo"` for Project Inspector Todos).
+pub fn journal_browse(
+    ctx: &BridgeContext,
+    query: Option<&str>,
+    flag: Option<&str>,
+    open: Option<bool>,
+    limit: usize,
+) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({ "connected": false, "total": 0, "entries": [] });
+    };
+    let cap = limit.clamp(1, 100);
+    let q = query.unwrap_or("").trim();
+    if !q.is_empty() {
+        let mut entries = memory_call(
+            &client,
+            &ctx.root,
+            Call::JournalSearch { query: q.to_string(), also: Vec::new() },
+        )
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+        if let Some(f) = flag.map(str::trim).filter(|s| !s.is_empty()) {
+            entries.retain(|e| {
+                e["flags"]
+                    .as_array()
+                    .is_some_and(|arr| arr.iter().any(|x| x.as_str() == Some(f) || x["flag"].as_str() == Some(f)))
+            });
+        }
+        if let Some(want_open) = open {
+            entries.retain(|e| {
+                if let Some(b) = e["open"].as_bool() {
+                    b == want_open
+                } else if let Some(arr) = e["flags"].as_array() {
+                    let any_open = arr.iter().any(|x| x["open"].as_bool().unwrap_or(false));
+                    any_open == want_open
+                } else {
+                    !want_open
+                }
+            });
+        }
+        let total = entries.len();
+        entries.truncate(cap);
+        return json!({ "connected": true, "total": total, "entries": entries });
+    }
+
+    let flags = flag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| vec![s.to_string()])
+        .unwrap_or_default();
+    match memory_call(
+        &client,
+        &ctx.root,
+        Call::More {
+            more: harness_api::MemoryOp::JournalList {
+                category: None,
+                tags: Vec::new(),
+                flags,
+                open,
+                feature: None,
+                offset: 0,
+                limit: cap,
+            },
+        },
+    ) {
+        Ok(v) => {
+            let entries = v["entries"].as_array().cloned().unwrap_or_default();
+            let total = v["total"].as_u64().unwrap_or(entries.len() as u64);
+            json!({ "connected": true, "total": total, "entries": entries })
+        }
+        Err(_) => json!({ "connected": true, "total": 0, "entries": [] }),
+    }
+}
+
+/// Reads a single project journal entry in full by id.
+pub fn journal_get_entry(ctx: &BridgeContext, id: u64) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    memory_call(&client, &ctx.root, Call::JournalGet { id })
+}
+
+/// Updates an existing project journal entry's body and optional tags via the daemon.
+pub fn journal_edit_entry(
+    ctx: &BridgeContext,
+    id: u64,
+    body: String,
+    tags: Option<Vec<String>>,
+) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    memory_call(
+        &client,
+        &ctx.root,
+        Call::More { more: harness_api::MemoryOp::JournalEdit { id, body, tags } },
+    )
+}
+
+/// Permanently deletes a project journal entry by id via the daemon.
+pub fn journal_delete_entry(ctx: &BridgeContext, id: u64) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    memory_call(
+        &client,
+        &ctx.root,
+        Call::More { more: harness_api::MemoryOp::JournalDelete { id } },
+    )
+}
+
+/// Creates a new `todo` entry in the project journal via the daemon.
+pub fn journal_add_todo(ctx: &BridgeContext, body: String, tags: Vec<String>) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    let clean_tags = if tags.is_empty() { vec!["todo".to_string()] } else { tags };
+    let entry = harness_api::JournalEntry {
+        category: "todo".to_string(),
+        body,
+        tags: clean_tags,
+        flags: vec!["todo".to_string()],
+        salience: Some("medium".to_string()),
+        feature: None,
+        proofs: Vec::new(),
+        blocked_by: None,
+    };
+    memory_call(&client, &ctx.root, Call::JournalAdd { entry })
+}
+
 /// Queries the Knowledge Graph (maps list, optional active map nodes/edges, and synonym journal search).
 pub fn graph_snapshot(ctx: &BridgeContext, map_id: Option<u64>, query: Option<&str>, also: Vec<String>) -> Value {
     let Some(client) = Client::find(&ctx.data_dir) else {
@@ -1073,7 +1196,9 @@ pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: us
             }
             Event::TurnFinished { usage, cost_micro_usd, .. } => {
                 flush_assistant(&mut messages, &mut pending_text, &mut pending_thinking, &mut pending_text_at);
+                state_running = false;
                 active_tool = None;
+                last_activity_kind = "idle";
                 last_usage = Some(json!({
                     "input": usage.input,
                     "output": usage.output,
@@ -1133,11 +1258,19 @@ pub fn project_session_messages(ctx: &BridgeContext, session_id: &str, limit: us
     }
 
     // Check daemon's live_sessions_for_ctx to confirm whether the session is currently running.
+    // When a real daemon is reachable, its live-session table is authoritative (a session not
+    // listed as running by the daemon is idle even if its JSONL ended mid-turn). Only fall back
+    // to transcript-derived `state_running` when no daemon is reachable (e.g. offline/unit tests).
+    let daemon_connected = Client::find(&ctx.data_dir).is_some();
     let daemon_running = live_sessions_for_ctx(ctx)
         .iter()
         .find(|s| s["id"].as_str() == Some(session_id))
         .and_then(|s| s["running"].as_bool());
-    let is_running = daemon_running.unwrap_or(state_running);
+    let is_running = if daemon_connected {
+        daemon_running.unwrap_or(false)
+    } else {
+        daemon_running.unwrap_or(state_running)
+    };
 
     let live_thinking = if is_running && !pending_thinking.trim().is_empty() {
         Some(truncate_chars(&pending_thinking, 2000))
@@ -2357,6 +2490,94 @@ pub fn verifier_gate_status(ctx: &BridgeContext) -> Value {
     })
 }
 
+/// Returns the currently executing Debug Pipeline plan flowchart for the project/session
+/// so Harness Ultimatool can pin a live miniature flowchart strip at the top of the chat
+/// highlighting the active node in real time (journal#2938).
+pub fn project_active_plan(ctx: &BridgeContext, session_id: Option<&str>) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({ "connected": false, "active": false });
+    };
+    let reply = client.conversation_op(&json!({
+        "op": "plan_pipeline_status",
+        "window": "ultimatool",
+        "root": ctx.root.to_string_lossy(),
+        "all_project": true,
+    }));
+    let Ok(body) = reply else {
+        return json!({ "connected": true, "active": false });
+    };
+    let pipelines = body["pipelines"].as_array().cloned().unwrap_or_default();
+    let active_pipe = session_id
+        .and_then(|sid| {
+            pipelines
+                .iter()
+                .find(|p| p["session"].as_str() == Some(sid) && p["state"]["state"] != "done")
+                .cloned()
+        })
+        .or_else(|| {
+            pipelines
+                .into_iter()
+                .find(|p| p["state"]["state"] != "done")
+        });
+
+    let Some(pipe) = active_pipe else {
+        return json!({ "connected": true, "active": false });
+    };
+    let Some(map_id) = pipe["flowchart"].as_u64() else {
+        return json!({ "connected": true, "active": false });
+    };
+    let Ok(raw_map) = memory_call(&client, &ctx.root, Call::MapRead { map: map_id }) else {
+        return json!({ "connected": true, "active": false });
+    };
+    if raw_map.is_null() {
+        return json!({ "connected": true, "active": false });
+    }
+
+    let tasks = pipe["tasks"].as_array().cloned().unwrap_or_default();
+    let step_total = tasks.len();
+    let done_count = tasks.iter().filter(|t| t["done"].as_bool().unwrap_or(false)).count();
+    let current_node_id = pipe["current"]["node"].as_u64().or_else(|| {
+        tasks
+            .iter()
+            .find(|t| !t["done"].as_bool().unwrap_or(false))
+            .and_then(|t| t["node"].as_u64())
+    });
+    let step_index = (done_count + 1).min(step_total.max(1));
+    let pipe_state = pipe["state"]["state"].as_str().unwrap_or("running");
+
+    let nodes: Vec<Value> = raw_map["nodes"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|n| n["kind"].as_str() != Some("topic"))
+        .map(|mut n| {
+            let nid = n["id"].as_u64();
+            if let Some(cid) = current_node_id
+                && nid == Some(cid)
+            {
+                n["active"] = json!(true);
+            } else {
+                n["active"] = json!(false);
+            }
+            n
+        })
+        .collect();
+
+    json!({
+        "connected": true,
+        "active": true,
+        "map_id": map_id,
+        "title": raw_map["title"].as_str().unwrap_or("Active Plan"),
+        "state": pipe_state,
+        "step_index": step_index,
+        "step_total": step_total,
+        "active_node_id": current_node_id,
+        "nodes": nodes,
+        "edges": raw_map["edges"].clone(),
+    })
+}
+
 /// Live UI state snapshot & command queue for env-gated CLI self-debugging (CON-248).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct DesktopUiDebugState {
@@ -2904,6 +3125,39 @@ mod tests {
         assert_eq!(res["activity"]["running"], true, "{res}");
         assert_eq!(res["activity"]["phase"], "thinking", "{res}");
         assert!(res["activity"]["live_thinking"].as_str().unwrap().contains("Still reasoning"), "{res}");
+    }
+
+    #[test]
+    fn turn_finished_resets_activity_to_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-idle");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+
+        let log = [
+            r#"{"seq":1,"at_ms":1700000001000,"event":"user_message","text":"Hello"}"#,
+            r#"{"seq":2,"at_ms":1700000002000,"event":"turn_started","turn":1,"model":"gemini-4-neon-medium"}"#,
+            r#"{"seq":3,"at_ms":1700000003000,"event":"thinking_delta","text":"Thinking..."}"#,
+            r#"{"seq":4,"at_ms":1700000004000,"event":"text_delta","text":"All done!"}"#,
+            r#"{"seq":5,"at_ms":1700000005000,"event":"turn_finished","turn":1,"stop":"end_turn","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0},"cost_micro_usd":10}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(sdir.join("idle-1.jsonl"), log).unwrap();
+
+        let ctx = BridgeContext {
+            data_dir,
+            root,
+            session_id: None,
+        };
+        let res = project_session_messages(&ctx, "idle-1", 100);
+        assert_eq!(res["activity"]["running"], false, "{res}");
+        assert_eq!(res["activity"]["phase"], "idle", "{res}");
+        assert!(res["activity"]["live_thinking"].is_null(), "{res}");
+        assert!(res["activity"]["live_text"].is_null(), "{res}");
     }
 
     #[test]

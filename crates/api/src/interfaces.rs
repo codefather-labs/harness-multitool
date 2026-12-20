@@ -281,6 +281,10 @@ pub enum MemoryOp {
     JournalGraph { ids: Vec<u64>, depth: u64, offset: usize, limit: usize },
     JournalLink { from: u64, to: u64, kind: String },
     JournalTags { category: Option<String> },
+    /// Update an existing journal entry's body (and optionally tags).
+    JournalEdit { id: u64, body: String, #[serde(default)] tags: Option<Vec<String>> },
+    /// Permanently delete a journal entry by id.
+    JournalDelete { id: u64 },
     MapEdit { map: u64, node: u64, text: Option<String>, kind: Option<String> },
     MapNodeState { map: u64, node: u64, state: String },
     /// `to_map`: the map of `to` when it is another map's node (CON-196).

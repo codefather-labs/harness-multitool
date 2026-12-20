@@ -60,10 +60,14 @@ function pickToolIcon(name: string) {
 export function ToolCallCard({
   msg,
   ctx,
+  showInlineMap = true,
+  mapRevision = 1,
   onOpenDashboardTab,
 }: {
   msg: ChatMessage;
   ctx?: BridgeContext | null;
+  showInlineMap?: boolean;
+  mapRevision?: number;
   onOpenDashboardTab?: (tab: "mindmaps" | "flowcharts") => void;
 }) {
   const [open, setOpen] = useState(false);
@@ -175,11 +179,12 @@ export function ToolCallCard({
         )}
       </div>
 
-      {ctx && msg.mapId && msg.mapTab && (
+      {ctx && showInlineMap && msg.mapId && msg.mapTab && (
         <InlineMapCard
           ctx={ctx}
           mapId={msg.mapId}
           mapTab={msg.mapTab}
+          revision={mapRevision}
           fallbackTitle={msg.text}
           onOpenDashboardTab={onOpenDashboardTab}
         />
@@ -223,9 +228,24 @@ export function HookCard({ msg }: { msg: ChatMessage }) {
         >
           HOOK
         </span>
-        <strong className="mono">{msg.meta || "hook"}</strong>
-        {msg.point && <span style={{ fontSize: 11, color: "var(--text-muted)" }}>· {msg.point}</span>}
-        <span className="pill" style={{ fontSize: 10, padding: "1px 6px", marginLeft: "auto" }}>
+        <strong className="mono" style={{ flexShrink: 0 }}>{msg.meta || "hook"}</strong>
+        {msg.point && <span style={{ fontSize: 11, color: "var(--text-muted)", flexShrink: 0 }}>· {msg.point}</span>}
+        {!open && msg.text && (
+          <span
+            style={{
+              fontSize: 12,
+              color: "var(--text-secondary)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            {msg.text.replace(/\s+/g, " ").trim()}
+          </span>
+        )}
+        <span className="pill" style={{ fontSize: 10, padding: "1px 6px", marginLeft: !open && msg.text ? 0 : "auto", flexShrink: 0 }}>
           {outcome}
         </span>
         {msg.text && (
@@ -268,27 +288,39 @@ export function CallbackCard({ msg }: { msg: ChatMessage }) {
   const kind = msg.kind || "callback";
   const cfg = CALLBACK_META[kind] ?? CALLBACK_META.callback;
   const Icon = cfg.Icon;
+  const metaTrim = (msg.meta ?? "").trim();
+  const showMeta =
+    metaTrim.length > 0 &&
+    metaTrim.toLowerCase() !== cfg.badge.toLowerCase() &&
+    metaTrim.toLowerCase() !== kind.toLowerCase();
 
   return (
     <div className={`cb-card cb-${kind}`} data-testid={`callback-card-${kind}`}>
-      <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 11.5 }}>
-        <Icon size={13} color={cfg.color} style={{ flexShrink: 0 }} />
-        <span
-          className="pill"
-          style={{
-            fontSize: 10,
-            fontWeight: 700,
-            padding: "1px 6px",
-            color: cfg.color,
-            borderColor: cfg.color,
-          }}
-        >
-          {cfg.badge}
+      <div className="cb-card-inline">
+        <span className="cb-card-prefix">
+          <Icon size={12.5} color={cfg.color} style={{ flexShrink: 0 }} />
+          <span
+            className="pill"
+            style={{
+              fontSize: 9.5,
+              fontWeight: 700,
+              padding: "1px 6px",
+              color: cfg.color,
+              borderColor: cfg.color,
+              lineHeight: 1.35,
+            }}
+          >
+            {cfg.badge}
+          </span>
+          {showMeta && (
+            <strong className="mono" style={{ fontSize: 11.5, color: "var(--text-secondary)" }}>
+              {metaTrim}
+            </strong>
+          )}
         </span>
-        {msg.meta && <strong className="mono">{msg.meta}</strong>}
-        {msg.time && <span style={{ marginLeft: "auto", color: "var(--text-muted)", fontSize: 11 }}>{msg.time}</span>}
+        <span className="cb-card-text">{msg.text}</span>
+        {msg.time && <span className="cb-card-time">{msg.time}</span>}
       </div>
-      <div style={{ whiteSpace: "pre-wrap", color: "var(--text-primary)", lineHeight: 1.5 }}>{msg.text}</div>
     </div>
   );
 }

@@ -25,6 +25,49 @@ async fn project_dashboard_snapshot(ctx: BridgeContext) -> Result<Value, String>
 }
 
 #[tauri::command]
+async fn journal_browse(
+    ctx: BridgeContext,
+    query: Option<String>,
+    flag: Option<String>,
+    open: Option<bool>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::journal_browse(&ctx, query.as_deref(), flag.as_deref(), open, limit.unwrap_or(60))
+    })
+    .await
+}
+
+#[tauri::command]
+async fn journal_get_entry(ctx: BridgeContext, id: u64) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::journal_get_entry(&ctx, id)).await?
+}
+
+#[tauri::command]
+async fn journal_edit_entry(
+    ctx: BridgeContext,
+    id: u64,
+    body: String,
+    tags: Option<Vec<String>>,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::journal_edit_entry(&ctx, id, body, tags)).await?
+}
+
+#[tauri::command]
+async fn journal_delete_entry(ctx: BridgeContext, id: u64) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::journal_delete_entry(&ctx, id)).await?
+}
+
+#[tauri::command]
+async fn journal_add_todo(
+    ctx: BridgeContext,
+    body: String,
+    tags: Vec<String>,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::journal_add_todo(&ctx, body, tags)).await?
+}
+
+#[tauri::command]
 async fn graph_snapshot(
     ctx: BridgeContext,
     map_id: Option<u64>,
@@ -95,6 +138,14 @@ async fn monitors_list(data_dir: PathBuf) -> Result<Value, String> {
 #[tauri::command]
 async fn verifier_gate_status(ctx: BridgeContext) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::verifier_gate_status(&ctx)).await
+}
+
+#[tauri::command]
+async fn project_active_plan(
+    ctx: BridgeContext,
+    session_id: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_active_plan(&ctx, session_id.as_deref())).await
 }
 
 #[tauri::command]
@@ -207,6 +258,18 @@ fn pick_attachments() -> Vec<Value> {
 }
 
 #[tauri::command]
+async fn inspect_attachments(paths: Vec<PathBuf>) -> Result<Vec<Value>, String> {
+    blocking(move || {
+        paths
+            .into_iter()
+            .filter(|p| p.exists())
+            .map(|p| harness_desktop_bridge::inspect_attachment(&p))
+            .collect()
+    })
+    .await
+}
+
+#[tauri::command]
 fn pick_project_folder() -> Option<Value> {
     let picked = rfd::FileDialog::new()
         .set_title("Open Project Folder (.harness or any directory)")
@@ -221,6 +284,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             daemon_status,
             project_dashboard_snapshot,
+            journal_browse,
+            journal_get_entry,
+            journal_edit_entry,
+            journal_delete_entry,
+            journal_add_todo,
             graph_snapshot,
             project_map_preview,
             hooks_list,
@@ -234,6 +302,7 @@ pub fn run() {
             computer_resume,
             monitors_list,
             verifier_gate_status,
+            project_active_plan,
             take_relaunch_state,
             notify_relaunch_callback,
             default_data_dir,
@@ -251,6 +320,7 @@ pub fn run() {
             project_dashboard_url,
             save_clipboard_image,
             pick_attachments,
+            inspect_attachments,
             pick_project_folder,
         ])
         .run(tauri::generate_context!())

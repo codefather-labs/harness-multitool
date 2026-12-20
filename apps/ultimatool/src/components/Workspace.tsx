@@ -27,11 +27,15 @@ import {
 } from "lucide-react";
 import {
   ADAPTER_MODELS,
+  fetchProjectActivePlan,
   formatRelativeTime,
+  inspectAttachments,
   isTauriRuntime,
   pickAttachments,
   providerToAdapterKind,
   saveClipboardImage,
+  subscribeNativeDragDrop,
+  type ActivePlanData,
   type AdapterKind,
   type AttachmentItem,
   type AuthorizedAdapter,
@@ -57,12 +61,32 @@ import {
   ThinkingBlock,
   ToolCallCard,
 } from "./ChatCards";
+import { ProjectInspector } from "./ProjectInspector";
+import { PinnedPlanBar } from "./PinnedPlanBar";
 
 const FALLBACK_ADAPTERS: AdapterKind[] = ["Antigravity", "Claude Code", "Codex", "OpenCode", "Ollama"];
+const DRAFTS_STORAGE_KEY = "ultimatool-chat-drafts";
+
+function loadSavedDrafts(): Record<string, string> {
+  try {
+    const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object") return {};
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof v === "string" && v.length > 0) out[k] = v;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
 
 interface Props {
   dataDir: string;
   chats: ChatSession[];
+  openTabIds: string[];
   activeChatId: string;
   projects: OpenedProject[];
   activeProject: OpenedProject | null;
@@ -71,6 +95,7 @@ interface Props {
   journal: JournalItem[];
   verifierGate?: VerifierGateStatus;
   onSelectChat: (id: string) => void;
+  onCloseTab: (id: string) => void;
   onNewChat: () => void;
   onDeleteChat: (id: string) => void;
   onRenameChat: (id: string, newTitle: string) => void;
@@ -89,6 +114,7 @@ interface Props {
 export function Workspace({
   dataDir,
   chats,
+  openTabIds,
   activeChatId,
   projects,
   activeProject,
@@ -97,6 +123,7 @@ export function Workspace({
   journal,
   verifierGate,
   onSelectChat,
+  onCloseTab,
   onNewChat,
   onDeleteChat,
   onRenameChat,
@@ -111,7 +138,7 @@ export function Workspace({
   onAdapterChange,
   onOpenDashboardTab,
 }: Props) {
-  const [draft, setDraft] = useState("");
+  const [draftsByChat, setDraftsByChat] = useState<Record<string, string>>(loadSavedDrafts);
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [showInspector, setShowInspector] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -119,16 +146,80 @@ export function Workspace({
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editTitleDraft, setEditTitleDraft] = useState("");
   const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
-  const [pendingAttachments, setPendingAttachments] = useState<AttachmentItem[]>([]);
+  const [attachmentsByChat, setAttachmentsByChat] = useState<Record<string, AttachmentItem[]>>({});
   const [isDragging, setIsDragging] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const [showScrollDown, setShowScrollDown] = useState(false);
+  const [activePlan, setActivePlan] = useState<ActivePlanData | null>(null);
 
+  const messagesScrollRef = useRef<HTMLDivElement | null>(null);
+  const messagesContentRef = useRef<HTMLDivElement | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
   const scrollEndRef = useRef<HTMLDivElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const dragCounterRef = useRef<number>(0);
 
   const activeChat = chats.find((c) => c.id === activeChatId) ?? chats[0];
+  const draftKey = activeChat?.id ?? "__default__";
+  const draftKeyRef = useRef<string>(draftKey);
+  draftKeyRef.current = draftKey;
+
+  const draft = draftsByChat[draftKey] ?? "";
+  const pendingAttachments = attachmentsByChat[draftKey] ?? [];
+
+  const setDraft = (next: string) => {
+    const key = draftKeyRef.current;
+    setDraftsByChat((prev) => {
+      const updated = { ...prev };
+      if (next.length === 0) delete updated[key];
+      else updated[key] = next;
+      try {
+        localStorage.setItem(DRAFTS_STORAGE_KEY, JSON.stringify(updated));
+      } catch {
+        // ignore storage quota errors
+      }
+      return updated;
+    });
+  };
+
+  const setPendingAttachments = (
+    updater: AttachmentItem[] | ((prev: AttachmentItem[]) => AttachmentItem[])
+  ) => {
+    const key = draftKeyRef.current;
+    setAttachmentsByChat((prev) => {
+      const current = prev[key] ?? [];
+      const next = typeof updater === "function" ? updater(current) : updater;
+      if (next.length === 0) {
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      return { ...prev, [key]: next };
+    });
+  };
+
+  // Live active Debug Pipeline plan flowchart pinned at the top of the chat (journal#2938).
+  useEffect(() => {
+    if (!activeProject || !dataDir) {
+      setActivePlan(null);
+      return;
+    }
+    let alive = true;
+    const ctx = { data_dir: dataDir, root: activeProject.root };
+    const fetchPlan = () => {
+      void fetchProjectActivePlan(ctx, activeChat?.sessionId).then((res) => {
+        if (alive) setActivePlan(res);
+      });
+    };
+    fetchPlan();
+    const timer = activeChat?.running ? setInterval(fetchPlan, 4000) : null;
+    return () => {
+      alive = false;
+      if (timer) clearInterval(timer);
+    };
+  }, [activeProject?.root, dataDir, activeChat?.sessionId, activeChat?.messages.length, activeChat?.running]);
 
   // Clear multi-select when switching chats.
   useEffect(() => {
@@ -154,16 +245,59 @@ export function Workspace({
     };
   }, [modelMenuOpen]);
 
-  // Auto-scroll to bottom when messages or streaming output grow.
+  const scrollToBottom = (instant = true) => {
+    const el = messagesScrollRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+    if (!instant) {
+      scrollEndRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
+    }
+    isNearBottomRef.current = true;
+    setShowScrollDown(false);
+  };
+
+  const handleMessagesScroll = () => {
+    const el = messagesScrollRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const near = distanceFromBottom <= 80;
+    isNearBottomRef.current = near;
+    setShowScrollDown(!near);
+  };
+
+  // Always snap to bottom when switching to a different chat.
   useEffect(() => {
-    scrollEndRef.current?.scrollIntoView?.({ behavior: "smooth", block: "end" });
+    isNearBottomRef.current = true;
+    setShowScrollDown(false);
+    scrollToBottom(true);
+  }, [activeChat?.id]);
+
+  // Follow new messages / streaming output ONLY when pinned near bottom (never yank when scrolled up).
+  useEffect(() => {
+    if (!isNearBottomRef.current) return;
+    scrollToBottom(true);
   }, [
-    activeChat?.id,
     activeChat?.messages.length,
     activeChat?.streamingText,
     activeChat?.thinkingText,
     activeChat?.pendingAsk,
   ]);
+
+  // Guaranteed bottom-follow when async content (InlineMapCard SVGs, images) expands the list height
+  // while the user is pinned at the bottom — and zero interference when scrolled up!
+  useEffect(() => {
+    const content = messagesContentRef.current;
+    if (!content || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (isNearBottomRef.current) {
+        const el = messagesScrollRef.current;
+        if (el) el.scrollTop = el.scrollHeight;
+      }
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [activeChat?.id, activeChat?.messages.length]);
 
   // Auto-resize composer textarea cleanly.
   useEffect(() => {
@@ -174,17 +308,82 @@ export function Workspace({
   }, [draft]);
 
   const filteredChats = useMemo(() => {
+    // Show chats belonging to the currently browsed project in the sidebar (or unattached chats when no project is selected).
+    const projectScoped = activeProject
+      ? chats.filter((c) => c.projectRoot === activeProject.root)
+      : chats;
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return chats;
-    return chats.filter(
+    if (!q) return projectScoped;
+    return projectScoped.filter(
       (c) =>
         c.title.toLowerCase().includes(q) ||
         (c.nick ?? "").toLowerCase().includes(q) ||
         c.adapter.toLowerCase().includes(q)
     );
-  }, [chats, searchQuery]);
+  }, [chats, activeProject, searchQuery]);
+
+  // Aggregate open chat tabs by project root for the top multi-project tab strip.
+  const openTabGroups = useMemo(() => {
+    const byId = new Map(chats.map((c) => [c.id, c]));
+    const projNameByRoot = new Map(projects.map((p) => [p.root, p.name]));
+    const resolvedTabs = openTabIds
+      .map((id) => byId.get(id))
+      .filter((c): c is ChatSession => Boolean(c));
+    if (resolvedTabs.length === 0 && activeChat) {
+      resolvedTabs.push(activeChat);
+    }
+    const groups: Array<{
+      key: string;
+      projectRoot: string | null;
+      projectName: string;
+      tabs: ChatSession[];
+    }> = [];
+    const groupIdx = new Map<string, number>();
+    for (const tab of resolvedTabs) {
+      const root = tab.projectRoot ?? null;
+      const key = root ?? "__local__";
+      const existing = groupIdx.get(key);
+      if (existing !== undefined) {
+        groups[existing].tabs.push(tab);
+      } else {
+        const name = root
+          ? projNameByRoot.get(root) || root.split(/[/\\]/).filter(Boolean).pop() || root
+          : "Local";
+        groupIdx.set(key, groups.length);
+        groups.push({ key, projectRoot: root, projectName: name, tabs: [tab] });
+      }
+    }
+    return { groups, totalTabs: resolvedTabs.length };
+  }, [chats, openTabIds, projects, activeChat]);
+
+  const handleSelectChatFromSidebar = (chatId: string) => {
+    onSelectChat(chatId);
+    setSidebarOpen(false);
+  };
+
+  const handleNewChatFromSidebar = () => {
+    onNewChat();
+    setSidebarOpen(false);
+  };
 
   const chatGroups = useMemo(() => groupChatsByDate(filteredChats), [filteredChats]);
+
+  // Deduplicate inline mindmap/flowchart cards: render strictly ONE InlineMapCard per mapId
+  // (on its first message in the chat) and refresh it in place as `revision` increments.
+  const inlineMapMeta = useMemo(() => {
+    const map = new Map<number, { firstMsgId: string; revision: number }>();
+    for (const msg of activeChat?.messages ?? []) {
+      if (msg.role === "tool" && msg.mapId && msg.mapTab) {
+        const existing = map.get(msg.mapId);
+        if (existing) {
+          existing.revision += 1;
+        } else {
+          map.set(msg.mapId, { firstMsgId: msg.id, revision: 1 });
+        }
+      }
+    }
+    return map;
+  }, [activeChat?.messages]);
 
   const submitDraft = () => {
     const trimmed = draft.trim();
@@ -192,6 +391,8 @@ export function Workspace({
     onSendMessage(activeChat.id, trimmed, pendingAttachments);
     setDraft("");
     setPendingAttachments([]);
+    isNearBottomRef.current = true;
+    setShowScrollDown(false);
   };
 
   const ingestBrowserFiles = async (files: FileList | File[]) => {
@@ -266,17 +467,61 @@ export function Workspace({
     }
   };
 
-  const handleDragOver = (e: DragEvent) => {
+  // Native Tauri v2 OS file drag-and-drop across the entire chat window (Telegram-style).
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    void subscribeNativeDragDrop({
+      onEnter: () => {
+        if (alive) setIsDragging(true);
+      },
+      onLeave: () => {
+        if (alive) setIsDragging(false);
+      },
+      onDrop: (paths) => {
+        if (!alive || paths.length === 0) return;
+        void inspectAttachments(paths).then((items) => {
+          if (alive && items.length > 0) {
+            setPendingAttachments((prev) => [...prev, ...items]);
+          }
+        });
+      },
+    }).then((fn) => {
+      if (alive) unlisten = fn;
+      else fn();
+    });
+    return () => {
+      alive = false;
+      unlisten?.();
+    };
+  }, []);
+
+  const handleDragEnter = (e: DragEvent) => {
     e.preventDefault();
+    dragCounterRef.current += 1;
     setIsDragging(true);
   };
 
-  const handleDragLeave = () => {
-    setIsDragging(false);
+  const handleDragOver = (e: DragEvent) => {
+    e.preventDefault();
+    if (e.dataTransfer) {
+      e.dataTransfer.dropEffect = "copy";
+    }
+    if (!isDragging) setIsDragging(true);
+  };
+
+  const handleDragLeave = (e: DragEvent) => {
+    e.preventDefault();
+    dragCounterRef.current = Math.max(0, dragCounterRef.current - 1);
+    if (dragCounterRef.current === 0) {
+      setIsDragging(false);
+    }
   };
 
   const handleDrop = (e: DragEvent) => {
     e.preventDefault();
+    dragCounterRef.current = 0;
     setIsDragging(false);
     if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
       void ingestBrowserFiles(e.dataTransfer.files);
@@ -365,9 +610,10 @@ export function Workspace({
 
   return (
     <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden" }}>
-      {/* Commercial Date-Grouped Left Sidebar (ported from llm-dashboard) */}
+      {/* Commercial Date-Grouped Left Sidebar (auto-collapses after selecting a chat) */}
       {sidebarOpen && (
         <aside
+          data-testid="chats-sidebar"
           style={{
             width: 256,
             minWidth: 256,
@@ -383,7 +629,7 @@ export function Workspace({
           <button
             className="primary"
             style={{ width: "100%", justifyContent: "center" }}
-            onClick={onNewChat}
+            onClick={handleNewChatFromSidebar}
           >
             <Plus size={14} /> New Chat
           </button>
@@ -595,7 +841,7 @@ export function Workspace({
                             />
                           ) : (
                             <button
-                              onClick={() => onSelectChat(chat.id)}
+                              onClick={() => handleSelectChatFromSidebar(chat.id)}
                               style={{
                                 flex: 1,
                                 border: "none",
@@ -683,47 +929,133 @@ export function Workspace({
         </aside>
       )}
 
-      {/* Main Commercial Chat Column */}
-      <section style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0, minHeight: 0 }}>
-        {/* Minimal Top Header */}
+      {/* Main Commercial Chat Column — Telegram-style full-chat drag & drop target */}
+      <section
+        data-testid="chat-workspace-pane"
+        onDragEnter={handleDragEnter}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        style={{
+          flex: 1,
+          display: "flex",
+          flexDirection: "column",
+          minWidth: 0,
+          minHeight: 0,
+          position: "relative",
+        }}
+      >
+        {isDragging && (
+          <div className="chat-drop-overlay" data-testid="chat-drop-overlay">
+            <div className="chat-drop-card">
+              <Paperclip size={28} color="var(--accent-indigo-bright)" />
+              <div style={{ fontSize: 16, fontWeight: 700, color: "var(--text-primary)" }}>
+                Drop files or images anywhere to attach
+              </div>
+              <div style={{ fontSize: 12.5, color: "var(--text-secondary)" }}>
+                Images will preview inline; files attach directly to your next message
+              </div>
+            </div>
+          </div>
+        )}
+        {/* Top Header with Sidebar Toggle + Project-Aggregated Multi-Tab Strip */}
         <div
           style={{
             height: 46,
-            padding: "0 16px",
+            padding: "0 12px",
             borderBottom: "1px solid var(--border-subtle)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
-            gap: 10,
+            gap: 8,
             background: "var(--bg-app)",
           }}
         >
-          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0, flex: 1 }}>
             <button
               type="button"
               aria-label="Toggle chats sidebar"
               onClick={() => setSidebarOpen((v) => !v)}
-              title="Toggle sidebar"
-              style={{ padding: "5px 7px" }}
+              title={sidebarOpen ? "Collapse chats sidebar" : "Expand chats sidebar"}
+              style={{ padding: "5px 7px", flexShrink: 0 }}
             >
               <PanelLeft size={14} />
             </button>
-            <span
-              style={{
-                fontWeight: 600,
-                fontSize: 13,
-                color: "var(--text-primary)",
-                overflow: "hidden",
-                textOverflow: "ellipsis",
-                whiteSpace: "nowrap",
-                maxWidth: 360,
-              }}
-              title={activeChat?.title}
-            >
-              {activeChat?.title || "New Chat"}
-            </span>
+
+            <div className="project-tab-bar" data-testid="project-tab-bar" role="tablist" aria-label="Open chat tabs">
+              {openTabGroups.groups.map((group) => {
+                const groupHasActive = group.tabs.some((t) => t.id === activeChat?.id);
+                return (
+                  <div
+                    key={group.key}
+                    className={`tab-project-group ${groupHasActive ? "active" : ""}`}
+                    data-testid="tab-project-group"
+                  >
+                    <span className="tab-project-label" title={group.projectRoot || "Local chats"}>
+                      <FolderOpen size={11.5} style={{ flexShrink: 0 }} />
+                      <span>{group.projectName}</span>
+                    </span>
+                    <div className="tab-project-items">
+                      {group.tabs.map((tab) => {
+                        const isActive = tab.id === activeChat?.id;
+                        return (
+                          <div
+                            key={tab.id}
+                            className={`chat-tab-pill ${isActive ? "active" : ""}`}
+                            data-testid={`chat-tab-${tab.id}`}
+                          >
+                            <button
+                              type="button"
+                              role="tab"
+                              aria-selected={isActive}
+                              className="chat-tab-btn"
+                              onClick={() => onSelectChat(tab.id)}
+                              title={tab.title}
+                            >
+                              {tab.live && (
+                                <span
+                                  className={`live-dot ${tab.running ? "running" : ""}`}
+                                  style={{ width: 6, height: 6 }}
+                                />
+                              )}
+                              <span className="chat-tab-title">{tab.title}</span>
+                            </button>
+                            {openTabGroups.totalTabs > 1 && (
+                              <button
+                                type="button"
+                                className="chat-tab-close"
+                                aria-label={`Close tab ${tab.title}`}
+                                title="Close tab"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  onCloseTab(tab.id);
+                                }}
+                              >
+                                <X size={11} />
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+              <button
+                type="button"
+                className="tab-add-btn"
+                aria-label="New chat tab"
+                title="Open new chat tab"
+                onClick={onNewChat}
+              >
+                <Plus size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div style={{ display: "flex", alignItems: "center", gap: 6, flexShrink: 0 }}>
             {activeChat?.live && (
-              <span className="pill emerald" style={{ fontSize: 11 }}>
+              <span className="pill emerald" style={{ fontSize: 10.5 }}>
                 <span className={`live-dot ${activeChat.running ? "running" : ""}`} />
                 {activeChat.syncMode === "shared"
                   ? "Live · Shared"
@@ -732,15 +1064,6 @@ export function Workspace({
                     : "Live"}
               </span>
             )}
-            {activeProject && (
-              <span className="pill" title={activeProject.root}>
-                <FolderOpen size={11} /> {activeProject.name}
-                {activeProject.has_harness ? " (.harness)" : ""}
-              </span>
-            )}
-          </div>
-
-          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
             {activeChat && activeChat.mode !== "chat" && (
               <span
                 className="pill"
@@ -766,8 +1089,19 @@ export function Workspace({
           </div>
         </div>
 
+        {/* Pinned Active Plan Flowchart Strip during Debug Pipeline (always visible at top of chat) */}
+        {activePlan && activePlan.active && (
+          <PinnedPlanBar
+            plan={activePlan}
+            onOpenFlowcharts={() => onOpenDashboardTab("flowcharts")}
+          />
+        )}
+
         {/* Messages or Classic Empty State over Signature Engineering Dot Grid */}
         <div
+          ref={messagesScrollRef}
+          onScroll={handleMessagesScroll}
+          data-testid="messages-scroll-container"
           className="dot-canvas"
           style={{ flex: 1, overflowY: "auto", padding: "24px 20px", display: "flex", flexDirection: "column" }}
         >
@@ -797,14 +1131,17 @@ export function Workspace({
               </div>
             </div>
           ) : (
-            <div className="chat-column" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div ref={messagesContentRef} className="chat-column" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               {activeChat.messages.map((msg) => {
                 if (msg.role === "tool") {
+                  const mapMeta = msg.mapId ? inlineMapMeta.get(msg.mapId) : undefined;
                   return (
                     <ToolCallCard
                       key={msg.id}
                       msg={msg}
                       ctx={activeProject && dataDir ? { data_dir: dataDir, root: activeProject.root } : null}
+                      showInlineMap={mapMeta ? mapMeta.firstMsgId === msg.id : true}
+                      mapRevision={mapMeta?.revision ?? 1}
                       onOpenDashboardTab={onOpenDashboardTab}
                     />
                   );
@@ -922,7 +1259,6 @@ export function Workspace({
                 <div style={{ display: "flex", flexDirection: "column", gap: 8 }} data-testid="streaming-bubble">
                   <div className="activity-bar" data-testid="live-activity-bar">
                     <Loader2 size={14} color="var(--accent-amber)" className="spin" style={{ flexShrink: 0 }} />
-                    <strong>{activeChat.nick || activeChat.adapter}</strong>
                     <span style={{ color: "var(--accent-amber)", fontWeight: 500 }}>{liveActivityLabel}</span>
                   </div>
                   {activeChat.thinkingText && <ThinkingBlock thinking={activeChat.thinkingText} live />}
@@ -939,42 +1275,6 @@ export function Workspace({
                       <MarkdownMessage content={activeChat.streamingText} />
                     </div>
                   )}
-                </div>
-              )}
-
-              {/* Inline Permission / Plan / Protocol Approval Card */}
-              {activeChat.pendingAsk && (
-                <div className="ask-card" data-testid="pending-ask-card">
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
-                    <Shield size={14} color="var(--accent-amber)" />
-                    Approval Required: <span className="mono">{activeChat.pendingAsk.toolName}</span>
-                  </div>
-                  <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
-                    {activeChat.pendingAsk.summary}
-                  </div>
-                  <div style={{ display: "flex", gap: 8 }}>
-                    <button
-                      type="button"
-                      className="primary"
-                      onClick={() => onAnswerAsk(activeChat.id, "once")}
-                    >
-                      <Check size={13} /> Allow once
-                    </button>
-                    <button
-                      type="button"
-                      className="emerald"
-                      onClick={() => onAnswerAsk(activeChat.id, "always")}
-                    >
-                      Always allow
-                    </button>
-                    <button
-                      type="button"
-                      className="danger"
-                      onClick={() => onAnswerAsk(activeChat.id, "deny")}
-                    >
-                      Deny
-                    </button>
-                  </div>
                 </div>
               )}
 
@@ -1017,8 +1317,94 @@ export function Workspace({
           )}
         </div>
 
-        {/* Sticky Multi-Select Export Bar + Bottom Composer */}
-        <div style={{ padding: "0 20px 18px" }}>
+        {/* Sticky Pinned Approval Bar + Multi-Select Export Bar + Bottom Composer */}
+        <div style={{ padding: "0 20px 18px", display: "flex", flexDirection: "column", gap: 8 }}>
+          {showScrollDown && (
+            <button
+              type="button"
+              className="jump-bottom-btn"
+              data-testid="jump-to-bottom"
+              onClick={() => scrollToBottom(false)}
+            >
+              <ChevronDown size={13} /> Jump to bottom
+            </button>
+          )}
+          {activeChat?.pendingAsk && (() => {
+            const isPlanOrProtocol = /plan_exit|protocol/i.test(activeChat.pendingAsk.toolName);
+            return (
+              <div
+                className="chat-column ask-card"
+                data-testid="pending-ask-card"
+                style={{
+                  borderColor: isPlanOrProtocol ? "var(--accent-indigo)" : "var(--accent-amber-border)",
+                  boxShadow: "0 -6px 20px rgba(0, 0, 0, 0.22)",
+                }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
+                  <Shield size={14} color={isPlanOrProtocol ? "var(--accent-indigo-bright)" : "var(--accent-amber)"} />
+                  {isPlanOrProtocol ? "Plan / Protocol Approval:" : "Approval Required:"}{" "}
+                  <span className="mono">{activeChat.pendingAsk.toolName}</span>
+                </div>
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 12,
+                    color: "var(--text-secondary)",
+                    whiteSpace: "pre-wrap",
+                    maxHeight: 96,
+                    overflowY: "auto",
+                  }}
+                >
+                  {activeChat.pendingAsk.summary}
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  {isPlanOrProtocol ? (
+                    <>
+                      <button
+                        type="button"
+                        className="emerald"
+                        onClick={() => onAnswerAsk(activeChat.id, "once")}
+                      >
+                        <Check size={13} /> Approve Plan
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => onAnswerAsk(activeChat.id, "deny")}
+                      >
+                        Reject
+                      </button>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => onAnswerAsk(activeChat.id, "once")}
+                      >
+                        <Check size={13} /> Allow once
+                      </button>
+                      <button
+                        type="button"
+                        className="emerald"
+                        onClick={() => onAnswerAsk(activeChat.id, "always")}
+                      >
+                        Always allow
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => onAnswerAsk(activeChat.id, "deny")}
+                      >
+                        Deny
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+
           {selectedMsgIds.size > 0 && (
             <div className="chat-column select-bar" data-testid="multi-select-bar">
               <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -1045,9 +1431,6 @@ export function Workspace({
 
           <form
             onSubmit={handleSubmit}
-            onDragOver={handleDragOver}
-            onDragLeave={handleDragLeave}
-            onDrop={handleDrop}
             className={`chat-column composer-box ${isDragging ? "drag-active" : ""}`}
           >
             <input
@@ -1213,83 +1596,16 @@ export function Workspace({
         </div>
       </section>
 
-      {/* Optional Right Inspector (Collapsed by default, 100% real data) */}
+      {/* Redesigned Utilitarian Project Inspector (Todos CRUD + Hooks + Info) */}
       {showInspector && (
-        <aside
-          data-testid="project-inspector"
-          style={{
-            width: 280,
-            minWidth: 280,
-            borderLeft: "1px solid var(--border-subtle)",
-            background: "var(--bg-surface)",
-            padding: 14,
-            display: "flex",
-            flexDirection: "column",
-            gap: 12,
-            overflowY: "auto",
-          }}
-        >
-          <div style={{ fontSize: 11.5, fontWeight: 700, color: "var(--text-muted)", textTransform: "uppercase" }}>
-            Project Inspector
-          </div>
-          {!activeProject ? (
-            <div className="card" style={{ padding: 12, fontSize: 12.5, color: "var(--text-secondary)" }}>
-              No project open. Click <strong>Open Project</strong> to inspect a <code>.harness</code> workspace.
-            </div>
-          ) : (
-            <>
-              <div className="card" style={{ padding: 12, fontSize: 12.5 }}>
-                <div style={{ fontWeight: 700, marginBottom: 4 }}>{activeProject.name}</div>
-                <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)", wordBreak: "break-all" }}>
-                  {activeProject.root}
-                </div>
-                <div style={{ marginTop: 8, display: "flex", flexWrap: "wrap", gap: 4 }}>
-                  <span className={`pill ${activeProject.has_harness ? "emerald" : ""}`}>
-                    {activeProject.has_harness ? ".harness detected" : "Plain folder"}
-                  </span>
-                </div>
-              </div>
-
-              {verifierGate && verifierGate.active && (
-                <div className="card" data-testid="verifier-gate-card" style={{ padding: 12, borderColor: "var(--accent-amber-border)" }}>
-                  <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 12.5 }}>
-                    <Shield size={13} color="var(--accent-amber)" />
-                    VERIFY GATE · R{Math.max(1, verifierGate.round)}
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 4 }}>
-                    Phase: {verifierGate.phase}
-                  </div>
-                </div>
-              )}
-
-              <div className="card" style={{ padding: 12, fontSize: 12.5 }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>Active Hooks ({hooks.length})</div>
-                {hooks.length === 0 ? (
-                  <div style={{ color: "var(--text-muted)", fontSize: 12 }}>No message hooks configured.</div>
-                ) : (
-                  hooks.map((h) => (
-                    <div key={`${h.scope}-${h.name}`} style={{ fontSize: 12, marginTop: 4 }}>
-                      <span className="mono">{h.name}</span> [{h.scope}]
-                    </div>
-                  ))
-                )}
-              </div>
-
-              <div className="card" style={{ padding: 12, fontSize: 12.5 }}>
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>Journal Entries ({journal.length})</div>
-                {journal.length === 0 ? (
-                  <div style={{ color: "var(--text-muted)", fontSize: 12 }}>No journal entries loaded.</div>
-                ) : (
-                  journal.slice(0, 5).map((j) => (
-                    <div key={j.id} style={{ fontSize: 12, marginTop: 4 }}>
-                      <span className="mono">#{j.id}</span> {j.title}
-                    </div>
-                  ))
-                )}
-              </div>
-            </>
-          )}
-        </aside>
+        <ProjectInspector
+          dataDir={dataDir}
+          activeProject={activeProject}
+          hooks={hooks}
+          fallbackJournal={journal}
+          verifierGate={verifierGate}
+          onClose={() => setShowInspector(false)}
+        />
       )}
 
       {/* Full-screen Image Lightbox */}

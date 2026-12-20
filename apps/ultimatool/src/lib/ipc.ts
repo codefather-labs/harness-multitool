@@ -657,6 +657,51 @@ export interface MapPreviewData {
   edges: MapPreviewEdge[];
 }
 
+export interface ActivePlanNode {
+  id: number;
+  kind: string;
+  text: string;
+  state: string;
+  active?: boolean;
+  refs?: number[];
+}
+
+export interface ActivePlanData {
+  connected: boolean;
+  active: boolean;
+  map_id?: number;
+  title?: string;
+  state?: string;
+  step_index?: number;
+  step_total?: number;
+  active_node_id?: number | null;
+  nodes: ActivePlanNode[];
+  edges: MapPreviewEdge[];
+}
+
+export async function fetchProjectActivePlan(
+  ctx: BridgeContext,
+  sessionId?: string
+): Promise<ActivePlanData | null> {
+  const raw = await invokeBridge<ActivePlanData>("project_active_plan", {
+    ctx,
+    sessionId: sessionId ?? null,
+  });
+  if (!raw || !raw.active || !raw.map_id) return null;
+  return {
+    connected: Boolean(raw.connected),
+    active: true,
+    map_id: Number(raw.map_id),
+    title: raw.title ? String(raw.title) : `Flowchart #${raw.map_id}`,
+    state: raw.state ? String(raw.state) : "running",
+    step_index: typeof raw.step_index === "number" ? raw.step_index : 1,
+    step_total: typeof raw.step_total === "number" ? raw.step_total : 1,
+    active_node_id: typeof raw.active_node_id === "number" ? raw.active_node_id : null,
+    nodes: Array.isArray(raw.nodes) ? raw.nodes : [],
+    edges: Array.isArray(raw.edges) ? raw.edges : [],
+  };
+}
+
 export async function fetchProjectMapPreview(
   ctx: BridgeContext,
   mapId: number
@@ -674,6 +719,56 @@ export async function fetchProjectMapPreview(
     nodes: Array.isArray(raw.nodes) ? raw.nodes : [],
     edges: Array.isArray(raw.edges) ? raw.edges : [],
   };
+}
+
+export async function inspectAttachments(paths: string[]): Promise<AttachmentItem[]> {
+  if (!paths || paths.length === 0) return [];
+  const raw = await invokeBridge<Array<{
+    path?: string;
+    name?: string;
+    size_bytes?: number;
+    is_image?: boolean;
+    mime?: string;
+    preview_url?: string | null;
+  }>>("inspect_attachments", { paths });
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((a) => typeof a?.path === "string" && a.path.length > 0)
+    .map((a) => ({
+      path: String(a.path),
+      name: String(a.name ?? a.path),
+      size_bytes: typeof a.size_bytes === "number" ? a.size_bytes : undefined,
+      is_image: Boolean(a.is_image),
+      mime: a.mime ? String(a.mime) : undefined,
+      previewUrl: typeof a.preview_url === "string" ? a.preview_url : undefined,
+    }));
+}
+
+export async function subscribeNativeDragDrop(handlers: {
+  onEnter?: () => void;
+  onLeave?: () => void;
+  onDrop: (paths: string[]) => void;
+}): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  try {
+    const { getCurrentWebview } = await import("@tauri-apps/api/webview");
+    const unlisten = await getCurrentWebview().onDragDropEvent((event) => {
+      const payload = event.payload;
+      if (payload.type === "enter" || payload.type === "over") {
+        handlers.onEnter?.();
+      } else if (payload.type === "leave") {
+        handlers.onLeave?.();
+      } else if (payload.type === "drop") {
+        handlers.onLeave?.();
+        if (Array.isArray(payload.paths) && payload.paths.length > 0) {
+          handlers.onDrop(payload.paths);
+        }
+      }
+    });
+    return unlisten;
+  } catch {
+    return () => {};
+  }
 }
 
 export async function pickAttachments(): Promise<AttachmentItem[]> {
@@ -720,6 +815,110 @@ export async function saveClipboardImage(
     mime: raw.mime ? String(raw.mime) : undefined,
     previewUrl: typeof raw.preview_url === "string" ? raw.preview_url : undefined,
   };
+}
+
+export interface JournalEntryDetail {
+  id: number;
+  category: string;
+  body: string;
+  title: string;
+  tags: string[];
+  flags: string[];
+  open: boolean;
+  created?: string;
+}
+
+function normalizeJournalEntry(raw: Record<string, unknown>): JournalEntryDetail {
+  const body = String(raw.body ?? raw.title ?? "");
+  const firstLine = body.split("\n")[0]?.trim() || `#${raw.id}`;
+  const rawFlags = Array.isArray(raw.flags) ? raw.flags : [];
+  const flags = rawFlags
+    .map((f) => (typeof f === "string" ? f : typeof f === "object" && f && "flag" in f ? String((f as Record<string, unknown>).flag) : ""))
+    .filter(Boolean);
+  const open =
+    typeof raw.open === "boolean"
+      ? raw.open
+      : rawFlags.some((f) => typeof f === "object" && f !== null && (f as Record<string, unknown>).open === true);
+  return {
+    id: Number(raw.id ?? 0),
+    category: String(raw.category ?? "todo"),
+    body,
+    title: firstLine.length > 96 ? `${firstLine.slice(0, 95)}…` : firstLine,
+    tags: Array.isArray(raw.tags) ? raw.tags.map(String) : [],
+    flags,
+    open,
+    created: raw.created ? String(raw.created) : undefined,
+  };
+}
+
+export async function browseJournal(
+  ctx: BridgeContext,
+  opts: { query?: string; flag?: string; open?: boolean; limit?: number } = {}
+): Promise<{ connected: boolean; total: number; entries: JournalEntryDetail[] }> {
+  const raw = await invokeBridge<{
+    connected?: boolean;
+    total?: number;
+    entries?: Array<Record<string, unknown>>;
+  }>("journal_browse", {
+    ctx,
+    query: opts.query ?? null,
+    flag: opts.flag ?? null,
+    open: typeof opts.open === "boolean" ? opts.open : null,
+    limit: opts.limit ?? 60,
+  });
+  if (!raw || raw.connected === false) {
+    return { connected: false, total: 0, entries: [] };
+  }
+  const entries = Array.isArray(raw.entries) ? raw.entries.map(normalizeJournalEntry) : [];
+  return {
+    connected: true,
+    total: typeof raw.total === "number" ? raw.total : entries.length,
+    entries,
+  };
+}
+
+export async function getJournalEntry(
+  ctx: BridgeContext,
+  id: number
+): Promise<JournalEntryDetail | null> {
+  const raw = await invokeBridge<Record<string, unknown> | null>("journal_get_entry", { ctx, id });
+  if (!raw || typeof raw !== "object" || !raw.id) return null;
+  return normalizeJournalEntry(raw);
+}
+
+export async function editJournalEntry(
+  ctx: BridgeContext,
+  id: number,
+  body: string,
+  tags?: string[]
+): Promise<JournalEntryDetail | null> {
+  const raw = await invokeBridge<Record<string, unknown> | null>("journal_edit_entry", {
+    ctx,
+    id,
+    body,
+    tags: tags ?? null,
+  });
+  if (!raw || typeof raw !== "object" || !raw.id) return null;
+  return normalizeJournalEntry(raw);
+}
+
+export async function deleteJournalEntry(ctx: BridgeContext, id: number): Promise<boolean> {
+  const raw = await invokeBridge<{ deleted?: boolean }>("journal_delete_entry", { ctx, id });
+  return Boolean(raw?.deleted);
+}
+
+export async function addJournalTodo(
+  ctx: BridgeContext,
+  body: string,
+  tags: string[]
+): Promise<JournalEntryDetail | null> {
+  const raw = await invokeBridge<Record<string, unknown> | null>("journal_add_todo", {
+    ctx,
+    body,
+    tags,
+  });
+  if (!raw || typeof raw !== "object" || !raw.id) return null;
+  return normalizeJournalEntry(raw);
 }
 
 export interface RelaunchState {

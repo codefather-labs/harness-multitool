@@ -1121,6 +1121,49 @@ pub fn unmark(conn: &mut Connection, id: i64, flags: &[String]) -> Result<Vec<St
     Ok(removed)
 }
 
+/// Update an existing journal entry's body (re-indexing FTS5) and optionally replace its tags.
+pub fn edit(conn: &mut Connection, id: i64, body: &str, tags: Option<&[String]>) -> Result<Option<Entry>> {
+    let body = body.trim();
+    if body.is_empty() {
+        bail!("the entry body cannot be empty");
+    }
+    if body.chars().count() > MAX_BODY_CHARS {
+        bail!("the entry is longer than {MAX_BODY_CHARS} characters");
+    }
+    let sha = hex(&Sha256::digest(body.as_bytes()));
+    let tx = write_tx(conn)?;
+    let old_body: Option<String> = tx
+        .query_row("SELECT body FROM entries WHERE id = ?1", params![id], |r| r.get(0))
+        .optional()?;
+    let Some(old_body) = old_body else {
+        return Ok(None);
+    };
+    tx.execute(
+        "INSERT INTO entries_fts(entries_fts, rowid, body) VALUES ('delete', ?1, ?2)",
+        params![id, old_body],
+    )?;
+    tx.execute(
+        "UPDATE entries SET body = ?1, sha256 = ?2 WHERE id = ?3",
+        params![body, sha, id],
+    )?;
+    tx.execute(
+        "INSERT INTO entries_fts(rowid, body) VALUES (?1, ?2)",
+        params![id, body],
+    )?;
+    if let Some(raw_tags) = tags {
+        let norm = normalize_tags(raw_tags);
+        tx.execute("DELETE FROM entry_tags WHERE entry_id = ?1", params![id])?;
+        for tag in norm {
+            tx.execute(
+                "INSERT OR IGNORE INTO entry_tags(entry_id, tag) VALUES (?1, ?2)",
+                params![id, tag],
+            )?;
+        }
+    }
+    tx.commit()?;
+    get(conn, id)
+}
+
 /// Close open work items of an entry — the named ones, or every open one when
 /// none is named — recording who closed them and how. Returns those closed.
 pub fn close(
@@ -3755,5 +3798,38 @@ mod tests {
         let all = list_journals(dir.path()).unwrap();
         assert_eq!(all.len(), 2);
         assert_eq!((all[0].project.as_str(), all[0].entries), ("/p/a", 1));
+    }
+
+    #[test]
+    fn edit_and_delete_update_fts_and_tags() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut conn = open(dir.path(), Path::new("/p/edit-test"), true).unwrap().unwrap();
+        let mut t = entry("Original todo body alpha", "todo", &["alpha"]);
+        t.flags = vec!["todo".into()];
+        let (_, id) = add(&mut conn, &t, 100).unwrap();
+
+        let edited = edit(
+            &mut conn,
+            id,
+            "Updated todo body omega",
+            Some(&["omega".to_string(), "ux".to_string()]),
+        )
+        .unwrap()
+        .expect("entry exists");
+        assert_eq!(edited.body, "Updated todo body omega");
+        assert_eq!(edited.tags, vec!["omega".to_string(), "ux".to_string()]);
+
+        // FTS5 reflects updated text
+        let (_, hits) = search(&conn, "omega", None, SearchMode::Lexical, &Filter::default(), 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].entry.id, id);
+        let (_, stale) = search(&conn, "alpha", None, SearchMode::Lexical, &Filter::default(), 5).unwrap();
+        assert!(stale.is_empty(), "old text must be removed from FTS");
+
+        // Delete removes entry and FTS index
+        assert!(delete(&conn, id).unwrap());
+        assert!(get(&conn, id).unwrap().is_none());
+        assert!(search(&conn, "omega", None, SearchMode::Lexical, &Filter::default(), 5).unwrap().1.is_empty());
+        assert!(!delete(&conn, id).unwrap());
     }
 }

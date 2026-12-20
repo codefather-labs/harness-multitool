@@ -148,6 +148,7 @@ export default function App() {
 
   const [chats, setChats] = useState<ChatSession[]>(() => [createEmptyChat()]);
   const [activeChatId, setActiveChatId] = useState<string>(() => chats[0]?.id ?? "");
+  const [openTabIds, setOpenTabIds] = useState<string[]>(() => (chats[0]?.id ? [chats[0].id] : []));
   const [authorizedAdapters, setAuthorizedAdapters] = useState<AuthorizedAdapter[]>([]);
   const lastEventSeqRef = useRef<number>(0);
   const nextSessionTabRef = useRef<number>(100);
@@ -330,7 +331,11 @@ export default function App() {
         };
       });
       setChats((prev) => {
-        const localOnly = prev.filter((c) => !c.sessionId && (c.messages.length > 0 || c.projectRoot !== activeProject.root));
+        // Preserve all chats belonging to OTHER projects so multi-project open tabs never vanish.
+        const otherProjectChats = prev.filter((c) => c.projectRoot !== activeProject.root);
+        const localOnlyInProject = prev.filter(
+          (c) => !c.sessionId && c.projectRoot === activeProject.root && c.messages.length > 0
+        );
         const byId = new Map(prev.map((c) => [c.id, c]));
         const merged = mapped.map((m) => {
           const existing = byId.get(m.id);
@@ -352,16 +357,29 @@ export default function App() {
           }
           return m;
         });
-        return [...merged, ...localOnly];
+        return [...merged, ...localOnlyInProject, ...otherProjectChats];
       });
+      const targetChatKey = `session:${targetSession.id}`;
       setActiveChatId((current) => {
         if (relaunchMatches && relaunch?.session_id) {
-          return `session:${targetSession.id}`;
+          return targetChatKey;
         }
-        if (current.startsWith("session:") && loadedSessions.some((s) => `session:${s.id}` === current)) {
+        // Keep current chat if it is already an open real session (e.g. user is browsing another project in sidebar).
+        if (current.startsWith("session:")) {
           return current;
         }
-        return `session:${targetSession.id}`;
+        return targetChatKey;
+      });
+      setOpenTabIds((prevTabs) => {
+        // Drop empty unattached placeholder tabs when a real project session opens.
+        const cleaned = prevTabs.filter((id) => id.startsWith("session:"));
+        if (relaunchMatches && relaunch?.session_id) {
+          return cleaned.includes(targetChatKey) ? cleaned : [...cleaned, targetChatKey];
+        }
+        if (cleaned.length > 0) {
+          return cleaned;
+        }
+        return [targetChatKey];
       });
       // Attach the target session via CON-249 shared mirroring so TUI & Ultimatool stream live.
       const targetMapped = mapped[preferredIdx];
@@ -371,10 +389,23 @@ export default function App() {
         }
         void chatAttach(ctx, targetMapped.tabId, targetMapped.sessionId).then((res) => {
           if (res.ok && res.mode) {
+            const isRunning = Boolean(res.attached);
             setChats((prev) =>
               prev.map((c) =>
                 c.id === targetMapped.id
-                  ? { ...c, syncMode: res.mode, running: res.attached ? true : c.running }
+                  ? {
+                      ...c,
+                      syncMode: res.mode,
+                      running: isRunning,
+                      ...(isRunning
+                        ? {}
+                        : {
+                            activityPhase: "idle" as const,
+                            activeTool: undefined,
+                            thinkingText: undefined,
+                            streamingText: undefined,
+                          }),
+                    }
                   : c
               )
             );
@@ -403,9 +434,14 @@ export default function App() {
   const handleSelectChat = useCallback(
     async (chatId: string) => {
       setActiveChatId(chatId);
+      setOpenTabIds((prev) => (prev.includes(chatId) ? prev : [...prev, chatId]));
       const target = chats.find((c) => c.id === chatId);
-      if (!target?.sessionId || !activeProject || !dataDir) return;
-      const ctx = { data_dir: dataDir, root: activeProject.root };
+      if (target?.projectRoot && target.projectRoot !== activeProjectRoot) {
+        setActiveProjectRoot(target.projectRoot);
+      }
+      const targetRoot = target?.projectRoot || activeProject?.root;
+      if (!target?.sessionId || !targetRoot || !dataDir) return;
+      const ctx = { data_dir: dataDir, root: targetRoot };
       if (!target.loaded) {
         const loaded = await fetchProjectSessionMessages(ctx, target.sessionId, 150);
         setChats((prev) =>
@@ -429,17 +465,54 @@ export default function App() {
       if (target.syncMode !== "shared" && target.syncMode !== "owned") {
         const attached = await chatAttach(ctx, target.tabId, target.sessionId);
         if (attached.ok && attached.mode) {
+          const isRunning = Boolean(attached.attached);
           setChats((prev) =>
             prev.map((c) =>
               c.id === chatId
-                ? { ...c, syncMode: attached.mode, running: attached.attached ? true : c.running }
+                ? {
+                    ...c,
+                    syncMode: attached.mode,
+                    running: isRunning,
+                    ...(isRunning
+                      ? {}
+                      : {
+                          activityPhase: "idle" as const,
+                          activeTool: undefined,
+                          thinkingText: undefined,
+                          streamingText: undefined,
+                        }),
+                  }
                 : c
             )
           );
         }
       }
     },
-    [chats, activeProject, dataDir]
+    [chats, activeProject, activeProjectRoot, dataDir]
+  );
+
+  const handleCloseTab = useCallback(
+    (chatId: string) => {
+      setOpenTabIds((prev) => {
+        const next = prev.filter((id) => id !== chatId);
+        if (next.length === 0) {
+          const fresh = createEmptyChat(activeProject?.root);
+          setChats((cs) => [fresh, ...cs]);
+          setActiveChatId(fresh.id);
+          return [fresh.id];
+        }
+        if (activeChatId === chatId) {
+          const fallbackId = next[next.length - 1];
+          setActiveChatId(fallbackId);
+          const fallbackChat = chats.find((c) => c.id === fallbackId);
+          if (fallbackChat?.projectRoot && fallbackChat.projectRoot !== activeProjectRoot) {
+            setActiveProjectRoot(fallbackChat.projectRoot);
+          }
+        }
+        return next;
+      });
+    },
+    [activeChatId, activeProject, activeProjectRoot, chats]
   );
 
   useEffect(() => {
@@ -506,6 +579,7 @@ export default function App() {
   const handleNewChat = () => {
     const next = createEmptyChat(activeProject?.root);
     setChats((prev) => [next, ...prev]);
+    setOpenTabIds((prev) => [...prev, next.id]);
     setActiveChatId(next.id);
     setView("chat");
   };
@@ -516,11 +590,20 @@ export default function App() {
       if (next.length === 0) {
         const fresh = createEmptyChat(activeProject?.root);
         setActiveChatId(fresh.id);
+        setOpenTabIds([fresh.id]);
         return [fresh];
       }
-      if (activeChatId === id) {
-        setActiveChatId(next[0].id);
-      }
+      setOpenTabIds((tabs) => {
+        const filtered = tabs.filter((tid) => tid !== id);
+        if (filtered.length === 0) {
+          setActiveChatId(next[0].id);
+          return [next[0].id];
+        }
+        if (activeChatId === id) {
+          setActiveChatId(filtered[filtered.length - 1]);
+        }
+        return filtered;
+      });
       return next;
     });
   };
@@ -698,7 +781,8 @@ export default function App() {
               updated.thinkingText = undefined;
               updated.toolCalls = undefined;
               updated.activeTool = undefined;
-              updated.pendingAsk = undefined;
+              // Keep `updated.pendingAsk` pinned until explicitly answered or `ask_withdrawn`
+              // (plan/protocol approval cards remain open after a planning turn finishes).
               updated.running = false;
               updated.activityPhase = "idle";
             }
@@ -1149,10 +1233,19 @@ export default function App() {
           </button>
         </nav>
 
-        {view === "chat" && (
+        <div
+          style={{
+            flex: 1,
+            display: view === "chat" ? "flex" : "none",
+            minWidth: 0,
+            minHeight: 0,
+            overflow: "hidden",
+          }}
+        >
           <Workspace
             dataDir={dataDir}
             chats={chats}
+            openTabIds={openTabIds}
             activeChatId={activeChatId}
             projects={projects}
             activeProject={activeProject}
@@ -1161,6 +1254,7 @@ export default function App() {
             journal={journal}
             verifierGate={verifierGate}
             onSelectChat={(id) => void handleSelectChat(id)}
+            onCloseTab={handleCloseTab}
             onNewChat={handleNewChat}
             onDeleteChat={handleDeleteChat}
             onRenameChat={handleRenameChat}
@@ -1175,7 +1269,7 @@ export default function App() {
             onAdapterChange={handleAdapterChange}
             onOpenDashboardTab={(tab) => setView(tab)}
           />
-        )}
+        </div>
 
         {/* Lazy-Mounted Persistent Live Multitool Dashboard (all 6 tabs: Updates 3D Graph, Journal, Mind maps, Flowcharts, Games, Agents) */}
         {activeProject && embeddedDashboardSrc && dashboardMounted && (
