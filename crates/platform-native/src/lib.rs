@@ -132,12 +132,24 @@ impl Drop for Running {
     }
 }
 
+/// Formats `command` as a single outer-quoted raw argument for `cmd /S /C`.
+/// With `/S`, `cmd.exe` strips ONLY the first and last `"` and executes the inner string verbatim,
+/// preserving double-quoted paths with spaces (`copy /y "C:\Program Files\a" "C:\b c\d"`).
+#[cfg(any(windows, test))]
+fn windows_cmd_raw_arg(command: &str) -> String {
+    format!("\"{command}\"")
+}
+
 fn shell_command(command: &str) -> std::process::Command {
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
-        c.args(["/C", command]);
+        c.arg("/S").arg("/C").raw_arg(windows_cmd_raw_arg(command));
         c
-    } else {
+    }
+    #[cfg(not(windows))]
+    {
         let mut c = std::process::Command::new("sh");
         c.args(["-c", command]);
         c
@@ -462,5 +474,13 @@ mod tests {
         let start = std::time::Instant::now();
         drop(long);
         assert!(start.elapsed() < Duration::from_secs(2), "{:?}", start.elapsed());
+    }
+
+    #[test]
+    fn windows_cmd_raw_arg_preserves_inner_double_quotes_verbatim() {
+        let cmd = r#"copy /y "C:\Users\madwh\AppData\Roaming\Telegram Desktop\Telegram.exe" "C:\Users\madwh\Desktop\training\Telegram_patched.exe""#;
+        let raw = windows_cmd_raw_arg(cmd);
+        assert_eq!(raw, format!("\"{cmd}\""));
+        assert!(!raw.contains(r#"\""#), "must not MSVCRT-escape inner quotes: {raw}");
     }
 }

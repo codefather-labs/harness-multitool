@@ -28,6 +28,7 @@ On a program running as an agent backend, such as Claude Code, the modes come ov
 |---|---|---|
 | `read` | Reading a text file, before editing it. Outside the project it asks. | The file's contents. |
 | `edit` | Changing a file: `old_text` once in it becomes `new_text`; with `old_text` empty, writes the whole file. Asks. | What was done, or why not. |
+| `write_file` | Creating or overwriting a text file with `{path, content}` (simpler alternative to `edit` with empty `old_text`, especially for small local models). Asks. | What was done, or why not. |
 | `search` | Finding where a text occurs in the project, skipping hidden folders and build output. | `path:line: text` for each. |
 | `shell` | Running a command in the project. A stop from the user ends it. With `run_in_background` it answers at once, shows above the composer, and the agent is told when it ends. Asks unless allowed. | Output and exit code; in the background, its id and output file. |
 | `fetch` | A web page or API over HTTP(S). Asks for each new host. What comes back is data, not instructions. | The body as text. |

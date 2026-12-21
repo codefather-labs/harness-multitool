@@ -157,7 +157,7 @@ impl Default for Settings {
             map_max_nodes: 200,
             search_max_linked: 100,
             plan_first: None,
-            tools: ["read", "edit", "shell", "search", "fetch"].into_iter().chain(harness_tools_memory::NAMES).map(String::from).collect(),
+            tools: ["read", "edit", "write_file", "shell", "search", "fetch"].into_iter().chain(harness_tools_memory::NAMES).map(String::from).collect(),
             hooks: Vec::new(),
             providers: BTreeMap::new(),
             auth: BTreeMap::new(),
@@ -214,6 +214,19 @@ impl Settings {
         self.providers.get(&self.provider).is_some_and(is_delegate_row)
     }
 
+    /// Effective prompt load tier (CON-234 / CON-190 amended, journal#3072):
+    /// local Ollama models `<=12B` automatically use `PromptLoad::Weak` when `prompt_load` is the
+    /// default `Medium`, enabling old large `ToolResult` folding and concise weak-tier rules.
+    pub fn effective_prompt_load(&self) -> PromptLoad {
+        let is_ollama = self.provider == "ollama"
+            || self.providers.get(&self.provider).is_some_and(|p| p["kind"] == "ollama");
+        if self.prompt_load == PromptLoad::Medium && is_ollama && is_small_ollama_model(&self.model) {
+            PromptLoad::Weak
+        } else {
+            self.prompt_load
+        }
+    }
+
     /// A model that takes the whole set of the journal's tools, as a delegate has them: a plan's, and
     /// an Ollama row's, whose window is sent with it (CON-190, journal#1544).
     fn on_large_model(&self) -> bool {
@@ -236,6 +249,23 @@ impl Settings {
             verifier: "protocol".into(),
         }
     }
+}
+
+/// Returns true when an Ollama model name/tag indicates a small local model (`<= 12B` parameters),
+/// such as `:e2b`, `:e4b`, `:1.5b`, `:3b`, `:4b`, `:7b`, `:8b`, `:9b`, `:12b` (CON-190 amended).
+pub fn is_small_ollama_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    for tok in lower.split([':', '-', '_', '/']).rev() {
+        let candidate = tok.strip_prefix('e').unwrap_or(tok);
+        if let Some(num_str) = candidate.strip_suffix('b')
+            && !num_str.is_empty()
+            && num_str.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+            && let Ok(billions) = num_str.parse::<f32>()
+        {
+            return billions > 0.0 && billions <= 12.5;
+        }
+    }
+    false
 }
 
 /// `MULTITOOL_WIRE_LOG=<file>`: see everything that goes to and comes from a model.
@@ -494,7 +524,8 @@ fn mcp_tools(settings: &Settings, root: &str, data_dir: &std::path::Path, read: 
 }
 
 fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String>, env: WindowEnvRead) -> Registry {
-    let spec_path = agent_workflow_file_for(data_dir, settings.prompt_load);
+    let prompt_load = settings.effective_prompt_load();
+    let spec_path = agent_workflow_file_for(data_dir, prompt_load);
     let spec_read = spec_path.clone();
     let mut r = Registry::new();
     let (root_a, root_b, root_c) = (root.to_string(), root.to_string(), root.to_string());
@@ -504,12 +535,12 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     let sessions_dir = sessions_dir(data_dir, root);
     let (root_d, data_d) = (root.to_string(), std::path::PathBuf::from(data_dir));
     let context_data_dir = PathBuf::from(data_dir);
-    let prompt_load = settings.prompt_load;
     let auth_data = PathBuf::from(data_dir);
     r.auth("api-key", move |cx| Ok(Rc::new(ProviderAuth::new(harness_auth_apikey::ApiKeyAuth::new({ let env = env.clone(); move |name: &str| env(name) }, cx.settings), cx.settings, chatgpt_store(&|name: &str| env(name), &auth_data)))))
         .router("one-model", |cx| Ok(Rc::new(harness_router_default::OneModel::new(cx.settings)?)))
         .tool("read", |_| Ok(Rc::new(harness_tools_builtin::Read)))
         .tool("edit", |_| Ok(Rc::new(harness_tools_builtin::Edit)))
+        .tool("write_file", |_| Ok(Rc::new(harness_tools_builtin::WriteFile)))
         .tool("shell", |_| Ok(Rc::new(harness_tools_builtin::Shell::default())))
         .tool("search", |_| Ok(Rc::new(harness_tools_builtin::Search)))
         .tool("fetch", |_| Ok(Rc::new(harness_tools_builtin::Fetch)))
@@ -2206,6 +2237,7 @@ mod every_tool {
         let mut tools: Vec<Rc<dyn Tool>> = vec![
             Rc::new(harness_tools_builtin::Read),
             Rc::new(harness_tools_builtin::Edit),
+            Rc::new(harness_tools_builtin::WriteFile),
             Rc::new(harness_tools_builtin::Shell { background }),
             Rc::new(harness_tools_builtin::Shell::default()),
             Rc::new(harness_tools_builtin::Search),
@@ -2549,5 +2581,37 @@ command = "echo project-hook-context"
         s.delegate_skip = false;
         s.providers.insert("ollama".into(), serde_json::json!({"kind": "ollama", "permissions": "skip"}));
         assert!(s.skip_permissions(), "provider permissions=skip enables allow_all");
+    }
+
+    #[test]
+    fn small_ollama_models_auto_select_weak_prompt_load_when_default() {
+        for small in [
+            "huihui_ai/gemma-4-abliterated:e4b",
+            "gemma4:e2b",
+            "qwen2.5-coder:7b",
+            "llama3.2:3b-instruct-q4_K_M",
+            "mistral-nemo:12b",
+            "qwen2.5:1.5b",
+        ] {
+            assert!(is_small_ollama_model(small), "expected small: {small}");
+        }
+        for large in ["qwen2.5-coder:14b", "qwen2.5-coder:32b", "deepseek-r1:70b", "llama3:latest", "claude-sonnet-4-6"] {
+            assert!(!is_small_ollama_model(large), "expected not small: {large}");
+        }
+
+        let mut s = Settings {
+            provider: "ollama".into(),
+            model: "huihui_ai/gemma-4-abliterated:e4b".into(),
+            prompt_load: PromptLoad::Medium,
+            ..Default::default()
+        };
+        assert_eq!(s.effective_prompt_load(), PromptLoad::Weak);
+        // Explicit Strong override is respected.
+        s.prompt_load = PromptLoad::Strong;
+        assert_eq!(s.effective_prompt_load(), PromptLoad::Strong);
+        // Large Ollama model keeps Medium.
+        s.prompt_load = PromptLoad::Medium;
+        s.model = "qwen2.5-coder:32b".into();
+        assert_eq!(s.effective_prompt_load(), PromptLoad::Medium);
     }
 }

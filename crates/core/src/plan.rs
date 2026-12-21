@@ -336,7 +336,7 @@ impl ModeGuide {
 
     fn writes(call: &ToolCall) -> bool {
         match call.name.as_str() {
-            "edit" => true,
+            "edit" | "write_file" => true,
             "shell" => !call.input["command"].as_str().is_some_and(read_only_command),
             _ => false,
         }

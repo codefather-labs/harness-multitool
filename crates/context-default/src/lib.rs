@@ -12,6 +12,11 @@ pub mod prompts;
 /// How much of the asks a cut left out the note repeats.
 const ASK_CHARS: usize = 160;
 const LAST_ASK_CHARS: usize = 4000;
+/// On `PromptLoad::Weak`, old large `ToolResult` blocks beyond this tail window are folded
+/// into concise stubs in the request view (log stays intact per INV-5, CON-190 amended).
+const WEAK_FOLD_KEEP_TAIL: usize = 6;
+const WEAK_FOLD_THRESHOLD_CHARS: usize = 2_400;
+const WEAK_FOLD_HEAD_CHARS: usize = 320;
 
 /// Full (weak-tier) prompt strings loaded from `assets/prompts/weak/*.md` for compatibility.
 pub const PLAN_RULES: &str = concat!("\n\n", include_str!("../../../assets/prompts/weak/plan_rules.md"));
@@ -113,10 +118,44 @@ fn note_of(left_out: &[Message]) -> String {
         .map(|(i, ask)| if i == last { ask.chars().take(LAST_ASK_CHARS).collect() } else { ask.lines().next().unwrap_or_default().chars().take(ASK_CHARS).collect() })
         .collect();
     format!(
-        "[The earlier part of this conversation was compacted and is no longer shown. What the user asked in it: {}. Tools used: {}. Decisions and findings are in the journal: use journal_search and journal_get.]",
+        "[The earlier part of this conversation was compacted and is no longer shown. What the user asked in it: {}. Tools used: {}. Decisions and findings are in the journal: use journal_search and journal_get. Continue in the same language the user used.]",
         if asks.is_empty() { "nothing".to_string() } else { asks.join(" | ") },
         if tools.is_empty() { "none".to_string() } else { tools.join(", ") },
     )
+}
+
+/// On `PromptLoad::Weak`, folds old large `ToolResult` outputs into concise stubs in the built
+/// request view so small-context local models (e.g. Ollama 4B) do not hit 48k context in 10 calls.
+/// Never mutates the persisted log (INV-5).
+fn fold_old_tool_results(messages: &mut [Message]) {
+    let fold_end = messages.len().saturating_sub(WEAK_FOLD_KEEP_TAIL);
+    for msg in &mut messages[..fold_end] {
+        for content in &mut msg.content {
+            if let Content::ToolResult { output, .. } = content {
+                let total = output.chars().count();
+                if total > WEAK_FOLD_THRESHOLD_CHARS {
+                    let head: String = output.chars().take(WEAK_FOLD_HEAD_CHARS).collect();
+                    *output = format!(
+                        "{head}\n… [folded old tool output: {total} chars omitted to save context; re-run tool or check journal if needed]"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Appends dynamic hook context and reminders at the tail of `messages` instead of `system` so the
+/// system prompt prefix stays byte-identical across turns and preserves Ollama KV-cache hits.
+fn append_tail_hooks(messages: &mut Vec<Message>, hook_context: &[String], reminders: &[String]) {
+    let lines: Vec<&str> = hook_context.iter().chain(reminders).map(String::as_str).filter(|s| !s.is_empty()).collect();
+    if lines.is_empty() {
+        return;
+    }
+    let block = Content::Text { text: format!("[harness context]\n{}", lines.join("\n")) };
+    match messages.last_mut() {
+        Some(last) if last.role == Role::User => last.content.push(block),
+        _ => messages.push(Message { role: Role::User, content: vec![block] }),
+    }
 }
 
 /// The conversation from `upto` on, with the note (and optional summary) in front of it as a valid start.
@@ -212,7 +251,9 @@ impl JournalAware {
         if let Some(protocol) = &state.protocol {
             system.push_str(&protocol_section_tiered(dir, tier, protocol));
         }
-        for line in self.note.iter().chain(&state.hook_context).chain(&state.reminders) {
+        // Only the static session note stays in `system`; dynamic `hook_context` and `reminders`
+        // are injected at the tail of `messages` in `build()` to preserve KV-cache prefix stability.
+        if let Some(line) = &self.note {
             system.push('\n');
             system.push_str(line);
         }
@@ -245,9 +286,14 @@ impl ContextStrategy for JournalAware {
                 upto = cut;
                 compacted = Some(Compaction { upto: cut, tokens_before, tokens_after: fixed + estimate(&state.messages[cut..]) });
             }
+            let mut built_messages = from_cut(&state.messages, upto, state.compacted_summary.as_deref());
+            if self.prompt_load == PromptLoad::Weak {
+                fold_old_tool_results(&mut built_messages);
+            }
+            append_tail_hooks(&mut built_messages, &state.hook_context, &state.reminders);
             Ok(TurnContext {
                 system: Some(system),
-                messages: harness_api::provider_ready(&from_cut(&state.messages, upto, state.compacted_summary.as_deref())),
+                messages: harness_api::provider_ready(&built_messages),
                 compacted,
             })
         })
@@ -527,5 +573,74 @@ mod tests {
         assert!(strong.contains("(+80 older maps omitted"), "strong truncates maps: {strong}");
         assert!(medium.contains("(+40 older maps omitted"), "medium truncates maps: {medium}");
         assert!(!weak.contains("older maps omitted"), "weak keeps all maps");
+    }
+
+    #[test]
+    fn hooks_and_reminders_stay_out_of_system_for_kv_cache_and_weak_folds_old_results() {
+        let s = JournalAware {
+            root: "/r".into(),
+            note: Some("static-note".into()),
+            budget_tokens: 100_000,
+            mode_rules: false,
+            data_dir: None,
+            prompt_load: PromptLoad::Weak,
+        };
+        let mut msgs = vec![user("start")];
+        for i in 0..5 {
+            msgs.push(call(&format!("c{i}")));
+            msgs.push(Message {
+                role: Role::User,
+                content: vec![Content::ToolResult {
+                    id: format!("c{i}"),
+                    output: format!("head-{i}-{}", "z".repeat(4000)),
+                    is_error: false,
+                }],
+            });
+        }
+        let state_clean = SessionState { messages: msgs.clone(), ..Default::default() };
+        let mut state_hooked = SessionState { messages: msgs, ..Default::default() };
+        state_hooked.hook_context.push("docs-mirror reminder".into());
+        state_hooked.reminders.push("mode-guide note".into());
+
+        let run = |st: &SessionState| {
+            let mut f = std::pin::pin!(s.build(st, &NoMemory, 0));
+            match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(r) => r.unwrap(),
+                std::task::Poll::Pending => panic!(),
+            }
+        };
+        let ctx_clean = run(&state_clean);
+        let ctx_hooked = run(&state_hooked);
+        assert_eq!(ctx_clean.system, ctx_hooked.system, "system prompt must stay byte-identical when hooks/reminders fire");
+        assert!(ctx_clean.system.as_deref().unwrap().contains("static-note"));
+        assert!(!ctx_hooked.system.as_deref().unwrap().contains("docs-mirror reminder"));
+        let tail_text = ctx_hooked
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .iter()
+            .filter_map(|c| match c {
+                Content::Text { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(tail_text.contains("docs-mirror reminder") && tail_text.contains("mode-guide note"), "{tail_text}");
+
+        // Old large ToolResult (c0) is folded on Weak tier; recent tail ToolResult (c4) stays intact.
+        let find_res = |id: &str| {
+            ctx_clean
+                .messages
+                .iter()
+                .flat_map(|m| &m.content)
+                .find_map(|c| match c {
+                    Content::ToolResult { id: cid, output, .. } if cid == id => Some(output.clone()),
+                    _ => None,
+                })
+                .unwrap()
+        };
+        assert!(find_res("c0").contains("[folded old tool output:"), "c0 should be folded: {}", find_res("c0"));
+        assert!(!find_res("c4").contains("[folded old tool output:"), "c4 in tail must stay full");
     }
 }

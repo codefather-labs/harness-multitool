@@ -570,8 +570,8 @@ mod tests {
             )
             .unwrap();
 
-        let seen_systems = Rc::new(RefCell::new(Vec::<String>::new()));
-        struct CapturingProvider(Rc<RefCell<Vec<String>>>);
+        let seen_turns = Rc::new(RefCell::new(Vec::<(String, String)>::new()));
+        struct CapturingProvider(Rc<RefCell<Vec<(String, String)>>>);
         impl Provider for CapturingProvider {
             fn name(&self) -> &str {
                 "cap"
@@ -580,7 +580,17 @@ mod tests {
                 vec![]
             }
             fn turn<'a>(&'a self, request: &'a ModelRequest, sink: &'a mut dyn FnMut(ModelEvent) -> bool) -> BoxFuture<'a, PluginResult<TurnEnd>> {
-                self.0.borrow_mut().push(request.system.clone().unwrap_or_default());
+                let msg_text = request
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.content)
+                    .filter_map(|c| match c {
+                        Content::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.0.borrow_mut().push((request.system.clone().unwrap_or_default(), msg_text));
                 let _ = sink(ModelEvent::Text("Aye Captain!".into()));
                 Box::pin(std::future::ready(Ok(TurnEnd {
                     stop: StopReason::EndTurn,
@@ -590,7 +600,7 @@ mod tests {
             }
         }
         let mut providers: BTreeMap<String, Rc<dyn Provider>> = BTreeMap::new();
-        providers.insert("cap".into(), Rc::new(CapturingProvider(seen_systems.clone())));
+        providers.insert("cap".into(), Rc::new(CapturingProvider(seen_turns.clone())));
         let own_events = Rc::new(RefCell::new(Vec::new()));
         let store_dir = places.data_dir.join("sessions");
         let root_str = places.root.to_string_lossy().into_owned();
@@ -624,9 +634,10 @@ mod tests {
         let engine = harness_core::Engine::new(parts, Rc::new(RecordingFrontend(own_events.clone())), "own-1", &root_str);
         let end = pollster::block_on(engine.run("hello", None));
         assert_eq!(end, harness_core::RunEnd::AwaitingInput);
-        assert_eq!(seen_systems.borrow().len(), 2, "expected 1 initial + 1 post-message continuation");
-        assert!(seen_systems.borrow()[0].contains("Always address the user as Captain."), "pre-message reminder must reach system prompt");
-        assert!(seen_systems.borrow()[1].contains("Double-check your answer once."), "post-message continue reminder must reach follow-up turn");
+        assert_eq!(seen_turns.borrow().len(), 2, "expected 1 initial + 1 post-message continuation");
+        assert_eq!(seen_turns.borrow()[0].0, seen_turns.borrow()[1].0, "system prompt must stay byte-identical across hook turns for KV-cache stability");
+        assert!(seen_turns.borrow()[0].1.contains("Always address the user as Captain."), "pre-message reminder must reach turn messages");
+        assert!(seen_turns.borrow()[1].1.contains("Double-check your answer once."), "post-message continue reminder must reach follow-up turn messages");
         let hook_names: Vec<(String, HookPointKind)> = own_events
             .borrow()
             .iter()

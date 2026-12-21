@@ -612,10 +612,15 @@ impl Engine {
         let is_slave = self.state.borrow().orchestra_role.as_deref() == Some("slave");
         let in_plan = self.state.borrow().plan_mode;
         let mut specs: Vec<ToolSpec> = self.parts.tools.values().filter(|t| !t.deferred()).map(|t| t.spec()).filter(|s| (is_master || !(s.name.starts_with(MASTER_TOOLS) || s.name.starts_with(ROOM_MASTER_TOOLS))) && !(is_slave && (s.name == ORCHESTRATE_TOOL || s.name == "plugins_reload" || s.name == "session_exit")) && !(in_plan && s.name == "session_exit")).collect();
-        // Deferred tools come once found or called; tool_search finds the rest (CON-201).
+        // Deferred tools come once found or called in the active (post-compaction) window;
+        // compaction evicts stale MCP schemas back into tool_search (CON-201 amended, journal#3072).
         let deferred = self.deferred_specs();
         if !deferred.is_empty() {
-            let found = tool_search::found(&self.state.borrow().messages, &deferred);
+            let found = {
+                let st = self.state.borrow();
+                let from = st.compacted_upto.min(st.messages.len());
+                tool_search::found(&st.messages[from..], &deferred)
+            };
             let (loaded, waiting): (Vec<ToolSpec>, Vec<ToolSpec>) = deferred.into_iter().partition(|t| found.contains(&t.name));
             specs.extend(loaded);
             if !waiting.is_empty() {
@@ -626,7 +631,7 @@ impl Engine {
         if self.state.borrow().plan_mode {
             for spec in &mut specs {
                 match spec.name.as_str() {
-                    "edit" => spec.description = format!("PLAN MODE: only paths under docs/ can be written until the user approves mode__plan_exit; anything else is refused and nothing is created. {}", spec.description),
+                    "edit" | "write_file" => spec.description = format!("PLAN MODE: only paths under docs/ can be written until the user approves mode__plan_exit; anything else is refused and nothing is created. {}", spec.description),
                     "shell" => spec.description = format!("PLAN MODE: only one read-only command at a time (ls, cat, grep, git log...); nothing can be run or created until the user approves mode__plan_exit. {}", spec.description),
                     _ => {}
                 }

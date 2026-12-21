@@ -50,6 +50,30 @@ pub fn spec(deferred: &[ToolSpec]) -> ToolSpec {
     }
 }
 
+/// Platform-specialized tool name tokens penalized when not explicitly requested in the query,
+/// so e.g. Windows PE queries rank `inspect_signature` / `inspect_pe_resources` above `inspect_apk_signature`.
+const PLATFORM_GROUPS: &[&[&str]] = &[
+    &["apk", "android", "adb", "jeb", "apktool"],
+    &["ios", "ipa", "macho", "objc", "swift", "apple", "dylib", "plist"],
+    &["harmony"],
+    &["firmware"],
+    &["evm"],
+];
+
+fn has_unrequested_platform_tag(tool_name_lower: &str, query_lower: &str) -> bool {
+    let name_tokens: Vec<&str> = tool_name_lower.split('_').filter(|s| !s.is_empty()).collect();
+    for group in PLATFORM_GROUPS {
+        let tool_in_group = group.iter().any(|tag| name_tokens.contains(tag));
+        if tool_in_group {
+            let query_wants_group = group.iter().any(|tag| query_lower.contains(tag));
+            if !query_wants_group {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The tools a query finds among `deferred`.
 pub fn search<'a>(deferred: &'a [ToolSpec], input: &Value) -> Vec<&'a ToolSpec> {
     let query = input["query"].as_str().unwrap_or_default().trim();
@@ -60,15 +84,26 @@ pub fn search<'a>(deferred: &'a [ToolSpec], input: &Value) -> Vec<&'a ToolSpec> 
         return wanted.iter().filter_map(|w| deferred.iter().find(|t| t.name == *w).or_else(|| deferred.iter().find(|t| t.name.ends_with(&format!("__{w}"))))).collect();
     }
     let max = input["max_results"].as_u64().map_or(DEFAULT_RESULTS, |m| m.clamp(1, 50) as usize);
-    let terms: Vec<String> = query.to_lowercase().split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).map(String::from).collect();
-    let mut scored: Vec<(usize, &ToolSpec)> = deferred
+    let query_lower = query.to_lowercase();
+    let terms: Vec<String> = query_lower.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).map(String::from).collect();
+    let mut scored: Vec<(i32, &ToolSpec)> = deferred
         .iter()
-        .map(|t| {
+        .filter_map(|t| {
             let (name, description) = (t.name.to_lowercase(), t.description.to_lowercase());
-            let score = terms.iter().map(|term| if name.contains(term.as_str()) { 3 } else if description.contains(term.as_str()) { 1 } else { 0 }).sum();
-            (score, t)
+            let base: i32 = terms
+                .iter()
+                .map(|term| if name.contains(term.as_str()) { 4 } else if description.contains(term.as_str()) { 1 } else { 0 })
+                .sum();
+            if base == 0 {
+                return None;
+            }
+            let adjusted = if has_unrequested_platform_tag(&name, &query_lower) {
+                (base - 3).max(1)
+            } else {
+                base
+            };
+            Some((adjusted, t))
         })
-        .filter(|(score, _)| *score > 0)
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
     scored.into_iter().take(max).map(|(_, t)| t).collect()
@@ -129,5 +164,49 @@ mod tests {
         let compact = spec(&many);
         assert!(compact.description.contains("mcp__rea__ (55 tools, e.g."), "{}", compact.description);
         assert!(!compact.description.contains("tool_54"), "{}", compact.description);
+    }
+
+    #[test]
+    fn platform_ranking_deprioritizes_unrequested_mobile_tools_and_compaction_slice_evicts_old() {
+        let deferred = [
+            tool("mcp__rea__inspect_apk_signature", "Inspect APK signature"),
+            tool("mcp__rea__inspect_signature", "Inspect binary Authenticode or code signature"),
+            tool("mcp__rea__inspect_pe_resources", "Inspect Windows PE resources"),
+            tool("mcp__rea__open_binary", "Opens a binary"),
+        ];
+        // Generic PE query must rank generic/PE tools above APK tool.
+        let hits: Vec<String> = search(&deferred, &json!({"query": "signature resource open_binary"}))
+            .into_iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_ne!(hits[0], "mcp__rea__inspect_apk_signature", "APK tool must not rank first: {hits:?}");
+        assert_eq!(hits.last().map(String::as_str), Some("mcp__rea__inspect_apk_signature"), "{hits:?}");
+
+        // Explicit APK query still ranks APK tool first.
+        let apk_hits: Vec<String> = search(&deferred, &json!({"query": "apk signature"}))
+            .into_iter()
+            .map(|t| t.name.clone())
+            .collect();
+        assert_eq!(apk_hits[0], "mcp__rea__inspect_apk_signature", "{apk_hits:?}");
+
+        // Compaction eviction: slicing messages from compacted_upto drops earlier tool_search loads.
+        let old_msg = Message {
+            role: harness_api::Role::Assistant,
+            content: vec![Content::ToolUse {
+                id: "1".into(),
+                name: SEARCH_TOOL.into(),
+                input: json!({"query": "select:inspect_apk_signature"}),
+            }],
+        };
+        let new_msg = Message {
+            role: harness_api::Role::Assistant,
+            content: vec![Content::ToolUse {
+                id: "2".into(),
+                name: SEARCH_TOOL.into(),
+                input: json!({"query": "select:open_binary"}),
+            }],
+        };
+        let all = [old_msg, new_msg];
+        assert_eq!(found(&all[1..], &deferred).into_iter().collect::<Vec<_>>(), ["mcp__rea__open_binary"]);
     }
 }

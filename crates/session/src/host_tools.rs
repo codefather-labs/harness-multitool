@@ -479,6 +479,16 @@ pub struct AgentSend {
     pub tab: u64,
 }
 
+fn format_agent_send_reply(mut reply: Value) -> String {
+    const STOP_HINT: &str = "Message sent. STOP calling tools and end your turn now to wait for their reply.";
+    if let Some(obj) = reply.as_object_mut() {
+        obj.insert("note".to_string(), json!(STOP_HINT));
+        reply.to_string()
+    } else {
+        format!("{reply}\n{STOP_HINT}")
+    }
+}
+
 impl Tool for AgentSend {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
@@ -494,7 +504,7 @@ impl Tool for AgentSend {
 
     fn execute<'a>(&'a self, input: &'a Value, _cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
         let answer = match self.client.conversation_op(&json!({"window": self.window, "op": "agent_send", "tab": self.tab, "to": input["to"], "text": input["text"]})) {
-            Ok(reply) => ToolOutput::ok(reply.to_string()),
+            Ok(reply) => ToolOutput::ok(format_agent_send_reply(reply)),
             Err(error) => ToolOutput::error(error),
         };
         Box::pin(std::future::ready(answer))
@@ -1029,5 +1039,13 @@ mod tunnel_tool_tests {
                 assert!(spec.description.contains(word), "{name}: {word}");
             }
         }
+    }
+
+    #[test]
+    fn agent_send_reply_includes_explicit_stop_hint() {
+        let formatted = format_agent_send_reply(json!({"delivered_to": "123", "queued": false}));
+        let parsed: Value = serde_json::from_str(&formatted).unwrap();
+        assert_eq!(parsed["delivered_to"], "123");
+        assert!(parsed["note"].as_str().unwrap().contains("STOP calling tools"), "{formatted}");
     }
 }

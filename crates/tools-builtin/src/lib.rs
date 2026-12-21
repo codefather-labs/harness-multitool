@@ -110,6 +110,41 @@ impl Tool for Edit {
     }
 }
 
+/// Simple file-creation / full-rewrite tool (`{path, content}`) alongside [`Edit`] so smaller local
+/// models (e.g. Ollama 4B) do not struggle with `edit(old_text: "")` (CON-190 amended, journal#3072).
+pub struct WriteFile;
+
+impl Tool for WriteFile {
+    fn spec(&self) -> ToolSpec {
+        ToolSpec {
+            name: "write_file".into(),
+            description: "Create or overwrite a text file with the given content. Paths are relative to the project. Use this to create new files or rewrite whole files; use edit for small surgical changes. Asks the user. Answers what was done, or why not.".into(),
+            schema: json!({"type": "object", "properties": {"path": {"type": "string"}, "content": {"type": "string"}}, "required": ["path", "content"]}),
+        }
+    }
+
+    fn capabilities(&self, input: &Value) -> Result<Vec<Capability>, String> {
+        text_arg(input, "content")?;
+        Ok(vec![Capability::WritePath(text_arg(input, "path")?.to_string())])
+    }
+
+    fn execute<'a>(&'a self, input: &'a Value, cx: &'a ToolContext) -> BoxFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let (Ok(path), Ok(content)) = (text_arg(input, "path"), text_arg(input, "content")) else {
+                return ToolOutput::error("path and content must be strings");
+            };
+            if let Err(e) = granted(cx, &Capability::WritePath(path.to_string())) {
+                return e;
+            }
+            let full = resolve(&cx.root, path);
+            match cx.platform.fs.write(&full, content.as_bytes()).await {
+                Ok(()) => ToolOutput::ok(format!("wrote {path}")),
+                Err(e) => ToolOutput::error(e.to_string()),
+            }
+        })
+    }
+}
+
 /// Commands left running by the shell tool of one session (CON-95). Ending with it ends them, and
 /// takes their output files along.
 #[derive(Default)]
@@ -359,5 +394,21 @@ impl Tool for Fetch {
             }
             ToolOutput { text: clip(String::from_utf8_lossy(&bytes).into_owned()), is_error: response.status >= 400 }
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_file_spec_and_capabilities() {
+        let tool = WriteFile;
+        let spec = tool.spec();
+        assert_eq!(spec.name, "write_file");
+        assert_eq!(spec.schema["required"], json!(["path", "content"]));
+        let caps = tool.capabilities(&json!({"path": "scripts/find.mjs", "content": "console.log(1);"})).unwrap();
+        assert_eq!(caps, vec![Capability::WritePath("scripts/find.mjs".into())]);
+        assert!(tool.capabilities(&json!({"path": "a.txt"})).is_err());
     }
 }
