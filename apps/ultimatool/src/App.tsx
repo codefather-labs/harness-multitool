@@ -1550,12 +1550,12 @@ export default function App() {
           onClick={() => toggleZenMode(false)}
           style={{
             position: "fixed",
-            top: 10,
-            right: 12,
+            bottom: 16,
+            right: 18,
             zIndex: 90,
             padding: "4px 10px",
             fontSize: 11,
-            opacity: 0.45,
+            opacity: 0.35,
           }}
         >
           Exit Zen (Esc / F11)
@@ -1932,6 +1932,7 @@ export default function App() {
 
       <Notifications
         toasts={toasts}
+        zenMode={zenMode}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
       />
 

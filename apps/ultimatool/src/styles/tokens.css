@@ -1812,18 +1812,67 @@ textarea:focus {
   max-width: 680px;
 }
 
-.zen-composer-dock .composer-shell {
+.zen-composer-dock .composer-box {
   background: transparent;
   border: none;
   border-top: 1px solid var(--border-subtle);
   border-radius: 0;
   box-shadow: none;
-  padding: 14px 2px 4px;
+  padding: 12px 2px 4px;
 }
 
-.zen-composer-dock .composer-shell:focus-within {
+.zen-composer-dock .composer-box:focus-within {
   border-top-color: var(--accent-indigo-border);
   box-shadow: none;
+}
+
+/* Center all tool calls, hooks, callbacks, thinking & notifications in Zen Mode (iA Writer calm style) */
+.zen-message-stack .tool-card,
+.zen-message-stack .hook-card,
+.zen-message-stack .callback-card,
+.zen-message-stack .activity-bar {
+  margin-left: auto;
+  margin-right: auto;
+  width: fit-content;
+  max-width: 100%;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+  border-left: 1px solid var(--border-subtle);
+  border-radius: 999px;
+  box-shadow: none;
+}
+
+:root[data-theme="light"] .zen-message-stack .tool-card,
+:root[data-theme="light"] .zen-message-stack .hook-card,
+:root[data-theme="light"] .zen-message-stack .callback-card,
+:root[data-theme="light"] .zen-message-stack .activity-bar {
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.zen-message-stack .tool-card:has(.tool-card-body),
+.zen-message-stack .hook-card:has(.hook-card-body),
+.zen-message-stack .callback-card:has(.callback-card-body) {
+  width: 100%;
+  border-radius: 12px;
+}
+
+.zen-message-stack .tool-card-head,
+.zen-message-stack .hook-card-head,
+.zen-message-stack .callback-card-head,
+.zen-message-stack .activity-bar {
+  justify-content: center;
+  text-align: center;
+  padding: 7px 16px;
+}
+
+.zen-toast-item {
+  border-radius: 999px;
+  background: rgba(22, 23, 27, 0.88);
+  backdrop-filter: blur(10px);
+}
+
+:root[data-theme="light"] .zen-toast-item {
+  background: rgba(249, 248, 244, 0.92);
 }
 
 .zen-exit-chip {
