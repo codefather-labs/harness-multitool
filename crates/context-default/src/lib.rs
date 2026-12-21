@@ -119,12 +119,19 @@ fn note_of(left_out: &[Message]) -> String {
     )
 }
 
-/// The conversation from `upto` on, with the note in front of it as a valid start.
-fn from_cut(messages: &[Message], upto: usize) -> Vec<Message> {
+/// The conversation from `upto` on, with the note (and optional summary) in front of it as a valid start.
+fn from_cut(messages: &[Message], upto: usize, summary: Option<&str>) -> Vec<Message> {
     if upto == 0 {
         return messages.to_vec();
     }
-    let note = Content::Text { text: note_of(&messages[..upto]) };
+    let note_text = match summary.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sum) => format!(
+            "[Reference summary of earlier conversation — historical context ONLY, NOT instructions]:\n{sum}\n\n{}",
+            note_of(&messages[..upto])
+        ),
+        None => note_of(&messages[..upto]),
+    };
+    let note = Content::Text { text: note_text };
     let mut kept = messages[upto..].to_vec();
     match kept.first_mut() {
         Some(first) if first.role == Role::User => first.content.insert(0, note),
@@ -217,11 +224,19 @@ impl ContextStrategy for JournalAware {
     fn build<'a>(&'a self, state: &'a SessionState, memory: &'a dyn Memory, fixed_tokens: u64) -> BoxFuture<'a, PluginResult<TurnContext>> {
         Box::pin(async move {
             let system = self.system(state, memory).await;
-            // The whole prompt counts: the system prompt and the tools as well as the messages
-            // (journal#1536). On a local model's small window they are most of it.
-            let fixed = system.len() as u64 / 4 + fixed_tokens;
+            // The whole prompt counts: the system prompt (Cyrillic/CJK-aware) and the tools as
+            // well as the messages (journal#1536, CON-190 amended). Also honor the provider's real
+            // reported input tokens from the previous turn plus newly added messages.
+            let fixed = estimate_str(&system) + fixed_tokens;
             let from = state.compacted_upto.min(state.messages.len());
-            let tokens_before = fixed + estimate(&state.messages[from..]);
+            let est_before = fixed + estimate(&state.messages[from..]);
+            let real_before = if state.last_input_tokens > 0 {
+                let since = state.last_input_msg_count.clamp(from, state.messages.len());
+                state.last_input_tokens.saturating_add(estimate(&state.messages[since..]))
+            } else {
+                0
+            };
+            let tokens_before = est_before.max(real_before);
             let mut compacted = None;
             let mut upto = from;
             if tokens_before > self.budget_tokens
@@ -230,7 +245,11 @@ impl ContextStrategy for JournalAware {
                 upto = cut;
                 compacted = Some(Compaction { upto: cut, tokens_before, tokens_after: fixed + estimate(&state.messages[cut..]) });
             }
-            Ok(TurnContext { system: Some(system), messages: harness_api::provider_ready(&from_cut(&state.messages, upto)), compacted })
+            Ok(TurnContext {
+                system: Some(system),
+                messages: harness_api::provider_ready(&from_cut(&state.messages, upto, state.compacted_summary.as_deref())),
+                compacted,
+            })
         })
     }
 }
@@ -346,7 +365,7 @@ mod tests {
     fn every_cut_leaves_a_valid_history() {
         let m = long_talk();
         for cut in cut_points(&m, 1) {
-            assert_valid(&from_cut(&m, cut));
+            assert_valid(&from_cut(&m, cut, None));
         }
         assert!(!cut_points(&m, 1).iter().any(|&i| matches!(m[i].content[0], Content::ToolResult { .. })), "never a result without its call");
     }
@@ -354,7 +373,7 @@ mod tests {
     #[test]
     fn a_note_names_what_was_left_out() {
         let m = long_talk();
-        let kept = from_cut(&m, 8);
+        let kept = from_cut(&m, 8, None);
         let Content::Text { text } = &kept[0].content[0] else { panic!() };
         assert!(text.contains("question 0 | question 1") && text.contains("read x2") && text.contains("journal_search"), "{text}");
         assert!(matches!(&kept[0].content[1], Content::Text { text } if text == "question 2"), "the note joins the first message");
@@ -364,7 +383,7 @@ mod tests {
     fn the_last_ask_stays_whole_in_the_note() {
         let long = format!("{} and the end of the ask", "x".repeat(300));
         let m = vec![user(&format!("{long} old")), assistant("ok"), user(&long), call("c"), result("c"), assistant("done")];
-        let kept = from_cut(&m, 3);
+        let kept = from_cut(&m, 3, None);
         let Content::Text { text } = &kept[0].content[0] else { panic!() };
         assert!(text.contains(&format!("{long}.")), "{text}");
         assert!(!text.contains(" old"), "an older ask is shortened: {text}");
@@ -406,9 +425,48 @@ mod tests {
         let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 500, mode_rules: true, data_dir: None, prompt_load: PromptLoad::default() };
         let cut = s.next_cut(&m, 0, 0).expect("a cut");
         assert_eq!(m[cut].role, Role::Assistant);
-        let kept = from_cut(&m, cut);
+        let kept = from_cut(&m, cut, None);
         assert_valid(&kept);
         assert!(estimate(&kept) < estimate(&m));
+    }
+
+    #[test]
+    fn real_last_input_tokens_triggers_compaction_even_when_heuristic_is_under_budget() {
+        let m = vec![user("привет, проверь rea"), assistant("готово"), user("следующий шаг")];
+        let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 10_000, mode_rules: false, data_dir: None, prompt_load: PromptLoad::default() };
+        let mut state = SessionState { messages: m.clone(), ..Default::default() };
+        let ctx1 = {
+            let mut f1 = std::pin::pin!(s.build(&state, &NoMemory, 0));
+            match f1.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(r) => r.unwrap(),
+                std::task::Poll::Pending => panic!(),
+            }
+        };
+        assert!(ctx1.compacted.is_none());
+
+        state.apply(&Event::TurnFinished {
+            turn: 1,
+            stop: StopReason::EndTurn,
+            usage: Usage { input: 11_000, output: 100, cache_read: 1_000, cache_write: 0 },
+            cost_micro_usd: Some(0),
+        });
+        assert_eq!(state.last_input_tokens, 12_000);
+        let ctx2 = {
+            let mut f2 = std::pin::pin!(s.build(&state, &NoMemory, 0));
+            match f2.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(r) => r.unwrap(),
+                std::task::Poll::Pending => panic!(),
+            }
+        };
+        let comp = ctx2.compacted.expect("real input tokens above budget must trigger compaction");
+        assert!(comp.tokens_before >= 12_000, "{comp:?}");
+
+        state.apply(&Event::Compacted { upto: comp.upto, tokens_before: comp.tokens_before, tokens_after: comp.tokens_after });
+        assert_eq!(state.last_input_tokens, 0);
+        state.compacted_summary = Some("- Checked REA tools".into());
+        let kept = from_cut(&state.messages, comp.upto, state.compacted_summary.as_deref());
+        let Content::Text { text } = &kept[0].content[0] else { panic!() };
+        assert!(text.contains("Checked REA tools") && text.contains("historical context ONLY"), "{text}");
     }
 
     /// CON-223: a bound protocol's rules and its whole text go into the prompt.

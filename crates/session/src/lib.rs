@@ -549,15 +549,31 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
         if settings.providers.get(name).is_some_and(is_delegate_row) {
             continue;
         }
-        let kind = settings.providers.get(name).and_then(|p| p["kind"].as_str()).map(str::to_string).unwrap_or_else(|| if name == "anthropic" { "anthropic".to_string() } else { "openai".to_string() });
+        let kind = settings
+            .providers
+            .get(name)
+            .and_then(|p| p["kind"].as_str())
+            .map(str::to_string)
+            .unwrap_or_else(|| match name {
+                "anthropic" => "anthropic".to_string(),
+                "ollama" => "ollama".to_string(),
+                _ => "openai".to_string(),
+            });
         let provider_name = name.to_string();
         let on_plan = settings.auth.get(name).is_some_and(|a| a["oauth"] == "chatgpt");
+        let ollama_data_dir = PathBuf::from(data_dir);
         r.provider(name, move |cx| {
             let auth = cx.auth.clone().ok_or("the provider was built before Auth")?;
             let provider: Rc<dyn Provider> = if kind == "openai-responses" {
                 Rc::new(harness_provider_openai::responses::Responses::new(&provider_name, auth, cx.platform.net.clone(), cx.settings).on_plan(on_plan))
             } else if kind == "ollama" {
-                Rc::new(harness_provider_ollama::Ollama::new(&provider_name, cx.platform.net.clone(), cx.settings).with_auth(auth))
+                let max_concurrent = cx.settings["max_concurrent"].as_u64().map(|n| n as usize);
+                let acquirer = Rc::new(DaemonOllamaSlotAcquirer { data_dir: ollama_data_dir.clone(), max_concurrent });
+                Rc::new(
+                    harness_provider_ollama::Ollama::new(&provider_name, cx.platform.net.clone(), cx.settings)
+                        .with_auth(auth)
+                        .with_slot_acquirer(acquirer),
+                )
             } else if kind == "anthropic" {
                 Rc::new(harness_provider_anthropic::Anthropic::new(auth, cx.platform.net.clone(), cx.platform.clock.clone(), cx.settings))
             } else {
@@ -582,6 +598,59 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
 fn sessions_dir(data_dir: &str, root: &str) -> String {
     // One place says where a folder's logs are: the daemon's project dashboard reads them too (CON-206).
     harness_daemon::project_dash::sessions_dir(std::path::Path::new(data_dir.trim_end_matches('/')), root).to_string_lossy().into_owned()
+}
+
+/// Automatically coordinates Ollama GPU turns through `multitool-daemon`'s strict FIFO queue
+/// (`/ollama/queue/*`), seamlessly falling back to a process-local FIFO queue when no daemon is
+/// running or when connected to an older daemon binary (CON-190 amended, journal#3007).
+struct DaemonOllamaSlotAcquirer {
+    data_dir: PathBuf,
+    max_concurrent: Option<usize>,
+}
+
+struct DaemonSlotGuard {
+    client: Option<harness_daemon::client::Client>,
+    base_url: String,
+    lease_id: String,
+}
+
+impl harness_provider_ollama::GpuSlotGuard for DaemonSlotGuard {}
+
+impl Drop for DaemonSlotGuard {
+    fn drop(&mut self) {
+        if let Some(client) = &self.client {
+            let _ = client.ollama_queue_release(&self.base_url, &self.lease_id);
+        } else {
+            harness_daemon::ollama_queue::local_queue().release(&self.base_url, &self.lease_id);
+        }
+    }
+}
+
+impl harness_provider_ollama::GpuSlotAcquirer for DaemonOllamaSlotAcquirer {
+    fn acquire(&self, base_url: &str, model: &str) -> harness_api::PluginResult<Box<dyn harness_provider_ollama::GpuSlotGuard>> {
+        if let Some(client) = harness_daemon::client::Client::find(&self.data_dir) {
+            match client.ollama_queue_acquire(base_url, model, 300_000, self.max_concurrent) {
+                Ok(lease_id) => {
+                    return Ok(Box::new(DaemonSlotGuard {
+                        client: Some(client),
+                        base_url: base_url.to_string(),
+                        lease_id,
+                    }));
+                }
+                // Graceful fallback if connected to an older daemon without /ollama/queue/* yet.
+                Err(e) if e.contains("404") || e.contains("not found") || e.contains("connection") => {}
+                Err(e) => return Err(harness_api::PluginError::new(e)),
+            }
+        }
+        let lease_id = harness_daemon::ollama_queue::local_queue()
+            .acquire(base_url, model, std::time::Duration::from_secs(300), self.max_concurrent)
+            .map_err(harness_api::PluginError::new)?;
+        Ok(Box::new(DaemonSlotGuard {
+            client: None,
+            base_url: base_url.to_string(),
+            lease_id,
+        }))
+    }
 }
 
 /// What the startup page shows of a session.

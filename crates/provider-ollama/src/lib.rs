@@ -27,6 +27,7 @@ pub const DEFAULT_CONTEXT: u64 = 65_536;
 pub struct Facts {
     pub tools: bool,
     pub thinking: bool,
+    pub vision: bool,
     /// Its own context length, when known.
     pub context: Option<u64>,
 }
@@ -36,7 +37,110 @@ impl Facts {
     pub fn from_show(show: &Value) -> Facts {
         let has = |c: &str| show["capabilities"].as_array().is_some_and(|caps| caps.iter().any(|x| x == c));
         let context = show["model_info"].as_object().and_then(|info| info.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64()));
-        Facts { tools: has("tools"), thinking: has("thinking"), context }
+        Facts { tools: has("tools"), thinking: has("thinking"), vision: has("vision"), context }
+    }
+}
+
+/// RAII guard representing an active GPU inference slot; dropping it releases the slot.
+pub trait GpuSlotGuard: Send {}
+
+/// Acquires a per-server GPU inference slot (e.g. from `multitool-daemon`'s FIFO queue) before
+/// `/api/chat`. Dropping the returned guard releases the slot on completion, error, or early stop.
+pub trait GpuSlotAcquirer {
+    fn acquire(&self, base_url: &str, model: &str) -> PluginResult<Box<dyn GpuSlotGuard>>;
+}
+
+/// Normalizes an Ollama server URL (e.g. from `base_url` or `OLLAMA_HOST`): prepends `http://`
+/// when no scheme is present, trims trailing slashes, and strips `/v1` or `/api`.
+pub fn normalize_base_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_BASE_URL.to_string();
+    }
+    let with_scheme = if trimmed.contains("://") { trimmed.to_string() } else { format!("http://{trimmed}") };
+    let base = with_scheme.trim_end_matches('/');
+    base.strip_suffix("/v1").or_else(|| base.strip_suffix("/api")).unwrap_or(base).to_string()
+}
+
+/// Incrementally separates `<think>...</think>` blocks embedded inside `message.content` from
+/// answer content, even when tags are split across arbitrary streaming chunks, while passing
+/// native Ollama `message.thinking` chunks through untouched.
+#[derive(Default)]
+pub struct ThinkStreamParser {
+    in_think: bool,
+    buf: String,
+}
+
+impl ThinkStreamParser {
+    const OPEN_TAG: &'static str = "<think>";
+    const CLOSE_TAG: &'static str = "</think>";
+
+    pub fn feed(&mut self, content_chunk: &str, thinking_chunk: &str) -> (String, String) {
+        let mut out_content = String::new();
+        let mut out_thinking = String::new();
+
+        if !thinking_chunk.is_empty() {
+            out_thinking.push_str(thinking_chunk);
+        }
+
+        if !content_chunk.is_empty() {
+            self.buf.push_str(content_chunk);
+            while !self.buf.is_empty() {
+                if !self.in_think {
+                    if let Some(idx) = self.buf.find(Self::OPEN_TAG) {
+                        if idx > 0 {
+                            out_content.push_str(&self.buf[..idx]);
+                        }
+                        self.buf.drain(..idx + Self::OPEN_TAG.len());
+                        self.in_think = true;
+                        continue;
+                    }
+                    let keep = Self::partial_suffix_len(&self.buf, Self::OPEN_TAG);
+                    let emit_end = self.buf.len() - keep;
+                    if emit_end > 0 {
+                        out_content.push_str(&self.buf[..emit_end]);
+                        self.buf.drain(..emit_end);
+                    }
+                    break;
+                } else {
+                    if let Some(idx) = self.buf.find(Self::CLOSE_TAG) {
+                        if idx > 0 {
+                            out_thinking.push_str(&self.buf[..idx]);
+                        }
+                        self.buf.drain(..idx + Self::CLOSE_TAG.len());
+                        self.in_think = false;
+                        continue;
+                    }
+                    let keep = Self::partial_suffix_len(&self.buf, Self::CLOSE_TAG);
+                    let emit_end = self.buf.len() - keep;
+                    if emit_end > 0 {
+                        out_thinking.push_str(&self.buf[..emit_end]);
+                        self.buf.drain(..emit_end);
+                    }
+                    break;
+                }
+            }
+        }
+
+        (out_content, out_thinking)
+    }
+
+    pub fn flush(&mut self) -> (String, String) {
+        if self.buf.is_empty() {
+            return (String::new(), String::new());
+        }
+        let rem = std::mem::take(&mut self.buf);
+        if self.in_think { (String::new(), rem) } else { (rem, String::new()) }
+    }
+
+    fn partial_suffix_len(text: &str, tag: &str) -> usize {
+        let max_len = text.len().min(tag.len() - 1);
+        for len in (1..=max_len).rev() {
+            if text.ends_with(&tag[..len]) {
+                return len;
+            }
+        }
+        0
     }
 }
 
@@ -56,17 +160,20 @@ pub struct Ollama {
     /// Where its key comes from, if any: Ollama Cloud or a server behind a proxy wants one as
     /// `Authorization: Bearer` (CON-190 point 12). A local server needs none.
     auth: Option<Rc<dyn harness_api::Auth>>,
+    /// Optional GPU FIFO queue acquirer (daemon-backed or in-process).
+    slot_acquirer: Option<Rc<dyn GpuSlotAcquirer>>,
     /// The server is not on this machine (CON-190 point 12).
     remote: bool,
     facts: RefCell<HashMap<String, Facts>>,
 }
 
 impl Ollama {
-    /// Settings: `base_url` (Ollama's usual one), `context_window` (65536), `keep_alive` (-1).
+    /// Settings: `base_url` (or `OLLAMA_HOST`, or Ollama's usual one), `context_window` (65536), `keep_alive` (-1).
     pub fn new(name: &str, net: Rc<dyn Net>, settings: &Value) -> Self {
-        let base = settings["base_url"].as_str().unwrap_or(DEFAULT_BASE_URL).trim_end_matches('/');
-        // A row written for /v1, or for the /api of Ollama's docs, still reaches the same server.
-        let base = base.strip_suffix("/v1").or_else(|| base.strip_suffix("/api")).unwrap_or(base).to_string();
+        let configured = settings["base_url"].as_str().map(str::trim).filter(|s| !s.is_empty());
+        let env_host = configured.is_none().then(|| std::env::var("OLLAMA_HOST").ok()).flatten();
+        let raw_base = configured.or(env_host.as_deref()).unwrap_or(DEFAULT_BASE_URL);
+        let base = normalize_base_url(raw_base);
         let remote = !is_local(&base);
         let own_keep_alive = settings.get("keep_alive").filter(|v| !v.is_null()).cloned();
         Ollama {
@@ -80,6 +187,7 @@ impl Ollama {
             holding: own_keep_alive.is_none() && !remote,
             holds: RefCell::new(BTreeSet::new()),
             auth: None,
+            slot_acquirer: None,
             remote,
             facts: RefCell::new(HashMap::new()),
         }
@@ -89,6 +197,17 @@ impl Ollama {
     pub fn with_auth(mut self, auth: Rc<dyn harness_api::Auth>) -> Self {
         self.auth = Some(auth);
         self
+    }
+
+    /// Attaches a per-server GPU FIFO queue acquirer (daemon-hosted or local fallback).
+    pub fn with_slot_acquirer(mut self, acquirer: Rc<dyn GpuSlotAcquirer>) -> Self {
+        self.slot_acquirer = Some(acquirer);
+        self
+    }
+
+    /// The normalized base URL this provider talks to.
+    pub fn base_url(&self) -> &str {
+        &self.base_url
     }
 
     fn not_running(&self, why: &str) -> PluginError {
@@ -158,7 +277,7 @@ impl Ollama {
         let mut body = json!({
             "model": request.model,
             "stream": true,
-            "messages": messages(request),
+            "messages": messages(request, facts.vision),
             "options": {"num_ctx": self.num_ctx(facts), "num_predict": request.max_tokens},
         });
         // Tools only to a model that can use them; any other talks only (CON-190).
@@ -186,9 +305,31 @@ pub fn is_local(base_url: &str) -> bool {
     host.eq_ignore_ascii_case("localhost") || host.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
+/// Extracts a base64 image payload from an opaque content block when present.
+fn extract_opaque_image_base64(block: &Value) -> Option<String> {
+    let ty = block["type"].as_str().or_else(|| block["kind"].as_str()).unwrap_or_default();
+    if ty == "image" {
+        if let Some(data) = block["source"]["data"].as_str().filter(|s| !s.is_empty()) {
+            return Some(data.to_string());
+        }
+        if let Some(data) = block["data"].as_str().filter(|s| !s.is_empty()) {
+            return Some(data.to_string());
+        }
+    }
+    if ty == "image_url"
+        && let Some(url) = block["image_url"]["url"].as_str().or_else(|| block["url"].as_str())
+        && let Some((_, b64)) = url.split_once(";base64,")
+        && !b64.is_empty()
+    {
+        return Some(b64.to_string());
+    }
+    None
+}
+
 /// Our history as Ollama's chat messages: a user message of tool results becomes one `tool`
 /// message each, with the call's id and its tool's name; a call's arguments go as an object.
-fn messages(request: &ModelRequest) -> Vec<Value> {
+/// When `allow_vision` is true, opaque base64 image blocks on user messages are forwarded in `images`.
+fn messages(request: &ModelRequest, allow_vision: bool) -> Vec<Value> {
     let mut names: HashMap<&str, &str> = HashMap::new();
     let mut out = Vec::new();
     if let Some(system) = &request.system {
@@ -198,6 +339,7 @@ fn messages(request: &ModelRequest) -> Vec<Value> {
         match m.role {
             Role::User => {
                 let mut text = String::new();
+                let mut images: Vec<String> = Vec::new();
                 for c in &m.content {
                     match c {
                         Content::Text { text: t } => {
@@ -209,11 +351,20 @@ fn messages(request: &ModelRequest) -> Vec<Value> {
                         Content::ToolResult { id, output, .. } => {
                             out.push(json!({"role": "tool", "tool_call_id": id, "tool_name": names.get(id.as_str()).copied().unwrap_or_default(), "content": output}));
                         }
+                        Content::Opaque { block } if allow_vision => {
+                            if let Some(b64) = extract_opaque_image_base64(block) {
+                                images.push(b64);
+                            }
+                        }
                         _ => {}
                     }
                 }
-                if !text.is_empty() {
-                    out.push(json!({"role": "user", "content": text}));
+                if !text.is_empty() || !images.is_empty() {
+                    let mut entry = json!({"role": "user", "content": text});
+                    if !images.is_empty() {
+                        entry["images"] = json!(images);
+                    }
+                    out.push(entry);
                 }
             }
             Role::Assistant => {
@@ -244,6 +395,7 @@ fn messages(request: &ModelRequest) -> Vec<Value> {
 #[derive(Default)]
 struct Reader {
     pending: Vec<u8>,
+    think_parser: ThinkStreamParser,
     usage: Usage,
     done: Option<String>,
     calls: usize,
@@ -270,14 +422,13 @@ impl Reader {
             return true;
         }
         let message = &e["message"];
-        if let Some(thinking) = message["thinking"].as_str().filter(|t| !t.is_empty())
-            && !sink(ModelEvent::Thinking(thinking.to_string()))
-        {
+        let raw_thinking = message["thinking"].as_str().unwrap_or_default();
+        let raw_content = message["content"].as_str().unwrap_or_default();
+        let (content, thinking) = self.think_parser.feed(raw_content, raw_thinking);
+        if !thinking.is_empty() && !sink(ModelEvent::Thinking(thinking)) {
             return false;
         }
-        if let Some(text) = message["content"].as_str().filter(|t| !t.is_empty())
-            && !sink(ModelEvent::Text(text.to_string()))
-        {
+        if !content.is_empty() && !sink(ModelEvent::Text(content)) {
             return false;
         }
         for call in message["tool_calls"].as_array().into_iter().flatten() {
@@ -309,6 +460,13 @@ impl Reader {
             let rest = String::from_utf8_lossy(&std::mem::take(&mut self.pending)).into_owned();
             self.line(&rest, sink);
         }
+        let (rem_content, rem_thinking) = self.think_parser.flush();
+        if !rem_thinking.is_empty() {
+            let _ = sink(ModelEvent::Thinking(rem_thinking));
+        }
+        if !rem_content.is_empty() {
+            let _ = sink(ModelEvent::Text(rem_content));
+        }
         if let Some(error) = self.error {
             return Err(error);
         }
@@ -339,6 +497,12 @@ impl Provider for Ollama {
             if self.holding && self.holds.borrow_mut().insert(request.model.clone()) {
                 held::acquire(&self.base_url, &request.model);
             }
+            // Acquire a GPU slot from the daemon (or local fallback) if configured; dropping `_slot`
+            // releases it on completion, error, or early Stopped return.
+            let _slot = match &self.slot_acquirer {
+                Some(acquirer) => Some(acquirer.acquire(&self.base_url, &request.model)?),
+                None => None,
+            };
             let mut response = self.post("/api/chat", &self.body(request, &facts)).await?;
             if response.status != 200 {
                 let body = Self::read_all(&mut response).await;
@@ -717,5 +881,106 @@ mod tests {
         let p = Ollama::new("ollama", denied, &json!({"base_url": "https://ollama.com"}));
         let e = run(&p, &request(), None).1.unwrap_err().0;
         assert!(e.contains("wants a key, or this one is wrong (401)") && e.contains("OLLAMA_API_KEY"), "{e}");
+    }
+
+    #[test]
+    fn think_stream_parser_splits_embedded_tags_across_chunks_and_preserves_native_thinking() {
+        let chat = lines(&[
+            r#"{"message":{"role":"assistant","content":"<thi","thinking":"native-"},"done":false}"#,
+            r#"{"message":{"role":"assistant","content":"nk>step 1 ","thinking":"thought"},"done":false}"#,
+            r#"{"message":{"role":"assistant","content":"step 2</th"},"done":false}"#,
+            r#"{"message":{"role":"assistant","content":"ink>Final answer."},"done":false}"#,
+            r#"{"message":{"role":"assistant","content":""},"done":true,"done_reason":"stop","prompt_eval_count":10,"eval_count":5}"#,
+        ]);
+        let net = Fake::new(show(&["completion", "thinking"], 8192), chat);
+        let p = Ollama::new("ollama", net, &json!({}));
+        let (out, end) = run(&p, &request(), None);
+        assert!(end.is_ok(), "{end:?}");
+        let thinking: String = out.iter().filter_map(|e| match e { ModelEvent::Thinking(t) => Some(t.as_str()), _ => None }).collect();
+        let text: String = out.iter().filter_map(|e| match e { ModelEvent::Text(t) => Some(t.as_str()), _ => None }).collect();
+        assert_eq!(thinking, "native-thoughtstep 1 step 2");
+        assert_eq!(text, "Final answer.");
+    }
+
+    #[test]
+    fn vision_models_forward_opaque_base64_images_and_non_vision_omits_them() {
+        let mut r = request();
+        r.messages.push(Message {
+            role: Role::User,
+            content: vec![
+                Content::Text { text: "What is in this screenshot?".into() },
+                Content::Opaque { block: json!({"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBORw0KGgo="}}) },
+                Content::Opaque { block: json!({"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,/9j/4AAQ"}}) },
+            ],
+        });
+        let chat = lines(&[r#"{"message":{"content":"A chart."},"done":false}"#, r#"{"done":true,"done_reason":"stop"}"#]);
+        let net_v = Fake::new(show(&["completion", "vision"], 8192), chat.clone());
+        let p_v = Ollama::new("ollama", net_v.clone(), &json!({}));
+        run(&p_v, &r, None).1.unwrap();
+        let body_v = net_v.sent.borrow().iter().find(|(u, _)| u.ends_with("/api/chat")).unwrap().1.clone();
+        let last_v = body_v["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_v["images"], json!(["iVBORw0KGgo=", "/9j/4AAQ"]));
+
+        let net_nv = Fake::new(show(&["completion"], 8192), chat);
+        let p_nv = Ollama::new("ollama", net_nv.clone(), &json!({}));
+        run(&p_nv, &r, None).1.unwrap();
+        let body_nv = net_nv.sent.borrow().iter().find(|(u, _)| u.ends_with("/api/chat")).unwrap().1.clone();
+        let last_nv = body_nv["messages"].as_array().unwrap().last().unwrap();
+        assert!(last_nv.get("images").is_none(), "non-vision model must not receive images: {last_nv}");
+    }
+
+    #[test]
+    fn normalize_base_url_handles_scheme_v1_and_api_suffixes() {
+        assert_eq!(normalize_base_url("192.168.0.106:11434"), "http://192.168.0.106:11434");
+        assert_eq!(normalize_base_url("http://127.0.0.1:11434/v1/"), "http://127.0.0.1:11434");
+        assert_eq!(normalize_base_url("https://ollama.com/api/"), "https://ollama.com");
+        assert_eq!(normalize_base_url("   "), DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn slot_acquirer_releases_on_success_error_and_early_stop() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+
+        struct Guard(Arc<AtomicUsize>);
+        impl GpuSlotGuard for Guard {}
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        struct Tracker {
+            active: Arc<AtomicUsize>,
+            acquires: Arc<AtomicUsize>,
+        }
+        impl GpuSlotAcquirer for Tracker {
+            fn acquire(&self, _base_url: &str, _model: &str) -> PluginResult<Box<dyn GpuSlotGuard>> {
+                self.acquires.fetch_add(1, Ordering::SeqCst);
+                self.active.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Guard(self.active.clone())))
+            }
+        }
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let acquires = Arc::new(AtomicUsize::new(0));
+        let tracker = Rc::new(Tracker { active: active.clone(), acquires: acquires.clone() });
+
+        // 1. Success
+        let net_ok = Fake::new(show(&["thinking"], 8192), lines(RECORDED));
+        let p_ok = Ollama::new("ollama", net_ok, &json!({})).with_slot_acquirer(tracker.clone());
+        run(&p_ok, &request(), None).1.unwrap();
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        // 2. Early stop
+        let net_stop = Fake::new(show(&["thinking"], 8192), lines(RECORDED));
+        let p_stop = Ollama::new("ollama", net_stop, &json!({})).with_slot_acquirer(tracker.clone());
+        assert_eq!(run(&p_stop, &request(), Some(1)).1.unwrap().stop, StopReason::Stopped);
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+
+        // 3. HTTP error
+        let net_err = Rc::new(Fake { show: (200, show(&[], 8192).to_string()), chat: (500, vec![b"boom".to_vec()]), refuse: false, sent: RefCell::new(Vec::new()), shows: Cell::new(0), bearers: RefCell::new(Vec::new()) });
+        let p_err = Ollama::new("ollama", net_err, &json!({})).with_slot_acquirer(tracker);
+        assert!(run(&p_err, &request(), None).1.is_err());
+        assert_eq!(active.load(Ordering::SeqCst), 0);
+        assert_eq!(acquires.load(Ordering::SeqCst), 3);
     }
 }

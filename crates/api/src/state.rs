@@ -103,6 +103,16 @@ pub struct SessionState {
     pub last_user_words: Option<String>,
     /// Messages before this index are left out of what goes to the model.
     pub compacted_upto: usize,
+    /// Real input tokens (`input + cache_read`) reported by the provider on the last finished turn,
+    /// used alongside heuristic estimates to trigger compaction accurately (CON-190 amended).
+    #[serde(default)]
+    pub last_input_tokens: u64,
+    /// Number of messages in `self.messages` when `last_input_tokens` was recorded.
+    #[serde(default)]
+    pub last_input_msg_count: usize,
+    /// Optional concise summary of compacted messages for own-loop sessions without a project journal.
+    #[serde(default)]
+    pub compacted_summary: Option<String>,
     /// The evidence of the last verification.
     pub evidence: Option<String>,
 }
@@ -149,6 +159,11 @@ impl SessionState {
                 self.reminders.clear();
                 self.usage.add(*usage);
                 self.cost_micro_usd += cost_micro_usd.unwrap_or(0);
+                let real_in = usage.input.saturating_add(usage.cache_read);
+                if real_in > 0 {
+                    self.last_input_tokens = real_in;
+                    self.last_input_msg_count = self.messages.len();
+                }
             }
             Event::OpaqueBlock { block } => self.assistant_tail().push(Content::Opaque { block: block.clone() }),
             Event::ModelToolCall { call } => self.assistant_tail().push(Content::ToolUse {
@@ -184,6 +199,9 @@ impl SessionState {
             }
             Event::ContextSummary { text } => {
                 self.compacted_upto = self.messages.len();
+                self.last_input_tokens = 0;
+                self.last_input_msg_count = 0;
+                self.compacted_summary = Some(text.clone());
                 self.messages.push(Message::user(format!("[a summary of the conversation so far]\n{text}")));
             }
             Event::BackendCost { total_micro_usd } => self.backend_cost_total = *total_micro_usd,
@@ -216,7 +234,11 @@ impl SessionState {
                 "accepted" | "stopped" => self.protocol = None,
                 _ => {}
             },
-            Event::Compacted { upto, .. } => self.compacted_upto = *upto,
+            Event::Compacted { upto, .. } => {
+                self.compacted_upto = *upto;
+                self.last_input_tokens = 0;
+                self.last_input_msg_count = 0;
+            }
             Event::Error { .. } => {}
         }
     }

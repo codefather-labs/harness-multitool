@@ -2376,6 +2376,38 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     if let Some(cw) = patch.context_window {
         target.insert("context_window".to_string(), toml::Value::Integer(cw as i64));
     }
+    // Zero-config Ollama wiring (CON-190 amended): keep `[providers.ollama]` in sync with
+    // `provider = "ollama"`, `ollama_url`, and `context_window` so `harness-session` picks them
+    // up automatically without manual TOML edits.
+    let active_provider = target.get("provider").and_then(|v| v.as_str()).unwrap_or_default().to_string();
+    let touch_ollama = active_provider == "ollama" || patch.ollama_url.is_some();
+    if touch_ollama {
+        let fallback_url = target
+            .get("ollama_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("http://127.0.0.1:11434")
+            .to_string();
+        let providers_tbl = target
+            .entry("providers".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(pt) = providers_tbl {
+            let ollama_tbl = pt
+                .entry("ollama".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let toml::Value::Table(ot) = ollama_tbl {
+                ot.insert("kind".to_string(), toml::Value::String("ollama".to_string()));
+                if let Some(url) = patch.ollama_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    ot.insert("base_url".to_string(), toml::Value::String(url.to_string()));
+                } else if !ot.contains_key("base_url") {
+                    ot.insert("base_url".to_string(), toml::Value::String(fallback_url));
+                }
+                if let Some(cw) = patch.context_window {
+                    ot.insert("context_window".to_string(), toml::Value::Integer(cw as i64));
+                }
+            }
+        }
+    }
     if let Some(own) = patch.delegate_own {
         target.insert("delegate_own".to_string(), toml::Value::Boolean(own));
     }
@@ -3862,16 +3894,32 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
     let team_val = team_manage_at(&ctx.root.join(".harness/team.toml"), "get", None, false, None)
         .unwrap_or_else(|_| json!({ "remote": "", "members": [] }));
 
+    let ollama_row = src.get("providers").and_then(|p| p.get("ollama"));
+    let ollama_url = ollama_row
+        .and_then(|o| o.get("base_url"))
+        .and_then(Value::as_str)
+        .or_else(|| src.get("ollama_url").and_then(Value::as_str))
+        .unwrap_or("http://127.0.0.1:11434");
+    let effective_context_window = ollama_row
+        .filter(|_| settings.provider == "ollama")
+        .and_then(|o| o.get("context_window"))
+        .and_then(Value::as_u64)
+        .or_else(|| src.get("context_window").and_then(Value::as_u64));
+    let ollama_queue = harness_daemon::client::Client::find(&ctx.data_dir)
+        .and_then(|c| c.ollama_queue_status().ok())
+        .unwrap_or_else(|| json!({"active": 0, "queued": 0}));
+
     json!({
         "config_path": config_path,
         "provider": {
             "provider": settings.provider,
             "model": settings.model,
             "prompt_load": format!("{:?}", settings.prompt_load).to_ascii_lowercase(),
-            "ollama_url": src.get("ollama_url").and_then(Value::as_str).unwrap_or("http://127.0.0.1:11434"),
-            "context_window": src.get("context_window").and_then(Value::as_u64),
+            "ollama_url": ollama_url,
+            "context_window": effective_context_window,
             "delegate_own": src.get("delegate_own").and_then(Value::as_bool).unwrap_or(false),
             "delegate_skip": src.get("delegate_skip").and_then(Value::as_bool).unwrap_or(false),
+            "ollama_queue": ollama_queue,
         },
         "tools": {
             "enabled": settings.tools,
@@ -5701,6 +5749,11 @@ mod tests {
         assert_eq!(sess["search_max_linked"].as_integer(), Some(150));
         assert_eq!(sess["mcp_off"].as_array().unwrap()[0].as_str(), Some("github"));
         assert_eq!(parsed["auth"]["openai"].as_str(), Some("sk-test-123"));
+        // CON-190 amended: `[session.providers.ollama]` is automatically synced for harness-session.
+        let ollama = sess["providers"]["ollama"].as_table().expect("providers.ollama auto-provisioned");
+        assert_eq!(ollama["kind"].as_str(), Some("ollama"));
+        assert_eq!(ollama["base_url"].as_str(), Some("http://localhost:11435"));
+        assert_eq!(ollama["context_window"].as_integer(), Some(128000));
     }
 
     #[test]

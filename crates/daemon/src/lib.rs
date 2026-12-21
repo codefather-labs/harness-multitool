@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 pub mod chrome;
 pub mod client;
 pub mod monitors;
+pub mod ollama_queue;
 pub mod service;
 pub mod signals;
 pub mod known;
@@ -433,6 +434,8 @@ pub struct Daemon {
     computer: std::sync::RwLock<Arc<harness_computer_use::ComputerService>>,
     /// Cross-adapter daemon-hosted monitors (CON-235, IF-30).
     monitors: Arc<monitors::Monitors>,
+    /// Strict FIFO per-server GPU request queue for Ollama (CON-190 amended, journal#3007).
+    ollama_queue: Arc<ollama_queue::OllamaQueue>,
 }
 
 /// A project handler's run, while it may still answer (CON-183).
@@ -618,6 +621,7 @@ impl Daemon {
             chrome: chrome::ChromeBridge::new(),
             computer: std::sync::RwLock::new(Arc::new(harness_computer_use::ComputerService::native())),
             monitors: monitors::Monitors::new(data_dir.to_path_buf()),
+            ollama_queue: Arc::new(ollama_queue::OllamaQueue::default()),
             wake: Condvar::new(),
             admin,
             view: Mutex::new((view, view_written)),
@@ -1885,7 +1889,7 @@ impl Daemon {
             return (403, json!({"error": "a member may send only a plan approved to the team feed (CON-225)"}));
         }
         // A member's own daemon reads the project's journal for its dashboard (journal#2254 p.6).
-        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/journal/") || path.starts_with("/chrome/") || path.starts_with("/monitors/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
+        let admin_only = matches!(path, "/shutdown" | "/reload" | "/stats" | "/handlers" | "/team") || path.starts_with("/telegram/") || path.starts_with("/journal/") || path.starts_with("/chrome/") || path.starts_with("/monitors/") || path.starts_with("/ollama/") || (path.starts_with("/team/") && !feed_from_member && path != "/team/journal_items");
         if admin_only && !admin {
             return (403, json!({"error": format!("{path} is an admin's on a shared daemon, and {name} is not one (CON-225)")}));
         }
@@ -2071,6 +2075,32 @@ impl Daemon {
                 let session = query.split('&').find_map(|p| p.strip_prefix("session=")).filter(|s| !s.is_empty());
                 (200, self.monitors.list(session))
             }
+            ("POST", "/ollama/queue/acquire") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => {
+                    let base_url = input["base_url"].as_str().unwrap_or("http://127.0.0.1:11434");
+                    let model = input["model"].as_str().unwrap_or("");
+                    let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(300_000).clamp(50, 600_000);
+                    let max_concurrent = input["max_concurrent"].as_u64().map(|n| n as usize);
+                    match self.ollama_queue.acquire(base_url, model, Duration::from_millis(timeout_ms), max_concurrent) {
+                        Ok(lease_id) => (200, json!({"lease_id": lease_id, "base_url": base_url})),
+                        Err(e) => {
+                            let code = if e.contains("full") { 429 } else { 408 };
+                            (code, json!({"error": e}))
+                        }
+                    }
+                }
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
+            ("POST", "/ollama/queue/release") if admin => match serde_json::from_str::<Value>(&body) {
+                Ok(input) => {
+                    let base_url = input["base_url"].as_str().unwrap_or("http://127.0.0.1:11434");
+                    let lease_id = input["lease_id"].as_str().unwrap_or("");
+                    let released = self.ollama_queue.release(base_url, lease_id);
+                    (200, json!({"released": released}))
+                }
+                Err(_) => (400, json!({"error": "not JSON"})),
+            },
+            ("GET", "/ollama/queue/status") if admin => (200, self.ollama_queue.status()),
             ("POST", "/pasm/interrupted") if admin => match serde_json::from_str::<Value>(&body) {
                 Ok(input) => {
                     if let Some(session) = input["session"].as_str().filter(|s| !s.is_empty()) {

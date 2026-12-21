@@ -496,6 +496,31 @@ impl Client {
         Ok(reply)
     }
 
+    /// Acquires a strict FIFO GPU inference slot for `base_url` on the daemon (CON-190 amended).
+    pub fn ollama_queue_acquire(&self, base_url: &str, model: &str, timeout_ms: u64, max_concurrent: Option<usize>) -> Result<String, String> {
+        let mut body = json!({"base_url": base_url, "model": model, "timeout_ms": timeout_ms});
+        if let Some(mc) = max_concurrent {
+            body["max_concurrent"] = json!(mc);
+        }
+        let reply = self.ok("POST", "/ollama/queue/acquire", &body.to_string())?;
+        reply["lease_id"].as_str().map(str::to_string).ok_or_else(|| "daemon returned no lease_id".to_string())
+    }
+
+    /// Releases a held GPU inference slot lease on the daemon (CON-190 amended).
+    pub fn ollama_queue_release(&self, base_url: &str, lease_id: &str) -> Result<bool, String> {
+        let reply = self.ok("POST", "/ollama/queue/release", &json!({"base_url": base_url, "lease_id": lease_id}).to_string())?;
+        Ok(reply["released"].as_bool().unwrap_or(false))
+    }
+
+    /// Returns live Ollama GPU queue status across all tracked servers (CON-190 amended).
+    pub fn ollama_queue_status(&self) -> Result<Value, String> {
+        let (status, reply) = self.request("GET", "/ollama/queue/status", "", "")?;
+        if status != 200 {
+            return Err(reply["error"].as_str().map_or_else(|| format!("the daemon answered {status}"), str::to_string));
+        }
+        Ok(reply)
+    }
+
     /// Registers an active `multitool chrome native-host` bridge with the daemon (IF-29).
     pub fn chrome_hello(&self, host_id: &str, extension_version: Option<&str>, browser: Option<&str>, tabs_count: Option<u64>) -> Result<Value, String> {
         self.ok("POST", "/chrome/hello", &json!({"host_id": host_id, "extension_version": extension_version, "browser": browser, "tabs_count": tabs_count}).to_string())
