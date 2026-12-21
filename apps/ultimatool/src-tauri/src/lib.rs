@@ -5,7 +5,9 @@
 
 use std::path::PathBuf;
 
-use harness_desktop_bridge::{BridgeContext, ChatSendRequest, CreateHookRequest, SettingsDefaultsPatch};
+use harness_desktop_bridge::{
+    BridgeContext, ChatSendRequest, CommsAdminSettingsPatch, CreateHookRequest, SettingsDefaultsPatch,
+};
 use serde_json::Value;
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
@@ -101,6 +103,58 @@ async fn hooks_delete(ctx: BridgeContext, name: String, scope: String) -> Result
 }
 
 #[tauri::command]
+async fn hooks_toggle(
+    ctx: BridgeContext,
+    name: String,
+    scope: String,
+    enabled: bool,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::hooks_toggle(&ctx, &name, &scope, enabled)).await?
+}
+
+#[tauri::command]
+async fn save_comms_admin_settings(
+    ctx: BridgeContext,
+    patch: CommsAdminSettingsPatch,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::save_comms_admin_settings(&ctx, patch)).await?
+}
+
+#[tauri::command]
+async fn telegram_mesh_step_down(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::telegram_mesh_step_down(&ctx)).await?
+}
+
+#[tauri::command]
+async fn profile_manage(
+    ctx: BridgeContext,
+    action: String,
+    name: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::profile_manage(&ctx, &action, &name)).await?
+}
+
+#[tauri::command]
+async fn team_manage(
+    ctx: BridgeContext,
+    action: String,
+    name: Option<String>,
+    admin: Option<bool>,
+    remote: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::team_manage(
+            &ctx,
+            &action,
+            name.as_deref(),
+            admin.unwrap_or(false),
+            remote.as_deref(),
+        )
+    })
+    .await?
+}
+
+#[tauri::command]
 async fn protocols_list(ctx: BridgeContext) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::protocols_list(&ctx)).await
 }
@@ -133,6 +187,31 @@ async fn computer_resume(data_dir: PathBuf) -> Result<Value, String> {
 #[tauri::command]
 async fn monitors_list(data_dir: PathBuf) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::monitors_list(&data_dir)).await
+}
+
+#[tauri::command]
+async fn monitor_stop(data_dir: PathBuf, id: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::monitor_stop(&data_dir, &id)).await?
+}
+
+#[tauri::command]
+async fn skills_list(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::skills_list(&ctx)).await
+}
+
+#[tauri::command]
+async fn project_init(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_init(&ctx)).await?
+}
+
+#[tauri::command]
+async fn session_control_op(
+    ctx: BridgeContext,
+    tab_id: u64,
+    op: String,
+    payload: Value,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::session_control_op(&ctx, tab_id, &op, payload)).await?
 }
 
 #[tauri::command]
@@ -241,6 +320,49 @@ async fn save_settings_defaults(
 }
 
 #[tauri::command]
+async fn save_provider_api_key(
+    ctx: BridgeContext,
+    provider: String,
+    key: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::save_provider_api_key(&ctx, &provider, &key)).await?
+}
+
+#[tauri::command]
+async fn sync_mcp_servers(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::sync_mcp_servers(&ctx)).await?
+}
+
+#[tauri::command]
+async fn install_chrome_bridge(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::install_chrome_bridge(&ctx)).await?
+}
+
+#[tauri::command]
+async fn project_callbacks_list(ctx: BridgeContext, tab_id: Option<u64>) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::project_callbacks_list(&ctx, tab_id)).await
+}
+
+#[tauri::command]
+async fn callback_approve_and_subscribe(
+    ctx: BridgeContext,
+    tab_id: u64,
+    name: String,
+    on: bool,
+    approve: bool,
+) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::callback_approve_and_subscribe(&ctx, tab_id, &name, on, approve)
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn reload_callbacks(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::reload_callbacks(&ctx)).await
+}
+
+#[tauri::command]
 async fn project_dashboard_url(ctx: BridgeContext) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::project_dashboard_url(&ctx)).await
 }
@@ -285,6 +407,77 @@ fn pick_project_folder() -> Option<Value> {
     Some(harness_desktop_bridge::inspect_project(&picked))
 }
 
+#[tauri::command]
+fn set_window_fullscreen(window: tauri::Window, fullscreen: bool) -> Result<(), String> {
+    window
+        .set_fullscreen(fullscreen)
+        .map_err(|e| format!("set_fullscreen failed: {e}"))
+}
+
+#[tauri::command]
+fn pick_chat_zip() -> Option<String> {
+    rfd::FileDialog::new()
+        .set_title("Import Chat Archive (.zip)")
+        .add_filter("Chat Archive", &["zip"])
+        .pick_file()
+        .map(|p| p.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+async fn chat_dump_zip(ctx: BridgeContext, session_id: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_dump_zip(&ctx, &session_id)).await?
+}
+
+#[tauri::command]
+async fn chat_load_zip(ctx: BridgeContext, zip_path: PathBuf) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_load_zip(&ctx, &zip_path)).await?
+}
+
+#[tauri::command]
+async fn chat_edit_cards(ctx: BridgeContext, session_id: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_edit_cards(&ctx, &session_id)).await?
+}
+
+#[tauri::command]
+async fn chat_edit_save(
+    ctx: BridgeContext,
+    session_id: String,
+    name: String,
+    deleted_indices: Vec<usize>,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_edit_save(&ctx, &session_id, &name, &deleted_indices)).await?
+}
+
+#[tauri::command]
+async fn session_leave(
+    ctx: BridgeContext,
+    tab_id: u64,
+    mode: String,
+    remember: bool,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::session_leave(&ctx, tab_id, &mode, remember)).await?
+}
+
+#[tauri::command]
+async fn rooms_list(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::rooms_list(&ctx)).await
+}
+
+#[tauri::command]
+async fn room_read(ctx: BridgeContext, room_id: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::room_read(&ctx, &room_id)).await
+}
+
+#[tauri::command]
+async fn room_post(ctx: BridgeContext, room_id: String, text: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::room_post(&ctx, &room_id, &text)).await?
+}
+
+#[tauri::command]
+async fn room_close(ctx: BridgeContext, room_id: String, summary: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::room_close(&ctx, &room_id, &summary)).await?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _debug = harness_desktop_bridge::start_debug_router_if_enabled("127.0.0.1:40729", None).ok().flatten();
@@ -302,6 +495,11 @@ pub fn run() {
             hooks_list,
             hooks_create,
             hooks_delete,
+            hooks_toggle,
+            save_comms_admin_settings,
+            telegram_mesh_step_down,
+            profile_manage,
+            team_manage,
             protocols_list,
             session_op,
             chrome_status,
@@ -309,6 +507,10 @@ pub fn run() {
             computer_stop,
             computer_resume,
             monitors_list,
+            monitor_stop,
+            skills_list,
+            project_init,
+            session_control_op,
             verifier_gate_status,
             project_active_plan,
             take_relaunch_state,
@@ -326,11 +528,28 @@ pub fn run() {
             chat_poll_events,
             settings_snapshot,
             save_settings_defaults,
+            save_provider_api_key,
+            sync_mcp_servers,
+            install_chrome_bridge,
+            project_callbacks_list,
+            callback_approve_and_subscribe,
+            reload_callbacks,
             project_dashboard_url,
             save_clipboard_image,
             pick_attachments,
             inspect_attachments,
             pick_project_folder,
+            set_window_fullscreen,
+            pick_chat_zip,
+            chat_dump_zip,
+            chat_load_zip,
+            chat_edit_cards,
+            chat_edit_save,
+            session_leave,
+            rooms_list,
+            room_read,
+            room_post,
+            room_close,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Harness Ultimatool");

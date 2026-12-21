@@ -32,6 +32,30 @@ import {
 const FALLBACK_ADAPTERS: AdapterKind[] = ["Antigravity", "Claude Code", "Codex", "OpenCode", "Ollama"];
 const DRAFTS_STORAGE_KEY = "ultimatool-chat-drafts";
 
+export interface SlashCommandDef {
+  cmd: string;
+  usage: string;
+  description: string;
+}
+
+export const SLASH_COMMANDS: SlashCommandDef[] = [
+  { cmd: "/plan", usage: "/plan [off]", description: "Toggle Planning Pipeline mode" },
+  { cmd: "/stepdebug", usage: "/stepdebug [off]", description: "Toggle step-debug mode" },
+  { cmd: "/protocol", usage: "/protocol <name|file|link|off>", description: "Propose or stop a behavioral protocol" },
+  { cmd: "/protocols", usage: "/protocols", description: "List available project & user protocols" },
+  { cmd: "/skills", usage: "/skills", description: "List harness skills (.harness/skills)" },
+  { cmd: "/monitors", usage: "/monitors [stop <id>]", description: "List or stop active daemon monitors" },
+  { cmd: "/nick", usage: "/nick <name>", description: "Set this session's agent display name" },
+  { cmd: "/task", usage: "/task <command>", description: "Send a task with verification check" },
+  { cmd: "/init", usage: "/init", description: "Scaffold .harness/ and docs/ directories" },
+  { cmd: "/clear", usage: "/clear", description: "Clear visible chat transcript" },
+  { cmd: "/dashboard", usage: "/dashboard", description: "Open Project Dashboard (Updates)" },
+  { cmd: "/settings", usage: "/settings", description: "Open Settings Control Center" },
+  { cmd: "/zen", usage: "/zen [off]", description: "Toggle fullscreen Zen Mode (latest message only)" },
+  { cmd: "/rooms", usage: "/rooms", description: "Open Orchestra Rooms (R) group chat" },
+  { cmd: "/exit", usage: "/exit", description: "Leave or close current session" },
+];
+
 function loadSavedDrafts(): Record<string, string> {
   try {
     const raw = localStorage.getItem(DRAFTS_STORAGE_KEY);
@@ -61,6 +85,7 @@ interface Props {
   onSubmitMessage: (text: string) => void;
   onStopChat: (chatId: string) => void;
   onAdapterChange: (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => void;
+  onUnqueueLast?: () => string | null;
 }
 
 /**
@@ -80,9 +105,11 @@ export const ChatComposer = memo(function ChatComposer({
   onSubmitMessage,
   onStopChat,
   onAdapterChange,
+  onUnqueueLast,
 }: Props) {
   const [draftsByChat, setDraftsByChat] = useState<Record<string, string>>(loadSavedDrafts);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
+  const [slashIndex, setSlashIndex] = useState(0);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
@@ -212,6 +239,27 @@ export const ChatComposer = memo(function ChatComposer({
     return byAdapter?.key ?? modelOptions[0]?.key ?? "";
   }, [activeChat, modelOptions]);
 
+  const slashMatches = useMemo(() => {
+    if (!draft.startsWith("/") || draft.includes("\n") || draft.includes(" ")) return [];
+    const q = draft.toLowerCase();
+    return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(q));
+  }, [draft]);
+
+  useEffect(() => {
+    setSlashIndex(0);
+  }, [draft]);
+
+  const applySlashSelection = (item: SlashCommandDef) => {
+    const needsArg = item.usage.includes("<");
+    if (needsArg) {
+      setDraft(`${item.cmd} `, false);
+      textareaRef.current?.focus();
+    } else {
+      onSubmitMessage(item.cmd);
+      setDraft("", true);
+    }
+  };
+
   const submitDraft = () => {
     const trimmed = draft.trim();
     if ((!trimmed && pendingAttachments.length === 0) || !activeChat) return;
@@ -225,6 +273,42 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (slashMatches.length > 0) {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSlashIndex((i) => (i + 1) % slashMatches.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSlashIndex((i) => (i - 1 + slashMatches.length) % slashMatches.length);
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const picked = slashMatches[slashIndex];
+        if (picked) {
+          setDraft(`${picked.cmd} `, false);
+        }
+        return;
+      }
+      if (e.key === "Enter" && !e.shiftKey) {
+        const exact = slashMatches.find((c) => c.cmd === draft.trim().toLowerCase());
+        if (!exact && slashMatches[slashIndex]) {
+          e.preventDefault();
+          applySlashSelection(slashMatches[slashIndex]);
+          return;
+        }
+      }
+    }
+    if (e.key === "ArrowUp" && draft.length === 0 && onUnqueueLast) {
+      const pulled = onUnqueueLast();
+      if (pulled) {
+        e.preventDefault();
+        setDraft(pulled, false);
+        return;
+      }
+    }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       submitDraft();
@@ -251,7 +335,33 @@ export const ChatComposer = memo(function ChatComposer({
     <form
       onSubmit={handleSubmit}
       className={`chat-column composer-box ${isDragging ? "drag-active" : ""}`}
+      style={{ position: "relative" }}
     >
+      {slashMatches.length > 0 && (
+        <div className="slash-menu" role="listbox" aria-label="Slash commands" data-testid="slash-menu">
+          {slashMatches.map((item, idx) => (
+            <button
+              key={item.cmd}
+              type="button"
+              role="option"
+              aria-selected={idx === slashIndex}
+              className={`slash-menu-item ${idx === slashIndex ? "selected" : ""}`}
+              onMouseEnter={() => setSlashIndex(idx)}
+              onMouseDown={(e) => {
+                e.preventDefault();
+                applySlashSelection(item);
+              }}
+            >
+              <span className="mono" style={{ fontWeight: 650, color: "var(--accent-indigo-bright)" }}>
+                {item.usage}
+              </span>
+              <span style={{ fontSize: 11.5, color: "var(--text-secondary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                {item.description}
+              </span>
+            </button>
+          ))}
+        </div>
+      )}
       <input
         ref={fileInputRef}
         type="file"

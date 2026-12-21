@@ -1,18 +1,22 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   Activity,
   Bell,
   BookOpen,
   Bot,
+  Copy,
   Cpu,
+  Download,
   Gamepad2,
   GitMerge,
+  KeyRound,
   Layout,
   MessageSquare,
   Mic,
   Palette,
   Plus,
   RefreshCw,
+  Save,
   Send,
   Shield,
   Sliders,
@@ -24,11 +28,13 @@ import {
   ADAPTER_MODELS,
   providerToAdapterKind,
   type AuthorizedAdapter,
+  type CommsAdminSettingsPatch,
   type DaemonStatus,
   type HookEventKind,
   type HookScope,
   type MessageHookItem,
   type OpenedProject,
+  type ProjectCallbackInfo,
   type SettingsDefaultsPatch,
   type SettingsSnapshot,
 } from "../lib/ipc";
@@ -52,6 +58,7 @@ export const SETTINGS_SECTIONS = [
   "Chats",
   "Games",
   "Pipelines",
+  "Team",
 ] as const;
 
 export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
@@ -59,7 +66,7 @@ export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 const SETTINGS_GROUPS: Array<{ label: string; items: SettingsSection[] }> = [
   { label: "CORE", items: ["Provider", "Tools", "Policy", "Memory", "Router"] },
   { label: "INTERFACE", items: ["Frontend", "Callbacks", "Telegram", "Voice"] },
-  { label: "WORKSPACE", items: ["Profiles", "Theme", "Behaviour", "Journal", "Chats", "Games", "Pipelines"] },
+  { label: "WORKSPACE", items: ["Profiles", "Theme", "Behaviour", "Journal", "Chats", "Games", "Pipelines", "Team"] },
 ];
 
 const SECTION_ICONS: Record<SettingsSection, typeof Cpu> = {
@@ -79,6 +86,7 @@ const SECTION_ICONS: Record<SettingsSection, typeof Cpu> = {
   Chats: MessageSquare,
   Games: Gamepad2,
   Pipelines: GitMerge,
+  Team: Users,
 };
 
 interface Props {
@@ -95,9 +103,24 @@ interface Props {
   onRefresh: () => void;
   onCreateHook: (hook: MessageHookItem) => void;
   onDeleteHook: (name: string, scope: HookScope) => void;
+  onToggleHook?: (name: string, scope: HookScope, enabled: boolean) => void;
+  onBindProtocol?: (name: string, off?: boolean) => void;
   onOpenProject: () => void;
   onToggleComputerStop?: (stop: boolean) => void;
   onSaveDefaults?: (patch: SettingsDefaultsPatch) => void;
+  onSaveCommsAdmin?: (patch: CommsAdminSettingsPatch) => void;
+  onTelegramStepDown?: () => void;
+  onManageProfile?: (action: "add" | "delete" | "use", name: string) => void;
+  onManageTeam?: (action: "add_member" | "remove_member" | "set_remote", opts: { name?: string; admin?: boolean; remote?: string }) => void;
+  onStopMonitor?: (id: string) => void;
+  onImportZip?: () => void;
+  onSaveApiKey?: (provider: string, key: string) => void;
+  onSyncMcp?: () => void;
+  onInstallChromeBridge?: () => void;
+  projectCallbacks?: ProjectCallbackInfo[];
+  sessionCallbackUrl?: string | null;
+  onToggleCallback?: (name: string, on: boolean, approve: boolean) => void;
+  onReloadCallbacks?: () => void;
 }
 
 function StatRow({ label, value }: { label: string; value: string | number | null | undefined }) {
@@ -143,9 +166,24 @@ export function SettingsCenter({
   onRefresh,
   onCreateHook,
   onDeleteHook,
+  onToggleHook,
+  onBindProtocol,
   onOpenProject,
   onToggleComputerStop,
   onSaveDefaults,
+  onSaveCommsAdmin,
+  onTelegramStepDown,
+  onManageProfile,
+  onManageTeam,
+  onStopMonitor,
+  onImportZip,
+  onSaveApiKey,
+  onSyncMcp,
+  onInstallChromeBridge,
+  projectCallbacks = [],
+  sessionCallbackUrl = null,
+  onToggleCallback,
+  onReloadCallbacks,
 }: Props) {
   const [internalSection, setInternalSection] = useState<SettingsSection>("Provider");
   const section = activeSection ?? internalSection;
@@ -159,6 +197,46 @@ export function SettingsCenter({
   const [event, setEvent] = useState<HookEventKind>("pre-message");
   const [text, setText] = useState("");
   const [disabledHooks, setDisabledHooks] = useState<Record<string, boolean>>({});
+
+  // Core Settings editable drafts (journal#2951)
+  const [apiKeyDraft, setApiKeyDraft] = useState("");
+  const [ollamaUrlDraft, setOllamaUrlDraft] = useState(settings?.provider?.ollama_url ?? "http://127.0.0.1:11434");
+  const [maxTokensDraft, setMaxTokensDraft] = useState(String(settings?.policy?.max_tokens ?? 64000));
+  const [maxTurnsDraft, setMaxTurnsDraft] = useState(settings?.policy?.max_turns != null ? String(settings.policy.max_turns) : "");
+  const [maxCostDraft, setMaxCostDraft] = useState(settings?.policy?.max_cost_usd != null ? String(settings.policy.max_cost_usd) : "");
+  const [compactDraft, setCompactDraft] = useState(settings?.memory?.compact_at_tokens != null ? String(settings.memory.compact_at_tokens) : "");
+  const [mapMaxNodesDraft, setMapMaxNodesDraft] = useState(String(settings?.memory?.map_max_nodes ?? 200));
+  const [searchMaxLinkedDraft, setSearchMaxLinkedDraft] = useState(String(settings?.memory?.search_max_linked ?? 100));
+
+  // Comms, Workspace & Admin Settings drafts (journal#2952)
+  const [tgTokenDraft, setTgTokenDraft] = useState("");
+  const [tgUsersDraft, setTgUsersDraft] = useState((settings?.telegram?.allowed_users ?? []).join(", "));
+  const [voiceProviderDraft, setVoiceProviderDraft] = useState(settings?.voice?.provider ?? "whisper");
+  const [voiceModelDraft, setVoiceModelDraft] = useState(settings?.voice?.model ?? "base");
+  const [voiceDeviceDraft, setVoiceDeviceDraft] = useState(settings?.voice?.device ?? "");
+  const [newProfileName, setNewProfileName] = useState("");
+  const [trackerPlaceDraft, setTrackerPlaceDraft] = useState(settings?.journal?.tracker_place ?? "");
+  const [retentionDraft, setRetentionDraft] = useState(String(settings?.pipelines?.retention_days ?? 14));
+  const [teamRemoteDraft, setTeamRemoteDraft] = useState(settings?.team?.remote ?? "");
+  const [teamMemberDraft, setTeamMemberDraft] = useState("");
+  const [teamMemberAdmin, setTeamMemberAdmin] = useState(false);
+
+  useEffect(() => {
+    if (settings?.provider?.ollama_url) setOllamaUrlDraft(settings.provider.ollama_url);
+    if (settings?.policy?.max_tokens != null) setMaxTokensDraft(String(settings.policy.max_tokens));
+    setMaxTurnsDraft(settings?.policy?.max_turns != null ? String(settings.policy.max_turns) : "");
+    setMaxCostDraft(settings?.policy?.max_cost_usd != null ? String(settings.policy.max_cost_usd) : "");
+    setCompactDraft(settings?.memory?.compact_at_tokens != null ? String(settings.memory.compact_at_tokens) : "");
+    if (settings?.memory?.map_max_nodes != null) setMapMaxNodesDraft(String(settings.memory.map_max_nodes));
+    if (settings?.memory?.search_max_linked != null) setSearchMaxLinkedDraft(String(settings.memory.search_max_linked));
+    if (settings?.telegram?.allowed_users) setTgUsersDraft(settings.telegram.allowed_users.join(", "));
+    if (settings?.voice?.provider) setVoiceProviderDraft(settings.voice.provider);
+    if (settings?.voice?.model) setVoiceModelDraft(settings.voice.model);
+    if (settings?.voice?.device != null) setVoiceDeviceDraft(settings.voice.device ?? "");
+    if (settings?.journal?.tracker_place != null) setTrackerPlaceDraft(settings.journal.tracker_place ?? "");
+    if (settings?.pipelines?.retention_days != null) setRetentionDraft(String(settings.pipelines.retention_days));
+    if (settings?.team?.remote != null) setTeamRemoteDraft(settings.team.remote ?? "");
+  }, [settings]);
 
   const handleAddHook = (e: FormEvent) => {
     e.preventDefault();
@@ -313,6 +391,92 @@ export function SettingsCenter({
                     }}
                   />
                 </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Context Window</span>
+                  <SelectMenu
+                    ariaLabel="Context Window"
+                    value={String(settings?.provider?.context_window ?? 0)}
+                    options={[
+                      { value: "0", label: "Model default" },
+                      { value: "32000", label: "32K tokens" },
+                      { value: "128000", label: "128K tokens" },
+                      { value: "200000", label: "200K tokens" },
+                      { value: "1000000", label: "1M tokens" },
+                    ]}
+                    minWidth={230}
+                    onChange={(v) => {
+                      const n = Number(v);
+                      if (!Number.isNaN(n)) onSaveDefaults?.({ context_window: n });
+                    }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Delegate Own Environment</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(settings?.provider?.delegate_own)}
+                    aria-label="Toggle Delegate Own Environment"
+                    className="v2-switch"
+                    onClick={() => onSaveDefaults?.({ delegate_own: !settings?.provider?.delegate_own })}
+                  >
+                    <span className="v2-switch-thumb" />
+                  </button>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Delegate Skip Permissions</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(settings?.provider?.delegate_skip)}
+                    aria-label="Toggle Delegate Skip Permissions"
+                    className="v2-switch"
+                    onClick={() => onSaveDefaults?.({ delegate_skip: !settings?.provider?.delegate_skip })}
+                  >
+                    <span className="v2-switch-thumb" />
+                  </button>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Ollama Server URL</span>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      aria-label="Ollama Server URL"
+                      value={ollamaUrlDraft}
+                      onChange={(e) => setOllamaUrlDraft(e.target.value)}
+                      style={{ width: 190 }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onSaveDefaults?.({ ollama_url: ollamaUrlDraft.trim() })}
+                      style={{ padding: "5px 10px" }}
+                    >
+                      <Save size={12} /> Save
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>API Key ({currentProvider})</span>
+                  <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                    <input
+                      type="password"
+                      aria-label="Provider API Key"
+                      placeholder="sk-… (stored in config.toml [auth])"
+                      value={apiKeyDraft}
+                      onChange={(e) => setApiKeyDraft(e.target.value)}
+                      style={{ width: 190 }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSaveApiKey?.(currentProvider, apiKeyDraft);
+                        setApiKeyDraft("");
+                      }}
+                      style={{ padding: "5px 10px" }}
+                    >
+                      <KeyRound size={12} /> Save Key
+                    </button>
+                  </div>
+                </div>
                 <StatRow label="Config File" value={settings?.config_path ?? "default"} />
               </div>
               <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
@@ -351,7 +515,27 @@ export function SettingsCenter({
                 title="Tools, MCP, Chrome Bridge & Computer Use"
                 subtitle="Inspect built-in tool capabilities, cross-delegate MCP servers, Chrome extension, and native Computer Use."
               />
-              <div className="card" style={{ padding: 18 }}>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <div>
+                    <strong style={{ fontSize: 13.5 }}>Chrome Extension Bridge & MCP Sync</strong>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      Install/reinstall the Native Messaging host or sync MCP servers across delegates (CON-237).
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                    {onSyncMcp && (
+                      <button type="button" onClick={onSyncMcp} aria-label="Sync MCP Servers">
+                        <RefreshCw size={12} /> Sync MCP
+                      </button>
+                    )}
+                    {onInstallChromeBridge && (
+                      <button type="button" className="primary" onClick={onInstallChromeBridge} aria-label="Install Chrome Bridge">
+                        <Download size={12} /> Install Chrome Bridge
+                      </button>
+                    )}
+                  </div>
+                </div>
                 <StatRow
                   label="Chrome Extension Bridge"
                   value={chromeLive.connected === true ? "Connected" : "Disconnected"}
@@ -388,13 +572,36 @@ export function SettingsCenter({
                 )}
               </div>
               {(settings?.tools?.mcp_servers?.length ?? 0) > 0 && (
-                <div className="card" style={{ padding: 18 }}>
-                  <strong style={{ fontSize: 13.5 }}>MCP Servers</strong>
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 10 }}>
-                    {settings?.tools?.mcp_servers?.map((srv) => (
-                      <span key={srv} className="pill mono">{srv}</span>
-                    ))}
-                  </div>
+                <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                  <strong style={{ fontSize: 13.5 }}>MCP Servers ({settings?.tools?.mcp_servers?.length ?? 0})</strong>
+                  {settings?.tools?.mcp_servers?.map((srv) => {
+                    const isOff = (settings?.tools?.mcp_off ?? []).includes(srv);
+                    const enabled = !isOff;
+                    return (
+                      <div
+                        key={srv}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          padding: "7px 0",
+                          borderTop: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <span className="mono" style={{ fontSize: 12.5 }}>{srv}</span>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={enabled}
+                          aria-label={`Toggle MCP server ${srv}`}
+                          className="v2-switch"
+                          onClick={() => onSaveDefaults?.({ mcp_toggle: [srv, !enabled] })}
+                        >
+                          <span className="v2-switch-thumb" />
+                        </button>
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </>
@@ -424,12 +631,54 @@ export function SettingsCenter({
                     }}
                   />
                 </div>
-                <StatRow label="Max Output Tokens" value={settings?.policy?.max_tokens ?? 64000} />
-                <StatRow label="Max Turns per Run" value={settings?.policy?.max_turns ?? "Unlimited"} />
-                <StatRow
-                  label="Max Cost (USD)"
-                  value={settings?.policy?.max_cost_usd != null ? `$${settings.policy.max_cost_usd}` : "Unlimited"}
-                />
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Max Output Tokens</span>
+                  <input
+                    type="number"
+                    aria-label="Max Output Tokens"
+                    value={maxTokensDraft}
+                    onChange={(e) => setMaxTokensDraft(e.target.value)}
+                    style={{ width: 150 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Max Turns per Run (0 = Unlimited)</span>
+                  <input
+                    type="number"
+                    aria-label="Max Turns per Run"
+                    placeholder="Unlimited"
+                    value={maxTurnsDraft}
+                    onChange={(e) => setMaxTurnsDraft(e.target.value)}
+                    style={{ width: 150 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Max Cost USD (0 = Unlimited)</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    aria-label="Max Cost USD"
+                    placeholder="Unlimited"
+                    value={maxCostDraft}
+                    onChange={(e) => setMaxCostDraft(e.target.value)}
+                    style={{ width: 150 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 12 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() =>
+                      onSaveDefaults?.({
+                        max_tokens: Number(maxTokensDraft) || 64000,
+                        max_turns: maxTurnsDraft.trim() ? Number(maxTurnsDraft) : 0,
+                        max_cost_usd: maxCostDraft.trim() ? Number(maxCostDraft) : 0,
+                      })
+                    }
+                  >
+                    <Save size={12} /> Save Policy
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -441,12 +690,52 @@ export function SettingsCenter({
                 subtitle="Auto-compaction threshold and Knowledge Graph / Journal traversal bounds."
               />
               <div className="card" style={{ padding: 18 }}>
-                <StatRow
-                  label="Auto-Compact Threshold"
-                  value={settings?.memory?.compact_at_tokens ?? "70% of context window"}
-                />
-                <StatRow label="Map Max Nodes (CON-114)" value={settings?.memory?.map_max_nodes ?? 200} />
-                <StatRow label="Journal Search Max Linked (CON-118)" value={settings?.memory?.search_max_linked ?? 100} />
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Auto-Compact Threshold (tokens, 0 = 70% default)</span>
+                  <input
+                    type="number"
+                    aria-label="Auto-Compact Threshold"
+                    placeholder="70% default"
+                    value={compactDraft}
+                    onChange={(e) => setCompactDraft(e.target.value)}
+                    style={{ width: 150 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Map Max Nodes (CON-114)</span>
+                  <input
+                    type="number"
+                    aria-label="Map Max Nodes"
+                    value={mapMaxNodesDraft}
+                    onChange={(e) => setMapMaxNodesDraft(e.target.value)}
+                    style={{ width: 150 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Journal Search Max Linked (CON-118)</span>
+                  <input
+                    type="number"
+                    aria-label="Journal Search Max Linked"
+                    value={searchMaxLinkedDraft}
+                    onChange={(e) => setSearchMaxLinkedDraft(e.target.value)}
+                    style={{ width: 150 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", paddingTop: 12 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() =>
+                      onSaveDefaults?.({
+                        compact_at_tokens: compactDraft.trim() ? Number(compactDraft) : 0,
+                        map_max_nodes: Number(mapMaxNodesDraft) || 200,
+                        search_max_linked: Number(searchMaxLinkedDraft) || 100,
+                      })
+                    }
+                  >
+                    <Save size={12} /> Save Memory Limits
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -500,34 +789,153 @@ export function SettingsCenter({
             </>
           )}
 
-          {section === "Callbacks" && (
-            <>
-              <SectionHeading
-                title="Project Callbacks"
-                subtitle="Custom Rust callbacks in .harness/callbacks/<name>/ routed over each session's callback URL."
-              />
-              <div className="card" style={{ padding: 18 }}>
-                {(settings?.callbacks?.project_callbacks?.length ?? 0) === 0 ? (
-                  <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
-                    No custom project callbacks detected{activeProject ? ` in ${activeProject.name}` : ""}.
+          {section === "Callbacks" && (() => {
+            const cbList: ProjectCallbackInfo[] =
+              projectCallbacks.length > 0
+                ? projectCallbacks
+                : (settings?.callbacks?.project_callbacks ?? []).map((n) => ({
+                    name: n,
+                    standing: "unapproved",
+                    subscribed: "no",
+                  }));
+            return (
+              <>
+                <SectionHeading
+                  title="Project Callbacks"
+                  subtitle="Approve (SHA-256 pin) and subscribe to custom Rust callbacks in .harness/callbacks/<name>/ (CON-183)."
+                />
+                <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                  <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <strong style={{ fontSize: 13 }}>Session Callback URL</strong>
+                      <div className="mono" style={{ fontSize: 11.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                        {sessionCallbackUrl || "Attach an active session to view its callback URL"}
+                      </div>
+                    </div>
+                    <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                      {sessionCallbackUrl && (
+                        <button
+                          type="button"
+                          onClick={() => void navigator.clipboard?.writeText(sessionCallbackUrl)}
+                          aria-label="Copy Callback URL"
+                        >
+                          <Copy size={12} /> Copy URL
+                        </button>
+                      )}
+                      {onReloadCallbacks && (
+                        <button type="button" onClick={onReloadCallbacks} aria-label="Reload Callbacks">
+                          <RefreshCw size={12} /> Reload
+                        </button>
+                      )}
+                    </div>
                   </div>
-                ) : (
-                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
-                    {settings?.callbacks?.project_callbacks?.map((cb) => (
-                      <span key={cb} className="pill mono">{cb}</span>
-                    ))}
-                  </div>
-                )}
-              </div>
-            </>
-          )}
+                </div>
+                <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                  <strong style={{ fontSize: 13.5 }}>Project Callbacks ({cbList.length})</strong>
+                  {cbList.length === 0 ? (
+                    <div style={{ fontSize: 13, color: "var(--text-muted)" }}>
+                      No custom project callbacks detected{activeProject ? ` in ${activeProject.name}` : ""}.
+                    </div>
+                  ) : (
+                    cbList.map((cb) => {
+                      const isSub = cb.subscribed === "yes";
+                      const needsApprove = cb.standing !== "approved";
+                      return (
+                        <div
+                          key={cb.name}
+                          style={{
+                            display: "flex",
+                            justifyContent: "space-between",
+                            alignItems: "center",
+                            gap: 10,
+                            padding: "8px 0",
+                            borderTop: "1px solid var(--border-subtle)",
+                          }}
+                        >
+                          <div style={{ minWidth: 0 }}>
+                            <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                              <strong className="mono" style={{ fontSize: 12.5 }}>{cb.name}</strong>
+                              <span className={`pill ${cb.standing === "approved" ? "emerald" : ""}`}>{cb.standing ?? "unapproved"}</span>
+                              <span className="pill">{isSub ? "subscribed" : "off"}</span>
+                            </div>
+                            {cb.description && (
+                              <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 3 }}>
+                                {cb.description}
+                              </div>
+                            )}
+                          </div>
+                          {onToggleCallback && (
+                            <button
+                              type="button"
+                              className={isSub ? "" : "primary"}
+                              aria-label={`${isSub ? "Unsubscribe" : "Approve and subscribe"} ${cb.name}`}
+                              onClick={() => onToggleCallback(cb.name, !isSub, !isSub && needsApprove)}
+                            >
+                              {isSub ? "Unsubscribe" : needsApprove ? "Approve & Subscribe" : "Subscribe"}
+                            </button>
+                          )}
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              </>
+            );
+          })()}
 
           {section === "Telegram" && (
             <>
               <SectionHeading
                 title="Telegram & Failover Mesh"
-                subtitle="Master-Slave fan-out hub role, connected peers, and bound conversations."
+                subtitle="Configure bot credentials, allowed user IDs, and inspect/control Master-Slave fan-out hub."
               />
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Bot Token</span>
+                  <input
+                    type="password"
+                    aria-label="Telegram Bot Token"
+                    placeholder="123456:ABC-DEF… (leave blank to keep)"
+                    value={tgTokenDraft}
+                    onChange={(e) => setTgTokenDraft(e.target.value)}
+                    style={{ width: 260 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Allowed User IDs (comma-separated)</span>
+                  <input
+                    aria-label="Allowed Telegram User IDs"
+                    placeholder="12345678, 87654321"
+                    value={tgUsersDraft}
+                    onChange={(e) => setTgUsersDraft(e.target.value)}
+                    style={{ width: 260 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+                  {onTelegramStepDown && (
+                    <button type="button" onClick={onTelegramStepDown}>
+                      Mesh Step Down
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => {
+                      const users = tgUsersDraft
+                        .split(",")
+                        .map((s) => Number(s.trim()))
+                        .filter((n) => Number.isFinite(n) && n > 0);
+                      onSaveCommsAdmin?.({
+                        telegram_token: tgTokenDraft.trim() || undefined,
+                        telegram_users: users,
+                      });
+                      setTgTokenDraft("");
+                    }}
+                  >
+                    <Save size={12} /> Save Telegram
+                  </button>
+                </div>
+              </div>
               <div className="card" style={{ padding: 18 }}>
                 <StatRow label="Telegram Enabled" value={telegramLive.on === true ? "Yes" : "No"} />
                 <StatRow label="Mesh Role" value={String(telegramLive.role ?? "—")} />
@@ -544,12 +952,57 @@ export function SettingsCenter({
             <>
               <SectionHeading
                 title="Voice Transcription"
-                subtitle="Speech-to-text provider used for Telegram voice notes and voice triggers."
+                subtitle="Configure speech-to-text provider, model, and input device for voice notes."
               />
-              <div className="card" style={{ padding: 18 }}>
-                <StatRow label="Configured" value={settings?.voice?.configured ? "Yes" : "Not configured"} />
-                <StatRow label="Provider" value={settings?.voice?.provider} />
-                <StatRow label="Model" value={settings?.voice?.model} />
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>STT Provider</span>
+                  <SelectMenu
+                    ariaLabel="Voice Provider"
+                    value={voiceProviderDraft}
+                    options={[
+                      { value: "whisper", label: "Local Whisper" },
+                      { value: "openai", label: "OpenAI Whisper API" },
+                      { value: "deepgram", label: "Deepgram" },
+                    ]}
+                    minWidth={220}
+                    onChange={setVoiceProviderDraft}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Model</span>
+                  <input
+                    aria-label="Voice Model"
+                    value={voiceModelDraft}
+                    onChange={(e) => setVoiceModelDraft(e.target.value)}
+                    style={{ width: 220 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Input Device</span>
+                  <input
+                    aria-label="Voice Device"
+                    placeholder="System default"
+                    value={voiceDeviceDraft}
+                    onChange={(e) => setVoiceDeviceDraft(e.target.value)}
+                    style={{ width: 220 }}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() =>
+                      onSaveCommsAdmin?.({
+                        voice_provider: voiceProviderDraft,
+                        voice_model: voiceModelDraft.trim() || "base",
+                        voice_device: voiceDeviceDraft.trim(),
+                      })
+                    }
+                  >
+                    <Save size={12} /> Save Voice
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -558,12 +1011,66 @@ export function SettingsCenter({
             <>
               <SectionHeading
                 title="Multitool Profiles"
-                subtitle="Isolated provider credentials and preferences managed by multitool."
+                subtitle="Create, switch, or delete isolated provider credential profiles (CON-125)."
               />
-              <div className="card" style={{ padding: 18, display: "flex", flexWrap: "wrap", gap: 8 }}>
-                {(settings?.profiles ?? ["default"]).map((p) => (
-                  <span key={p} className="pill mono">{p}</span>
-                ))}
+              <div className="card" style={{ padding: 18, display: "flex", gap: 8, alignItems: "center" }}>
+                <input
+                  aria-label="New profile name"
+                  placeholder="e.g. work, personal…"
+                  value={newProfileName}
+                  onChange={(e) => setNewProfileName(e.target.value)}
+                  style={{ flex: 1 }}
+                />
+                <button
+                  type="button"
+                  className="primary"
+                  onClick={() => {
+                    if (!newProfileName.trim()) return;
+                    onManageProfile?.("add", newProfileName.trim());
+                    setNewProfileName("");
+                  }}
+                >
+                  <Plus size={13} /> Add Profile
+                </button>
+              </div>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                {(settings?.profiles ?? ["default"]).map((p) => {
+                  const isActive = (settings?.active_profile ?? "default") === p;
+                  return (
+                    <div
+                      key={p}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        padding: "7px 0",
+                        borderBottom: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <span className="mono" style={{ fontWeight: 600 }}>{p}</span>
+                        {isActive && <span className="pill emerald">active</span>}
+                      </div>
+                      <div style={{ display: "flex", gap: 6 }}>
+                        {!isActive && (
+                          <button type="button" onClick={() => onManageProfile?.("use", p)}>
+                            Use
+                          </button>
+                        )}
+                        {p !== "default" && (
+                          <button
+                            type="button"
+                            aria-label={`Delete profile ${p}`}
+                            onClick={() => onManageProfile?.("delete", p)}
+                            style={{ border: "none", background: "transparent", color: "var(--text-muted)" }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </>
           )}
@@ -597,8 +1104,44 @@ export function SettingsCenter({
             <>
               <SectionHeading
                 title="Behaviour"
-                subtitle="Message Hooks & Protocols — Configure pre/post message hooks and agent execution protocols."
+                subtitle="Session exit rules (CON-181), persistent Message Hooks, and behavioral protocols."
               />
+
+              {/* Session Exit & Loss Rules (CON-181) */}
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                <strong style={{ fontSize: 13.5 }}>Session Lifecycle (CON-181)</strong>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid var(--border-subtle)" }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>On Exit</span>
+                  <SelectMenu
+                    ariaLabel="On Exit Behaviour"
+                    value={settings?.behaviour?.on_exit ?? "ask"}
+                    options={[
+                      { value: "ask", label: "Ask every time" },
+                      { value: "stop", label: "Stop the agent" },
+                      { value: "finish-command", label: "Finish current command" },
+                      { value: "finish-work", label: "Let it finish its work" },
+                      { value: "keep", label: "Keep running in daemon" },
+                    ]}
+                    minWidth={220}
+                    onChange={(v) => onSaveCommsAdmin?.({ on_exit: v })}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0" }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>On Accidental Loss</span>
+                  <SelectMenu
+                    ariaLabel="On Loss Behaviour"
+                    value={settings?.behaviour?.on_loss ?? "finish-work"}
+                    options={[
+                      { value: "stop", label: "Stop the agent" },
+                      { value: "finish-command", label: "Finish current command" },
+                      { value: "finish-work", label: "Let it finish its work" },
+                      { value: "keep", label: "Keep running in daemon" },
+                    ]}
+                    minWidth={220}
+                    onChange={(v) => onSaveCommsAdmin?.({ on_loss: v })}
+                  />
+                </div>
+              </div>
 
               {/* Add Message Hook Card */}
               <form
@@ -673,7 +1216,7 @@ export function SettingsCenter({
                 ) : (
                   hooks.map((h) => {
                     const key = `${h.scope}-${h.name}`;
-                    const checked = !disabledHooks[key];
+                    const checked = h.enabled !== undefined ? h.enabled : !disabledHooks[key];
                     return (
                       <div
                         key={key}
@@ -705,7 +1248,10 @@ export function SettingsCenter({
                             aria-checked={checked}
                             aria-label={`Toggle hook ${h.name}`}
                             className="v2-switch"
-                            onClick={() => setDisabledHooks((prev) => ({ ...prev, [key]: checked }))}
+                            onClick={() => {
+                              setDisabledHooks((prev) => ({ ...prev, [key]: checked }));
+                              onToggleHook?.(h.name, h.scope, !checked);
+                            }}
                           >
                             <span className="v2-switch-thumb" />
                           </button>
@@ -752,9 +1298,13 @@ export function SettingsCenter({
                           </div>
                         )}
                       </div>
-                      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
-                        <span className="pill">protocol</span>
+                      <div style={{ display: "flex", gap: 6, flexShrink: 0, alignItems: "center" }}>
                         {p.source && <span className="pill">{p.source}</span>}
+                        {onBindProtocol && p.name && (
+                          <button type="button" onClick={() => onBindProtocol(p.name!)} style={{ padding: "3px 9px", fontSize: 11.5 }}>
+                            Bind
+                          </button>
+                        )}
                       </div>
                     </div>
                   ))
@@ -766,13 +1316,58 @@ export function SettingsCenter({
           {section === "Journal" && (
             <>
               <SectionHeading
-                title="Journal Storage & Adapters"
-                subtitle="Pluggable SQLite and external issue-tracker storage configuration."
+                title="Journal Storage & Issue Trackers"
+                subtitle="Configure SQLite/Postgres storage backend (CON-231) and external issue tracker sync (ADR 0028)."
               />
-              <div className="card" style={{ padding: 18 }}>
-                <StatRow label="Storage Backend" value={settings?.journal?.backend ?? "sqlite"} />
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Storage Backend</span>
+                  <SelectMenu
+                    ariaLabel="Journal Storage Backend"
+                    value={settings?.journal?.backend ?? "sqlite"}
+                    options={[
+                      { value: "sqlite", label: "SQLite (.harness/journal.sqlite)" },
+                      { value: "postgres", label: "PostgreSQL (CON-231)" },
+                    ]}
+                    minWidth={230}
+                    onChange={(v) => onSaveCommsAdmin?.({ journal_backend: v })}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>External Issue Tracker</span>
+                  <SelectMenu
+                    ariaLabel="Journal Issue Tracker"
+                    value={settings?.journal?.tracker ?? "none"}
+                    options={[
+                      { value: "none", label: "None (local journal only)" },
+                      { value: "github", label: "GitHub Issues" },
+                      { value: "clickup", label: "ClickUp" },
+                      { value: "asana", label: "Asana" },
+                      { value: "jira", label: "Atlassian Jira Cloud" },
+                    ]}
+                    minWidth={230}
+                    onChange={(v) => onSaveCommsAdmin?.({ journal_tracker: v })}
+                  />
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Tracker Place (owner/repo or workspace)</span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      aria-label="Tracker Place"
+                      placeholder="owner/repo"
+                      value={trackerPlaceDraft}
+                      onChange={(e) => setTrackerPlaceDraft(e.target.value)}
+                      style={{ width: 180 }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onSaveCommsAdmin?.({ journal_tracker_place: trackerPlaceDraft.trim(), journal_tracker_enabled: true })}
+                    >
+                      <Save size={12} /> Save
+                    </button>
+                  </div>
+                </div>
                 <StatRow label=".harness/journal.sqlite" value={settings?.journal?.has_sqlite ? "Present" : "Not present"} />
-                <StatRow label=".harness/journal.toml" value={settings?.journal?.has_config ? "Present" : "Default"} />
               </div>
             </>
           )}
@@ -781,9 +1376,22 @@ export function SettingsCenter({
             <>
               <SectionHeading
                 title="Conversations & Sessions"
-                subtitle="Loaded workspace conversations and live daemon window telemetry."
+                subtitle="Import/export .zip conversation archives (CON-171) and inspect live daemon windows."
               />
-              <div className="card" style={{ padding: 18 }}>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+                  <div>
+                    <strong style={{ fontSize: 13.5 }}>Chat Archive (.zip)</strong>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      Import a conversation exported by multitool or Ultimatool into this project.
+                    </div>
+                  </div>
+                  {onImportZip && (
+                    <button type="button" className="primary" onClick={onImportZip} aria-label="Import Chat ZIP">
+                      <Download size={12} /> Import .zip
+                    </button>
+                  )}
+                </div>
                 <StatRow label="Loaded Chats in Sidebar" value={chatsCount} />
                 <StatRow label="Active Daemon Windows" value={settings?.chats?.daemon_windows} />
                 <StatRow label="Currently Running Agents" value={settings?.chats?.daemon_busy} />
@@ -795,10 +1403,35 @@ export function SettingsCenter({
             <>
               <SectionHeading
                 title="Agent Arena & Games"
-                subtitle="Multi-agent games hosted by multitool-daemon over MCP game tools."
+                subtitle="Enable or disable multi-agent games hosted by multitool-daemon (ADR 0029)."
               />
-              <div className="card" style={{ padding: 18, fontSize: 13, color: "var(--text-secondary)" }}>
-                Multi-agent games (e.g. Texas Hold&apos;em) are hosted by <code>multitool-daemon</code> when agents join a table via MCP game tools.
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid var(--border-subtle)" }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Enable Agent Games</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(settings?.games?.enabled)}
+                    aria-label="Toggle Agent Games"
+                    className="v2-switch"
+                    onClick={() => onSaveCommsAdmin?.({ games_enabled: !settings?.games?.enabled })}
+                  >
+                    <span className="v2-switch-thumb" />
+                  </button>
+                </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0" }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Texas Hold&apos;em Tables</span>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={settings?.games?.texas_holdem !== false}
+                    aria-label="Toggle Texas Holdem"
+                    className="v2-switch"
+                    onClick={() => onSaveCommsAdmin?.({ games_texas_holdem: !(settings?.games?.texas_holdem !== false) })}
+                  >
+                    <span className="v2-switch-thumb" />
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -807,9 +1440,27 @@ export function SettingsCenter({
             <>
               <SectionHeading
                 title="Pipelines, Verifier Gate & Monitors"
-                subtitle="Active Plan/Debug pipelines, A2A verifier gate status, and daemon-hosted monitors."
+                subtitle="Manage PASM retention, Verifier Gate status, and live daemon-hosted monitors."
               />
-              <div className="card" style={{ padding: 18 }}>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderBottom: "1px solid var(--border-subtle)" }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Closed PASM Run Retention (days)</span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      type="number"
+                      aria-label="PASM Retention Days"
+                      value={retentionDraft}
+                      onChange={(e) => setRetentionDraft(e.target.value)}
+                      style={{ width: 90 }}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => onSaveCommsAdmin?.({ pipeline_retention_days: Number(retentionDraft) || 14 })}
+                    >
+                      <Save size={12} /> Save
+                    </button>
+                  </div>
+                </div>
                 <StatRow label="Step-Debug Windows" value={settings?.pipelines?.step_debug_windows} />
                 <StatRow
                   label="Verifier Gate"
@@ -819,7 +1470,103 @@ export function SettingsCenter({
                       : "Idle"
                   }
                 />
-                <StatRow label="Active Daemon Monitors" value={monitors.length} />
+              </div>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                <strong style={{ fontSize: 13.5 }}>Active Daemon Monitors ({monitors.length})</strong>
+                {monitors.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: "var(--text-muted)" }}>No active monitors running.</div>
+                ) : (
+                  monitors.map((m, idx) => (
+                    <div key={m.id || idx} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "7px 0", borderTop: "1px solid var(--border-subtle)" }}>
+                      <div>
+                        <span className="mono" style={{ fontWeight: 600, fontSize: 12.5 }}>{m.name || m.id}</span>
+                        {m.description && <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>{m.description}</div>}
+                      </div>
+                      {m.id && onStopMonitor && (
+                        <button type="button" className="danger" onClick={() => onStopMonitor(m.id!)}>
+                          Stop
+                        </button>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </>
+          )}
+
+          {section === "Team" && (
+            <>
+              <SectionHeading
+                title="Team Collaboration (CON-225)"
+                subtitle="Configure shared team remote and project team members in .harness/team.toml."
+              />
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Team Git Remote</span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      aria-label="Team Remote URL"
+                      placeholder="git@github.com:org/team.git"
+                      value={teamRemoteDraft}
+                      onChange={(e) => setTeamRemoteDraft(e.target.value)}
+                      style={{ width: 240 }}
+                    />
+                    <button
+                      type="button"
+                      className="primary"
+                      onClick={() => onManageTeam?.("set_remote", { remote: teamRemoteDraft.trim() })}
+                    >
+                      <Save size={12} /> Save
+                    </button>
+                  </div>
+                </div>
+              </div>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <strong style={{ fontSize: 13.5 }}>Team Members ({settings?.team?.members?.length ?? 0})</strong>
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <input
+                    aria-label="New team member name"
+                    placeholder="member handle"
+                    value={teamMemberDraft}
+                    onChange={(e) => setTeamMemberDraft(e.target.value)}
+                    style={{ flex: 1 }}
+                  />
+                  <label style={{ display: "inline-flex", alignItems: "center", gap: 5, fontSize: 12, color: "var(--text-secondary)" }}>
+                    <input
+                      type="checkbox"
+                      checked={teamMemberAdmin}
+                      onChange={(e) => setTeamMemberAdmin(e.target.checked)}
+                    />
+                    Admin
+                  </label>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => {
+                      if (!teamMemberDraft.trim()) return;
+                      onManageTeam?.("add_member", { name: teamMemberDraft.trim(), admin: teamMemberAdmin });
+                      setTeamMemberDraft("");
+                    }}
+                  >
+                    <Plus size={12} /> Add
+                  </button>
+                </div>
+                {(settings?.team?.members ?? []).map((m) => (
+                  <div key={m.name} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "6px 0", borderTop: "1px solid var(--border-subtle)" }}>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <span className="mono" style={{ fontWeight: 600 }}>{m.name}</span>
+                      {m.admin && <span className="pill emerald">admin</span>}
+                    </div>
+                    <button
+                      type="button"
+                      aria-label={`Remove team member ${m.name}`}
+                      onClick={() => onManageTeam?.("remove_member", { name: m.name })}
+                      style={{ border: "none", background: "transparent", color: "var(--text-muted)" }}
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
+                ))}
               </div>
             </>
           )}

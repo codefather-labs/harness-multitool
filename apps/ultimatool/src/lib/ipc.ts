@@ -565,7 +565,15 @@ export async function chatPollEvents(
 
 export interface SettingsSnapshot {
   config_path?: string | null;
-  provider?: { provider?: string; model?: string; prompt_load?: string };
+  provider?: {
+    provider?: string;
+    model?: string;
+    prompt_load?: string;
+    ollama_url?: string;
+    context_window?: number | null;
+    delegate_own?: boolean;
+    delegate_skip?: boolean;
+  };
   tools?: {
     enabled?: string[];
     mcp_servers?: string[];
@@ -598,16 +606,33 @@ export interface SettingsSnapshot {
     configured?: boolean;
     node?: string;
     role?: string;
+    allowed_users?: number[];
   };
-  voice?: { configured?: boolean; provider?: string | null; model?: string | null };
+  voice?: { configured?: boolean; provider?: string | null; model?: string | null; device?: string | null };
   profiles?: string[];
-  behaviour?: { protocols?: Array<{ name?: string; source?: string; summary?: string }>; prompt_load?: string };
-  journal?: { backend?: string; has_sqlite?: boolean; has_config?: boolean };
+  active_profile?: string;
+  behaviour?: {
+    protocols?: Array<{ name?: string; source?: string; summary?: string }>;
+    prompt_load?: string;
+    on_exit?: string;
+    on_loss?: string;
+  };
+  journal?: {
+    backend?: string;
+    has_sqlite?: boolean;
+    has_config?: boolean;
+    tracker?: string;
+    tracker_place?: string;
+    tracker_enabled?: boolean;
+  };
+  games?: { enabled?: boolean; texas_holdem?: boolean };
+  team?: { remote?: string; members?: Array<{ name: string; admin: boolean }> };
   chats?: { daemon_windows?: number; daemon_busy?: number };
   pipelines?: {
     step_debug_windows?: number;
     verifier_gate?: VerifierGateStatus;
     monitors?: Array<{ id?: string; name?: string; description?: string; status?: string }>;
+    retention_days?: number;
   };
 }
 
@@ -620,6 +645,285 @@ export interface SettingsDefaultsPatch {
   model?: string;
   prompt_load?: string;
   plan_first?: string;
+  ollama_url?: string;
+  context_window?: number;
+  delegate_own?: boolean;
+  delegate_skip?: boolean;
+  max_tokens?: number;
+  max_turns?: number;
+  max_cost_usd?: number;
+  compact_at_tokens?: number;
+  map_max_nodes?: number;
+  search_max_linked?: number;
+  mcp_toggle?: [string, boolean];
+}
+
+export interface ProjectCallbackInfo {
+  name: string;
+  description?: string;
+  types?: string[];
+  standing?: string;
+  subscribed?: string;
+  problem?: string | null;
+  handler?: string;
+}
+
+export async function saveProviderApiKey(
+  ctx: BridgeContext,
+  provider: string,
+  key: string
+): Promise<{ ok: boolean; settings?: SettingsSnapshot }> {
+  const raw = await invokeBridge<{ ok?: boolean; settings?: SettingsSnapshot }>("save_provider_api_key", {
+    ctx,
+    provider,
+    key,
+  });
+  return { ok: Boolean(raw?.ok), settings: raw?.settings };
+}
+
+export async function syncMcpServers(
+  ctx: BridgeContext
+): Promise<{ ok: boolean; synced: number; total: number; settings?: SettingsSnapshot }> {
+  const raw = await invokeBridge<{ ok?: boolean; synced?: number; total?: number; settings?: SettingsSnapshot }>(
+    "sync_mcp_servers",
+    { ctx }
+  );
+  return {
+    ok: Boolean(raw?.ok),
+    synced: Number(raw?.synced ?? 0),
+    total: Number(raw?.total ?? 0),
+    settings: raw?.settings,
+  };
+}
+
+export async function installChromeBridge(
+  ctx: BridgeContext
+): Promise<{ ok: boolean; message: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; message?: string }>("install_chrome_bridge", { ctx });
+  return {
+    ok: Boolean(raw?.ok),
+    message: raw?.message ?? "Chrome bridge install invoked.",
+  };
+}
+
+export async function fetchProjectCallbacks(
+  ctx: BridgeContext,
+  tabId?: number
+): Promise<{ callbacks: ProjectCallbackInfo[]; url?: string | null }> {
+  const raw = await invokeBridge<{ callbacks?: ProjectCallbackInfo[]; url?: string | null }>(
+    "project_callbacks_list",
+    { ctx, tabId }
+  );
+  return {
+    callbacks: Array.isArray(raw?.callbacks) ? raw.callbacks : [],
+    url: raw?.url ?? null,
+  };
+}
+
+export async function approveAndSubscribeCallback(
+  ctx: BridgeContext,
+  tabId: number,
+  name: string,
+  on: boolean,
+  approve: boolean
+): Promise<boolean> {
+  const raw = await invokeBridge<Record<string, unknown>>("callback_approve_and_subscribe", {
+    ctx,
+    tabId,
+    name,
+    on,
+    approve,
+  });
+  return Boolean(raw && !raw.error);
+}
+
+export async function reloadProjectCallbacks(
+  ctx: BridgeContext
+): Promise<{ callbacks: ProjectCallbackInfo[]; url?: string | null }> {
+  const raw = await invokeBridge<{ callbacks?: ProjectCallbackInfo[]; url?: string | null }>(
+    "reload_callbacks",
+    { ctx }
+  );
+  return {
+    callbacks: Array.isArray(raw?.callbacks) ? raw.callbacks : [],
+    url: raw?.url ?? null,
+  };
+}
+
+export interface CommsAdminSettingsPatch {
+  telegram_token?: string;
+  telegram_users?: number[];
+  voice_provider?: string;
+  voice_model?: string;
+  voice_device?: string;
+  on_exit?: string;
+  on_loss?: string;
+  games_enabled?: boolean;
+  games_texas_holdem?: boolean;
+  pipeline_retention_days?: number;
+  journal_backend?: string;
+  journal_tracker?: string;
+  journal_tracker_place?: string;
+  journal_tracker_enabled?: boolean;
+}
+
+export async function toggleHookBridge(
+  ctx: BridgeContext,
+  name: string,
+  scope: HookScope,
+  enabled: boolean
+): Promise<MessageHookItem[] | null> {
+  const raw = await invokeBridge<{ hooks?: MessageHookItem[] }>("hooks_toggle", {
+    ctx,
+    name,
+    scope,
+    enabled,
+  });
+  return Array.isArray(raw?.hooks) ? raw.hooks : null;
+}
+
+export async function saveCommsAdminSettings(
+  ctx: BridgeContext,
+  patch: CommsAdminSettingsPatch
+): Promise<SettingsSnapshot | null> {
+  return invokeBridge<SettingsSnapshot>("save_comms_admin_settings", { ctx, patch });
+}
+
+export async function telegramMeshStepDown(ctx: BridgeContext): Promise<boolean> {
+  const raw = await invokeBridge<Record<string, unknown>>("telegram_mesh_step_down", { ctx });
+  return Boolean(raw && !raw.error);
+}
+
+export async function manageProfile(
+  ctx: BridgeContext,
+  action: "add" | "delete" | "use",
+  name: string
+): Promise<{ ok: boolean; settings?: SettingsSnapshot }> {
+  const raw = await invokeBridge<{ ok?: boolean; settings?: SettingsSnapshot }>("profile_manage", {
+    ctx,
+    action,
+    name,
+  });
+  return { ok: Boolean(raw?.ok), settings: raw?.settings };
+}
+
+export async function manageTeam(
+  ctx: BridgeContext,
+  action: "get" | "add_member" | "remove_member" | "set_remote",
+  opts?: { name?: string; admin?: boolean; remote?: string }
+): Promise<{ ok: boolean; settings?: SettingsSnapshot }> {
+  const raw = await invokeBridge<{ ok?: boolean; settings?: SettingsSnapshot }>("team_manage", {
+    ctx,
+    action,
+    name: opts?.name ?? null,
+    admin: opts?.admin ?? false,
+    remote: opts?.remote ?? null,
+  });
+  return { ok: Boolean(raw?.ok), settings: raw?.settings };
+}
+
+export async function setWindowFullscreen(fullscreen: boolean): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke("set_window_fullscreen", { fullscreen });
+  } catch {
+    // ignore in non-desktop environments
+  }
+}
+
+export interface ChatEditCard {
+  index: number;
+  role: string;
+  summary: string;
+  seqs: number[];
+}
+
+export interface OrchestraRoom {
+  id: string;
+  topic?: string;
+  members?: string[];
+}
+
+export interface RoomMessage {
+  from?: string;
+  text: string;
+  at_ms?: number;
+}
+
+export async function chatDumpZip(
+  ctx: BridgeContext,
+  sessionId: string
+): Promise<{ ok: boolean; path?: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; path?: string }>("chat_dump_zip", { ctx, sessionId });
+  return { ok: Boolean(raw?.ok), path: raw?.path };
+}
+
+export async function pickChatZip(): Promise<string | null> {
+  return invokeBridge<string | null>("pick_chat_zip", {});
+}
+
+export async function chatLoadZip(
+  ctx: BridgeContext,
+  zipPath: string
+): Promise<{ ok: boolean; session_id?: string; title?: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; session_id?: string; title?: string }>("chat_load_zip", {
+    ctx,
+    zipPath,
+  });
+  return { ok: Boolean(raw?.ok), session_id: raw?.session_id, title: raw?.title };
+}
+
+export async function fetchChatEditCards(
+  ctx: BridgeContext,
+  sessionId: string
+): Promise<ChatEditCard[]> {
+  const raw = await invokeBridge<{ cards?: ChatEditCard[] }>("chat_edit_cards", { ctx, sessionId });
+  return Array.isArray(raw?.cards) ? raw.cards : [];
+}
+
+export async function saveChatEdit(
+  ctx: BridgeContext,
+  sessionId: string,
+  name: string,
+  deletedIndices: number[]
+): Promise<{ ok: boolean; session_id?: string; title?: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; session_id?: string; title?: string }>("chat_edit_save", {
+    ctx,
+    sessionId,
+    name,
+    deletedIndices,
+  });
+  return { ok: Boolean(raw?.ok), session_id: raw?.session_id, title: raw?.title };
+}
+
+export async function leaveSession(
+  ctx: BridgeContext,
+  tabId: number,
+  mode: string,
+  remember: boolean
+): Promise<boolean> {
+  const raw = await invokeBridge<{ ok?: boolean }>("session_leave", { ctx, tabId, mode, remember });
+  return Boolean(raw?.ok);
+}
+
+export async function fetchRoomsList(ctx: BridgeContext): Promise<OrchestraRoom[]> {
+  const raw = await invokeBridge<{ rooms?: OrchestraRoom[] }>("rooms_list", { ctx });
+  return Array.isArray(raw?.rooms) ? raw.rooms : [];
+}
+
+export async function readRoom(ctx: BridgeContext, roomId: string): Promise<RoomMessage[]> {
+  const raw = await invokeBridge<{ messages?: RoomMessage[] }>("room_read", { ctx, roomId });
+  return Array.isArray(raw?.messages) ? raw.messages : [];
+}
+
+export async function postRoomMessage(ctx: BridgeContext, roomId: string, text: string): Promise<boolean> {
+  const raw = await invokeBridge<Record<string, unknown>>("room_post", { ctx, roomId, text });
+  return Boolean(raw && !raw.error);
+}
+
+export async function closeRoom(ctx: BridgeContext, roomId: string, summary: string): Promise<boolean> {
+  const raw = await invokeBridge<Record<string, unknown>>("room_close", { ctx, roomId, summary });
+  return Boolean(raw && !raw.error);
 }
 
 export async function saveSettingsDefaults(
@@ -963,6 +1267,49 @@ export async function notifyRelaunchCallback(
     text,
   });
   return Boolean(raw?.ok);
+}
+
+export interface SkillItem {
+  name: string;
+  scope: "project" | "user" | string;
+  description: string;
+  path: string;
+}
+
+export async function stopMonitor(dataDir: string, id: string): Promise<boolean> {
+  if (!dataDir || !id.trim()) return false;
+  const raw = await invokeBridge<Record<string, unknown> | null>("monitor_stop", { dataDir, id });
+  return Boolean(raw && !raw.error);
+}
+
+export async function fetchSkillsList(ctx: BridgeContext): Promise<SkillItem[]> {
+  const raw = await invokeBridge<{ skills?: SkillItem[] }>("skills_list", { ctx });
+  return Array.isArray(raw?.skills) ? raw.skills : [];
+}
+
+export async function initProjectScaffold(
+  ctx: BridgeContext
+): Promise<{ ok: boolean; created: string[]; error?: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; created?: string[]; error?: string }>("project_init", { ctx });
+  return {
+    ok: Boolean(raw?.ok),
+    created: Array.isArray(raw?.created) ? raw.created : [],
+    error: raw?.error,
+  };
+}
+
+export async function sendSessionControl(
+  ctx: BridgeContext,
+  tabId: number,
+  op: string,
+  payload: Record<string, unknown> = {}
+): Promise<Record<string, unknown> | null> {
+  return invokeBridge<Record<string, unknown>>("session_control_op", {
+    ctx,
+    tabId,
+    op,
+    payload,
+  });
 }
 
 let nextLocalTabId = 1;

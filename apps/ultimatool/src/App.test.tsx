@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import App from "./App";
 
@@ -1136,7 +1136,9 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     // Open proj-alpha -> auto-collapses sidebar on session open; expand to pick Alpha second chat
     fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
     expect(await screen.findByText(/Messages for alpha-1/i)).toBeInTheDocument();
-    expect(screen.queryByTestId("chats-sidebar")).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByTestId("chats-sidebar")).not.toBeInTheDocument();
+    });
 
     fireEvent.click(screen.getByRole("button", { name: /Toggle chats sidebar/i }));
     // Click Alpha second chat in sidebar -> opens in a new tab AND auto-collapses the sidebar!
@@ -1396,6 +1398,232 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.click(screen.getByRole("option", { name: /agy \(Antigravity\)/i }));
     await waitFor(() => {
       expect(savedPatches.some((p) => p.provider === "agy")).toBe(true);
+    });
+  });
+
+  it("shows slash command autocomplete and dispatches /plan, /monitors, /clear and /settings (journal#2950)", async () => {
+    render(<App />);
+    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+
+    // Typing `/` opens slash autocomplete menu
+    fireEvent.change(composer, { target: { value: "/pl" } });
+    const slashMenu = await screen.findByTestId("slash-menu");
+    expect(slashMenu.textContent).toContain("/plan");
+
+    // Submitting `/plan` toggles Plan Mode and appends system confirmation card
+    fireEvent.change(composer, { target: { value: "/plan" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await screen.findByText(/Planning Pipeline enabled/i);
+    expect(screen.getByTestId("plan-mode-toggle").textContent).toMatch(/Plan Mode/i);
+
+    // Submitting `/monitors` lists monitors
+    fireEvent.change(composer, { target: { value: "/monitors" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await screen.findByText(/No active daemon-hosted monitors/i);
+
+    // Submitting `/clear` clears visible transcript
+    fireEvent.change(composer, { target: { value: "/clear" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await waitFor(() => {
+      expect(screen.queryByText(/No active daemon-hosted monitors/i)).toBeNull();
+    });
+
+    // Submitting `/settings` navigates to Settings Control Center
+    fireEvent.change(composer, { target: { value: "/settings" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await screen.findByText(/Provider & Models/i);
+  });
+
+  it("supports interactive Core Settings (Policy/Memory limits, MCP toggle, Sync MCP, Chrome Bridge, Callbacks, journal#2951)", async () => {
+    const calls: string[] = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push(String(cmd));
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 555 };
+        case "settings_snapshot":
+          return {
+            config_path: "/home/dev/.config/harness-multitool/config.toml",
+            provider: { provider: "agy", model: "gemini-4-neon-medium", prompt_load: "medium", ollama_url: "http://127.0.0.1:11434", delegate_own: false, delegate_skip: false },
+            tools: { enabled: ["read"], mcp_servers: ["github"], mcp_off: [], chrome: { connected: false }, computer: { available: true } },
+            policy: { plan_first: "remind", max_tokens: 64000 },
+            memory: { map_max_nodes: 200, search_max_linked: 100 },
+            callbacks: { project_callbacks: ["deploy-done"] },
+          };
+        case "save_settings_defaults":
+          return {
+            provider: { provider: "agy", model: "gemini-4-neon-medium", prompt_load: "medium" },
+            tools: { enabled: ["read"], mcp_servers: ["github"], mcp_off: ["github"], chrome: { connected: false }, computer: { available: true } },
+            policy: { plan_first: "remind", max_tokens: (args as { patch?: { max_tokens?: number } })?.patch?.max_tokens ?? 32000 },
+            memory: { map_max_nodes: 350, search_max_linked: 150 },
+          };
+        case "sync_mcp_servers":
+          return { ok: true, synced: 2, total: 3 };
+        case "install_chrome_bridge":
+          return { ok: true, message: "Installed" };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+
+    // Tools: Sync MCP + Install Chrome Bridge + MCP Toggle
+    fireEvent.click(screen.getByRole("button", { name: /^Tools$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Sync MCP Servers/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Install Chrome Bridge/i }));
+    fireEvent.click(screen.getByRole("switch", { name: /Toggle MCP server github/i }));
+
+    // Policy: Edit Max Output Tokens and save
+    fireEvent.click(screen.getByRole("button", { name: /^Policy$/i }));
+    fireEvent.change(await screen.findByLabelText("Max Output Tokens"), { target: { value: "32000" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Policy/i }));
+
+    // Memory: Edit Map Max Nodes and save
+    fireEvent.click(screen.getByRole("button", { name: /^Memory$/i }));
+    fireEvent.change(await screen.findByLabelText("Map Max Nodes"), { target: { value: "350" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Memory Limits/i }));
+
+    await waitFor(() => {
+      expect(calls).toContain("sync_mcp_servers");
+      expect(calls).toContain("install_chrome_bridge");
+      expect(calls).toContain("save_settings_defaults");
+    });
+  });
+
+  it("supports all 17 Settings sections including Team, Games, Profiles and persisted Behaviour controls (journal#2952)", async () => {
+    const calls: string[] = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 777 };
+        case "settings_snapshot":
+          return {
+            provider: { provider: "agy", model: "gemini-4-neon-medium", prompt_load: "medium" },
+            behaviour: { on_exit: "ask", on_loss: "finish-work", protocols: [] },
+            games: { enabled: false, texas_holdem: true },
+            profiles: ["default"],
+            active_profile: "default",
+            team: { remote: "", members: [] },
+          };
+        case "save_comms_admin_settings":
+          return {
+            games: { enabled: true, texas_holdem: true },
+            behaviour: { on_exit: "finish-work", on_loss: "finish-work" },
+          };
+        case "profile_manage":
+          return { ok: true, settings: { profiles: ["default", "work"], active_profile: "default" } };
+        case "team_manage":
+          return { ok: true, settings: { team: { remote: "", members: [{ name: "alice", admin: true }] } } };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+
+    // Games toggle (scoped to Settings sidebar since Games is also in Activity Rail)
+    const settingsNav = screen.getByLabelText("Settings sections");
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Games$/i }));
+    fireEvent.click(await screen.findByRole("switch", { name: /Toggle Agent Games/i }));
+
+    // Profiles add
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Profiles$/i }));
+    fireEvent.change(await screen.findByLabelText("New profile name"), { target: { value: "work" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add Profile/i }));
+
+    // Team (17th section) add member
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Team$/i }));
+    fireEvent.change(await screen.findByLabelText("New team member name"), { target: { value: "alice" } });
+    fireEvent.click(screen.getByRole("button", { name: /^Add$/i }));
+
+    await waitFor(() => {
+      expect(calls).toContain("save_comms_admin_settings");
+      expect(calls).toContain("profile_manage");
+      expect(calls).toContain("team_manage");
+    });
+  });
+
+  it("supports LeaveView, Rooms (R), and fullscreen Zen Mode showing only the latest message + PinnedPlanBar (journal#2953 & journal#2957)", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push({ cmd, args });
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 888 };
+        case "rooms_list":
+          return { rooms: [{ id: "room-1", topic: "Architecture" }] };
+        case "room_read":
+          return { messages: [{ from: "coder", text: "Ready to sync" }] };
+        case "room_post":
+          return { ok: true };
+        case "session_leave":
+          return { ok: true };
+        case "set_window_fullscreen":
+          return null;
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+
+    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+    // Populate 2 system cards so we can verify Zen Mode shows ONLY the latest one
+    fireEvent.change(composer, { target: { value: "/plan" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await screen.findByText(/Planning Pipeline enabled/i);
+
+    fireEvent.change(composer, { target: { value: "/monitors" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await screen.findByText(/No active daemon-hosted monitors/i);
+
+    // Enter Zen Mode via button -> true OS fullscreen, hides titlebar/rail, shows ONLY latest message
+    fireEvent.click(screen.getByTestId("zen-mode-trigger"));
+    await screen.findByTestId("zen-exit-btn");
+    expect(screen.queryByText(/Planning Pipeline enabled/i)).toBeNull();
+    expect(screen.getByText(/No active daemon-hosted monitors/i)).toBeInTheDocument();
+    expect(calls.some((c) => c.cmd === "set_window_fullscreen" && c.args?.fullscreen === true)).toBe(true);
+
+    // Exit Zen Mode
+    fireEvent.click(screen.getByTestId("zen-exit-btn"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("zen-exit-btn")).toBeNull();
+    });
+    expect(calls.some((c) => c.cmd === "set_window_fullscreen" && c.args?.fullscreen === false)).toBe(true);
+
+    // Open Orchestra Rooms (R) modal & post message
+    fireEvent.click(screen.getByRole("button", { name: /Orchestra Rooms/i }));
+    const roomsModal = await screen.findByTestId("rooms-modal");
+    fireEvent.change(await screen.findByLabelText("Room message"), { target: { value: "Hello room" } });
+    fireEvent.click(within(roomsModal).getByRole("button", { name: /^Send$/i }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.cmd === "room_post")).toBe(true);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Close rooms modal/i }));
+
+    // Trigger LeaveView via /exit
+    fireEvent.change(composer, { target: { value: "/exit" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await screen.findByTestId("leave-modal");
+    fireEvent.click(screen.getByRole("button", { name: /^Leave$/i }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.cmd === "session_leave")).toBe(true);
     });
   });
 });

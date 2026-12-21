@@ -372,12 +372,26 @@ pub fn project_map_preview(ctx: &BridgeContext, map_id: u64) -> Value {
 }
 
 /// Lists all active behavioral-protocol and text-instruction message hooks (CON-242).
+fn disabled_hooks_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("disabled_hooks.json")
+}
+
+fn load_disabled_hooks(data_dir: &Path) -> std::collections::HashSet<String> {
+    std::fs::read_to_string(disabled_hooks_path(data_dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .map(|v| v.into_iter().collect())
+        .unwrap_or_default()
+}
+
 pub fn hooks_list(ctx: &BridgeContext) -> Value {
     let places = hook_places(ctx);
+    let disabled = load_disabled_hooks(&ctx.data_dir);
     let items: Vec<Value> = places
         .load_all()
         .into_iter()
         .map(|(scope, h)| {
+            let key = format!("{}:{}", scope.as_str(), h.name);
             json!({
                 "name": h.name,
                 "scope": scope.as_str(),
@@ -385,10 +399,33 @@ pub fn hooks_list(ctx: &BridgeContext) -> Value {
                 "protocol": h.protocol,
                 "text": h.text,
                 "continue_turn": h.continue_turn,
+                "enabled": !disabled.contains(&key),
             })
         })
         .collect();
     json!({ "hooks": items })
+}
+
+/// Persists enabled/disabled state of a named hook on disk (journal#2952).
+pub fn hooks_toggle(ctx: &BridgeContext, name: &str, scope_raw: &str, enabled: bool) -> Result<Value, String> {
+    let name = validate_name(name)?;
+    let scope = HookScope::parse(scope_raw)?;
+    let key = format!("{}:{}", scope.as_str(), name);
+    let mut disabled = load_disabled_hooks(&ctx.data_dir);
+    if enabled {
+        disabled.remove(&key);
+    } else {
+        disabled.insert(key);
+    }
+    let path = disabled_hooks_path(&ctx.data_dir);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let mut sorted: Vec<String> = disabled.into_iter().collect();
+    sorted.sort();
+    std::fs::write(&path, serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into()))
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(json!({ "ok": true, "hooks": hooks_list(ctx)["hooks"] }))
 }
 
 /// Creates or updates a message hook in `session`, `project`, or `global` scope (CON-242).
@@ -482,6 +519,114 @@ pub fn monitors_list(data_dir: &Path) -> Value {
         return json!({ "monitors": [] });
     };
     client.monitor_list(None).unwrap_or_else(|e| json!({ "monitors": [], "error": e }))
+}
+
+/// Stops an active daemon-hosted background monitor by its ID (CON-235).
+pub fn monitor_stop(data_dir: &Path, id: &str) -> Result<Value, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return Err("monitor id is required".to_string());
+    }
+    let client = Client::find(data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.monitor_stop(trimmed, None)
+}
+
+/// Lists harness skills discovered in `.harness/skills` (project) and `~/.harness/skills` (user).
+pub fn skills_list(ctx: &BridgeContext) -> Value {
+    let mut out: Vec<Value> = Vec::new();
+    let scan_dir = |dir: &Path, scope: &str, out: &mut Vec<Value>| {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            let skill_md = path.join("SKILL.md");
+            if !skill_md.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let raw = std::fs::read_to_string(&skill_md).unwrap_or_default();
+            let mut description = String::new();
+            for line in raw.lines().take(24) {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("description:") {
+                    description = rest.trim().trim_matches('"').trim_matches('\'').to_string();
+                    break;
+                }
+            }
+            if description.is_empty() {
+                description = raw
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty() && !l.starts_with("---") && !l.starts_with('#'))
+                    .unwrap_or("")
+                    .chars()
+                    .take(160)
+                    .collect();
+            }
+            out.push(json!({
+                "name": name,
+                "scope": scope,
+                "description": description,
+                "path": skill_md.to_string_lossy(),
+            }));
+        }
+    };
+
+    scan_dir(&ctx.root.join(".harness").join("skills"), "project", &mut out);
+    if let Ok(home) = std::env::var("HOME") {
+        scan_dir(&PathBuf::from(home).join(".harness").join("skills"), "user", &mut out);
+    }
+    out.sort_by(|a, b| {
+        a["name"]
+            .as_str()
+            .unwrap_or("")
+            .cmp(b["name"].as_str().unwrap_or(""))
+    });
+    json!({ "skills": out })
+}
+
+/// Scaffolds `.harness/` and `docs/` in the project root without overwriting existing files (`/init`).
+pub fn project_init(ctx: &BridgeContext) -> Result<Value, String> {
+    let mut created: Vec<String> = Vec::new();
+    for rel in [".harness", ".harness/skills", ".harness/protocols", ".harness/hooks", "docs"] {
+        let p = ctx.root.join(rel);
+        if !p.exists() {
+            std::fs::create_dir_all(&p)
+                .map_err(|e| format!("failed to create {}: {e}", p.display()))?;
+            created.push(rel.to_string());
+        }
+    }
+    Ok(json!({
+        "ok": true,
+        "root": ctx.root.to_string_lossy(),
+        "created": created,
+    }))
+}
+
+/// Sends a live session control operation (`/plan`, `/stepdebug`, `/nick`, `/protocol`) to the daemon.
+pub fn session_control_op(
+    ctx: &BridgeContext,
+    tab_id: u64,
+    op: &str,
+    payload: Value,
+) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    let mut body = match payload {
+        Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    body.insert("op".into(), json!(op));
+    body.insert("window".into(), json!("ultimatool"));
+    body.insert("tab".into(), json!(tab_id));
+    body.insert("root".into(), json!(ctx.root.to_string_lossy()));
+    if let Some(sid) = ctx.session_id.as_deref() {
+        body.insert("session".into(), json!(sid));
+    }
+    client.conversation_op(&Value::Object(body))
 }
 
 /// Returns the standard `harness-multitool` data directory for the current OS so the desktop
@@ -2162,7 +2307,7 @@ pub fn chat_poll_events(ctx: &BridgeContext, after_seq: u64) -> Value {
 /// (`Provider`, `Tools`, `Policy`, `Memory`, `Router`, `Frontend`, `Callbacks`, `Telegram`,
 /// `Voice`, `Profiles`, `Theme`, `Behaviour`, `Journal`, `Chats`, `Games`, `Pipelines`) with
 /// zero hardcoded mocks.
-/// Patch payload for editing default Provider / Model / Prompt Load / Plan First in Settings (journal#2946).
+/// Patch payload for editing Settings defaults cleanly in `config.toml` (journal#2946, journal#2951).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SettingsDefaultsPatch {
     #[serde(default)]
@@ -2173,6 +2318,28 @@ pub struct SettingsDefaultsPatch {
     pub prompt_load: Option<String>,
     #[serde(default)]
     pub plan_first: Option<String>,
+    #[serde(default)]
+    pub ollama_url: Option<String>,
+    #[serde(default)]
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub delegate_own: Option<bool>,
+    #[serde(default)]
+    pub delegate_skip: Option<bool>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_turns: Option<u64>,
+    #[serde(default)]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub compact_at_tokens: Option<u64>,
+    #[serde(default)]
+    pub map_max_nodes: Option<u64>,
+    #[serde(default)]
+    pub search_max_linked: Option<u64>,
+    #[serde(default)]
+    pub mcp_toggle: Option<(String, bool)>,
 }
 
 /// Safely updates targeted default keys in `config.toml` while preserving all other sections/keys.
@@ -2203,6 +2370,68 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     if let Some(pf) = patch.plan_first.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         target.insert("plan_first".to_string(), toml::Value::String(pf.to_string()));
     }
+    if let Some(url) = patch.ollama_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        target.insert("ollama_url".to_string(), toml::Value::String(url.to_string()));
+    }
+    if let Some(cw) = patch.context_window {
+        target.insert("context_window".to_string(), toml::Value::Integer(cw as i64));
+    }
+    if let Some(own) = patch.delegate_own {
+        target.insert("delegate_own".to_string(), toml::Value::Boolean(own));
+    }
+    if let Some(skip) = patch.delegate_skip {
+        target.insert("delegate_skip".to_string(), toml::Value::Boolean(skip));
+    }
+    if let Some(mt) = patch.max_tokens {
+        target.insert("max_tokens".to_string(), toml::Value::Integer(mt as i64));
+    }
+    if let Some(turns) = patch.max_turns {
+        if turns == 0 {
+            target.remove("max_turns");
+        } else {
+            target.insert("max_turns".to_string(), toml::Value::Integer(turns as i64));
+        }
+    }
+    if let Some(cost) = patch.max_cost_usd {
+        if cost <= 0.0 {
+            target.remove("max_cost_usd");
+        } else {
+            target.insert("max_cost_usd".to_string(), toml::Value::Float(cost));
+        }
+    }
+    if let Some(cat) = patch.compact_at_tokens {
+        if cat == 0 {
+            target.remove("compact_at_tokens");
+        } else {
+            target.insert("compact_at_tokens".to_string(), toml::Value::Integer(cat as i64));
+        }
+    }
+    if let Some(mn) = patch.map_max_nodes {
+        target.insert("map_max_nodes".to_string(), toml::Value::Integer(mn as i64));
+    }
+    if let Some(sl) = patch.search_max_linked {
+        target.insert("search_max_linked".to_string(), toml::Value::Integer(sl as i64));
+    }
+    if let Some((ref server_name, enabled)) = patch.mcp_toggle {
+        let mut off_list: Vec<String> = target
+            .get("mcp_off")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        off_list.retain(|s| s != server_name);
+        if !enabled {
+            off_list.push(server_name.clone());
+        }
+        off_list.sort();
+        target.insert(
+            "mcp_off".to_string(),
+            toml::Value::Array(off_list.into_iter().map(toml::Value::String).collect()),
+        );
+    }
 
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
@@ -2214,15 +2443,791 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     Ok(())
 }
 
-/// Persists Settings defaults into the active `config.toml` and returns the refreshed snapshot.
-pub fn save_settings_defaults(ctx: &BridgeContext, patch: SettingsDefaultsPatch) -> Result<Value, String> {
-    let target_path = config_candidates()
+fn active_config_path() -> Result<PathBuf, String> {
+    config_candidates()
         .into_iter()
         .find(|p| p.is_file())
         .or_else(|| config_candidates().into_iter().next())
-        .ok_or_else(|| "could not resolve config.toml path".to_string())?;
+        .ok_or_else(|| "could not resolve config.toml path".to_string())
+}
+
+/// Persists Settings defaults into the active `config.toml` and returns the refreshed snapshot.
+pub fn save_settings_defaults(ctx: &BridgeContext, patch: SettingsDefaultsPatch) -> Result<Value, String> {
+    let target_path = active_config_path()?;
     save_settings_defaults_at(&target_path, &patch)?;
     Ok(settings_snapshot(ctx))
+}
+
+/// Persists an API key for `provider` under `[auth]` in `config.toml` (journal#2951).
+pub fn save_provider_api_key_at(path: &Path, provider: &str, key: &str) -> Result<(), String> {
+    let prov = provider.trim();
+    if prov.is_empty() {
+        return Err("provider name is required".to_string());
+    }
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let mut doc: toml::Table = if existing.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(&existing).map_err(|e| format!("parse {}: {e}", path.display()))?
+    };
+    let auth = doc
+        .entry("auth".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    if let toml::Value::Table(tbl) = auth {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            tbl.remove(prov);
+        } else {
+            tbl.insert(prov.to_string(), toml::Value::String(trimmed.to_string()));
+        }
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let rendered = toml::to_string_pretty(&doc).map_err(|e| format!("serialize toml: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn save_provider_api_key(ctx: &BridgeContext, provider: &str, key: &str) -> Result<Value, String> {
+    let target_path = active_config_path()?;
+    save_provider_api_key_at(&target_path, provider, key)?;
+    Ok(json!({ "ok": true, "provider": provider, "saved": !key.trim().is_empty(), "settings": settings_snapshot(ctx) }))
+}
+
+/// Scans standard delegate configs (`~/.claude.json`, `~/.gemini/antigravity/mcp_config.json`)
+/// and syncs newly discovered stdio MCP servers into `[session.mcp_servers]` (CON-237, journal#2951).
+pub fn sync_mcp_servers(ctx: &BridgeContext) -> Result<Value, String> {
+    let target_path = active_config_path()?;
+    let existing = std::fs::read_to_string(&target_path).unwrap_or_default();
+    let mut doc: toml::Table = if existing.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(&existing).map_err(|e| format!("parse {}: {e}", target_path.display()))?
+    };
+
+    let mut discovered: Vec<(String, String, Vec<String>)> = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        let home_p = PathBuf::from(home);
+        for candidate in [
+            home_p.join(".claude.json"),
+            home_p.join(".gemini/antigravity/mcp_config.json"),
+        ] {
+            if let Ok(raw) = std::fs::read_to_string(&candidate)
+                && let Ok(val) = serde_json::from_str::<Value>(&raw)
+                && let Some(servers) = val.get("mcpServers").and_then(Value::as_object)
+            {
+                for (name, cfg) in servers {
+                    if let Some(cmd) = cfg.get("command").and_then(Value::as_str) {
+                        let args: Vec<String> = cfg
+                            .get("args")
+                            .and_then(Value::as_array)
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        discovered.push((name.clone(), cmd.to_string(), args));
+                    }
+                }
+            }
+        }
+    }
+
+    let sess = doc
+        .entry("session".to_string())
+        .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+    let mut synced = 0usize;
+    let mut total = 0usize;
+    if let toml::Value::Table(sess_tbl) = sess {
+        let mcps = sess_tbl
+            .entry("mcp_servers".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(mcp_tbl) = mcps {
+            for (name, cmd, args) in discovered {
+                if !mcp_tbl.contains_key(&name) {
+                    let mut entry = toml::Table::new();
+                    entry.insert("command".to_string(), toml::Value::String(cmd));
+                    entry.insert(
+                        "args".to_string(),
+                        toml::Value::Array(args.into_iter().map(toml::Value::String).collect()),
+                    );
+                    mcp_tbl.insert(name, toml::Value::Table(entry));
+                    synced += 1;
+                }
+            }
+            total = mcp_tbl.len();
+        }
+    }
+
+    if synced > 0 {
+        if let Some(parent) = target_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let rendered = toml::to_string_pretty(&doc).map_err(|e| format!("serialize toml: {e}"))?;
+        let tmp = target_path.with_extension("toml.tmp");
+        std::fs::write(&tmp, rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        std::fs::rename(&tmp, &target_path).map_err(|e| format!("rename {}: {e}", target_path.display()))?;
+    }
+
+    Ok(json!({
+        "ok": true,
+        "synced": synced,
+        "total": total,
+        "settings": settings_snapshot(ctx),
+    }))
+}
+
+/// Installs or reinstalls the Multitool Chrome Extension Native Messaging bridge (journal#2657, journal#2951).
+pub fn install_chrome_bridge(ctx: &BridgeContext) -> Result<Value, String> {
+    let out = std::process::Command::new("multitool")
+        .args(["chrome", "install"])
+        .output();
+    match out {
+        Ok(o) => {
+            let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+            Ok(json!({
+                "ok": o.status.success(),
+                "message": if o.status.success() {
+                    if stdout.is_empty() { "Chrome extension bridge installed.".to_string() } else { stdout }
+                } else {
+                    if stderr.is_empty() { stdout } else { stderr }
+                },
+                "chrome": chrome_status(&ctx.data_dir),
+            }))
+        }
+        Err(e) => Err(format!("could not invoke `multitool chrome install`: {e}")),
+    }
+}
+
+/// Lists project custom callbacks (`.harness/callbacks/<name>/`) with standing & subscription status (CON-183).
+pub fn project_callbacks_list(ctx: &BridgeContext, tab_id: Option<u64>) -> Value {
+    if let Some(client) = Client::find(&ctx.data_dir)
+        && let Some(tab) = tab_id
+        && let Ok(resp) = client.conversation_op(&json!({
+            "op": "project_callbacks",
+            "window": "ultimatool",
+            "tab": tab,
+            "root": ctx.root.to_string_lossy(),
+        }))
+        && resp.get("callbacks").is_some()
+    {
+        return resp;
+    }
+
+    let mut items: Vec<Value> = Vec::new();
+    let cb_dir = ctx.root.join(".harness").join("callbacks");
+    for entry in std::fs::read_dir(&cb_dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let cfg_raw = std::fs::read_to_string(path.join("config.toml")).unwrap_or_default();
+        let cfg = toml::from_str::<Value>(&cfg_raw).unwrap_or_else(|_| json!({}));
+        let description = cfg.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+        let types: Vec<String> = cfg
+            .get("types")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default();
+        items.push(json!({
+            "name": name,
+            "description": description,
+            "types": types,
+            "standing": "unapproved",
+            "subscribed": "no",
+            "handler": path.to_string_lossy(),
+        }));
+    }
+    items.sort_by(|a, b| a["name"].as_str().unwrap_or("").cmp(b["name"].as_str().unwrap_or("")));
+    json!({
+        "callbacks": items,
+        "url": Value::Null,
+    })
+}
+
+/// Approves (SHA-256 pin) and/or subscribes a conversation to a project callback (CON-183).
+pub fn callback_approve_and_subscribe(
+    ctx: &BridgeContext,
+    tab_id: u64,
+    name: &str,
+    on: bool,
+    approve: bool,
+) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    if approve {
+        let _ = client.conversation_op(&json!({
+            "op": "callback_approve",
+            "window": "ultimatool",
+            "tab": tab_id,
+            "root": ctx.root.to_string_lossy(),
+            "name": name,
+        }))?;
+    }
+    client.conversation_op(&json!({
+        "op": "callback_subscribe",
+        "window": "ultimatool",
+        "tab": tab_id,
+        "root": ctx.root.to_string_lossy(),
+        "name": name,
+        "on": on,
+    }))
+}
+
+/// Asks the daemon to reload project callback definitions from disk.
+pub fn reload_callbacks(ctx: &BridgeContext) -> Value {
+    if let Some(client) = Client::find(&ctx.data_dir) {
+        let _ = client.conversation_op(&json!({
+            "op": "reload_callbacks",
+            "window": "ultimatool",
+            "root": ctx.root.to_string_lossy(),
+        }));
+    }
+    project_callbacks_list(ctx, None)
+}
+
+/// Patch payload for Comms, Workspace & Admin Settings (`Telegram`, `Voice`, `Behaviour`,
+/// `Journal`, `Games`, `Pipelines`, journal#2952).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CommsAdminSettingsPatch {
+    #[serde(default)]
+    pub telegram_token: Option<String>,
+    #[serde(default)]
+    pub telegram_users: Option<Vec<i64>>,
+    #[serde(default)]
+    pub voice_provider: Option<String>,
+    #[serde(default)]
+    pub voice_model: Option<String>,
+    #[serde(default)]
+    pub voice_device: Option<String>,
+    #[serde(default)]
+    pub on_exit: Option<String>,
+    #[serde(default)]
+    pub on_loss: Option<String>,
+    #[serde(default)]
+    pub games_enabled: Option<bool>,
+    #[serde(default)]
+    pub games_texas_holdem: Option<bool>,
+    #[serde(default)]
+    pub pipeline_retention_days: Option<u64>,
+    #[serde(default)]
+    pub journal_backend: Option<String>,
+    #[serde(default)]
+    pub journal_tracker: Option<String>,
+    #[serde(default)]
+    pub journal_tracker_place: Option<String>,
+    #[serde(default)]
+    pub journal_tracker_enabled: Option<bool>,
+}
+
+fn write_toml_atomic(path: &Path, doc: &toml::Table) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let rendered = toml::to_string_pretty(doc).map_err(|e| format!("serialize toml: {e}"))?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, rendered).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(())
+}
+
+pub fn save_comms_admin_settings_at(
+    config_path: &Path,
+    project_root: &Path,
+    patch: &CommsAdminSettingsPatch,
+) -> Result<(), String> {
+    let existing = std::fs::read_to_string(config_path).unwrap_or_default();
+    let mut doc: toml::Table = if existing.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(&existing).map_err(|e| format!("parse {}: {e}", config_path.display()))?
+    };
+
+    if patch.telegram_token.is_some() || patch.telegram_users.is_some() {
+        let tg = doc
+            .entry("telegram".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = tg {
+            if let Some(tok) = patch.telegram_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tbl.insert("token".to_string(), toml::Value::String(tok.to_string()));
+            }
+            if let Some(users) = &patch.telegram_users {
+                tbl.insert(
+                    "allowed_users".to_string(),
+                    toml::Value::Array(users.iter().map(|u| toml::Value::Integer(*u)).collect()),
+                );
+            }
+        }
+    }
+
+    if patch.voice_provider.is_some() || patch.voice_model.is_some() || patch.voice_device.is_some() {
+        let vc = doc
+            .entry("voice".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = vc {
+            if let Some(p) = patch.voice_provider.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tbl.insert("provider".to_string(), toml::Value::String(p.to_string()));
+            }
+            if let Some(m) = patch.voice_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tbl.insert("model".to_string(), toml::Value::String(m.to_string()));
+            }
+            if let Some(d) = patch.voice_device.as_deref().map(str::trim) {
+                if d.is_empty() {
+                    tbl.remove("device");
+                } else {
+                    tbl.insert("device".to_string(), toml::Value::String(d.to_string()));
+                }
+            }
+        }
+    }
+
+    if patch.on_exit.is_some() || patch.on_loss.is_some() {
+        let bh = doc
+            .entry("behaviour".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = bh {
+            if let Some(oe) = patch.on_exit.as_deref().map(str::trim) {
+                if oe.is_empty() || oe == "ask" {
+                    tbl.remove("on_exit");
+                } else {
+                    tbl.insert("on_exit".to_string(), toml::Value::String(oe.to_string()));
+                }
+            }
+            if let Some(ol) = patch.on_loss.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                tbl.insert("on_loss".to_string(), toml::Value::String(ol.to_string()));
+            }
+        }
+    }
+
+    if patch.games_enabled.is_some() || patch.games_texas_holdem.is_some() {
+        let gm = doc
+            .entry("games".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = gm {
+            if let Some(en) = patch.games_enabled {
+                tbl.insert("enabled".to_string(), toml::Value::Boolean(en));
+            }
+            if let Some(th) = patch.games_texas_holdem {
+                tbl.insert("texas_holdem".to_string(), toml::Value::Boolean(th));
+            }
+        }
+    }
+
+    if let Some(days) = patch.pipeline_retention_days {
+        let pp = doc
+            .entry("pipelines".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(tbl) = pp {
+            tbl.insert("retention_days".to_string(), toml::Value::Integer(days as i64));
+        }
+    }
+
+    write_toml_atomic(config_path, &doc)?;
+
+    if patch.journal_backend.is_some()
+        || patch.journal_tracker.is_some()
+        || patch.journal_tracker_place.is_some()
+        || patch.journal_tracker_enabled.is_some()
+    {
+        let jpath = project_root.join(".harness").join("journal.toml");
+        let jraw = std::fs::read_to_string(&jpath).unwrap_or_default();
+        let mut jdoc: toml::Table = if jraw.trim().is_empty() {
+            toml::Table::new()
+        } else {
+            toml::from_str(&jraw).unwrap_or_default()
+        };
+        if let Some(b) = patch.journal_backend.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            jdoc.insert("backend".to_string(), toml::Value::String(b.to_string()));
+        }
+        if let Some(t) = patch.journal_tracker.as_deref().map(str::trim) {
+            if t.is_empty() || t == "none" {
+                jdoc.remove("tracker");
+            } else {
+                jdoc.insert("tracker".to_string(), toml::Value::String(t.to_string()));
+            }
+        }
+        if let Some(p) = patch.journal_tracker_place.as_deref().map(str::trim) {
+            if p.is_empty() {
+                jdoc.remove("place");
+            } else {
+                jdoc.insert("place".to_string(), toml::Value::String(p.to_string()));
+            }
+        }
+        if let Some(en) = patch.journal_tracker_enabled {
+            jdoc.insert("tracker_enabled".to_string(), toml::Value::Boolean(en));
+        }
+        write_toml_atomic(&jpath, &jdoc)?;
+    }
+
+    Ok(())
+}
+
+pub fn save_comms_admin_settings(ctx: &BridgeContext, patch: CommsAdminSettingsPatch) -> Result<Value, String> {
+    let cfg = active_config_path()?;
+    save_comms_admin_settings_at(&cfg, &ctx.root, &patch)?;
+    Ok(settings_snapshot(ctx))
+}
+
+/// Triggers Failover Mesh step-down on the local daemon (CON-241).
+pub fn telegram_mesh_step_down(ctx: &BridgeContext) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({ "op": "telegram_step_down", "window": "ultimatool" }))
+}
+
+/// Manages Multitool profiles (`add`, `delete`, `use`, CON-125).
+pub fn profile_manage_at(
+    profiles_dir: &Path,
+    config_path: &Path,
+    action: &str,
+    name: &str,
+) -> Result<Vec<String>, String> {
+    let clean = name.trim();
+    if clean.is_empty() || !clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err("profile name must be alphanumeric, '-' or '_'".to_string());
+    }
+    match action {
+        "add" => {
+            std::fs::create_dir_all(profiles_dir.join(clean))
+                .map_err(|e| format!("create profile {clean}: {e}"))?;
+        }
+        "delete" => {
+            if clean == "default" {
+                return Err("cannot delete default profile".to_string());
+            }
+            let dir = profiles_dir.join(clean);
+            if dir.exists() {
+                std::fs::remove_dir_all(&dir).map_err(|e| format!("delete profile {clean}: {e}"))?;
+            }
+        }
+        "use" => {
+            let existing = std::fs::read_to_string(config_path).unwrap_or_default();
+            let mut doc: toml::Table = if existing.trim().is_empty() {
+                toml::Table::new()
+            } else {
+                toml::from_str(&existing).unwrap_or_default()
+            };
+            doc.insert("active_profile".to_string(), toml::Value::String(clean.to_string()));
+            write_toml_atomic(config_path, &doc)?;
+        }
+        other => return Err(format!("unknown profile action: {other}")),
+    }
+    let mut profiles = vec!["default".to_string()];
+    for entry in std::fs::read_dir(profiles_dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            let n = entry.file_name().to_string_lossy().into_owned();
+            if !profiles.contains(&n) {
+                profiles.push(n);
+            }
+        }
+    }
+    profiles.sort();
+    Ok(profiles)
+}
+
+pub fn profile_manage(ctx: &BridgeContext, action: &str, name: &str) -> Result<Value, String> {
+    let home = std::env::var("HOME").map_err(|_| "HOME env var not set".to_string())?;
+    let pdir = PathBuf::from(home).join(".config/harness-multitool/profiles");
+    let cfg = active_config_path()?;
+    let profiles = profile_manage_at(&pdir, &cfg, action, name)?;
+    Ok(json!({ "ok": true, "profiles": profiles, "settings": settings_snapshot(ctx) }))
+}
+
+/// Manages project Team configuration in `.harness/team.toml` (CON-225, journal#2952).
+pub fn team_manage_at(
+    team_path: &Path,
+    action: &str,
+    name: Option<&str>,
+    admin: bool,
+    remote: Option<&str>,
+) -> Result<Value, String> {
+    let raw = std::fs::read_to_string(team_path).unwrap_or_default();
+    let mut doc: toml::Table = if raw.trim().is_empty() {
+        toml::Table::new()
+    } else {
+        toml::from_str(&raw).unwrap_or_default()
+    };
+
+    match action {
+        "add_member" => {
+            let who = name.map(str::trim).filter(|s| !s.is_empty()).ok_or("member name required")?;
+            let mut members: Vec<toml::Value> = doc
+                .get("members")
+                .and_then(toml::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            members.retain(|m| m.get("name").and_then(toml::Value::as_str) != Some(who));
+            let mut m = toml::Table::new();
+            m.insert("name".into(), toml::Value::String(who.to_string()));
+            m.insert("admin".into(), toml::Value::Boolean(admin));
+            members.push(toml::Value::Table(m));
+            doc.insert("members".into(), toml::Value::Array(members));
+            write_toml_atomic(team_path, &doc)?;
+        }
+        "remove_member" => {
+            let who = name.map(str::trim).filter(|s| !s.is_empty()).ok_or("member name required")?;
+            let mut members: Vec<toml::Value> = doc
+                .get("members")
+                .and_then(toml::Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            members.retain(|m| m.get("name").and_then(toml::Value::as_str) != Some(who));
+            doc.insert("members".into(), toml::Value::Array(members));
+            write_toml_atomic(team_path, &doc)?;
+        }
+        "set_remote" => {
+            let rem = remote.unwrap_or("").trim();
+            if rem.is_empty() {
+                doc.remove("remote");
+            } else {
+                doc.insert("remote".into(), toml::Value::String(rem.to_string()));
+            }
+            write_toml_atomic(team_path, &doc)?;
+        }
+        "get" => {}
+        other => return Err(format!("unknown team action: {other}")),
+    }
+
+    let members_json: Vec<Value> = doc
+        .get("members")
+        .and_then(toml::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|m| {
+                    let n = m.get("name").and_then(toml::Value::as_str)?;
+                    let a = m.get("admin").and_then(toml::Value::as_bool).unwrap_or(false);
+                    Some(json!({ "name": n, "admin": a }))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(json!({
+        "remote": doc.get("remote").and_then(toml::Value::as_str).unwrap_or(""),
+        "members": members_json,
+    }))
+}
+
+pub fn team_manage(
+    ctx: &BridgeContext,
+    action: &str,
+    name: Option<&str>,
+    admin: bool,
+    remote: Option<&str>,
+) -> Result<Value, String> {
+    let team_path = ctx.root.join(".harness").join("team.toml");
+    let team = team_manage_at(&team_path, action, name, admin, remote)?;
+    Ok(json!({ "ok": true, "team": team, "settings": settings_snapshot(ctx) }))
+}
+
+/// Exports a project conversation to a `.zip` archive via `harness_session::chat_archive::dump` (CON-171).
+pub fn chat_dump_zip(ctx: &BridgeContext, session_id: &str) -> Result<Value, String> {
+    let data = ctx.data_dir.to_string_lossy();
+    let root = ctx.root.to_string_lossy();
+    let dumped = harness_session::chat_archive::dump(&data, &root, session_id, None)?;
+    Ok(json!({
+        "ok": true,
+        "path": dumped.path.to_string_lossy(),
+        "session_id": session_id,
+    }))
+}
+
+/// Imports a `.zip` conversation archive into this project via `harness_session::chat_archive::load` (CON-171/173).
+pub fn chat_load_zip(ctx: &BridgeContext, zip_path: &Path) -> Result<Value, String> {
+    let data = ctx.data_dir.to_string_lossy();
+    let root = ctx.root.to_string_lossy();
+    let loaded = harness_session::chat_archive::load(
+        &data,
+        &root,
+        zip_path,
+        &harness_session::chat_archive::LoadOptions::default(),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "session_id": loaded.session,
+        "title": loaded.name,
+    }))
+}
+
+/// Reads editable conversation cards from a session's JSONL log (CON-189).
+pub fn chat_edit_cards(ctx: &BridgeContext, session_id: &str) -> Result<Value, String> {
+    let sdir = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &ctx.root.to_string_lossy());
+    let file = sdir.join(format!("{session_id}.jsonl"));
+    let raw = std::fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let mut log: Vec<harness_api::LogEntry> = Vec::new();
+    for line in raw.lines() {
+        if let Ok(entry) = serde_json::from_str::<harness_api::LogEntry>(line) {
+            log.push(entry);
+        }
+    }
+    let last_seq = log.last().map(|e| e.seq).unwrap_or(0);
+    let by_seq: HashMap<u64, &harness_api::LogEntry> = log.iter().map(|e| (e.seq, e)).collect();
+    let cards = harness_session::chat_edit::cards(&log);
+    let out: Vec<Value> = cards
+        .iter()
+        .enumerate()
+        .map(|(idx, c)| {
+            let role = match c.kind {
+                harness_session::chat_edit::CardKind::User => "user",
+                harness_session::chat_edit::CardKind::Inbound => "inbound",
+                harness_session::chat_edit::CardKind::Answer => "assistant",
+                harness_session::chat_edit::CardKind::Tool => "tool",
+            };
+            let mut summary = String::new();
+            for seq in &c.seqs {
+                if let Some(le) = by_seq.get(seq) {
+                    match &le.event {
+                        harness_api::Event::UserMessage { text } => {
+                            summary.push_str(text);
+                            break;
+                        }
+                        harness_api::Event::Inbound { label, text } => {
+                            summary.push_str(&format!("[{label}] {text}"));
+                            break;
+                        }
+                        harness_api::Event::TextDelta { text } => {
+                            summary.push_str(text);
+                            if summary.len() >= 120 {
+                                break;
+                            }
+                        }
+                        harness_api::Event::ModelToolCall { call } => {
+                            summary.push_str(&call.name);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let summary: String = summary.trim().chars().take(120).collect();
+            json!({
+                "index": idx,
+                "role": role,
+                "summary": if summary.is_empty() { format!("{role} turn") } else { summary },
+                "seqs": c.seqs,
+            })
+        })
+        .collect();
+    Ok(json!({
+        "session_id": session_id,
+        "last_seq": last_seq,
+        "cards": out,
+    }))
+}
+
+/// Saves an edited copy of a conversation omitting selected card indices (CON-189).
+pub fn chat_edit_save(
+    ctx: &BridgeContext,
+    session_id: &str,
+    name: &str,
+    deleted_indices: &[usize],
+) -> Result<Value, String> {
+    let sdir = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &ctx.root.to_string_lossy());
+    let file = sdir.join(format!("{session_id}.jsonl"));
+    let raw = std::fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
+    let mut log: Vec<harness_api::LogEntry> = Vec::new();
+    for line in raw.lines() {
+        if let Ok(entry) = serde_json::from_str::<harness_api::LogEntry>(line) {
+            log.push(entry);
+        }
+    }
+    let last_seq = log.last().map(|e| e.seq).unwrap_or(0);
+    let cards = harness_session::chat_edit::cards(&log);
+    let deleted_seqs = harness_session::chat_edit::seqs_of(&cards, deleted_indices);
+    let saved = harness_session::chat_edit::save(
+        &ctx.data_dir.to_string_lossy(),
+        &ctx.root.to_string_lossy(),
+        session_id,
+        name,
+        last_seq,
+        &deleted_seqs,
+        deleted_indices.len(),
+    )?;
+    Ok(json!({
+        "ok": true,
+        "session_id": saved.session,
+        "title": saved.name,
+    }))
+}
+
+/// Applies the CON-181 leave policy (`stop` | `finish-command` | `finish-work` | `keep`) and
+/// optionally persists `on_exit` in `config.toml`.
+pub fn session_leave(
+    ctx: &BridgeContext,
+    tab_id: u64,
+    mode: &str,
+    remember: bool,
+) -> Result<Value, String> {
+    if remember
+        && let Ok(cfg) = active_config_path()
+    {
+        let _ = save_comms_admin_settings_at(
+            &cfg,
+            &ctx.root,
+            &CommsAdminSettingsPatch {
+                on_exit: Some(mode.to_string()),
+                ..Default::default()
+            },
+        );
+    }
+    if let Some(client) = Client::find(&ctx.data_dir) {
+        let _ = client.conversation_op(&json!({
+            "op": "leave",
+            "window": "ultimatool",
+            "tab": tab_id,
+            "mode": mode,
+        }));
+    }
+    Ok(json!({ "ok": true, "mode": mode, "remembered": remember }))
+}
+
+/// Lists active Orchestra Rooms `(R)` from the daemon (CON-203).
+pub fn rooms_list(ctx: &BridgeContext) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({ "rooms": [] });
+    };
+    client
+        .conversation_op(&json!({
+            "op": "room_list",
+            "window": "ultimatool",
+            "root": ctx.root.to_string_lossy(),
+        }))
+        .unwrap_or_else(|_| json!({ "rooms": [] }))
+}
+
+/// Reads messages of an Orchestra Room `(R)` (CON-203).
+pub fn room_read(ctx: &BridgeContext, room_id: &str) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({ "room": room_id, "messages": [] });
+    };
+    client
+        .conversation_op(&json!({
+            "op": "room_read",
+            "window": "ultimatool",
+            "room": room_id,
+        }))
+        .unwrap_or_else(|_| json!({ "room": room_id, "messages": [] }))
+}
+
+/// Posts a user message to an Orchestra Room `(R)` (CON-203).
+pub fn room_post(ctx: &BridgeContext, room_id: &str, text: &str) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({
+        "op": "room_post",
+        "window": "ultimatool",
+        "room": room_id,
+        "text": text,
+    }))
+}
+
+/// Closes an Orchestra Room `(R)` with a summary (CON-203).
+pub fn room_close(ctx: &BridgeContext, room_id: &str, summary: &str) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({
+        "op": "room_close",
+        "window": "ultimatool",
+        "room": room_id,
+        "summary": summary,
+    }))
 }
 
 pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
@@ -2272,16 +3277,25 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
 
     // Inspect .harness/journal.toml if present
     let journal_toml_path = ctx.root.join(".harness/journal.toml");
-    let journal_backend = std::fs::read_to_string(&journal_toml_path)
+    let journal_toml = std::fs::read_to_string(&journal_toml_path)
         .ok()
         .and_then(|s| toml::from_str::<Value>(&s).ok())
-        .and_then(|v| v.get("backend").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| "sqlite".to_string());
+        .unwrap_or_else(|| json!({}));
+    let journal_backend = journal_toml
+        .get("backend")
+        .and_then(Value::as_str)
+        .unwrap_or("sqlite")
+        .to_string();
 
     let src = raw_toml.get("session").unwrap_or(&raw_toml);
     let mcp_names: Vec<String> = settings.mcp_servers.keys().cloned().collect();
     let telegram_cfg = raw_toml.get("telegram").cloned().unwrap_or_else(|| json!({}));
     let voice_cfg = raw_toml.get("voice").cloned().unwrap_or_else(|| json!({}));
+    let behaviour_cfg = raw_toml.get("behaviour").cloned().unwrap_or_else(|| json!({}));
+    let games_cfg = raw_toml.get("games").cloned().unwrap_or_else(|| json!({}));
+    let pipelines_cfg = raw_toml.get("pipelines").cloned().unwrap_or_else(|| json!({}));
+    let team_val = team_manage_at(&ctx.root.join(".harness/team.toml"), "get", None, false, None)
+        .unwrap_or_else(|_| json!({ "remote": "", "members": [] }));
 
     json!({
         "config_path": config_path,
@@ -2289,6 +3303,10 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "provider": settings.provider,
             "model": settings.model,
             "prompt_load": format!("{:?}", settings.prompt_load).to_ascii_lowercase(),
+            "ollama_url": src.get("ollama_url").and_then(Value::as_str).unwrap_or("http://127.0.0.1:11434"),
+            "context_window": src.get("context_window").and_then(Value::as_u64),
+            "delegate_own": src.get("delegate_own").and_then(Value::as_bool).unwrap_or(false),
+            "delegate_skip": src.get("delegate_skip").and_then(Value::as_bool).unwrap_or(false),
         },
         "tools": {
             "enabled": settings.tools,
@@ -2324,22 +3342,35 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "configured": telegram_cfg.as_object().is_some_and(|m| !m.is_empty()),
             "node": daemon["telegram"]["node"],
             "role": daemon["telegram"]["role"],
+            "allowed_users": telegram_cfg.get("allowed_users").cloned().unwrap_or_else(|| json!([])),
         },
         "voice": {
             "configured": voice_cfg.as_object().is_some_and(|m| !m.is_empty()),
             "provider": voice_cfg.get("provider").and_then(Value::as_str),
             "model": voice_cfg.get("model").and_then(Value::as_str),
+            "device": voice_cfg.get("device").and_then(Value::as_str),
         },
         "profiles": profiles,
+        "active_profile": raw_toml.get("active_profile").and_then(Value::as_str).unwrap_or("default"),
         "behaviour": {
             "protocols": protocols["protocols"],
             "prompt_load": src.get("prompt_load").and_then(Value::as_str).unwrap_or("medium"),
+            "on_exit": behaviour_cfg.get("on_exit").and_then(Value::as_str).unwrap_or("ask"),
+            "on_loss": behaviour_cfg.get("on_loss").and_then(Value::as_str).unwrap_or("finish-work"),
         },
         "journal": {
             "backend": journal_backend,
             "has_sqlite": ctx.root.join(".harness/journal.sqlite").is_file(),
             "has_config": journal_toml_path.is_file(),
+            "tracker": journal_toml.get("tracker").and_then(Value::as_str).unwrap_or("none"),
+            "tracker_place": journal_toml.get("place").and_then(Value::as_str).unwrap_or(""),
+            "tracker_enabled": journal_toml.get("tracker_enabled").and_then(Value::as_bool).unwrap_or(false),
         },
+        "games": {
+            "enabled": games_cfg.get("enabled").and_then(Value::as_bool).unwrap_or(false),
+            "texas_holdem": games_cfg.get("texas_holdem").and_then(Value::as_bool).unwrap_or(true),
+        },
+        "team": team_val,
         "chats": {
             "daemon_windows": daemon["conversations"]["windows"],
             "daemon_busy": daemon["conversations"]["busy"],
@@ -2348,6 +3379,7 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "step_debug_windows": daemon["stats"]["step_debug_windows"],
             "verifier_gate": verifier,
             "monitors": monitors["monitors"],
+            "retention_days": pipelines_cfg.get("retention_days").and_then(Value::as_u64).unwrap_or(14),
         },
     })
 }
@@ -2553,60 +3585,111 @@ pub fn verifier_gate_status(ctx: &BridgeContext) -> Value {
     })
 }
 
+fn same_project_root(a: &str, b: &Path) -> bool {
+    if a.is_empty() {
+        return false;
+    }
+    let pa = Path::new(a);
+    if pa == b {
+        return true;
+    }
+    match (std::fs::canonicalize(pa), std::fs::canonicalize(b)) {
+        (Ok(ca), Ok(cb)) => ca == cb,
+        _ => false,
+    }
+}
+
+fn pipeline_state_str(p: &Value) -> &str {
+    p["state"]["state"]
+        .as_str()
+        .or_else(|| p["state"].as_str())
+        .unwrap_or("running")
+}
+
 /// Returns the currently executing Debug Pipeline plan flowchart for the project/session
 /// so Harness Ultimatool can pin a live miniature flowchart strip at the top of the chat
-/// highlighting the active node in real time (journal#2938).
+/// highlighting the active node in real time (journal#2938, fixed disk-fallback in journal#2950).
 pub fn project_active_plan(ctx: &BridgeContext, session_id: Option<&str>) -> Value {
-    let Some(client) = Client::find(&ctx.data_dir) else {
-        return json!({ "connected": false, "active": false });
-    };
-    let reply = client.conversation_op(&json!({
-        "op": "plan_pipeline_status",
-        "window": "ultimatool",
-        "root": ctx.root.to_string_lossy(),
-        "all_project": true,
-    }));
-    let Ok(body) = reply else {
-        return json!({ "connected": true, "active": false });
-    };
-    let pipelines = body["pipelines"].as_array().cloned().unwrap_or_default();
+    let client = Client::find(&ctx.data_dir);
+    let mut pipelines: Vec<Value> = Vec::new();
+    if let Some(ref c) = client
+        && let Ok(body) = c.conversation_op(&json!({
+            "op": "plan_pipeline_status",
+            "window": "ultimatool",
+            "root": ctx.root.to_string_lossy(),
+            "all_project": true,
+        }))
+        && let Some(arr) = body["pipelines"].as_array()
+    {
+        pipelines = arr.clone();
+    }
+
+    // Fallback: read `<data_dir>/pipelines/plan.json` directly so PinnedPlanBar works even when
+    // the running daemon predates `all_project: true` or has no attached tab yet (journal#2950).
+    if pipelines.is_empty() {
+        let plan_file = ctx.data_dir.join("pipelines").join("plan.json");
+        if let Ok(raw) = std::fs::read_to_string(&plan_file)
+            && let Ok(Value::Array(arr)) = serde_json::from_str::<Value>(&raw)
+        {
+            pipelines = arr
+                .into_iter()
+                .filter(|p| {
+                    p["root"]
+                        .as_str()
+                        .is_some_and(|r| same_project_root(r, &ctx.root))
+                })
+                .collect();
+        }
+    }
+
     let active_pipe = session_id
         .and_then(|sid| {
             pipelines
                 .iter()
-                .find(|p| p["session"].as_str() == Some(sid) && p["state"]["state"] != "done")
+                .find(|p| p["session"].as_str() == Some(sid) && pipeline_state_str(p) != "done")
                 .cloned()
         })
         .or_else(|| {
             pipelines
                 .into_iter()
-                .find(|p| p["state"]["state"] != "done")
+                .find(|p| pipeline_state_str(p) != "done")
         });
 
     let Some(pipe) = active_pipe else {
-        return json!({ "connected": true, "active": false });
+        return json!({ "connected": client.is_some(), "active": false });
     };
-    let Some(map_id) = pipe["flowchart"].as_u64() else {
-        return json!({ "connected": true, "active": false });
+    let Some(map_id) = pipe["flowchart"].as_u64().or_else(|| pipe["map"].as_u64()) else {
+        return json!({ "connected": client.is_some(), "active": false });
     };
-    let Ok(raw_map) = memory_call(&client, &ctx.root, Call::MapRead { map: map_id }) else {
-        return json!({ "connected": true, "active": false });
+    let raw_map = match client.as_ref() {
+        Some(c) => memory_call(c, &ctx.root, Call::MapRead { map: map_id }).ok(),
+        None => None,
     };
-    if raw_map.is_null() {
-        return json!({ "connected": true, "active": false });
-    }
+    let Some(raw_map) = raw_map.filter(|m| !m.is_null()) else {
+        return json!({ "connected": client.is_some(), "active": false });
+    };
 
     let tasks = pipe["tasks"].as_array().cloned().unwrap_or_default();
     let step_total = tasks.len();
     let done_count = tasks.iter().filter(|t| t["done"].as_bool().unwrap_or(false)).count();
-    let current_node_id = pipe["current"]["node"].as_u64().or_else(|| {
-        tasks
-            .iter()
-            .find(|t| !t["done"].as_bool().unwrap_or(false))
-            .and_then(|t| t["node"].as_u64())
-    });
+    let current_node_id = pipe["current"]["node"]
+        .as_u64()
+        .or_else(|| {
+            pipe["current"].as_u64().and_then(|todo_id| {
+                tasks
+                    .iter()
+                    .find(|t| t["todo"].as_u64() == Some(todo_id))
+                    .and_then(|t| t["node"].as_u64())
+            })
+        })
+        .or_else(|| {
+            tasks
+                .iter()
+                .find(|t| !t["done"].as_bool().unwrap_or(false))
+                .and_then(|t| t["node"].as_u64())
+        });
     let step_index = (done_count + 1).min(step_total.max(1));
-    let pipe_state = pipe["state"]["state"].as_str().unwrap_or("running");
+    let pipe_state = pipeline_state_str(&pipe);
 
     let nodes: Vec<Value> = raw_map["nodes"]
         .as_array()
@@ -3240,6 +4323,7 @@ mod tests {
                 model: Some("gemini-4-neon-medium".into()),
                 prompt_load: Some("light".into()),
                 plan_first: Some("always".into()),
+                ..Default::default()
             },
         )
         .unwrap();
@@ -3828,5 +4912,366 @@ mod tests {
         assert!(finished, "live turn did not finish within 45s (streamed={streamed:?})");
         assert!(!streamed.trim().is_empty(), "live reply should not be empty");
         reset_desktop_window(&ctx);
+    }
+
+    #[test]
+    fn project_active_plan_reads_disk_fallback_and_highlights_current_todo() {
+        use harness_api::{MapKind, NewMapNode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-plan");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let daemon = harness_daemon::Daemon::start(&data_dir, 0).unwrap();
+        let client = Client::find(&data_dir).unwrap();
+
+        let created = memory_call(
+            &client,
+            &root,
+            Call::MapNew {
+                kind: MapKind::Flowchart,
+                title: "Parity Plan".into(),
+                direction: Some("right".into()),
+            },
+        )
+        .unwrap();
+        let map_id = created["id"].as_u64().unwrap();
+        let start_res = memory_call(
+            &client,
+            &root,
+            Call::MapAdd {
+                map: map_id,
+                node: NewMapNode {
+                    kind: "start".into(),
+                    text: "Start".into(),
+                    parent: None,
+                    after: None,
+                    label: String::new(),
+                    refs: vec![],
+                },
+            },
+        )
+        .unwrap();
+        let start_id = start_res["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["kind"] == "start")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let step1_res = memory_call(
+            &client,
+            &root,
+            Call::MapAdd {
+                map: map_id,
+                node: NewMapNode {
+                    kind: "process".into(),
+                    text: "Step 1".into(),
+                    parent: None,
+                    after: Some(start_id),
+                    label: String::new(),
+                    refs: vec![],
+                },
+            },
+        )
+        .unwrap();
+        let step1_id = step1_res["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["text"] == "Step 1")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let step2_res = memory_call(
+            &client,
+            &root,
+            Call::MapAdd {
+                map: map_id,
+                node: NewMapNode {
+                    kind: "process".into(),
+                    text: "Step 2".into(),
+                    parent: None,
+                    after: Some(step1_id),
+                    label: String::new(),
+                    refs: vec![],
+                },
+            },
+        )
+        .unwrap();
+        let step2_id = step2_res["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["text"] == "Step 2")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+        // Write `<data_dir>/pipelines/plan.json` directly (simulating disk fallback).
+        let plan_dir = data_dir.join("pipelines");
+        std::fs::create_dir_all(&plan_dir).unwrap();
+        std::fs::write(
+            plan_dir.join("plan.json"),
+            serde_json::to_string_pretty(&json!([{
+                "session": "sess-plan-1",
+                "root": root.to_string_lossy(),
+                "map": map_id,
+                "start": start_id,
+                "end": step2_id,
+                "tasks": [
+                    { "todo": 101, "node": step1_id, "done": true },
+                    { "todo": 102, "node": step2_id, "done": false }
+                ],
+                "exit_at_end": false,
+                "state": "running"
+            }]))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: Some("sess-plan-1".into()),
+        };
+        let active = project_active_plan(&ctx, Some("sess-plan-1"));
+        assert_eq!(active["active"], true, "{active}");
+        assert_eq!(active["map_id"], map_id);
+        assert_eq!(active["step_index"], 2);
+        assert_eq!(active["step_total"], 2);
+        assert_eq!(active["active_node_id"], step2_id);
+        let nodes = active["nodes"].as_array().unwrap();
+        assert!(nodes.iter().any(|n| n["id"] == step2_id && n["active"] == true));
+        assert!(nodes.iter().any(|n| n["id"] == step1_id && n["active"] == false));
+
+        drop(daemon);
+    }
+
+    #[test]
+    fn skills_list_and_project_init_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj-init");
+        std::fs::create_dir_all(&root).unwrap();
+        let ctx = BridgeContext {
+            data_dir: dir.path().join("data"),
+            root: root.clone(),
+            session_id: None,
+        };
+        let init_res = project_init(&ctx).unwrap();
+        assert_eq!(init_res["ok"], true);
+        assert!(root.join(".harness/skills").is_dir());
+        assert!(root.join("docs").is_dir());
+
+        let sk_dir = root.join(".harness/skills/demo-skill");
+        std::fs::create_dir_all(&sk_dir).unwrap();
+        std::fs::write(
+            sk_dir.join("SKILL.md"),
+            "---\nname: demo-skill\ndescription: Demo harness skill\n---\nBody\n",
+        )
+        .unwrap();
+
+        let listed = skills_list(&ctx);
+        let skills = listed["skills"].as_array().unwrap();
+        assert!(skills.iter().any(|s| s["name"] == "demo-skill" && s["scope"] == "project" && s["description"] == "Demo harness skill"));
+    }
+
+    #[test]
+    fn save_core_settings_persists_policy_memory_provider_and_mcp() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "[session]\nprovider = \"agy\"\nmodel = \"m1\"\n").unwrap();
+
+        save_settings_defaults_at(
+            &cfg,
+            &SettingsDefaultsPatch {
+                ollama_url: Some("http://localhost:11435".into()),
+                context_window: Some(128000),
+                delegate_own: Some(true),
+                delegate_skip: Some(false),
+                max_tokens: Some(32000),
+                max_turns: Some(25),
+                max_cost_usd: Some(4.5),
+                compact_at_tokens: Some(90000),
+                map_max_nodes: Some(350),
+                search_max_linked: Some(150),
+                mcp_toggle: Some(("github".into(), false)),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        save_provider_api_key_at(&cfg, "openai", "sk-test-123").unwrap();
+
+        let parsed: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let sess = parsed["session"].as_table().unwrap();
+        assert_eq!(sess["ollama_url"].as_str(), Some("http://localhost:11435"));
+        assert_eq!(sess["context_window"].as_integer(), Some(128000));
+        assert_eq!(sess["delegate_own"].as_bool(), Some(true));
+        assert_eq!(sess["max_tokens"].as_integer(), Some(32000));
+        assert_eq!(sess["max_turns"].as_integer(), Some(25));
+        assert_eq!(sess["map_max_nodes"].as_integer(), Some(350));
+        assert_eq!(sess["search_max_linked"].as_integer(), Some(150));
+        assert_eq!(sess["mcp_off"].as_array().unwrap()[0].as_str(), Some("github"));
+        assert_eq!(parsed["auth"]["openai"].as_str(), Some("sk-test-123"));
+    }
+
+    #[test]
+    fn callbacks_list_discovers_project_callbacks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("proj-cb");
+        let cb_dir = root.join(".harness/callbacks/deploy-done");
+        std::fs::create_dir_all(&cb_dir).unwrap();
+        std::fs::write(
+            cb_dir.join("config.toml"),
+            "description = \"Notifies on deploy\"\ntypes = [\"deploy_done\"]\n",
+        )
+        .unwrap();
+        let ctx = BridgeContext {
+            data_dir: dir.path().join("no-daemon"),
+            root,
+            session_id: None,
+        };
+        let res = project_callbacks_list(&ctx, None);
+        let list = res["callbacks"].as_array().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "deploy-done");
+        assert_eq!(list[0]["description"], "Notifies on deploy");
+    }
+
+    #[test]
+    fn save_comms_and_admin_settings_persists_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let root = dir.path().join("proj-admin");
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        save_comms_admin_settings_at(
+            &cfg,
+            &root,
+            &CommsAdminSettingsPatch {
+                telegram_token: Some("123:abc".into()),
+                telegram_users: Some(vec![42, 99]),
+                voice_provider: Some("whisper".into()),
+                voice_model: Some("large-v3".into()),
+                voice_device: Some("default".into()),
+                on_exit: Some("finish-work".into()),
+                on_loss: Some("keep".into()),
+                games_enabled: Some(true),
+                games_texas_holdem: Some(true),
+                pipeline_retention_days: Some(30),
+                journal_backend: Some("postgres".into()),
+                journal_tracker: Some("github".into()),
+                journal_tracker_place: Some("acme/repo".into()),
+                journal_tracker_enabled: Some(true),
+            },
+        )
+        .unwrap();
+
+        let parsed: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(parsed["telegram"]["token"].as_str(), Some("123:abc"));
+        assert_eq!(parsed["voice"]["model"].as_str(), Some("large-v3"));
+        assert_eq!(parsed["behaviour"]["on_exit"].as_str(), Some("finish-work"));
+        assert_eq!(parsed["games"]["enabled"].as_bool(), Some(true));
+        assert_eq!(parsed["pipelines"]["retention_days"].as_integer(), Some(30));
+
+        let jparsed: toml::Table = toml::from_str(&std::fs::read_to_string(root.join(".harness/journal.toml")).unwrap()).unwrap();
+        assert_eq!(jparsed["backend"].as_str(), Some("postgres"));
+        assert_eq!(jparsed["tracker"].as_str(), Some("github"));
+
+        let pdir = dir.path().join("profiles");
+        let profs = profile_manage_at(&pdir, &cfg, "add", "work").unwrap();
+        assert!(profs.contains(&"work".to_string()));
+        profile_manage_at(&pdir, &cfg, "use", "work").unwrap();
+        let profs_after = profile_manage_at(&pdir, &cfg, "delete", "work").unwrap();
+        assert!(!profs_after.contains(&"work".to_string()));
+
+        let team_path = root.join(".harness/team.toml");
+        let t1 = team_manage_at(&team_path, "add_member", Some("alice"), true, None).unwrap();
+        assert_eq!(t1["members"].as_array().unwrap().len(), 1);
+        let t2 = team_manage_at(&team_path, "set_remote", None, false, Some("git@github.com:acme/team.git")).unwrap();
+        assert_eq!(t2["remote"], "git@github.com:acme/team.git");
+
+        // Persisted hook toggle
+        let ctx = BridgeContext { data_dir, root: root.clone(), session_id: None };
+        hooks_create(
+            &ctx,
+            CreateHookRequest {
+                name: "guard-1".into(),
+                scope: "project".into(),
+                event: "pre-message".into(),
+                protocol: None,
+                text: Some("Check PII".into()),
+                continue_turn: false,
+            },
+        )
+        .unwrap();
+        let toggled = hooks_toggle(&ctx, "guard-1", "project", false).unwrap();
+        assert_eq!(toggled["hooks"][0]["enabled"], false);
+    }
+
+    #[test]
+    fn chat_dump_and_load_zip_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-zip");
+        std::fs::create_dir_all(&root).unwrap();
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+        let log = [
+            r#"{"seq":1,"at_ms":1700000001000,"event":"user_message","text":"Hello zip"}"#,
+            r#"{"seq":2,"at_ms":1700000002000,"event":"text_delta","text":"Hi from zip"}"#,
+            r#"{"seq":3,"at_ms":1700000003000,"event":"turn_finished","turn":1,"stop":"end_turn","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0},"cost_micro_usd":1}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(sdir.join("sess-zip-1.jsonl"), log).unwrap();
+
+        let ctx = BridgeContext { data_dir, root: root.clone(), session_id: Some("sess-zip-1".into()) };
+        let dumped = chat_dump_zip(&ctx, "sess-zip-1").unwrap();
+        assert_eq!(dumped["ok"], true);
+        let zip_path = PathBuf::from(dumped["path"].as_str().unwrap());
+        assert!(zip_path.is_file(), "expected zip archive at {}", zip_path.display());
+
+        let loaded = chat_load_zip(&ctx, &zip_path).unwrap();
+        assert_eq!(loaded["ok"], true);
+        assert!(loaded["session_id"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    #[test]
+    fn chat_edit_save_filters_deleted_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-edit");
+        std::fs::create_dir_all(&root).unwrap();
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+        let log = [
+            r#"{"seq":1,"at_ms":1700000001000,"event":"user_message","text":"Keep me"}"#,
+            r#"{"seq":2,"at_ms":1700000002000,"event":"text_delta","text":"Reply 1"}"#,
+            r#"{"seq":3,"at_ms":1700000003000,"event":"turn_finished","turn":1,"stop":"end_turn","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0},"cost_micro_usd":1}"#,
+            r#"{"seq":4,"at_ms":1700000004000,"event":"user_message","text":"Delete me"}"#,
+            r#"{"seq":5,"at_ms":1700000005000,"event":"text_delta","text":"Reply 2"}"#,
+            r#"{"seq":6,"at_ms":1700000006000,"event":"turn_finished","turn":2,"stop":"end_turn","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0},"cost_micro_usd":1}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(sdir.join("sess-edit-1.jsonl"), log).unwrap();
+
+        let ctx = BridgeContext { data_dir, root, session_id: Some("sess-edit-1".into()) };
+        let cards_val = chat_edit_cards(&ctx, "sess-edit-1").unwrap();
+        let cards = cards_val["cards"].as_array().unwrap();
+        assert!(cards.len() >= 2, "expected >=2 cards, got {cards:?}");
+
+        let last_idx = cards.len() - 1;
+        let saved = chat_edit_save(&ctx, "sess-edit-1", "My Chat", &[last_idx]).unwrap();
+        assert_eq!(saved["ok"], true);
+        let new_id = saved["session_id"].as_str().unwrap();
+        let new_raw = std::fs::read_to_string(sdir.join(format!("{new_id}.jsonl"))).unwrap();
+        assert!(new_raw.contains("Keep me"));
+        assert!(!new_raw.contains("Reply 2"));
     }
 }

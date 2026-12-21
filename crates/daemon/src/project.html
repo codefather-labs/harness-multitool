@@ -710,14 +710,52 @@ function addOption(select, value) {
 function filterRow(row) {
   const e = store.entries.get(+row.dataset.id);
   const words = $("q").value.toLowerCase().split(/\s+/).filter(Boolean);
-  const text = `#${e.id} ${e.category} ${e.member ? "@" + e.member : ""} ${(e.tags || []).join(" ")} ${e.body}`.toLowerCase();
-  const ok = words.every((w) => text.includes(w)) && (!$("cat").value || e.category === $("cat").value) &&
+  if (e._search === undefined) {
+    e._search = `#${e.id} ${e.category} ${e.member ? "@" + e.member : ""} ${(e.tags || []).join(" ")} ${e.body}`.toLowerCase();
+  }
+  const ok = words.every((w) => e._search.includes(w)) && (!$("cat").value || e.category === $("cat").value) &&
     (!$("flag").value || (e.flags || []).some((f) => f.flag === $("flag").value));
+  row.dataset.match = ok ? "1" : "0";
   row.hidden = !ok;
 }
+const JOURNAL_PAGE_SIZE = 100;
+let journalLimit = JOURNAL_PAGE_SIZE;
+function ensureLoadMoreBtn() {
+  let btn = document.getElementById("entries-load-more");
+  if (!btn) {
+    btn = el("button", "secondary");
+    btn.id = "entries-load-more";
+    btn.type = "button";
+    btn.style.cssText = "margin:10px auto 18px;display:none;padding:7px 16px;font-size:12px;";
+    btn.onclick = () => { journalLimit += JOURNAL_PAGE_SIZE; updateShown(); };
+    $("entries").after(btn);
+  }
+  return btn;
+}
 function updateShown() {
-  let n = 0; for (const r of rows.values()) if (!r.hidden) n++;
-  $("shown").textContent = `${n} of ${rows.size}`;
+  let matched = 0, visible = 0;
+  for (const child of $("entries").children) {
+    if (child.dataset.match === "0") {
+      child.hidden = true;
+    } else {
+      matched++;
+      if (visible < journalLimit) {
+        child.hidden = false;
+        visible++;
+      } else {
+        child.hidden = true;
+      }
+    }
+  }
+  const btn = ensureLoadMoreBtn();
+  const remaining = matched - visible;
+  if (remaining > 0) {
+    btn.textContent = `Show ${Math.min(JOURNAL_PAGE_SIZE, remaining)} more (${remaining} remaining)`;
+    btn.style.display = "block";
+  } else {
+    btn.style.display = "none";
+  }
+  $("shown").textContent = remaining > 0 ? `${visible}/${matched} of ${rows.size}` : `${matched} of ${rows.size}`;
   counts();
 }
 let filterTimer = 0;

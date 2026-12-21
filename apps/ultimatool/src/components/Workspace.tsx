@@ -71,6 +71,7 @@ interface Props {
   hooks: MessageHookItem[];
   journal: JournalItem[];
   verifierGate?: VerifierGateStatus;
+  monitors?: Array<{ id?: string; name?: string; description?: string; status?: string }>;
   onSelectChat: (id: string) => void;
   onCloseTab: (id: string) => void;
   onNewChat: () => void;
@@ -86,6 +87,14 @@ interface Props {
   onAnswerAsk: (chatId: string, answer: "once" | "always" | "deny") => void;
   onAdapterChange: (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => void;
   onOpenDashboardTab: (tab: "mindmaps" | "flowcharts") => void;
+  onTogglePlanMode?: (chatId: string) => void;
+  onStopMonitor?: (id: string) => void;
+  onUnqueueLast?: (chatId: string) => string | null;
+  zenMode?: boolean;
+  onToggleZenMode?: () => void;
+  onOpenChatEdit?: (chatId: string) => void;
+  onDumpZip?: (chatId: string) => void;
+  onOpenRooms?: () => void;
 }
 
 export function Workspace({
@@ -99,6 +108,7 @@ export function Workspace({
   hooks,
   journal,
   verifierGate,
+  monitors = [],
   onSelectChat,
   onCloseTab,
   onNewChat,
@@ -114,6 +124,14 @@ export function Workspace({
   onAnswerAsk,
   onAdapterChange,
   onOpenDashboardTab,
+  onTogglePlanMode,
+  onStopMonitor,
+  onUnqueueLast,
+  zenMode = false,
+  onToggleZenMode,
+  onOpenChatEdit,
+  onDumpZip,
+  onOpenRooms,
 }: Props) {
   const [sidebarOpen, setSidebarOpen] = useState(() => !activeChatId.startsWith("session:"));
   const prevActiveChatIdRef = useRef<string>(activeChatId);
@@ -135,6 +153,7 @@ export function Workspace({
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const [showScrollDown, setShowScrollDown] = useState(false);
   const [activePlan, setActivePlan] = useState<ActivePlanData | null>(null);
+  const [monitorsOpen, setMonitorsOpen] = useState(false);
 
   const messagesScrollRef = useRef<HTMLDivElement | null>(null);
   const messagesContentRef = useRef<HTMLDivElement | null>(null);
@@ -498,8 +517,8 @@ export function Workspace({
 
   return (
     <div style={{ flex: 1, display: "flex", minHeight: 0, overflow: "hidden" }}>
-      {/* Commercial Date-Grouped Left Sidebar (auto-collapses after selecting a chat) */}
-      {sidebarOpen && (
+      {/* Commercial Date-Grouped Left Sidebar (hidden in Zen Mode) */}
+      {sidebarOpen && !zenMode && (
         <aside
           data-testid="chats-sidebar"
           style={{
@@ -846,7 +865,8 @@ export function Workspace({
             </div>
           </div>
         )}
-        {/* Top Header with Sidebar Toggle + Project-Aggregated Multi-Tab Strip */}
+        {/* Top Header with Sidebar Toggle + Project-Aggregated Multi-Tab Strip (hidden in Zen Mode) */}
+        {!zenMode && (
         <div
           style={{
             height: 46,
@@ -952,19 +972,122 @@ export function Workspace({
                     : "Live"}
               </span>
             )}
-            {activeChat && activeChat.mode !== "chat" && (
-              <span
+            {activeChat && (
+              <button
+                type="button"
                 className="pill"
+                aria-label="Toggle Plan mode"
+                data-testid="plan-mode-toggle"
+                onClick={() => onTogglePlanMode?.(activeChat.id)}
                 style={{
                   fontSize: 11,
-                  borderColor: "var(--accent-amber-border)",
-                  color: "var(--accent-amber)",
-                  background: "var(--accent-amber-soft)",
+                  cursor: "pointer",
+                  borderColor:
+                    activeChat.mode !== "chat" ? "var(--accent-amber-border)" : "var(--border-subtle)",
+                  color:
+                    activeChat.mode !== "chat" ? "var(--accent-amber)" : "var(--text-secondary)",
+                  background:
+                    activeChat.mode !== "chat" ? "var(--accent-amber-soft)" : "transparent",
                 }}
-                title="Current harness mode (controlled by the agent)"
+                title="Toggle Planning Pipeline mode (/plan)"
               >
-                {activeChat.mode === "plan" ? "Planning Pipeline" : "Debug Pipeline"}
-              </span>
+                {activeChat.mode === "plan"
+                  ? "Plan Mode"
+                  : activeChat.mode === "debug"
+                    ? "Debug Pipeline"
+                    : "Plan"}
+              </button>
+            )}
+            {monitors.length > 0 && (
+              <div style={{ position: "relative" }}>
+                <button
+                  type="button"
+                  className="pill"
+                  aria-label="Active monitors"
+                  data-testid="monitors-popover-trigger"
+                  onClick={() => setMonitorsOpen((v) => !v)}
+                  style={{ fontSize: 11, cursor: "pointer" }}
+                >
+                  Monitors ({monitors.length})
+                </button>
+                {monitorsOpen && (
+                  <div className="monitors-popover" role="dialog" aria-label="Active daemon monitors">
+                    <div style={{ fontSize: 11, fontWeight: 700, color: "var(--text-muted)", marginBottom: 6 }}>
+                      ACTIVE MONITORS ({monitors.length})
+                    </div>
+                    {monitors.map((m, idx) => (
+                      <div key={m.id || idx} className="monitors-popover-row">
+                        <div style={{ minWidth: 0 }}>
+                          <div className="mono" style={{ fontSize: 11.5, fontWeight: 600 }}>
+                            {m.name || m.id}
+                          </div>
+                          {m.description && (
+                            <div style={{ fontSize: 11, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                              {m.description}
+                            </div>
+                          )}
+                        </div>
+                        {m.id && onStopMonitor && (
+                          <button
+                            type="button"
+                            className="danger"
+                            aria-label={`Stop monitor ${m.id}`}
+                            onClick={() => onStopMonitor(m.id!)}
+                            style={{ padding: "2px 8px", fontSize: 10.5 }}
+                          >
+                            Stop
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            )}
+            {onOpenRooms && (
+              <button
+                type="button"
+                aria-label="Orchestra Rooms"
+                onClick={onOpenRooms}
+                title="Orchestra Rooms (R) (/rooms)"
+                style={{ padding: "4px 8px", fontSize: 11 }}
+              >
+                (R)
+              </button>
+            )}
+            {activeChat?.sessionId && onOpenChatEdit && (
+              <button
+                type="button"
+                aria-label="Edit conversation"
+                onClick={() => onOpenChatEdit(activeChat.id)}
+                title="Edit conversation turns (CON-189)"
+                style={{ padding: "4px 8px", fontSize: 11 }}
+              >
+                Edit
+              </button>
+            )}
+            {activeChat?.sessionId && onDumpZip && (
+              <button
+                type="button"
+                aria-label="Export chat ZIP"
+                onClick={() => onDumpZip(activeChat.id)}
+                title="Export conversation archive (.zip, CON-171)"
+                style={{ padding: "4px 8px", fontSize: 11 }}
+              >
+                .zip
+              </button>
+            )}
+            {onToggleZenMode && (
+              <button
+                type="button"
+                aria-label="Enter Zen Mode"
+                data-testid="zen-mode-trigger"
+                onClick={onToggleZenMode}
+                title="Enter fullscreen Zen Mode (F11 / /zen)"
+                style={{ padding: "4px 8px", fontSize: 11 }}
+              >
+                Zen
+              </button>
             )}
             <button
               aria-label="Toggle project inspector"
@@ -976,6 +1099,7 @@ export function Workspace({
             </button>
           </div>
         </div>
+        )}
 
         {/* Pinned Active Plan Flowchart Strip during Debug Pipeline (always visible at top of chat) */}
         {activePlan && activePlan.active && (
@@ -1020,7 +1144,12 @@ export function Workspace({
             </div>
           ) : (
             <div ref={messagesContentRef} className="chat-column" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
-              {activeChat.messages.map((msg) => {
+              {(zenMode
+                ? activeChat.running && (activeChat.streamingText || activeChat.thinkingText)
+                  ? []
+                  : activeChat.messages.slice(-1)
+                : activeChat.messages
+              ).map((msg) => {
                 if (msg.role === "tool") {
                   const mapMeta = msg.mapId ? inlineMapMeta.get(msg.mapId) : undefined;
                   return (
@@ -1332,12 +1461,13 @@ export function Workspace({
             onSubmitMessage={handleSubmitMessage}
             onStopChat={onStopChat}
             onAdapterChange={onAdapterChange}
+            onUnqueueLast={activeChat && onUnqueueLast ? () => onUnqueueLast(activeChat.id) : undefined}
           />
         </div>
       </section>
 
-      {/* Redesigned Utilitarian Project Inspector (Todos CRUD + Hooks + Info) */}
-      {showInspector && (
+      {/* Redesigned Utilitarian Project Inspector (hidden in Zen Mode) */}
+      {showInspector && !zenMode && (
         <ProjectInspector
           dataDir={dataDir}
           activeProject={activeProject}

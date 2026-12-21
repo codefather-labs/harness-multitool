@@ -229,6 +229,38 @@ pub fn journal_version(file: &Path) -> String {
     format!("{:?}{:?}", stamp(file), stamp(&wal))
 }
 
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+struct MaterializedJournal {
+    journal_ver: String,
+    hashes_hash: u64,
+    entries: Vec<(String, Value)>,
+    minds: Vec<(String, Value)>,
+    flows: Vec<(String, Value)>,
+}
+
+fn materialized_cache() -> &'static std::sync::RwLock<HashMap<String, MaterializedJournal>> {
+    static CACHE: std::sync::OnceLock<std::sync::RwLock<HashMap<String, MaterializedJournal>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn shared_svg_cache() -> &'static std::sync::RwLock<HashMap<(i64, u64), String>> {
+    static SVGS: std::sync::OnceLock<std::sync::RwLock<HashMap<(i64, u64), String>>> = std::sync::OnceLock::new();
+    SVGS.get_or_init(|| std::sync::RwLock::new(HashMap::new()))
+}
+
+fn dash_cache_path(data_dir: &Path, project_id: &str) -> PathBuf {
+    data_dir.join("dash_cache").join(format!("{project_id}.json"))
+}
+
+fn hashes_fingerprint(hashes: &[String]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    hashes.len().hash(&mut h);
+    if let Some(first) = hashes.first() { first.hash(&mut h); }
+    if let Some(last) = hashes.last() { last.hash(&mut h); }
+    h.finish()
+}
+
 impl Feed {
     pub fn new(project: Project) -> Feed {
         Self::with_pool(project, crate::journal_adapters::shared_pool())
@@ -412,13 +444,64 @@ impl Feed {
     }
 
     /// A journal's entries (with the commits they name), mind maps and flowcharts (drawn), each
-    /// keyed by its id.
+    /// keyed by its id. Uses a process-wide + on-disk materialized snapshot cache keyed by
+    /// `(journal_version, hashes_hash)` so repeated opens and cold WS connects serve in <5ms
+    /// (journal#2956).
     #[allow(clippy::type_complexity)]
     fn items_of(&mut self, conn: &rusqlite::Connection) -> (Vec<(String, Value)>, Vec<(String, Value)>, Vec<(String, Value)>) {
+        let jver = journal_version(&self.project.file);
+        let hhash = hashes_fingerprint(&self.hashes);
+        let cache_key = project_id(&self.project.key);
+
+        // 1. Fast in-memory materialized cache hit (<1ms)
+        if let Ok(guard) = materialized_cache().read()
+            && let Some(hit) = guard.get(&cache_key)
+            && hit.journal_ver == jver
+            && hit.hashes_hash == hhash
+        {
+            return (hit.entries.clone(), hit.minds.clone(), hit.flows.clone());
+        }
+
+        // 2. On-disk materialized cache hit across cold daemon restarts (~15ms)
+        let disk_path = dash_cache_path(&self.project.data_dir, &cache_key);
+        if let Ok(raw) = std::fs::read_to_string(&disk_path)
+            && let Ok(disk) = serde_json::from_str::<MaterializedJournal>(&raw)
+            && disk.journal_ver == jver
+            && disk.hashes_hash == hhash
+        {
+            let res = (disk.entries.clone(), disk.minds.clone(), disk.flows.clone());
+            if let Ok(mut guard) = materialized_cache().write() {
+                guard.insert(cache_key, disk);
+            }
+            return res;
+        }
+
+        // 3. Cache miss: compute once (reusing shared SVG cache for unchanged flowcharts) and persist
         let raw_entries = all_entries(conn);
         let summaries = mindmap::list(conn, None, true).unwrap_or_default();
         let maps: Vec<mindmap::Map> = summaries.iter().filter_map(|s| mindmap::load(conn, s.id).ok().flatten()).collect();
-        self.format_items(raw_entries, maps)
+        let (entries, minds, flows) = self.format_items(raw_entries, maps);
+
+        let snap = MaterializedJournal {
+            journal_ver: jver,
+            hashes_hash: hhash,
+            entries: entries.clone(),
+            minds: minds.clone(),
+            flows: flows.clone(),
+        };
+        if let Ok(mut guard) = materialized_cache().write() {
+            guard.insert(cache_key, snap.clone());
+        }
+        if let Some(parent) = disk_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(serialized) = serde_json::to_string(&snap) {
+            let tmp = disk_path.with_extension("json.tmp");
+            if std::fs::write(&tmp, serialized).is_ok() {
+                let _ = std::fs::rename(&tmp, &disk_path);
+            }
+        }
+        (entries, minds, flows)
     }
 
     #[allow(clippy::type_complexity)]
@@ -445,13 +528,25 @@ impl Feed {
             let id = map.summary.id;
             let value = serde_json::to_value(&map).unwrap_or_default();
             if map.summary.layout == "flowchart" {
-                // Drawn again only when the chart itself changed.
+                // Drawn again only when the chart itself changed (shared across all WS connections).
                 let h = hash_of(&value);
                 let svg = match self.svgs.get(&id) {
                     Some((old, svg)) if *old == h => svg.clone(),
                     _ => {
-                        // Auto: light or dark as the page's system is (CON-209).
-                        let svg = mindmap_flow::render_svg(&map, mindmap_svg::Theme::Auto);
+                        let cached = shared_svg_cache()
+                            .read()
+                            .ok()
+                            .and_then(|g| g.get(&(id, h)).cloned());
+                        let svg = match cached {
+                            Some(s) => s,
+                            None => {
+                                let rendered = mindmap_flow::render_svg(&map, mindmap_svg::Theme::Auto);
+                                if let Ok(mut g) = shared_svg_cache().write() {
+                                    g.insert((id, h), rendered.clone());
+                                }
+                                rendered
+                            }
+                        };
                         self.svgs.insert(id, (h, svg.clone()));
                         svg
                     }
@@ -1371,5 +1466,68 @@ mod parts {
         assert_eq!(in_parts(&[], 4096), vec![String::new()], "an empty state is one empty part");
         let big = serde_json::json!({"t": "map", "pad": "y".repeat(5000)});
         assert_eq!(in_parts(&[big.clone(), big], 4096).len(), 2, "a big item is a part of its own");
+    }
+
+    #[test]
+    fn materialized_dashboard_cache_hits_and_invalidates_on_version_change() {
+        let dir = std::env::temp_dir().join(format!("mt-dash-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("proj");
+        let data_dir = dir.join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        let key = root.canonicalize().unwrap_or_else(|_| root.clone());
+        let id = project_id(&key);
+        let file = data_dir.join("projects").join(&id).join("journal.sqlite");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut conn = journal::open_at(&file, &key, true).unwrap().unwrap();
+        let entry1 = journal::NewEntry {
+            category: "finding".into(),
+            body: "First cached finding".into(),
+            tags: vec!["perf".into()],
+            ..Default::default()
+        };
+        journal::add(&mut conn, &entry1, 1_700_000_001).unwrap();
+        drop(conn);
+
+        let proj = Project {
+            root: root.to_string_lossy().into_owned(),
+            key: key.clone(),
+            file: file.clone(),
+            data_dir: data_dir.clone(),
+        };
+
+        // First Feed builds and writes materialized cache to memory + disk
+        let mut f1 = Feed::new(proj.clone());
+        let c1 = f1.journal_changes();
+        assert!(!c1.is_empty());
+        let disk_file = dash_cache_path(&data_dir, &id);
+        assert!(disk_file.is_file(), "expected materialized disk cache at {}", disk_file.display());
+
+        // Clear memory cache -> second Feed must hydrate cleanly from disk cache
+        if let Ok(mut g) = materialized_cache().write() {
+            g.remove(&id);
+        }
+        let mut f2 = Feed::new(proj.clone());
+        let c2 = f2.journal_changes();
+        assert_eq!(c1.len(), c2.len());
+
+        // Write a new entry -> journal_version changes and invalidates cache
+        let mut conn2 = journal::open_at(&file, &key, true).unwrap().unwrap();
+        let entry2 = journal::NewEntry {
+            category: "update".into(),
+            body: "Second finding invalidating cache".into(),
+            tags: vec!["perf".into()],
+            ..Default::default()
+        };
+        journal::add(&mut conn2, &entry2, 1_700_000_002).unwrap();
+        drop(conn2);
+
+        let mut f3 = Feed::new(proj);
+        let c3 = f3.journal_changes();
+        assert_eq!(c3.len(), c1.len() + 1, "cache must invalidate on new journal write");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

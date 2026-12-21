@@ -17,42 +17,72 @@ import {
 import { useTheme } from "./lib/theme";
 import {
   ADAPTER_MODELS,
+  approveAndSubscribeCallback,
   chatAnswer,
   chatAttach,
+  chatDumpZip,
+  chatLoadZip,
   chatPollEvents,
   chatSend,
   chatStop,
+  closeRoom,
   computerResume,
   computerStop,
   createEmptyChat,
   createHookBridge,
   deleteHookBridge,
   fetchAuthorizedModels,
+  fetchChatEditCards,
   fetchDaemonStatus,
   fetchDashboardSnapshot,
   fetchHooks,
+  fetchProjectCallbacks,
   fetchProjectDashboardUrl,
   fetchProjectSessionMessages,
   fetchProjectSessions,
+  fetchRoomsList,
   fetchSettingsSnapshot,
+  fetchSkillsList,
   getDefaultDataDir,
+  initProjectScaffold,
   inspectProject,
+  installChromeBridge,
   isTauriRuntime,
+  leaveSession,
+  manageProfile,
+  manageTeam,
   notifyRelaunchCallback,
+  pickChatZip,
   pickProjectFolder,
+  postRoomMessage,
   providerToAdapterKind,
+  readRoom,
+  reloadProjectCallbacks,
+  saveChatEdit,
+  saveCommsAdminSettings,
+  saveProviderApiKey,
   saveSettingsDefaults,
+  sendSessionControl,
+  setWindowFullscreen,
+  stopMonitor,
+  syncMcpServers,
   takeRelaunchState,
+  telegramMeshStepDown,
+  toggleHookBridge,
   type AdapterKind,
   type AttachmentItem,
   type AuthorizedAdapter,
+  type ChatEditCard,
   type ChatSession,
   type DaemonStatus,
   type HookScope,
   type JournalItem,
   type MessageHookItem,
   type OpenedProject,
+  type OrchestraRoom,
+  type ProjectCallbackInfo,
   type RelaunchState,
+  type RoomMessage,
   type SettingsDefaultsPatch,
   type SettingsSnapshot,
   type ToastItem,
@@ -63,6 +93,7 @@ import { Workspace } from "./components/Workspace";
 import { SettingsCenter, SETTINGS_SECTIONS, type SettingsSection } from "./components/SettingsCenter";
 import { CommandPalette } from "./components/CommandPalette";
 import { Notifications } from "./components/Notifications";
+import { ChatEditModal, LeaveModal, RoomsModal } from "./components/Overlays";
 
 export type DashboardTab = "updates" | "journal" | "mindmaps" | "flowcharts" | "games" | "agents";
 export type AppView = "chat" | DashboardTab | "settings";
@@ -164,7 +195,16 @@ export default function App() {
   const [initialDashTab, setInitialDashTab] = useState<DashboardTab>("updates");
   const [settingsSnapshot, setSettingsSnapshot] = useState<SettingsSnapshot | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("Provider");
+  const [projectCallbacks, setProjectCallbacks] = useState<ProjectCallbackInfo[]>([]);
+  const [sessionCallbackUrl, setSessionCallbackUrl] = useState<string | null>(null);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
+  const [zenMode, setZenMode] = useState<boolean>(false);
+  const [leaveModalChatId, setLeaveModalChatId] = useState<string | null>(null);
+  const [chatEditState, setChatEditState] = useState<{ sessionId: string; title: string; cards: ChatEditCard[] } | null>(null);
+  const [roomsOpen, setRoomsOpen] = useState<boolean>(false);
+  const [rooms, setRooms] = useState<OrchestraRoom[]>([]);
+  const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
+  const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
   const dashFrameRef = useRef<HTMLIFrameElement | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -900,7 +940,237 @@ export default function App() {
     };
   }, [shouldTailActive, activeRunning, activeProject, dataDir, activeChatObj?.sessionId, activeChatObj?.id]);
 
+  const pushToast = useCallback((kind: ToastItem["kind"], title: string, text: string) => {
+    const tid = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`;
+    setToasts((prev) => [{ id: tid, kind, title, text }, ...prev.slice(0, 4)]);
+    setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== tid)), 3000);
+  }, []);
+
+  const appendSystemCard = useCallback((chatId: string, label: string, text: string) => {
+    const now = new Date().toTimeString().slice(0, 5);
+    setChats((prev) =>
+      prev.map((c) =>
+        c.id === chatId
+          ? {
+              ...c,
+              messages: [
+                ...c.messages,
+                {
+                  id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+                  role: "system",
+                  time: now,
+                  meta: label,
+                  text,
+                },
+              ],
+            }
+          : c
+      )
+    );
+  }, []);
+
+  const handleTogglePlanMode = useCallback(
+    async (chatId: string) => {
+      const target = chats.find((c) => c.id === chatId);
+      if (!target) return;
+      const nextOn = target.mode !== "plan";
+      setChats((prev) =>
+        prev.map((c) => (c.id === chatId ? { ...c, mode: nextOn ? "plan" : "chat" } : c))
+      );
+      if (dataDir) {
+        const root = target.projectRoot || activeProject?.root || ".";
+        await sendSessionControl(
+          { data_dir: dataDir, root, session_id: target.sessionId },
+          target.tabId,
+          "plan",
+          { on: nextOn }
+        );
+      }
+      pushToast("callback", "Plan Mode", nextOn ? "Planning Pipeline enabled" : "Planning Pipeline disabled");
+    },
+    [chats, dataDir, activeProject?.root, pushToast]
+  );
+
+  const handleStopMonitor = useCallback(
+    async (id: string) => {
+      if (!dataDir) return;
+      const ok = await stopMonitor(dataDir, id);
+      pushToast("callback", "Monitor", ok ? `Stopped monitor ${id}` : `Failed to stop monitor ${id}`);
+      if (ok && activeProject) {
+        const snap = await fetchSettingsSnapshot({ data_dir: dataDir, root: activeProject.root });
+        if (snap) setSettingsSnapshot(snap);
+      }
+    },
+    [dataDir, activeProject, pushToast]
+  );
+
+  const handleUnqueueLast = useCallback(
+    (chatId: string): string | null => {
+      const target = chats.find((c) => c.id === chatId);
+      if (!target) return null;
+      const lastOptIdx = [...target.messages]
+        .map((m, idx) => ({ m, idx }))
+        .reverse()
+        .find(({ m }) => m.role === "user" && m.id.startsWith("u-opt-"));
+      if (!lastOptIdx) return null;
+      const text = lastOptIdx.m.text;
+      setChats((prev) =>
+        prev.map((c) =>
+          c.id === chatId
+            ? { ...c, messages: c.messages.filter((_, idx) => idx !== lastOptIdx.idx) }
+            : c
+        )
+      );
+      return text;
+    },
+    [chats]
+  );
+
+  const handleSlashCommand = async (chatId: string, rawText: string): Promise<boolean> => {
+    const trimmed = rawText.trim();
+    if (!trimmed.startsWith("/")) return false;
+    const [cmdRaw, ...restParts] = trimmed.split(/\s+/);
+    const cmd = cmdRaw.toLowerCase();
+    const arg = restParts.join(" ").trim();
+    const target = chats.find((c) => c.id === chatId);
+    if (!target) return false;
+    const root = target.projectRoot || activeProject?.root || ".";
+    const ctx = { data_dir: dataDir, root, session_id: target.sessionId };
+
+    if (cmd === "/clear") {
+      setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, messages: [], error: undefined } : c)));
+      pushToast("callback", "Transcript Cleared", "Visible transcript cleared.");
+      return true;
+    }
+    if (cmd === "/settings") {
+      setView("settings");
+      return true;
+    }
+    if (cmd === "/dashboard") {
+      setView("updates");
+      return true;
+    }
+    if (cmd === "/plan") {
+      const on = arg.toLowerCase() !== "off";
+      setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, mode: on ? "plan" : "chat" } : c)));
+      if (dataDir) {
+        await sendSessionControl(ctx, target.tabId, "plan", { on });
+      }
+      appendSystemCard(chatId, "PLAN", on ? "Planning Pipeline enabled (`/plan`)." : "Planning Pipeline disabled (`/plan off`).");
+      return true;
+    }
+    if (cmd === "/stepdebug") {
+      const on = arg.toLowerCase() !== "off";
+      if (dataDir) {
+        await sendSessionControl(ctx, target.tabId, "stepdebug", { on });
+      }
+      appendSystemCard(chatId, "STEPDEBUG", on ? "Step-debug mode enabled." : "Step-debug mode disabled.");
+      return true;
+    }
+    if (cmd === "/nick") {
+      if (!arg) {
+        appendSystemCard(chatId, "NICK", "Usage: `/nick <name>`");
+        return true;
+      }
+      setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, nick: arg } : c)));
+      if (dataDir) {
+        await sendSessionControl(ctx, target.tabId, "nick", { name: arg });
+      }
+      appendSystemCard(chatId, "NICK", `Session nick set to \`${arg}\`.`);
+      return true;
+    }
+    if (cmd === "/protocols") {
+      const list = settingsSnapshot?.behaviour?.protocols ?? [];
+      const body =
+        list.length === 0
+          ? "No custom protocols discovered in this project."
+          : list.map((p) => `- **${p.name}**${p.source ? ` (${p.source})` : ""}${p.summary ? `: ${p.summary}` : ""}`).join("\n");
+      appendSystemCard(chatId, "PROTOCOLS", body);
+      return true;
+    }
+    if (cmd === "/protocol") {
+      if (!arg) {
+        appendSystemCard(chatId, "PROTOCOL", "Usage: `/protocol <name|file|link>` or `/protocol off`");
+        return true;
+      }
+      const off = arg.toLowerCase() === "off";
+      if (dataDir) {
+        await sendSessionControl(ctx, target.tabId, "protocol", off ? { off: true } : { name: arg });
+      }
+      appendSystemCard(chatId, "PROTOCOL", off ? "Stopped active protocol." : `Proposed protocol \`${arg}\`.`);
+      return true;
+    }
+    if (cmd === "/skills") {
+      const skills = dataDir ? await fetchSkillsList(ctx) : [];
+      const body =
+        skills.length === 0
+          ? "No harness skills found in `.harness/skills` or `~/.harness/skills`."
+          : skills.map((s) => `- **${s.name}** (${s.scope})${s.description ? `: ${s.description}` : ""}`).join("\n");
+      appendSystemCard(chatId, "SKILLS", body);
+      return true;
+    }
+    if (cmd === "/monitors") {
+      if (restParts[0]?.toLowerCase() === "stop" && restParts[1]) {
+        await handleStopMonitor(restParts[1]);
+        appendSystemCard(chatId, "MONITORS", `Stop requested for monitor \`${restParts[1]}\`.`);
+        return true;
+      }
+      const mons = settingsSnapshot?.pipelines?.monitors ?? [];
+      const body =
+        mons.length === 0
+          ? "No active daemon-hosted monitors."
+          : mons.map((m) => `- \`${m.id}\` **${m.name || m.id}** (${m.status || "running"})${m.description ? ` — ${m.description}` : ""}`).join("\n");
+      appendSystemCard(chatId, "MONITORS", body);
+      return true;
+    }
+    if (cmd === "/init") {
+      if (!dataDir) {
+        appendSystemCard(chatId, "INIT", "Open a project folder to initialize `.harness/` and `docs/`.");
+        return true;
+      }
+      const res = await initProjectScaffold(ctx);
+      appendSystemCard(
+        chatId,
+        "INIT",
+        res.ok
+          ? res.created.length > 0
+            ? `Created: ${res.created.map((d) => `\`${d}\``).join(", ")}`
+            : "`.harness/` and `docs/` already exist (nothing overwritten)."
+          : `Init failed: ${res.error ?? "unknown error"}`
+      );
+      return true;
+    }
+    if (cmd === "/zen") {
+      const next = arg.toLowerCase() === "off" ? false : !zenMode;
+      setZenMode(next);
+      if (next) setView("chat");
+      void setWindowFullscreen(next);
+      return true;
+    }
+    if (cmd === "/rooms") {
+      void handleOpenRooms();
+      return true;
+    }
+    if (cmd === "/exit" || cmd === "/quit") {
+      const remembered = settingsSnapshot?.behaviour?.on_exit;
+      if (remembered && remembered !== "ask") {
+        if (dataDir) {
+          void leaveSession(ctx, target.tabId, remembered, false);
+        }
+        handleCloseTab(chatId);
+      } else {
+        setLeaveModalChatId(chatId);
+      }
+      return true;
+    }
+    return false;
+  };
+
   const handleSendMessage = async (chatId: string, text: string, attachments: AttachmentItem[] = []) => {
+    if (attachments.length === 0 && text.trim().startsWith("/")) {
+      const handled = await handleSlashCommand(chatId, text);
+      if (handled) return;
+    }
     const target = chats.find((c) => c.id === chatId);
     if (!target) return;
     const now = new Date().toTimeString().slice(0, 5);
@@ -1059,7 +1329,17 @@ export default function App() {
     setHooks((prev) => prev.filter((h) => !(h.name === name && h.scope === scope)));
   };
 
-  // Lazily mount the live dashboard iframe on first dashboard tab click, and sync tab + visibility + theme (0ms).
+  // Lazily mount the live dashboard iframe on first dashboard tab click, OR pre-warm it after
+  // idle so clicking Updates / Journal / Flowcharts opens instantaneously (journal#2956).
+  useEffect(() => {
+    if (!activeProject || !dashboardUrl || dashboardMounted) return;
+    if (!isTauriRuntime()) return;
+    const timer = setTimeout(() => {
+      setDashboardMounted(true);
+    }, 1200);
+    return () => clearTimeout(timer);
+  }, [activeProject, dashboardUrl, dashboardMounted]);
+
   useEffect(() => {
     if (isDashboardTab(view) && !dashboardMounted) {
       setInitialDashTab(view);
@@ -1080,17 +1360,76 @@ export default function App() {
     win.postMessage({ type: "ultimatool:theme", theme: resolved }, "*");
   }, [resolved]);
 
-  // Global ⌘K / Ctrl+K shortcut for Command Palette (CON-248)
+  // Global ⌘K / Ctrl+K shortcut for Command Palette (CON-248) & F11 / Ctrl+Shift+Z / Esc for Zen Mode (journal#2957)
+  const toggleZenMode = useCallback((explicit?: boolean) => {
+    setZenMode((prev) => {
+      const next = explicit !== undefined ? explicit : !prev;
+      if (next) setView("chat");
+      void setWindowFullscreen(next);
+      return next;
+    });
+  }, []);
+
+  const handleOpenRooms = useCallback(async () => {
+    setRoomsOpen(true);
+    if (!dataDir) return;
+    const root = activeProject?.root || ".";
+    const list = await fetchRoomsList({ data_dir: dataDir, root });
+    setRooms(list);
+    if (list[0]) {
+      setActiveRoomId(list[0].id);
+      const msgs = await readRoom({ data_dir: dataDir, root }, list[0].id);
+      setRoomMessages(msgs);
+    }
+  }, [dataDir, activeProject?.root]);
+
+  const handleOpenChatEdit = useCallback(
+    async (chatId: string) => {
+      const target = chats.find((c) => c.id === chatId);
+      if (!target?.sessionId || !dataDir) return;
+      const root = target.projectRoot || activeProject?.root || ".";
+      const cards = await fetchChatEditCards({ data_dir: dataDir, root }, target.sessionId);
+      setChatEditState({ sessionId: target.sessionId, title: target.title, cards });
+    },
+    [chats, dataDir, activeProject?.root]
+  );
+
+  const handleDumpZip = useCallback(
+    async (chatId: string) => {
+      const target = chats.find((c) => c.id === chatId);
+      if (!target?.sessionId || !dataDir) return;
+      const root = target.projectRoot || activeProject?.root || ".";
+      const res = await chatDumpZip({ data_dir: dataDir, root }, target.sessionId);
+      pushToast("callback", "Export .zip", res.ok ? `Saved ${res.path}` : "Export failed");
+    },
+    [chats, dataDir, activeProject?.root, pushToast]
+  );
+
+  const handleImportZip = useCallback(async () => {
+    if (!dataDir || !activeProject) return;
+    const picked = await pickChatZip();
+    if (!picked) return;
+    const res = await chatLoadZip({ data_dir: dataDir, root: activeProject.root }, picked);
+    pushToast("callback", "Import .zip", res.ok ? `Imported ${res.title || res.session_id}` : "Import failed");
+    if (res.ok) void refreshProjectData();
+  }, [dataDir, activeProject, pushToast, refreshProjectData]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setPaletteOpen((prev) => !prev);
+      } else if (e.key === "F11" || ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "z")) {
+        e.preventDefault();
+        toggleZenMode();
+      } else if (e.key === "Escape" && zenMode) {
+        e.preventDefault();
+        toggleZenMode(false);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, []);
+  }, [toggleZenMode, zenMode]);
 
   // Live UI Debug Bridge (CON-248): exposes `window.__ULTIMATOOL_DEBUG__` for CLI visual QA and
   // optionally polls `/debug/ui/report` when debug mode is enabled via `?debug=1` or storage.
@@ -1201,8 +1540,29 @@ export default function App() {
     : null;
 
   return (
-    <div className="app-shell">
-      {/* Ultra-slim 44px AGY v2 Titlebar */}
+    <div className="app-shell" data-zen={zenMode ? "true" : "false"}>
+      {zenMode && (
+        <button
+          type="button"
+          className="zen-exit-chip"
+          data-testid="zen-exit-btn"
+          aria-label="Exit Zen Mode"
+          onClick={() => toggleZenMode(false)}
+          style={{
+            position: "fixed",
+            top: 10,
+            right: 12,
+            zIndex: 90,
+            padding: "4px 10px",
+            fontSize: 11,
+            opacity: 0.45,
+          }}
+        >
+          Exit Zen (Esc / F11)
+        </button>
+      )}
+      {/* Ultra-slim 44px AGY v2 Titlebar (hidden in Zen Mode) */}
+      {!zenMode && (
       <header className="titlebar">
         <div className="titlebar-group">
           <UltimatoolLogo size={22} />
@@ -1245,9 +1605,11 @@ export default function App() {
           </button>
         </div>
       </header>
+      )}
 
       <div className="main-area">
-        {/* Single 48px Far-Left Icon Rail: Chat + All 6 Live Dashboard Tabs + Settings */}
+        {/* Single 48px Far-Left Icon Rail (hidden in Zen Mode) */}
+        {!zenMode && (
         <nav className="rail" aria-label="Primary navigation">
           <button
             type="button"
@@ -1285,6 +1647,7 @@ export default function App() {
             <Settings size={17} />
           </button>
         </nav>
+        )}
 
         <div
           style={{
@@ -1306,6 +1669,7 @@ export default function App() {
             hooks={hooks}
             journal={journal}
             verifierGate={verifierGate}
+            monitors={settingsSnapshot?.pipelines?.monitors ?? []}
             onSelectChat={(id) => void handleSelectChat(id)}
             onCloseTab={handleCloseTab}
             onNewChat={handleNewChat}
@@ -1321,6 +1685,14 @@ export default function App() {
             onAnswerAsk={(id, ans) => void handleAnswerAsk(id, ans)}
             onAdapterChange={handleAdapterChange}
             onOpenDashboardTab={(tab) => setView(tab)}
+            onTogglePlanMode={(id) => void handleTogglePlanMode(id)}
+            onStopMonitor={(id) => void handleStopMonitor(id)}
+            onUnqueueLast={handleUnqueueLast}
+            zenMode={zenMode}
+            onToggleZenMode={() => toggleZenMode()}
+            onOpenChatEdit={(id) => void handleOpenChatEdit(id)}
+            onDumpZip={(id) => void handleDumpZip(id)}
+            onOpenRooms={() => void handleOpenRooms()}
           />
         </div>
 
@@ -1394,6 +1766,26 @@ export default function App() {
             }}
             onCreateHook={(h) => void handleCreateHook(h)}
             onDeleteHook={(n, s) => void handleDeleteHook(n, s)}
+            onToggleHook={(n, s, enabled) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void toggleHookBridge({ data_dir: dataDir, root }, n, s, enabled).then((updated) => {
+                if (updated) setHooks(updated);
+              });
+            }}
+            onBindProtocol={(protoName, off) => {
+              const target = chats.find((c) => c.id === activeChatId);
+              if (!dataDir || !target) return;
+              const root = target.projectRoot || activeProject?.root || ".";
+              void sendSessionControl(
+                { data_dir: dataDir, root, session_id: target.sessionId },
+                target.tabId,
+                "protocol",
+                off ? { off: true } : { name: protoName }
+              ).then(() => {
+                pushToast("callback", "Protocol", off ? "Protocol stopped" : `Proposed protocol ${protoName}`);
+              });
+            }}
             onOpenProject={handleOpenProject}
             onToggleComputerStop={(stop) => {
               if (!dataDir) return;
@@ -1402,6 +1794,83 @@ export default function App() {
               });
             }}
             onSaveDefaults={(patch) => void handleSaveSettingsDefaults(patch)}
+            onSaveCommsAdmin={(patch) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void saveCommsAdminSettings({ data_dir: dataDir, root }, patch).then((snap) => {
+                if (snap) setSettingsSnapshot(snap);
+                pushToast("callback", "Settings Saved", "Configuration updated.");
+              });
+            }}
+            onTelegramStepDown={() => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void telegramMeshStepDown({ data_dir: dataDir, root }).then((ok) => {
+                pushToast("callback", "Telegram Mesh", ok ? "Step-down requested" : "Step-down unavailable");
+              });
+            }}
+            onManageProfile={(action, profName) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void manageProfile({ data_dir: dataDir, root }, action, profName).then((r) => {
+                if (r.settings) setSettingsSnapshot(r.settings);
+                pushToast("callback", "Profiles", `${action}: ${profName}`);
+              });
+            }}
+            onManageTeam={(action, opts) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void manageTeam({ data_dir: dataDir, root }, action, opts).then((r) => {
+                if (r.settings) setSettingsSnapshot(r.settings);
+                pushToast("callback", "Team", "Team configuration updated.");
+              });
+            }}
+            onStopMonitor={(id) => void handleStopMonitor(id)}
+            onImportZip={() => void handleImportZip()}
+            onSaveApiKey={(prov, key) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void saveProviderApiKey({ data_dir: dataDir, root }, prov, key).then((r) => {
+                if (r.settings) setSettingsSnapshot(r.settings);
+                pushToast("callback", "API Key", r.ok ? `Saved API key for ${prov}` : `Failed to save API key`);
+              });
+            }}
+            onSyncMcp={() => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void syncMcpServers({ data_dir: dataDir, root }).then((r) => {
+                if (r.settings) setSettingsSnapshot(r.settings);
+                pushToast("callback", "MCP Sync", `Synced ${r.synced} new MCP server(s) (${r.total} total)`);
+              });
+            }}
+            onInstallChromeBridge={() => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void installChromeBridge({ data_dir: dataDir, root }).then((r) => {
+                pushToast("callback", "Chrome Bridge", r.message);
+                void refreshSettings();
+              });
+            }}
+            projectCallbacks={projectCallbacks}
+            sessionCallbackUrl={sessionCallbackUrl}
+            onToggleCallback={(cbName, on, approve) => {
+              if (!dataDir || !activeProject) return;
+              const tabId = chats.find((c) => c.id === activeChatId)?.tabId ?? 1;
+              void approveAndSubscribeCallback({ data_dir: dataDir, root: activeProject.root }, tabId, cbName, on, approve).then(() => {
+                void fetchProjectCallbacks({ data_dir: dataDir, root: activeProject.root }, tabId).then((res) => {
+                  setProjectCallbacks(res.callbacks);
+                  setSessionCallbackUrl(res.url ?? null);
+                });
+              });
+            }}
+            onReloadCallbacks={() => {
+              if (!dataDir || !activeProject) return;
+              void reloadProjectCallbacks({ data_dir: dataDir, root: activeProject.root }).then((res) => {
+                setProjectCallbacks(res.callbacks);
+                setSessionCallbackUrl(res.url ?? null);
+                pushToast("callback", "Callbacks", `Reloaded ${res.callbacks.length} project callback(s)`);
+              });
+            }}
           />
         )}
       </div>
@@ -1464,6 +1933,67 @@ export default function App() {
       <Notifications
         toasts={toasts}
         onDismiss={(id) => setToasts((prev) => prev.filter((t) => t.id !== id))}
+      />
+
+      <LeaveModal
+        open={leaveModalChatId !== null}
+        onClose={() => setLeaveModalChatId(null)}
+        onConfirm={(mode, remember) => {
+          const cid = leaveModalChatId;
+          setLeaveModalChatId(null);
+          if (!cid) return;
+          const target = chats.find((c) => c.id === cid);
+          if (target && dataDir) {
+            const root = target.projectRoot || activeProject?.root || ".";
+            void leaveSession({ data_dir: dataDir, root, session_id: target.sessionId }, target.tabId, mode, remember);
+          }
+          handleCloseTab(cid);
+        }}
+      />
+
+      <ChatEditModal
+        open={chatEditState !== null}
+        title={chatEditState?.title ?? ""}
+        cards={chatEditState?.cards ?? []}
+        onClose={() => setChatEditState(null)}
+        onSave={(deletedIndices) => {
+          const st = chatEditState;
+          setChatEditState(null);
+          if (!st || !dataDir || !activeProject) return;
+          void saveChatEdit({ data_dir: dataDir, root: activeProject.root }, st.sessionId, st.title, deletedIndices).then((res) => {
+            pushToast("callback", "Edit Chat", res.ok ? `Saved copy: ${res.title}` : "Save failed");
+            if (res.ok) void refreshProjectData();
+          });
+        }}
+      />
+
+      <RoomsModal
+        open={roomsOpen}
+        rooms={rooms}
+        activeRoomId={activeRoomId}
+        messages={roomMessages}
+        onSelectRoom={(rid) => {
+          setActiveRoomId(rid);
+          if (!dataDir) return;
+          const root = activeProject?.root || ".";
+          void readRoom({ data_dir: dataDir, root }, rid).then(setRoomMessages);
+        }}
+        onPost={(rid, text) => {
+          if (!dataDir) return;
+          const root = activeProject?.root || ".";
+          void postRoomMessage({ data_dir: dataDir, root }, rid, text).then(() => {
+            setRoomMessages((prev) => [...prev, { from: "you", text }]);
+          });
+        }}
+        onCloseRoom={(rid, summary) => {
+          if (!dataDir) return;
+          const root = activeProject?.root || ".";
+          void closeRoom({ data_dir: dataDir, root }, rid, summary).then(() => {
+            setRooms((prev) => prev.filter((r) => r.id !== rid));
+            pushToast("callback", "Room Closed", `Closed room ${rid}`);
+          });
+        }}
+        onClose={() => setRoomsOpen(false)}
       />
     </div>
   );
