@@ -568,6 +568,103 @@ async fn orchestra_answer_permission(
     blocking(move || harness_desktop_bridge::orchestra_answer_permission(&ctx, &nick, &answer)).await?
 }
 
+#[tauri::command]
+async fn orchestra_toggle(ctx: BridgeContext, tab_id: u64, on: bool) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::orchestra_toggle(&ctx, tab_id, on)).await?
+}
+
+#[tauri::command]
+async fn orchestra_spawn_slave(
+    ctx: BridgeContext,
+    tab_id: u64,
+    nick: String,
+    adapter: String,
+    model: String,
+    task: u64,
+) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::orchestra_spawn_slave(&ctx, tab_id, &nick, &adapter, &model, task)
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn orchestra_read_slave(
+    ctx: BridgeContext,
+    tab_id: u64,
+    nick: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::orchestra_read_slave(&ctx, tab_id, &nick)).await?
+}
+
+#[tauri::command]
+async fn orchestra_close_slave(
+    ctx: BridgeContext,
+    tab_id: u64,
+    nick: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::orchestra_close_slave(&ctx, tab_id, &nick)).await?
+}
+
+fn url_encode_param(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+#[tauri::command]
+async fn spawn_slave_window(
+    app: tauri::AppHandle,
+    nick: String,
+    session_id: Option<String>,
+    project_root: String,
+    adapter: Option<String>,
+    model: Option<String>,
+    task_id: Option<u64>,
+) -> Result<Value, String> {
+    use tauri::Manager;
+    let label = harness_desktop_bridge::slave_window_label(&nick);
+    if let Some(existing) = app.get_webview_window(&label) {
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        return Ok(serde_json::json!({ "ok": true, "label": label, "reused": true }));
+    }
+    let query = format!(
+        "index.html?slave=1&nick={}&session={}&root={}&adapter={}&model={}&task={}",
+        url_encode_param(&nick),
+        url_encode_param(session_id.as_deref().unwrap_or("")),
+        url_encode_param(&project_root),
+        url_encode_param(adapter.as_deref().unwrap_or("")),
+        url_encode_param(model.as_deref().unwrap_or("")),
+        task_id.map(|t| t.to_string()).unwrap_or_default(),
+    );
+    let title = format!("Slave @{nick} — Harness Ultimatool");
+    tauri::WebviewWindowBuilder::new(&app, &label, tauri::WebviewUrl::App(query.into()))
+        .title(&title)
+        .inner_size(860.0, 680.0)
+        .min_inner_size(520.0, 400.0)
+        .resizable(true)
+        .build()
+        .map_err(|e| format!("spawn_slave_window {label}: {e}"))?;
+    Ok(serde_json::json!({ "ok": true, "label": label, "reused": false }))
+}
+
+#[tauri::command]
+async fn close_slave_window(app: tauri::AppHandle, nick: String) -> Result<Value, String> {
+    use tauri::Manager;
+    let label = harness_desktop_bridge::slave_window_label(&nick);
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.close();
+        return Ok(serde_json::json!({ "ok": true, "label": label, "closed": true }));
+    }
+    Ok(serde_json::json!({ "ok": true, "label": label, "closed": false }))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _debug = harness_desktop_bridge::start_debug_router_if_enabled("127.0.0.1:40729", None).ok().flatten();
@@ -653,6 +750,12 @@ pub fn run() {
             chat_delete_session,
             orchestra_subagents,
             orchestra_answer_permission,
+            orchestra_toggle,
+            orchestra_spawn_slave,
+            orchestra_read_slave,
+            orchestra_close_slave,
+            spawn_slave_window,
+            close_slave_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Harness Ultimatool");

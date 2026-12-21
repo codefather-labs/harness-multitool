@@ -1844,6 +1844,11 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
           (c) => c.cmd === "orchestra_answer_permission" && c.args?.nick === "worker-1" && c.args?.answer === "once"
         )
       ).toBe(true);
+      expect(
+        calls.some(
+          (c) => c.cmd === "spawn_slave_window" && c.args?.nick === "worker-1" && c.args?.sessionId === "sa-1"
+        )
+      ).toBe(true);
     });
   });
 
@@ -1891,5 +1896,103 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     composer.setSelectionRange(composer.value.length, composer.value.length);
     fireEvent.keyDown(composer, { key: "ArrowDown" });
     expect(composer.value).toBe("draft in progress");
+  });
+
+  it("renders dedicated SlaveWindow in ?slave=1 mode and auto-spawns slave windows from main window (journal#2989)", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push({ cmd, args });
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "project_session_messages":
+          return { messages: [{ id: "m1", role: "assistant", content: "Slave worker ready on journal#2989" }] };
+        case "chat_attach":
+          return { ok: true, mode: "live_elsewhere" };
+        case "chat_poll_events":
+          return { events: [] };
+        case "close_slave_window":
+          return { ok: true, closed: true };
+        default:
+          return null;
+      }
+    });
+
+    window.history.pushState({}, "", "/?slave=1&nick=worker-a&session=sa-99&root=/tmp/proj&adapter=agy&task=2989");
+    render(<App />);
+    await screen.findByTestId("slave-window-root");
+    expect(screen.getAllByText(/Slave @worker-a/i).length).toBeGreaterThan(0);
+    expect(screen.getAllByText(/journal#2989/i).length).toBeGreaterThan(0);
+    await screen.findByText(/Slave worker ready on journal#2989/i);
+
+    fireEvent.click(screen.getByRole("button", { name: /Close slave window/i }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.cmd === "close_slave_window" && c.args?.nick === "worker-a")).toBe(true);
+    });
+    window.history.pushState({}, "", "/");
+  });
+
+  it("toggles Orchestra mode, spawns a slave via SpawnSlaveModal, reads SlaveLogModal, and closes slave (journal#2990)", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push({ cmd, args });
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 906 };
+        case "authorized_models":
+          return { connected: true, adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium"] }] };
+        case "orchestra_toggle":
+          return { ok: true, text: "Orchestration enabled" };
+        case "orchestra_spawn_slave":
+          return { ok: true, nick: args?.nick };
+        case "orchestra_read_slave":
+          return { ok: true, log: "Slave @worker-z executed step 1 cleanly." };
+        case "orchestra_close_slave":
+          return { ok: true };
+        case "spawn_slave_window":
+          return { ok: true };
+        case "close_slave_window":
+          return { ok: true };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+
+    // Toggle Orchestra mode via header pill
+    fireEvent.click(screen.getByTestId("orchestra-mode-toggle"));
+    await waitFor(() => {
+      expect(calls.some((c) => c.cmd === "orchestra_toggle" && c.args?.on === true)).toBe(true);
+    });
+
+    // Open SpawnSlaveModal via + Spawn button
+    fireEvent.click(await screen.findByTestId("spawn-slave-btn"));
+    const modal = await screen.findByTestId("spawn-slave-modal");
+    fireEvent.change(within(modal).getByLabelText("Slave nick"), { target: { value: "worker-z" } });
+    fireEvent.change(within(modal).getByLabelText("Slave journal task id"), { target: { value: "2990" } });
+    fireEvent.click(within(modal).getByRole("button", { name: /^Spawn Slave$/i }));
+
+    await waitFor(() => {
+      expect(calls.some((c) => c.cmd === "orchestra_spawn_slave" && c.args?.nick === "worker-z" && c.args?.task === 2990)).toBe(true);
+      expect(calls.some((c) => c.cmd === "spawn_slave_window" && c.args?.nick === "worker-z")).toBe(true);
+    });
+
+    // Open SlaveLogModal from subagent chip
+    await screen.findByTestId("subagent-tab-worker-z");
+    fireEvent.click(screen.getByRole("button", { name: /Read log for worker-z/i }));
+    await screen.findByText(/Slave @worker-z executed step 1 cleanly/i);
+
+    // Close slave from SlaveLogModal
+    fireEvent.click(screen.getByRole("button", { name: /^Close Slave$/i }));
+    await waitFor(() => {
+      expect(calls.some((c) => c.cmd === "orchestra_close_slave" && c.args?.nick === "worker-z")).toBe(true);
+      expect(calls.some((c) => c.cmd === "close_slave_window" && c.args?.nick === "worker-z")).toBe(true);
+    });
   });
 });

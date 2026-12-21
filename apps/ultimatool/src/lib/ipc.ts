@@ -1071,13 +1071,27 @@ export interface OrchestraSubagent {
   session_id: string;
   adapter?: string;
   model?: string;
+  task?: number | null;
   busy?: boolean;
   pending_permission?: { tool?: string; summary?: string } | null;
 }
 
+export async function fetchOrchestraState(
+  ctx: BridgeContext
+): Promise<{ orchestrating: boolean; subagents: OrchestraSubagent[] }> {
+  const raw = await invokeBridge<{ orchestrating?: boolean; subagents?: OrchestraSubagent[] }>(
+    "orchestra_subagents",
+    { ctx }
+  );
+  return {
+    orchestrating: Boolean(raw?.orchestrating),
+    subagents: Array.isArray(raw?.subagents) ? raw.subagents : [],
+  };
+}
+
 export async function fetchOrchestraSubagents(ctx: BridgeContext): Promise<OrchestraSubagent[]> {
-  const raw = await invokeBridge<{ subagents?: OrchestraSubagent[] }>("orchestra_subagents", { ctx });
-  return Array.isArray(raw?.subagents) ? raw.subagents : [];
+  const res = await fetchOrchestraState(ctx);
+  return res.subagents;
 }
 
 export async function answerOrchestraPermission(
@@ -1091,6 +1105,79 @@ export async function answerOrchestraPermission(
     answer,
   });
   return Boolean(raw && !raw.error);
+}
+
+export async function orchestraToggle(
+  ctx: BridgeContext,
+  tabId: number,
+  on: boolean
+): Promise<{ ok: boolean; text?: string }> {
+  const raw = await invokeBridge<Record<string, unknown>>("orchestra_toggle", { ctx, tabId, on });
+  return { ok: Boolean(raw && !raw.error), text: typeof raw?.text === "string" ? raw.text : undefined };
+}
+
+export async function orchestraSpawnSlave(
+  ctx: BridgeContext,
+  tabId: number,
+  params: { nick: string; adapter: string; model: string; task: number }
+): Promise<{ ok: boolean; error?: string; nick?: string }> {
+  const raw = await invokeBridge<Record<string, unknown>>("orchestra_spawn_slave", {
+    ctx,
+    tabId,
+    nick: params.nick,
+    adapter: params.adapter,
+    model: params.model,
+    task: params.task,
+  });
+  return {
+    ok: Boolean(raw && !raw.error),
+    error: typeof raw?.error === "string" ? raw.error : undefined,
+    nick: typeof raw?.nick === "string" ? raw.nick : params.nick,
+  };
+}
+
+export async function orchestraReadSlave(
+  ctx: BridgeContext,
+  tabId: number,
+  nick: string
+): Promise<string> {
+  const raw = await invokeBridge<Record<string, unknown>>("orchestra_read_slave", { ctx, tabId, nick });
+  if (typeof raw?.log === "string") return raw.log;
+  if (raw && !raw.error) return JSON.stringify(raw, null, 2);
+  return "No log output yet.";
+}
+
+export async function orchestraCloseSlave(
+  ctx: BridgeContext,
+  tabId: number,
+  nick: string
+): Promise<boolean> {
+  const raw = await invokeBridge<Record<string, unknown>>("orchestra_close_slave", { ctx, tabId, nick });
+  return Boolean(raw && !raw.error);
+}
+
+export async function spawnSlaveWindow(params: {
+  nick: string;
+  sessionId?: string;
+  projectRoot: string;
+  adapter?: string;
+  model?: string;
+  taskId?: number | null;
+}): Promise<boolean> {
+  const raw = await invokeBridge<{ ok?: boolean }>("spawn_slave_window", {
+    nick: params.nick,
+    sessionId: params.sessionId ?? null,
+    projectRoot: params.projectRoot,
+    adapter: params.adapter ?? null,
+    model: params.model ?? null,
+    taskId: params.taskId ?? null,
+  });
+  return Boolean(raw?.ok);
+}
+
+export async function closeSlaveWindow(nick: string): Promise<boolean> {
+  const raw = await invokeBridge<{ ok?: boolean }>("close_slave_window", { nick });
+  return Boolean(raw?.ok);
 }
 
 export async function saveSettingsDefaults(

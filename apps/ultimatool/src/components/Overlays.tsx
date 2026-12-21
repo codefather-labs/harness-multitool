@@ -1,6 +1,7 @@
-import { useState, type FormEvent } from "react";
-import { Check, MessageSquare, RotateCcw, Send, Trash2, Users, X } from "lucide-react";
-import type { ChatEditCard, OrchestraRoom, RoomMessage } from "../lib/ipc";
+import { useEffect, useState, type FormEvent } from "react";
+import { Bot, Check, FileText, MessageSquare, RefreshCw, RotateCcw, Send, Trash2, Users, X } from "lucide-react";
+import type { AuthorizedAdapter, ChatEditCard, JournalItem, OrchestraRoom, RoomMessage } from "../lib/ipc";
+import { SelectMenu } from "./SelectMenu";
 
 const LEAVE_OPTIONS = [
   {
@@ -294,6 +295,214 @@ export function RoomsModal({
             </div>
           </div>
         )}
+      </div>
+    </div>
+  );
+}
+
+export function SpawnSlaveModal({
+  open,
+  authorizedAdapters,
+  journal,
+  onSpawn,
+  onClose,
+}: {
+  open: boolean;
+  authorizedAdapters: AuthorizedAdapter[];
+  journal: JournalItem[];
+  onSpawn: (params: { nick: string; adapter: string; model: string; task: number }) => void;
+  onClose: () => void;
+}) {
+  const defaultAdapter = authorizedAdapters[0]?.adapter || "agy";
+  const defaultModel = authorizedAdapters[0]?.models[0] || "gemini-4-neon-medium";
+  const [nick, setNick] = useState("worker-1");
+  const [adapter, setAdapter] = useState(defaultAdapter);
+  const [model, setModel] = useState(defaultModel);
+  const [taskId, setTaskId] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    if (authorizedAdapters.length > 0 && !authorizedAdapters.some((a) => a.adapter === adapter)) {
+      setAdapter(authorizedAdapters[0].adapter);
+      setModel(authorizedAdapters[0].models[0] || defaultModel);
+    }
+  }, [open, authorizedAdapters, adapter, defaultModel]);
+
+  if (!open) return null;
+
+  const adapterOptions =
+    authorizedAdapters.length > 0
+      ? authorizedAdapters.map((a) => ({ value: a.adapter, label: a.adapter }))
+      : [
+          { value: "agy", label: "agy" },
+          { value: "claude-code", label: "claude-code" },
+          { value: "codex", label: "codex" },
+          { value: "opencode", label: "opencode" },
+        ];
+  const currentAdapterObj = authorizedAdapters.find((a) => a.adapter === adapter);
+  const modelOptions =
+    currentAdapterObj && currentAdapterObj.models.length > 0
+      ? currentAdapterObj.models.map((m) => ({ value: m, label: m }))
+      : [{ value: model || defaultModel, label: model || defaultModel }];
+
+  const openTodos = journal.filter((j) => j.status !== "verified").slice(0, 6);
+
+  const handleSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    const cleanNick = nick.trim();
+    const parsedTask = Number(taskId.replace(/^#/, "").trim());
+    if (!cleanNick || !Number.isFinite(parsedTask) || parsedTask <= 0) return;
+    onSpawn({ nick: cleanNick, adapter, model, task: parsedTask });
+  };
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-label="Spawn Slave Agent" data-testid="spawn-slave-modal" onClick={onClose}>
+      <form
+        className="modal-panel"
+        style={{ maxWidth: 480 }}
+        onClick={(e) => e.stopPropagation()}
+        onSubmit={handleSubmit}
+      >
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Bot size={16} color="var(--accent-indigo-bright)" />
+            <h3 style={{ margin: 0, fontSize: 16 }}>Spawn Slave Agent</h3>
+          </div>
+          <button type="button" aria-label="Close spawn slave modal" onClick={onClose} style={{ border: "none", background: "transparent", padding: 4 }}>
+            <X size={15} />
+          </button>
+        </div>
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+          <span style={{ color: "var(--text-secondary)" }}>Slave Nick</span>
+          <input
+            aria-label="Slave nick"
+            placeholder="worker-1"
+            value={nick}
+            onChange={(e) => setNick(e.target.value)}
+            required
+          />
+        </label>
+
+        <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+            <span style={{ color: "var(--text-secondary)" }}>Adapter</span>
+            <SelectMenu
+              ariaLabel="Slave adapter"
+              value={adapter}
+              options={adapterOptions}
+              onChange={(nextAdapter) => {
+                setAdapter(nextAdapter);
+                const found = authorizedAdapters.find((a) => a.adapter === nextAdapter);
+                if (found?.models[0]) setModel(found.models[0]);
+              }}
+            />
+          </div>
+          <div style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+            <span style={{ color: "var(--text-secondary)" }}>Model</span>
+            <SelectMenu
+              ariaLabel="Slave model"
+              value={model}
+              options={modelOptions}
+              onChange={setModel}
+            />
+          </div>
+        </div>
+
+        <label style={{ display: "flex", flexDirection: "column", gap: 4, fontSize: 12 }}>
+          <span style={{ color: "var(--text-secondary)" }}>Open Journal Task #ID</span>
+          <input
+            aria-label="Slave journal task id"
+            placeholder="e.g. 2990"
+            value={taskId}
+            onChange={(e) => setTaskId(e.target.value)}
+            required
+          />
+        </label>
+
+        {openTodos.length > 0 && (
+          <div style={{ display: "flex", flexWrap: "wrap", gap: 6 }}>
+            {openTodos.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className="pill mono"
+                onClick={() => setTaskId(String(t.id))}
+                style={{ fontSize: 11, cursor: "pointer" }}
+                title={t.title}
+              >
+                #{t.id} {t.title.slice(0, 26)}
+              </button>
+            ))}
+          </div>
+        )}
+
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 4 }}>
+          <button type="button" onClick={onClose}>Cancel</button>
+          <button type="submit" className="primary">
+            <Bot size={13} /> Spawn Slave
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
+export function SlaveLogModal({
+  open,
+  nick,
+  log,
+  loading,
+  onRefresh,
+  onCloseSlave,
+  onClose,
+}: {
+  open: boolean;
+  nick: string;
+  log: string;
+  loading: boolean;
+  onRefresh: () => void;
+  onCloseSlave: () => void;
+  onClose: () => void;
+}) {
+  if (!open) return null;
+
+  return (
+    <div className="modal-backdrop" role="dialog" aria-label={`Slave Log @${nick}`} data-testid="slave-log-modal" onClick={onClose}>
+      <div className="modal-panel" style={{ maxWidth: 680, maxHeight: "82vh" }} onClick={(e) => e.stopPropagation()}>
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <FileText size={15} color="var(--accent-indigo-bright)" />
+            <h3 className="mono" style={{ margin: 0, fontSize: 15 }}>Slave Log @{nick}</h3>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+            <button type="button" onClick={onRefresh} disabled={loading} style={{ padding: "4px 8px", fontSize: 11.5 }}>
+              <RefreshCw size={12} /> Refresh
+            </button>
+            <button type="button" className="danger" onClick={onCloseSlave} style={{ padding: "4px 8px", fontSize: 11.5 }}>
+              <Trash2 size={12} /> Close Slave
+            </button>
+            <button type="button" aria-label="Close slave log modal" onClick={onClose} style={{ border: "none", background: "transparent", padding: 4 }}>
+              <X size={15} />
+            </button>
+          </div>
+        </div>
+        <pre
+          className="mono"
+          style={{
+            margin: 0,
+            padding: 12,
+            borderRadius: "var(--radius-md)",
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-subtle)",
+            fontSize: 11.5,
+            overflow: "auto",
+            maxHeight: 420,
+            whiteSpace: "pre-wrap",
+          }}
+        >
+          {loading ? "Loading slave transcript…" : log || "No log output yet."}
+        </pre>
       </div>
     </div>
   );

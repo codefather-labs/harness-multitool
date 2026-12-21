@@ -3647,23 +3647,39 @@ pub fn chat_delete_session(ctx: &BridgeContext, session_id: &str) -> Result<Valu
     Ok(json!({ "ok": true, "deleted": session_id }))
 }
 
-/// Lists active Orchestra subagent tabs from the live daemon (journal#2975, no daemon restart).
+/// Sanitizes a slave agent nick into a valid Tauri webview window label (`slave-<slug>`).
+pub fn slave_window_label(nick: &str) -> String {
+    let slug: String = nick
+        .trim()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c.to_ascii_lowercase()
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = slug.trim_matches('-');
+    if trimmed.is_empty() {
+        "slave-worker".to_string()
+    } else {
+        format!("slave-{trimmed}")
+    }
+}
+
+/// Lists active Orchestra subagent tabs from the live daemon (journal#2975, enhanced journal#2988).
 pub fn orchestra_subagents(ctx: &BridgeContext) -> Value {
     let Some(client) = Client::find(&ctx.data_dir) else {
-        return json!({ "subagents": [] });
+        return json!({ "orchestrating": false, "subagents": [] });
     };
     let status = client.stats().ok();
     let mut subagents: Vec<Value> = Vec::new();
+    let mut orchestrating = false;
     if let Some(st) = status
         && let Some(windows) = st["windows"].as_array()
     {
         for w in windows {
-            let is_slave = w["slave"].as_bool().unwrap_or(false)
-                || w["orchestra"].as_bool().unwrap_or(false)
-                || w["master"].as_str().is_some_and(|m| !m.is_empty());
-            if !is_slave {
-                continue;
-            }
             let same_proj = w["folder"]
                 .as_str()
                 .or_else(|| w["root"].as_str())
@@ -3671,17 +3687,97 @@ pub fn orchestra_subagents(ctx: &BridgeContext) -> Value {
             if !same_proj {
                 continue;
             }
+            if w["orchestrating"].as_bool().unwrap_or(false)
+                || w["mode"].as_str() == Some("orchestrate")
+            {
+                orchestrating = true;
+            }
+            let is_slave = w["slave"].as_bool().unwrap_or(false)
+                || w["orchestra"].as_bool().unwrap_or(false)
+                || w["master"].as_str().is_some_and(|m| !m.is_empty());
+            if !is_slave {
+                continue;
+            }
+            orchestrating = true;
             subagents.push(json!({
                 "nick": w["nick"].as_str().unwrap_or("subagent"),
                 "session_id": w["id"].as_str().or_else(|| w["session_id"].as_str()).unwrap_or(""),
                 "adapter": w["adapter"].as_str().unwrap_or("agent"),
                 "model": w["model"].as_str().unwrap_or(""),
+                "task": w["task"].as_u64(),
                 "busy": w["running"].as_bool().or_else(|| w["busy"].as_bool()).unwrap_or(false),
                 "pending_permission": w["pending_permission"].clone(),
             }));
         }
     }
-    json!({ "subagents": subagents })
+    json!({ "orchestrating": orchestrating, "subagents": subagents })
+}
+
+/// Toggles Orchestration Mode (`mode__orchestrate`) for the active master session (journal#2988).
+pub fn orchestra_toggle(ctx: &BridgeContext, tab_id: u64, on: bool) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({
+        "op": "mode__orchestrate",
+        "window": "ultimatool",
+        "tab": tab_id,
+        "root": ctx.root.to_string_lossy(),
+        "on": on,
+    }))
+}
+
+/// Spawns a slave agent on an open journal task (`mode__agent_spawn`, journal#2988).
+pub fn orchestra_spawn_slave(
+    ctx: &BridgeContext,
+    tab_id: u64,
+    nick: &str,
+    adapter: &str,
+    model: &str,
+    task: u64,
+) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    let reply = client.conversation_op(&json!({
+        "op": "mode__agent_spawn",
+        "window": "ultimatool",
+        "tab": tab_id,
+        "root": ctx.root.to_string_lossy(),
+        "nick": nick.trim(),
+        "adapter": adapter.trim(),
+        "model": model.trim(),
+        "task": task,
+    }))?;
+    Ok(json!({
+        "ok": true,
+        "nick": nick.trim(),
+        "adapter": adapter.trim(),
+        "model": model.trim(),
+        "task": task,
+        "label": slave_window_label(nick),
+        "reply": reply,
+    }))
+}
+
+/// Reads a slave agent's live log/transcript (`mode__agent_read`, journal#2988).
+pub fn orchestra_read_slave(ctx: &BridgeContext, tab_id: u64, nick: &str) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({
+        "op": "mode__agent_read",
+        "window": "ultimatool",
+        "tab": tab_id,
+        "root": ctx.root.to_string_lossy(),
+        "nick": nick.trim(),
+    }))
+}
+
+/// Closes a slave agent session (`mode__agent_close`, journal#2988).
+pub fn orchestra_close_slave(ctx: &BridgeContext, tab_id: u64, nick: &str) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({
+        "op": "mode__agent_close",
+        "window": "ultimatool",
+        "tab": tab_id,
+        "root": ctx.root.to_string_lossy(),
+        "nick": nick.trim(),
+    }))
 }
 
 /// Forwards an orchestrator permission answer (`once` | `always` | `deny`) for a subagent (journal#2975).
@@ -5840,5 +5936,26 @@ mod tests {
         };
         let res = orchestra_subagents(&ctx);
         assert_eq!(res["subagents"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn slave_window_label_sanitizes_nick() {
+        assert_eq!(slave_window_label("Worker 1 / UI"), "slave-worker-1---ui");
+        assert_eq!(slave_window_label("coder_2"), "slave-coder_2");
+        assert_eq!(slave_window_label("   "), "slave-worker");
+    }
+
+    #[test]
+    fn orchestra_control_ops_handle_offline_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = BridgeContext {
+            data_dir: dir.path().join("offline"),
+            root: dir.path().to_path_buf(),
+            session_id: None,
+        };
+        assert!(orchestra_toggle(&ctx, 1, true).is_err());
+        assert!(orchestra_spawn_slave(&ctx, 1, "worker-1", "agy", "gemini-4-neon-medium", 2988).is_err());
+        assert!(orchestra_read_slave(&ctx, 1, "worker-1").is_err());
+        assert!(orchestra_close_slave(&ctx, 1, "worker-1").is_err());
     }
 }

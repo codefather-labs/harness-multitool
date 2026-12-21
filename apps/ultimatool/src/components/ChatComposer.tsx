@@ -54,6 +54,8 @@ export const SLASH_COMMANDS: SlashCommandDef[] = [
   { cmd: "/dashboard", usage: "/dashboard", description: "Open Project Dashboard (Updates)" },
   { cmd: "/settings", usage: "/settings", description: "Open Settings Control Center" },
   { cmd: "/zen", usage: "/zen [off]", description: "Toggle fullscreen Zen Mode (latest message only)" },
+  { cmd: "/orchestrate", usage: "/orchestrate [off]", description: "Toggle Orchestra master mode" },
+  { cmd: "/spawn", usage: "/spawn", description: "Spawn a slave agent in a dedicated window" },
   { cmd: "/rooms", usage: "/rooms", description: "Open Orchestra Rooms (R) group chat" },
   { cmd: "/exit", usage: "/exit", description: "Leave or close current session" },
 ];

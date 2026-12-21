@@ -99,6 +99,12 @@ interface Props {
   onTranscribeVoice?: (audioBase64: string, mimeType: string) => Promise<string | null>;
   subagents?: OrchestraSubagent[];
   onAnswerSubagentPermission?: (nick: string, answer: "once" | "always" | "deny") => void;
+  orchestrating?: boolean;
+  onToggleOrchestrate?: () => void;
+  onOpenSpawnSlave?: () => void;
+  onFocusSlaveWindow?: (sa: OrchestraSubagent) => void;
+  onOpenSlaveLog?: (nick: string) => void;
+  onCloseSlave?: (nick: string) => void;
 }
 
 export function Workspace({
@@ -139,6 +145,12 @@ export function Workspace({
   onTranscribeVoice,
   subagents = [],
   onAnswerSubagentPermission,
+  orchestrating = false,
+  onToggleOrchestrate,
+  onOpenSpawnSlave,
+  onFocusSlaveWindow,
+  onOpenSlaveLog,
+  onCloseSlave,
 }: Props) {
   const [sidebarOpen, setSidebarOpen] = useState(() => !activeChatId.startsWith("session:"));
   const prevActiveChatIdRef = useRef<string>(activeChatId);
@@ -1028,16 +1040,47 @@ export function Workspace({
                   key={`sa-${sa.nick}`}
                   className="chat-tab-pill"
                   data-testid={`subagent-tab-${sa.nick}`}
-                  style={{ borderColor: "var(--accent-indigo-border)", background: "var(--accent-indigo-soft)" }}
-                  title={`Subagent ${sa.nick} (${sa.adapter || "agent"})`}
+                  style={{ borderColor: "var(--accent-indigo-border)", background: "var(--accent-indigo-soft)", gap: 2 }}
+                  title={`Subagent ${sa.nick} (${sa.adapter || "agent"}) — click to open/focus native window`}
                 >
-                  <span
-                    className={`live-dot ${sa.busy ? "running" : ""}`}
-                    style={{ width: 6, height: 6, marginLeft: 4 }}
-                  />
-                  <span className="mono" style={{ fontSize: 11, padding: "0 6px", color: "var(--accent-indigo-bright)" }}>
-                    @{sa.nick}
-                  </span>
+                  <button
+                    type="button"
+                    className="chat-tab-btn"
+                    onClick={() => onFocusSlaveWindow?.(sa)}
+                    style={{ gap: 5, padding: "2px 6px" }}
+                  >
+                    <span
+                      className={`live-dot ${sa.busy ? "running" : ""}`}
+                      style={{ width: 6, height: 6 }}
+                    />
+                    <span className="mono" style={{ fontSize: 11, color: "var(--accent-indigo-bright)" }}>
+                      @{sa.nick}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    aria-label={`Read log for ${sa.nick}`}
+                    title="Inspect slave log"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSlaveLog?.(sa.nick);
+                    }}
+                    style={{ border: "none", background: "transparent", padding: "1px 4px", fontSize: 10, color: "var(--text-secondary)", cursor: "pointer" }}
+                  >
+                    Log
+                  </button>
+                  <button
+                    type="button"
+                    className="chat-tab-close"
+                    aria-label={`Close slave ${sa.nick}`}
+                    title="Close slave agent & window"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCloseSlave?.(sa.nick);
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
                 </div>
               ))}
               <button
@@ -1087,6 +1130,44 @@ export function Workspace({
                   : activeChat.mode === "debug"
                     ? "Debug Pipeline"
                     : "Plan"}
+              </button>
+            )}
+            {activeChat && (
+              <button
+                type="button"
+                className="pill"
+                aria-label="Toggle Orchestra mode"
+                data-testid="orchestra-mode-toggle"
+                onClick={() => onToggleOrchestrate?.()}
+                style={{
+                  fontSize: 11,
+                  cursor: "pointer",
+                  borderColor: orchestrating ? "var(--accent-indigo-border)" : "var(--border-subtle)",
+                  color: orchestrating ? "var(--accent-indigo-bright)" : "var(--text-secondary)",
+                  background: orchestrating ? "var(--accent-indigo-soft)" : "transparent",
+                }}
+                title="Toggle Orchestra master mode (/orchestrate)"
+              >
+                {orchestrating ? "Orchestra ON" : "Orchestra"}
+              </button>
+            )}
+            {(orchestrating || subagents.length > 0) && (
+              <button
+                type="button"
+                className="pill"
+                aria-label="Spawn slave agent"
+                data-testid="spawn-slave-btn"
+                onClick={() => onOpenSpawnSlave?.()}
+                style={{
+                  fontSize: 11,
+                  cursor: "pointer",
+                  borderColor: "var(--accent-indigo-border)",
+                  color: "var(--accent-indigo-bright)",
+                  background: "var(--accent-indigo-soft)",
+                }}
+                title="Spawn a new slave agent in a dedicated window (/spawn)"
+              >
+                + Spawn
               </button>
             )}
             {monitors.length > 0 && (

@@ -27,6 +27,7 @@ import {
   chatSend,
   chatStop,
   closeRoom,
+  closeSlaveWindow,
   computerResume,
   computerStop,
   createEmptyChat,
@@ -40,7 +41,7 @@ import {
   fetchDaemonStatus,
   fetchDashboardSnapshot,
   fetchHooks,
-  fetchOrchestraSubagents,
+  fetchOrchestraState,
   fetchProjectCallbacks,
   fetchProjectDashboardUrl,
   fetchProjectSessionMessages,
@@ -60,6 +61,10 @@ import {
   manageTeam,
   migrateJournalStorage,
   notifyRelaunchCallback,
+  orchestraCloseSlave,
+  orchestraReadSlave,
+  orchestraSpawnSlave,
+  orchestraToggle,
   pickChatZip,
   pickProjectFolder,
   postRoomMessage,
@@ -75,6 +80,7 @@ import {
   saveSettingsDefaults,
   sendSessionControl,
   setWindowFullscreen,
+  spawnSlaveWindow,
   stopMonitor,
   syncMcpServers,
   takeRelaunchState,
@@ -110,7 +116,8 @@ import { Workspace } from "./components/Workspace";
 import { SettingsCenter, SETTINGS_SECTIONS, type SettingsSection } from "./components/SettingsCenter";
 import { CommandPalette } from "./components/CommandPalette";
 import { Notifications } from "./components/Notifications";
-import { ChatEditModal, LeaveModal, RoomsModal } from "./components/Overlays";
+import { ChatEditModal, LeaveModal, RoomsModal, SlaveLogModal, SpawnSlaveModal } from "./components/Overlays";
+import { SlaveWindow, type SlaveWindowParams } from "./components/SlaveWindow";
 
 export type DashboardTab = "updates" | "journal" | "mindmaps" | "flowcharts" | "games" | "agents";
 export type AppView = "chat" | DashboardTab | "settings";
@@ -186,6 +193,29 @@ function loadSavedProjects(): OpenedProject[] {
 }
 
 export default function App() {
+  const slaveParams: SlaveWindowParams | null = (() => {
+    if (typeof window === "undefined") return null;
+    const qs = new URLSearchParams(window.location.search);
+    if (qs.get("slave") !== "1") return null;
+    const taskRaw = qs.get("task");
+    return {
+      nick: qs.get("nick") || "worker",
+      sessionId: qs.get("session") || "",
+      projectRoot: qs.get("root") || ".",
+      adapter: qs.get("adapter") || "",
+      model: qs.get("model") || "",
+      taskId: taskRaw && Number(taskRaw) > 0 ? Number(taskRaw) : undefined,
+    };
+  })();
+
+  if (slaveParams) {
+    return <SlaveWindow params={slaveParams} />;
+  }
+
+  return <MainApp />;
+}
+
+function MainApp() {
   const { preference, resolved, setPreference, cycleTheme } = useTheme();
   const [view, setView] = useState<AppView>("chat");
   const [dataDir, setDataDir] = useState<string>("");
@@ -226,6 +256,10 @@ export default function App() {
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
   const [subagents, setSubagents] = useState<OrchestraSubagent[]>([]);
+  const [orchestrating, setOrchestrating] = useState<boolean>(false);
+  const [spawnModalOpen, setSpawnModalOpen] = useState<boolean>(false);
+  const [slaveLogState, setSlaveLogState] = useState<{ nick: string; log: string; loading: boolean } | null>(null);
+  const spawnedSlaveWindowsRef = useRef<Set<string>>(new Set());
   const dashFrameRef = useRef<HTMLIFrameElement | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -390,7 +424,10 @@ export default function App() {
       setAuthorizedAdapters(authModels.adapters);
     }
     setDashboardUrl(liveDashUrl);
-    void fetchOrchestraSubagents(ctx).then(setSubagents);
+    void fetchOrchestraState(ctx).then((st) => {
+      setOrchestrating(st.orchestrating);
+      setSubagents(st.subagents);
+    });
     setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
     setVerifierGate(dash.verifierGate);
     setHooks(loadedHooks);
@@ -1176,6 +1213,25 @@ export default function App() {
       void setWindowFullscreen(next);
       return true;
     }
+    if (cmd === "/orchestrate") {
+      const next = arg.toLowerCase() === "off" ? false : !orchestrating;
+      setOrchestrating(next);
+      if (dataDir) {
+        await orchestraToggle(ctx, target.tabId, next);
+      }
+      appendSystemCard(
+        chatId,
+        "ORCHESTRA",
+        next
+          ? "Orchestration mode enabled (`/orchestrate`). Use `+ Spawn` or `/spawn` to launch slave windows."
+          : "Orchestration mode disabled (`/orchestrate off`)."
+      );
+      return true;
+    }
+    if (cmd === "/spawn") {
+      setSpawnModalOpen(true);
+      return true;
+    }
     if (cmd === "/rooms") {
       void handleOpenRooms();
       return true;
@@ -1388,6 +1444,46 @@ export default function App() {
     if (!win) return;
     win.postMessage({ type: "ultimatool:theme", theme: resolved }, "*");
   }, [resolved]);
+
+  // Auto-spawn / auto-close native Tauri slave windows when subagents appear or exit (journal#2989).
+  useEffect(() => {
+    if (!activeProject) return;
+    const liveNicks = new Set(subagents.map((s) => s.nick));
+    for (const sa of subagents) {
+      if (!spawnedSlaveWindowsRef.current.has(sa.nick)) {
+        spawnedSlaveWindowsRef.current.add(sa.nick);
+        void spawnSlaveWindow({
+          nick: sa.nick,
+          sessionId: sa.session_id,
+          projectRoot: activeProject.root,
+          adapter: sa.adapter,
+          model: sa.model,
+          taskId: sa.task ?? null,
+        });
+      }
+    }
+    for (const prevNick of Array.from(spawnedSlaveWindowsRef.current)) {
+      if (!liveNicks.has(prevNick)) {
+        spawnedSlaveWindowsRef.current.delete(prevNick);
+        void closeSlaveWindow(prevNick);
+      }
+    }
+  }, [subagents, activeProject]);
+
+  // Poll live orchestra subagents every 2.5s while orchestrating or when any chat is running.
+  useEffect(() => {
+    if (!dataDir || !activeProject) return;
+    const anyRunning = chats.some((c) => c.running);
+    if (!orchestrating && !anyRunning && subagents.length === 0) return;
+    const ctx = { data_dir: dataDir, root: activeProject.root };
+    const timer = setInterval(() => {
+      void fetchOrchestraState(ctx).then((st) => {
+        setOrchestrating(st.orchestrating);
+        setSubagents(st.subagents);
+      });
+    }, 2500);
+    return () => clearInterval(timer);
+  }, [dataDir, activeProject, orchestrating, chats, subagents.length]);
 
   // Global ⌘K / Ctrl+K shortcut for Command Palette (CON-248) & F11 / Ctrl+Shift+Z / Esc for Zen Mode (journal#2957)
   const toggleZenMode = useCallback((explicit?: boolean) => {
@@ -1733,6 +1829,53 @@ export default function App() {
               return res.text ?? null;
             }}
             subagents={subagents}
+            orchestrating={orchestrating}
+            onToggleOrchestrate={() => {
+              const target = chats.find((c) => c.id === activeChatId);
+              const next = !orchestrating;
+              setOrchestrating(next);
+              if (dataDir && target) {
+                const root = target.projectRoot || activeProject?.root || ".";
+                void orchestraToggle({ data_dir: dataDir, root, session_id: target.sessionId }, target.tabId, next);
+              }
+              pushToast("callback", "Orchestra", next ? "Orchestration mode ON" : "Orchestration mode OFF");
+            }}
+            onOpenSpawnSlave={() => setSpawnModalOpen(true)}
+            onFocusSlaveWindow={(sa) => {
+              const root = activeProject?.root || ".";
+              void spawnSlaveWindow({
+                nick: sa.nick,
+                sessionId: sa.session_id,
+                projectRoot: root,
+                adapter: sa.adapter,
+                model: sa.model,
+                taskId: sa.task ?? null,
+              });
+            }}
+            onOpenSlaveLog={(nick) => {
+              const target = chats.find((c) => c.id === activeChatId);
+              setSlaveLogState({ nick, log: "", loading: true });
+              if (!dataDir) {
+                setSlaveLogState({ nick, log: "Daemon unavailable.", loading: false });
+                return;
+              }
+              const root = target?.projectRoot || activeProject?.root || ".";
+              void orchestraReadSlave({ data_dir: dataDir, root, session_id: target?.sessionId }, target?.tabId ?? 1, nick).then((log) => {
+                setSlaveLogState({ nick, log, loading: false });
+              });
+            }}
+            onCloseSlave={(nick) => {
+              const target = chats.find((c) => c.id === activeChatId);
+              const root = target?.projectRoot || activeProject?.root || ".";
+              if (dataDir) {
+                void orchestraCloseSlave({ data_dir: dataDir, root, session_id: target?.sessionId }, target?.tabId ?? 1, nick);
+              }
+              void closeSlaveWindow(nick);
+              spawnedSlaveWindowsRef.current.delete(nick);
+              setSubagents((prev) => prev.filter((s) => s.nick !== nick));
+              setSlaveLogState((prev) => (prev?.nick === nick ? null : prev));
+              pushToast("callback", "Slave Closed", `Closed slave @${nick}`);
+            }}
             onAnswerSubagentPermission={(nick, answer) => {
               if (!dataDir) return;
               const root = activeProject?.root || ".";
@@ -2115,6 +2258,94 @@ export default function App() {
           });
         }}
         onClose={() => setRoomsOpen(false)}
+      />
+
+      <SpawnSlaveModal
+        open={spawnModalOpen}
+        authorizedAdapters={authorizedAdapters}
+        journal={journal}
+        onClose={() => setSpawnModalOpen(false)}
+        onSpawn={(params) => {
+          setSpawnModalOpen(false);
+          const target = chats.find((c) => c.id === activeChatId);
+          const root = target?.projectRoot || activeProject?.root || ".";
+          setOrchestrating(true);
+          if (dataDir) {
+            void orchestraSpawnSlave(
+              { data_dir: dataDir, root, session_id: target?.sessionId },
+              target?.tabId ?? 1,
+              params
+            ).then((res) => {
+              if (!res.ok) {
+                pushToast("callback", "Spawn Slave", res.error || `Failed to spawn @${params.nick}`);
+                return;
+              }
+              pushToast("callback", "Slave Spawned", `Spawned @${params.nick} on journal#${params.task}`);
+              spawnedSlaveWindowsRef.current.add(params.nick);
+              void spawnSlaveWindow({
+                nick: params.nick,
+                projectRoot: root,
+                adapter: params.adapter,
+                model: params.model,
+                taskId: params.task,
+              });
+              setSubagents((prev) =>
+                prev.some((s) => s.nick === params.nick)
+                  ? prev
+                  : [
+                      ...prev,
+                      {
+                        nick: params.nick,
+                        session_id: "",
+                        adapter: params.adapter,
+                        model: params.model,
+                        busy: true,
+                        task: params.task,
+                      },
+                    ]
+              );
+            });
+          }
+        }}
+      />
+
+      <SlaveLogModal
+        open={slaveLogState !== null}
+        nick={slaveLogState?.nick ?? ""}
+        log={slaveLogState?.log ?? ""}
+        loading={Boolean(slaveLogState?.loading)}
+        onClose={() => setSlaveLogState(null)}
+        onRefresh={() => {
+          if (!slaveLogState || !dataDir) return;
+          const target = chats.find((c) => c.id === activeChatId);
+          const root = target?.projectRoot || activeProject?.root || ".";
+          setSlaveLogState((prev) => (prev ? { ...prev, loading: true } : null));
+          void orchestraReadSlave(
+            { data_dir: dataDir, root, session_id: target?.sessionId },
+            target?.tabId ?? 1,
+            slaveLogState.nick
+          ).then((log) => {
+            setSlaveLogState((prev) => (prev ? { ...prev, log, loading: false } : null));
+          });
+        }}
+        onCloseSlave={() => {
+          if (!slaveLogState) return;
+          const nick = slaveLogState.nick;
+          const target = chats.find((c) => c.id === activeChatId);
+          const root = target?.projectRoot || activeProject?.root || ".";
+          if (dataDir) {
+            void orchestraCloseSlave(
+              { data_dir: dataDir, root, session_id: target?.sessionId },
+              target?.tabId ?? 1,
+              nick
+            );
+          }
+          void closeSlaveWindow(nick);
+          spawnedSlaveWindowsRef.current.delete(nick);
+          setSubagents((prev) => prev.filter((s) => s.nick !== nick));
+          setSlaveLogState(null);
+          pushToast("callback", "Slave Closed", `Closed slave @${nick}`);
+        }}
       />
     </div>
   );
