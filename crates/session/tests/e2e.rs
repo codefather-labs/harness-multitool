@@ -288,7 +288,7 @@ fn shell_hooks_add_context_veto_and_fail() {
 
     let requests = seen.lock().unwrap();
     let first: serde_json::Value = serde_json::from_str(requests[0].split("\r\n\r\n").nth(1).unwrap()).unwrap();
-    assert!(first["system"].as_str().unwrap().contains("Journal your decisions."));
+    assert!(first["messages"].to_string().contains("Journal your decisions."));
     let third: serde_json::Value = serde_json::from_str(requests[2].split("\r\n\r\n").nth(1).unwrap()).unwrap();
     let results = third["messages"].to_string();
     assert!(results.contains("no shell today"), "the model hears why");
@@ -447,8 +447,14 @@ fn context_comes_from_memory_and_survives_compaction() {
     assert!(!cuts.is_empty(), "the budget was passed");
     assert!(cuts.windows(2).all(|w| w[0] < w[1]), "cuts only move forward: {cuts:?}");
     assert!(entries.iter().any(|e| matches!(&e.event, Event::HookRan { point: event_kinds::HookPointKind::PostCompact, .. })));
-    assert!(system.contains("Re-read the specifications."), "the hook's context reaches the model");
-    let named = requests.iter().filter(|r| r["system"].as_str().unwrap().contains("agent_workflow.md") || r["system"].as_str().unwrap().contains("agent-workflow.md")).count();
+    assert!(last["messages"].to_string().contains("Re-read the specifications."), "the hook's context reaches the model");
+    let named = requests
+        .iter()
+        .filter(|r| {
+            let msg_s = r["messages"].to_string();
+            msg_s.contains("agent_workflow.md") || msg_s.contains("agent-workflow.md")
+        })
+        .count();
     assert!(named >= 2, "the workflow specification is named at the start and after a compaction: {named}");
     assert!(named < requests.len(), "and only then");
 
@@ -766,15 +772,15 @@ fn the_docs_mirror_prompts_for_one_turn_and_blocks_nothing() {
     let mut sessions = Sessions::new(hermetic_factory(settings(&url, "k"), root.clone(), data.clone().into()), root.clone());
     let (entries, ends, _) = drive(&mut sessions, &["note it", "next"], Answer::Deny);
     assert!(ends.iter().all(|e| e == "AwaitingInput"), "{ends:?}");
-    let system = |i: usize| -> String {
+    let msgs = |i: usize| -> String {
         let requests = seen.lock().unwrap();
         let body: serde_json::Value = serde_json::from_str(requests[i].split("\r\n\r\n").nth(1).unwrap()).unwrap();
-        body["system"].as_str().unwrap().to_string()
+        body["messages"].to_string()
     };
-    assert!(!system(0).contains("Mirror what"));
-    assert!(system(1).contains("docs/spec/constraints.md"), "the turn after the write names the file");
-    assert!(system(2).contains("carries no doc id") && !system(2).contains("Mirror what"), "the Stop Continue follow-up turn: {}", system(2));
-    assert!(!system(3).contains("carries no doc id"), "and gone on the next message");
+    assert!(!msgs(0).contains("Mirror what"));
+    assert!(msgs(1).contains("docs/spec/constraints.md"), "the turn after the write names the file");
+    assert!(msgs(2).contains("carries no doc id") && !msgs(2).contains("Mirror what"), "the Stop Continue follow-up turn: {}", msgs(2));
+    assert!(!msgs(3).contains("carries no doc id"), "and gone on the next message");
     assert!(!entries.iter().any(|e| matches!(&e.event, Event::HookRan { outcome: event_kinds::HookOutcome::Blocked { .. }, .. })));
 }
 
@@ -959,8 +965,8 @@ fn the_rules_are_in_the_prompt_and_a_write_with_no_plan_is_noticed() {
     let (entries, _, _) = drive(&mut sessions, &["make it"], Answer::AllowOnce);
     let requests: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
     assert!(requests[0]["system"].as_str().unwrap().contains("mode__plan_enter"));
-    assert!(!requests[0]["system"].as_str().unwrap().contains("no plan has been made"));
-    assert!(requests[1]["system"].as_str().unwrap().contains("no plan has been made"), "the reminder reaches the next turn");
+    assert!(!requests[0]["messages"].to_string().contains("no plan has been made"));
+    assert!(requests[1]["messages"].to_string().contains("no plan has been made"), "the reminder reaches the next turn");
     assert_eq!(std::fs::read_to_string(format!("{root}/a.txt")).unwrap(), "b", "a reminder blocks nothing");
     assert!(requests[0]["tools"].to_string().contains("even if nobody said plan"));
     assert_eq!(entries.iter().filter(|e| matches!(&e.event, Event::HookRan { hook, .. } if hook == "mode-guide")).count(), 2, "the first message, and the write");
@@ -1061,7 +1067,13 @@ fn a_message_sent_during_a_run_is_woven_in_at_the_next_step() {
     let requests: Vec<serde_json::Value> = seen.lock().unwrap().iter().map(|r| serde_json::from_str(r.split("\r\n\r\n").nth(1).unwrap()).unwrap()).collect();
     assert_eq!(requests.len(), 2, "delivered once");
     let last = requests[1]["messages"].as_array().unwrap().last().unwrap().clone();
-    let kinds: Vec<&str> = last["content"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = last["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| !c["text"].as_str().is_some_and(|t| t.starts_with("[harness context]")))
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
     assert_eq!((last["role"].as_str(), &kinds[..]), (Some("user"), &["tool_result", "text", "text"][..]), "{last}");
     for pair in requests[1]["messages"].as_array().unwrap().windows(2) {
         assert_ne!(pair[0]["role"], pair[1]["role"], "roles alternate");
@@ -1276,25 +1288,31 @@ fn ask_user_ends_the_run_and_the_answer_is_the_next_message() {
     assert_eq!(requests.len(), 2);
     let body: serde_json::Value = serde_json::from_str(requests[1].split("\r\n\r\n").nth(1).unwrap()).unwrap();
     let last = body["messages"].as_array().unwrap().last().unwrap().clone();
-    let kinds: Vec<&str> = last["content"].as_array().unwrap().iter().map(|c| c["type"].as_str().unwrap()).collect();
+    let kinds: Vec<&str> = last["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| !c["text"].as_str().is_some_and(|t| t.starts_with("[harness context]")))
+        .map(|c| c["type"].as_str().unwrap())
+        .collect();
     assert_eq!(kinds, ["tool_result", "text"], "{last}");
 }
 
-/// CON-68: a call that keeps failing the same way is said at the third time, stopped at the fifth.
+/// CON-68 (amended by CON-190 p.15, journal#3038): a call that keeps failing the same way is warned
+/// at the second time (`REPEAT_WARN=2`) and stopped at the third (`REPEAT_STOP=3`).
 #[test]
 fn the_same_failure_is_said_at_the_third_time_and_stopped_at_the_fifth() {
     let root = temp_dir("repeat");
     let data = temp_dir("repeat-data");
     let read = |id: &'static str| anthropic_turn(Some((id, "read", json!({"path": "nope.txt"}))), "");
-    let (url, seen) = fake_endpoint(vec![read("r1"), read("r2"), read("r3"), read("r4"), read("r5"), read("r6"), anthropic_turn(None, "Other.")]);
+    let (url, seen) = fake_endpoint(vec![read("r1"), read("r2"), read("r3"), read("r4"), anthropic_turn(None, "Other.")]);
     let mut sessions = Sessions::new(hermetic_factory(settings(&url, "k"), root.clone(), data.clone().into()), root.clone());
     let (entries, _, _) = drive(&mut sessions, &["read it"], Answer::AllowOnce);
     let requests = seen.lock().unwrap().clone();
-    assert_eq!(requests.len(), 5, "stopped at the fifth");
-    assert!(!requests[2].contains("exact read call"), "not before the third");
-    assert!(requests[3].contains("exact read call"), "said after the third");
-    assert!(!requests[4].contains("exact read call"), "for one turn");
-    assert!(entries.iter().any(|e| matches!(&e.event, Event::Error { source, message } if source == "repeat-guard" && message.contains("5 times"))), "the user sees why");
+    assert_eq!(requests.len(), 3, "stopped at the third");
+    assert!(!requests[1].contains("exact read call"), "not before the second");
+    assert!(requests[2].contains("exact read call"), "said after the second");
+    assert!(entries.iter().any(|e| matches!(&e.event, Event::Error { source, message } if source == "repeat-guard" && message.contains("3 times"))), "the user sees why");
     let (entries, _, _) = drive(&mut sessions, &["try again"], Answer::AllowOnce);
     assert!(!entries.iter().any(|e| matches!(&e.event, Event::Error { .. })), "a new message starts over");
 }
