@@ -586,6 +586,7 @@ function showTab(name) {
   if (window.parent === window) history.replaceState(null, "", "#" + name);
   if (name === "mindmaps") { graph.resize(); graph.wake(); }
   if (name === "updates") { updates.resize(); updates.wake(); }
+  if (name === "flowcharts" && typeof renderFlowPage === "function") { renderFlowPage(); }
   // A framed tab loads its page on its first showing, in the page's theme.
   for (const f of document.querySelectorAll(`#${name}.framed > iframe[data-src]`)) {
     if (f.getAttribute("src")) continue;
@@ -836,6 +837,52 @@ function chartHead(map) {
     `${map.state !== "open" ? '<span class="chip">closed</span>' : ""}<span class="zoom"><button data-z="out">−</button><button data-z="in">+</button><button data-z="fit">fit</button><button data-z="1">1:1</button></span>` +
     `<button class="act" data-a="open" title="Full screen">open</button><button class="act" data-a="svg" title="Download the SVG">⤓ SVG</button>`;
 }
+const FLOW_PAGE_SIZE = 12;
+let flowLimit = FLOW_PAGE_SIZE;
+let flowRenderTimer = 0;
+function ensureFlowLoadMoreBtn() {
+  let btn = document.getElementById("charts-load-more");
+  if (!btn) {
+    btn = el("button", "secondary");
+    btn.id = "charts-load-more";
+    btn.type = "button";
+    btn.style.cssText = "margin:12px auto 24px;display:none;padding:8px 18px;font-size:12px;";
+    btn.onclick = () => { flowLimit += FLOW_PAGE_SIZE; renderFlowPage(); };
+    $("charts").after(btn);
+  }
+  return btn;
+}
+function renderFlowPage() {
+  const list = $("charts");
+  const total = list.children.length;
+  let shownCount = 0;
+  for (const card of list.children) {
+    if (shownCount < flowLimit) {
+      card.hidden = false;
+      const id = +card.dataset.id;
+      if (card.dataset.svgDirty === "1" || !card.children[1]) {
+        const viewport = flowViewport(id, card.zoomState);
+        if (card.children[1]) card.replaceChild(viewport, card.children[1]); else card.append(viewport);
+        card.dataset.svgDirty = "0";
+      }
+      shownCount++;
+    } else {
+      card.hidden = true;
+    }
+  }
+  const btn = ensureFlowLoadMoreBtn();
+  const remaining = total - shownCount;
+  if (remaining > 0) {
+    btn.textContent = `Show ${Math.min(FLOW_PAGE_SIZE, remaining)} more flowcharts (${remaining} remaining)`;
+    btn.style.display = "block";
+  } else {
+    btn.style.display = "none";
+  }
+}
+function scheduleFlowRender() {
+  if (flowRenderTimer) return;
+  flowRenderTimer = setTimeout(() => { flowRenderTimer = 0; renderFlowPage(); }, 0);
+}
 function putFlow(item) {
   const map = item.map;
   store.flows.set(map.id, item);
@@ -852,9 +899,8 @@ function putFlow(item) {
   }
   card.classList.toggle("closedmap", map.state !== "open");
   card.firstChild.innerHTML = chartHead(map);
-  // Only this chart's drawing is replaced, at the zoom it had, its selection kept (CON-211).
-  const viewport = flowViewport(map.id, card.zoomState);
-  if (card.children[1]) card.replaceChild(viewport, card.children[1]); else card.append(viewport);
+  card.dataset.svgDirty = "1";
+  scheduleFlowRender();
   if (flowOpen === map.id) drawFlowView(false);
   if (flowSel?.map === map.id) { if (map.nodes.some((n) => n.id === flowSel.node)) flowSheet(map.id, flowSel.node); else closeFlowSheet(); }
   counts();
@@ -863,6 +909,7 @@ function dropFlow(id) {
   const c = cards.get(id); if (c) c.remove(); cards.delete(id); store.flows.delete(id);
   if (flowOpen === id) closeFlowView();
   if (flowSel?.map === id) closeFlowSheet();
+  scheduleFlowRender();
   counts();
 }
 

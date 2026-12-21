@@ -1846,4 +1846,50 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
       ).toBe(true);
     });
   });
+
+  it("cycles previous and next sent user messages with ArrowUp and ArrowDown in composer", async () => {
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 905 };
+        case "chat_send":
+          return { ok: true, session_id: "hist-sess-1", mode: "owned" };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+
+    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "first prompt" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect((await screen.findAllByText("first prompt")).length).toBeGreaterThan(0);
+
+    fireEvent.change(composer, { target: { value: "second prompt" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    expect((await screen.findAllByText("second prompt")).length).toBeGreaterThan(0);
+
+    // Type a partial live draft, then press Up -> Up -> Down -> Down
+    fireEvent.change(composer, { target: { value: "draft in progress" } });
+    composer.setSelectionRange(0, 0);
+    fireEvent.keyDown(composer, { key: "ArrowUp" });
+    expect(composer.value).toBe("second prompt");
+
+    composer.setSelectionRange(0, 0);
+    fireEvent.keyDown(composer, { key: "ArrowUp" });
+    expect(composer.value).toBe("first prompt");
+
+    composer.setSelectionRange(composer.value.length, composer.value.length);
+    fireEvent.keyDown(composer, { key: "ArrowDown" });
+    expect(composer.value).toBe("second prompt");
+
+    composer.setSelectionRange(composer.value.length, composer.value.length);
+    fireEvent.keyDown(composer, { key: "ArrowDown" });
+    expect(composer.value).toBe("draft in progress");
+  });
 });

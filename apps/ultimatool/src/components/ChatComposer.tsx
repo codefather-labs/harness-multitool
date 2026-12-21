@@ -117,6 +117,27 @@ export const ChatComposer = memo(function ChatComposer({
   const [isRecording, setIsRecording] = useState(false);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const audioChunksRef = useRef<Blob[]>([]);
+  const historyIdxRef = useRef<number | null>(null);
+  const liveDraftRef = useRef<string>("");
+
+  const userHistory = useMemo(() => {
+    if (!activeChat) return [] as string[];
+    const list: string[] = [];
+    for (const m of activeChat.messages) {
+      if (m.role === "user") {
+        const text = m.text.trim();
+        if (text && list[list.length - 1] !== text) {
+          list.push(text);
+        }
+      }
+    }
+    return list;
+  }, [activeChat?.messages]);
+
+  useEffect(() => {
+    historyIdxRef.current = null;
+    liveDraftRef.current = "";
+  }, [activeChat?.id]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
@@ -270,6 +291,8 @@ export const ChatComposer = memo(function ChatComposer({
   const submitDraft = () => {
     const trimmed = draft.trim();
     if ((!trimmed && pendingAttachments.length === 0) || !activeChat) return;
+    historyIdxRef.current = null;
+    liveDraftRef.current = "";
     onSubmitMessage(trimmed);
     setDraft("", true);
   };
@@ -308,11 +331,47 @@ export const ChatComposer = memo(function ChatComposer({
         }
       }
     }
-    if (e.key === "ArrowUp" && draft.length === 0 && onUnqueueLast) {
-      const pulled = onUnqueueLast();
-      if (pulled) {
+    if (e.key === "ArrowUp") {
+      const selStart = e.currentTarget.selectionStart ?? 0;
+      const onFirstLine = !draft.slice(0, selStart).includes("\n");
+      if (onFirstLine) {
+        if (draft.length === 0 && historyIdxRef.current === null && onUnqueueLast) {
+          const pulled = onUnqueueLast();
+          if (pulled) {
+            e.preventDefault();
+            setDraft(pulled, false);
+            return;
+          }
+        }
+        if (userHistory.length > 0) {
+          e.preventDefault();
+          if (historyIdxRef.current === null) {
+            liveDraftRef.current = draft;
+            const nextIdx = userHistory.length - 1;
+            historyIdxRef.current = nextIdx;
+            setDraft(userHistory[nextIdx], false);
+          } else if (historyIdxRef.current > 0) {
+            const nextIdx = historyIdxRef.current - 1;
+            historyIdxRef.current = nextIdx;
+            setDraft(userHistory[nextIdx], false);
+          }
+          return;
+        }
+      }
+    }
+    if (e.key === "ArrowDown" && historyIdxRef.current !== null) {
+      const selEnd = e.currentTarget.selectionEnd ?? draft.length;
+      const onLastLine = !draft.slice(selEnd).includes("\n");
+      if (onLastLine) {
         e.preventDefault();
-        setDraft(pulled, false);
+        if (historyIdxRef.current < userHistory.length - 1) {
+          const nextIdx = historyIdxRef.current + 1;
+          historyIdxRef.current = nextIdx;
+          setDraft(userHistory[nextIdx], false);
+        } else {
+          historyIdxRef.current = null;
+          setDraft(liveDraftRef.current, false);
+        }
         return;
       }
     }
