@@ -1740,3 +1740,98 @@ textarea:focus {
   padding-top: 6px;
   border-top: 1px solid var(--border-subtle);
 }
+
+/* iA Writer-inspired Zen Mode (journal#2957 refined 2026-12-21) */
+.app-shell[data-zen="true"] {
+  background: #16171b;
+}
+
+:root[data-theme="light"] .app-shell[data-zen="true"] {
+  background: #f9f8f4;
+}
+
+.zen-canvas {
+  background: transparent;
+  -webkit-mask-image: linear-gradient(to bottom, transparent 0%, #000 36px, #000 100%);
+  mask-image: linear-gradient(to bottom, transparent 0%, #000 36px, #000 100%);
+}
+
+.zen-message-stack {
+  width: 100%;
+  max-width: 680px;
+  margin: auto auto 0;
+  padding-bottom: 12px;
+}
+
+.zen-editorial-card {
+  padding: 4px 2px;
+  background: transparent;
+  border: none;
+  font-size: 15.5px;
+  line-height: 1.78;
+  letter-spacing: -0.005em;
+}
+
+.zen-editorial-card p {
+  margin: 0 0 14px;
+}
+
+.zen-editorial-card ul,
+.zen-editorial-card ol {
+  margin: 0 0 14px;
+  padding-left: 22px;
+}
+
+.zen-editorial-card li {
+  margin-bottom: 6px;
+}
+
+.zen-meta-row {
+  opacity: 0.45;
+  transition: opacity 180ms ease;
+}
+
+.zen-entry:hover .zen-meta-row {
+  opacity: 0.85;
+}
+
+.zen-hover-actions {
+  opacity: 0;
+  transition: opacity 180ms ease;
+}
+
+.zen-entry:hover .zen-hover-actions {
+  opacity: 1;
+}
+
+.zen-composer-dock {
+  background: transparent;
+}
+
+.zen-composer-dock .chat-column {
+  max-width: 680px;
+}
+
+.zen-composer-dock .composer-shell {
+  background: transparent;
+  border: none;
+  border-top: 1px solid var(--border-subtle);
+  border-radius: 0;
+  box-shadow: none;
+  padding: 14px 2px 4px;
+}
+
+.zen-composer-dock .composer-shell:focus-within {
+  border-top-color: var(--accent-indigo-border);
+  box-shadow: none;
+}
+
+.zen-exit-chip {
+  opacity: 0.25 !important;
+  transition: opacity 180ms ease, background 150ms ease;
+  backdrop-filter: blur(8px);
+}
+
+.zen-exit-chip:hover {
+  opacity: 0.95 !important;
+}

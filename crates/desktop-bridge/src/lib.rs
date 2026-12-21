@@ -3651,8 +3651,21 @@ pub fn project_active_plan(ctx: &BridgeContext, session_id: Option<&str>) -> Val
         })
         .or_else(|| {
             pipelines
-                .into_iter()
+                .iter()
                 .find(|p| pipeline_state_str(p) != "done")
+                .cloned()
+        })
+        // Retain the latest completed/debugged plan until a new plan replaces it (user request 2026-12-21)
+        .or_else(|| {
+            session_id
+                .and_then(|sid| {
+                    pipelines
+                        .iter()
+                        .rev()
+                        .find(|p| p["session"].as_str() == Some(sid))
+                        .cloned()
+                })
+                .or_else(|| pipelines.into_iter().next_back())
         });
 
     let Some(pipe) = active_pipe else {
@@ -3672,24 +3685,32 @@ pub fn project_active_plan(ctx: &BridgeContext, session_id: Option<&str>) -> Val
     let tasks = pipe["tasks"].as_array().cloned().unwrap_or_default();
     let step_total = tasks.len();
     let done_count = tasks.iter().filter(|t| t["done"].as_bool().unwrap_or(false)).count();
-    let current_node_id = pipe["current"]["node"]
-        .as_u64()
-        .or_else(|| {
-            pipe["current"].as_u64().and_then(|todo_id| {
+    let pipe_state = pipeline_state_str(&pipe);
+    let current_node_id = if pipe_state == "done" {
+        None
+    } else {
+        pipe["current"]["node"]
+            .as_u64()
+            .or_else(|| {
+                pipe["current"].as_u64().and_then(|todo_id| {
+                    tasks
+                        .iter()
+                        .find(|t| t["todo"].as_u64() == Some(todo_id))
+                        .and_then(|t| t["node"].as_u64())
+                })
+            })
+            .or_else(|| {
                 tasks
                     .iter()
-                    .find(|t| t["todo"].as_u64() == Some(todo_id))
+                    .find(|t| !t["done"].as_bool().unwrap_or(false))
                     .and_then(|t| t["node"].as_u64())
             })
-        })
-        .or_else(|| {
-            tasks
-                .iter()
-                .find(|t| !t["done"].as_bool().unwrap_or(false))
-                .and_then(|t| t["node"].as_u64())
-        });
-    let step_index = (done_count + 1).min(step_total.max(1));
-    let pipe_state = pipeline_state_str(&pipe);
+    };
+    let step_index = if pipe_state == "done" {
+        step_total.max(1)
+    } else {
+        (done_count + 1).min(step_total.max(1))
+    };
 
     let nodes: Vec<Value> = raw_map["nodes"]
         .as_array()

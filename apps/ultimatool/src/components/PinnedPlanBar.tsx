@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronUp, Circle, GitBranch } from "lucide-react";
+import { ArrowRight, ArrowUpRight, Check, ChevronDown, ChevronUp, Circle, GitBranch, X } from "lucide-react";
 import type { ActivePlanData } from "../lib/ipc";
 
 interface Props {
   plan: ActivePlanData;
   onOpenFlowcharts?: () => void;
+  onDismiss?: () => void;
 }
 
 function compactLabel(text: string, max = 28): string {
@@ -12,26 +13,29 @@ function compactLabel(text: string, max = 28): string {
   return cleaned.length > max ? `${cleaned.slice(0, max - 1)}…` : cleaned;
 }
 
-export function PinnedPlanBar({ plan, onOpenFlowcharts }: Props) {
+export function PinnedPlanBar({ plan, onOpenFlowcharts, onDismiss }: Props) {
   const [collapsed, setCollapsed] = useState(false);
 
   const nodes = plan.nodes.filter((n) => n.kind !== "topic");
+  const isCompleted = plan.state === "done";
   const stepIndex = plan.step_index ?? 1;
   const stepTotal = plan.step_total ?? Math.max(1, nodes.filter((n) => n.kind !== "start" && n.kind !== "end").length);
 
   return (
-    <div className="pinned-plan-bar" data-testid="pinned-plan-bar">
+    <div className="pinned-plan-bar" data-testid="pinned-plan-bar" data-plan-state={plan.state ?? "running"}>
       <div className="pinned-plan-head">
         <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <GitBranch size={13} color="var(--accent-indigo-bright)" style={{ flexShrink: 0 }} />
+          <GitBranch size={13} color={isCompleted ? "var(--accent-emerald)" : "var(--accent-indigo-bright)"} style={{ flexShrink: 0 }} />
           <span className="mono" style={{ fontSize: 11, fontWeight: 700, letterSpacing: "0.04em", color: "var(--text-primary)" }}>
-            DEBUG PIPELINE
+            {isCompleted ? "PLAN COMPLETED" : "DEBUG PIPELINE"}
           </span>
           <span style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
             · Flowchart #{plan.map_id}
           </span>
           <span className="pill emerald" style={{ fontSize: 10, padding: "1px 7px" }}>
-            Step {stepIndex} of {stepTotal} {plan.state === "paused" ? "paused" : "active"}
+            {isCompleted
+              ? `${stepTotal}/${stepTotal} done`
+              : `Step ${stepIndex} of ${stepTotal} ${plan.state === "paused" ? "paused" : "active"}`}
           </span>
         </div>
 
@@ -54,6 +58,18 @@ export function PinnedPlanBar({ plan, onOpenFlowcharts }: Props) {
           >
             {collapsed ? <ChevronDown size={13} /> : <ChevronUp size={13} />}
           </button>
+          {onDismiss && (
+            <button
+              type="button"
+              aria-label="Close pinned plan"
+              data-testid="dismiss-pinned-plan"
+              onClick={onDismiss}
+              title="Close pinned plan"
+              style={{ border: "none", background: "transparent", padding: 3, color: "var(--text-muted)" }}
+            >
+              <X size={13} />
+            </button>
+          )}
         </div>
       </div>
 
@@ -62,12 +78,12 @@ export function PinnedPlanBar({ plan, onOpenFlowcharts }: Props) {
           {nodes.map((node, idx) => {
             const isStart = node.kind === "start";
             const isEnd = node.kind === "end";
-            const isDone = node.state === "done" || isStart;
-            const isActive = Boolean(node.active) || (plan.active_node_id != null && node.id === plan.active_node_id);
+            const isDone = isCompleted || node.state === "done" || isStart;
+            const isActive = !isCompleted && (Boolean(node.active) || (plan.active_node_id != null && node.id === plan.active_node_id));
 
             const stateClass = isActive
               ? "active"
-              : isDone && !isEnd
+              : isDone && (!isEnd || isCompleted)
                 ? "done"
                 : "pending";
 
@@ -83,7 +99,7 @@ export function PinnedPlanBar({ plan, onOpenFlowcharts }: Props) {
                   {isActive && <span className="pinned-plan-active-badge">ACTIVE</span>}
                   {isActive ? (
                     <span className="pinned-plan-pulse" />
-                  ) : isDone && !isEnd ? (
+                  ) : isDone && (!isEnd || isCompleted) ? (
                     <Check size={11.5} color="var(--accent-emerald)" style={{ flexShrink: 0 }} />
                   ) : (
                     <Circle size={10} color="var(--text-muted)" style={{ flexShrink: 0 }} />

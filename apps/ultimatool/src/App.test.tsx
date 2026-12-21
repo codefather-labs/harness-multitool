@@ -1351,6 +1351,12 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(activeNode.getAttribute("data-active")).toBe("true");
     expect(activeNode.textContent).toContain("ACTIVE");
     expect(screen.getByTestId("plan-node-2375").getAttribute("data-active")).toBe("false");
+
+    // Manual × close button dismisses PinnedPlanBar cleanly
+    fireEvent.click(screen.getByTestId("dismiss-pinned-plan"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("pinned-plan-bar")).toBeNull();
+    });
   });
 
   it("allows editing default Provider/Model/PromptLoad in Settings via custom SelectMenu with 0 native selects", async () => {
@@ -1593,9 +1599,10 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.keyDown(composer, { key: "Enter" });
     await screen.findByText(/No active daemon-hosted monitors/i);
 
-    // Enter Zen Mode via button -> true OS fullscreen, hides titlebar/rail, shows ONLY latest message
+    // Enter Zen Mode via button -> true OS fullscreen, iA Writer bottom-anchored editorial stack, shows ONLY latest message
     fireEvent.click(screen.getByTestId("zen-mode-trigger"));
     await screen.findByTestId("zen-exit-btn");
+    expect(screen.getByTestId("zen-message-stack")).toBeInTheDocument();
     expect(screen.queryByText(/Planning Pipeline enabled/i)).toBeNull();
     expect(screen.getByText(/No active daemon-hosted monitors/i)).toBeInTheDocument();
     expect(calls.some((c) => c.cmd === "set_window_fullscreen" && c.args?.fullscreen === true)).toBe(true);

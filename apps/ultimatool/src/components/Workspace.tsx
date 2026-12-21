@@ -186,16 +186,71 @@ export function Workspace({
   );
 
   // Live active Debug Pipeline plan flowchart pinned at the top of the chat (journal#2938).
+  // Persists completed plans until replaced by a newer plan OR manually dismissed with ×.
+  const [dismissedPlanId, setDismissedPlanId] = useState<number | null>(null);
   useEffect(() => {
     if (!activeProject || !dataDir) {
       setActivePlan(null);
       return;
     }
+    const storageKey = `ultimatool_last_plan:${activeProject.root}`;
+    const dismissKey = `ultimatool_dismissed_plan:${activeProject.root}`;
+    try {
+      const savedDismiss = localStorage.getItem(dismissKey);
+      setDismissedPlanId(savedDismiss ? Number(savedDismiss) : null);
+      const cached = localStorage.getItem(storageKey);
+      if (cached) {
+        const parsed = JSON.parse(cached) as ActivePlanData;
+        if (parsed && parsed.map_id) setActivePlan(parsed);
+      }
+    } catch {
+      // ignore storage errors
+    }
+
     let alive = true;
     const ctx = { data_dir: dataDir, root: activeProject.root };
     const fetchPlan = () => {
       void fetchProjectActivePlan(ctx, activeChat?.sessionId).then((res) => {
-        if (alive) setActivePlan(res);
+        if (!alive) return;
+        if (res && res.active && res.map_id) {
+          setActivePlan(res);
+          try {
+            localStorage.setItem(storageKey, JSON.stringify(res));
+          } catch {
+            // ignore
+          }
+          // If a brand new plan starts, un-dismiss automatically
+          setDismissedPlanId((prev) => {
+            if (prev != null && prev !== res.map_id) {
+              try {
+                localStorage.removeItem(dismissKey);
+              } catch {
+                // ignore
+              }
+              return null;
+            }
+            return prev;
+          });
+        } else {
+          // Do not auto-close a previously pinned plan: mark it Completed so it stays visible until
+          // a new plan replaces it or the user clicks ×.
+          setActivePlan((prev) => {
+            if (!prev || !prev.map_id) return null;
+            const completed: ActivePlanData = {
+              ...prev,
+              active: true,
+              state: "done",
+              active_node_id: null,
+              nodes: prev.nodes.map((n) => ({ ...n, active: false, state: "done" })),
+            };
+            try {
+              localStorage.setItem(storageKey, JSON.stringify(completed));
+            } catch {
+              // ignore
+            }
+            return completed;
+          });
+        }
       });
     };
     fetchPlan();
@@ -205,6 +260,18 @@ export function Workspace({
       if (timer) clearInterval(timer);
     };
   }, [activeProject?.root, dataDir, activeChat?.sessionId, activeChat?.messages.length, activeChat?.running]);
+
+  const handleDismissPinnedPlan = () => {
+    if (!activePlan?.map_id) return;
+    setDismissedPlanId(activePlan.map_id);
+    if (activeProject) {
+      try {
+        localStorage.setItem(`ultimatool_dismissed_plan:${activeProject.root}`, String(activePlan.map_id));
+      } catch {
+        // ignore
+      }
+    }
+  };
 
   // Clear multi-select when switching chats.
   useEffect(() => {
@@ -1101,21 +1168,28 @@ export function Workspace({
         </div>
         )}
 
-        {/* Pinned Active Plan Flowchart Strip during Debug Pipeline (always visible at top of chat) */}
-        {activePlan && activePlan.active && (
+        {/* Pinned Plan Flowchart Strip (stays pinned after completion until replaced or dismissed with ×) */}
+        {activePlan && activePlan.active && activePlan.map_id !== dismissedPlanId && (
           <PinnedPlanBar
             plan={activePlan}
             onOpenFlowcharts={() => onOpenDashboardTab("flowcharts")}
+            onDismiss={handleDismissPinnedPlan}
           />
         )}
 
-        {/* Messages or Classic Empty State over Signature Engineering Dot Grid */}
+        {/* Messages or Classic Empty State (iA Writer calm bottom-anchored editorial canvas in Zen Mode) */}
         <div
           ref={messagesScrollRef}
           onScroll={handleMessagesScroll}
           data-testid="messages-scroll-container"
-          className="dot-canvas"
-          style={{ flex: 1, overflowY: "auto", padding: "24px 20px", display: "flex", flexDirection: "column" }}
+          className={zenMode ? "zen-canvas" : "dot-canvas"}
+          style={{
+            flex: 1,
+            overflowY: "auto",
+            padding: zenMode ? "56px 24px 20px" : "24px 20px",
+            display: "flex",
+            flexDirection: "column",
+          }}
         >
           {!activeChat || (activeChat.messages.length === 0 && !activeChat.running && !activeChat.streamingText) ? (
             <div className="empty-state chat-column">
@@ -1143,7 +1217,12 @@ export function Workspace({
               </div>
             </div>
           ) : (
-            <div ref={messagesContentRef} className="chat-column" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+            <div
+              ref={messagesContentRef}
+              className={zenMode ? "zen-message-stack" : "chat-column"}
+              data-testid={zenMode ? "zen-message-stack" : undefined}
+              style={{ display: "flex", flexDirection: "column", gap: 12 }}
+            >
               {(zenMode
                 ? activeChat.running && (activeChat.streamingText || activeChat.thinkingText)
                   ? []
@@ -1227,21 +1306,27 @@ export function Workspace({
                 }
 
                 return (
-                  <div key={msg.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
+                  <div key={msg.id} className={zenMode ? "zen-entry" : undefined} style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
                     <div
-                      style={{
-                        width: "100%",
-                        padding: "14px 18px",
-                        borderRadius: 14,
-                        background: msg.role === "system" ? "var(--bg-surface)" : "var(--bg-card)",
-                        border: `1px solid ${selectedMsgIds.has(msg.id) ? "var(--accent-emerald)" : "var(--border-subtle)"}`,
-                      }}
+                      className={zenMode ? "zen-editorial-card" : undefined}
+                      style={
+                        zenMode
+                          ? { width: "100%" }
+                          : {
+                              width: "100%",
+                              padding: "14px 18px",
+                              borderRadius: 14,
+                              background: msg.role === "system" ? "var(--bg-surface)" : "var(--bg-card)",
+                              border: `1px solid ${selectedMsgIds.has(msg.id) ? "var(--accent-emerald)" : "var(--border-subtle)"}`,
+                            }
+                      }
                     >
                       <div
+                        className={zenMode ? "zen-meta-row" : undefined}
                         style={{
                           fontSize: 11,
                           color: "var(--text-muted)",
-                          marginBottom: 8,
+                          marginBottom: zenMode ? 10 : 8,
                           display: "flex",
                           justifyContent: "space-between",
                           gap: 12,
@@ -1254,12 +1339,14 @@ export function Workspace({
                       {msg.role === "assistant" ? (
                         <>
                           {msg.text && <MarkdownMessage content={msg.text} />}
-                          <MessageActionBar
-                            text={msg.text}
-                            selected={selectedMsgIds.has(msg.id)}
-                            onToggleSelect={() => toggleSelectMsg(msg.id)}
-                            onExportMd={() => handleExportSingle(msg)}
-                          />
+                          <div className={zenMode ? "zen-hover-actions" : undefined}>
+                            <MessageActionBar
+                              text={msg.text}
+                              selected={selectedMsgIds.has(msg.id)}
+                              onToggleSelect={() => toggleSelectMsg(msg.id)}
+                              onExportMd={() => handleExportSingle(msg)}
+                            />
+                          </div>
                         </>
                       ) : (
                         <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
@@ -1337,7 +1424,15 @@ export function Workspace({
         </div>
 
         {/* Sticky Pinned Approval Bar + Multi-Select Export Bar + Bottom Composer */}
-        <div style={{ padding: "0 20px 18px", display: "flex", flexDirection: "column", gap: 8 }}>
+        <div
+          className={zenMode ? "zen-composer-dock" : undefined}
+          style={{
+            padding: zenMode ? "10px 24px 28px" : "0 20px 18px",
+            display: "flex",
+            flexDirection: "column",
+            gap: 8,
+          }}
+        >
           {showScrollDown && (
             <button
               type="button"
