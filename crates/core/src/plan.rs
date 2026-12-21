@@ -10,7 +10,10 @@ pub const ENTER_TOOL: &str = "mode__plan_enter";
 pub const EXIT_TOOL: &str = "mode__plan_exit";
 
 /// Commands that only read, when they stand alone with no operators.
-const READ_ONLY: [&str; 11] = ["ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "stat", "du", "df"];
+const READ_ONLY: [&str; 17] = [
+    "ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "stat", "du", "df",
+    "file", "strings", "nm", "readelf", "objdump", "dumpbin",
+];
 const READ_ONLY_GIT: [&str; 5] = ["status", "log", "diff", "show", "blame"];
 /// Options of those commands that write a file or run a program.
 const REFUSED_OPTIONS: [&str; 3] = ["--output", "--pre", "--ext-diff"];

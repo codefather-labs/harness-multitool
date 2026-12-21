@@ -1611,7 +1611,7 @@ impl Daemon {
 
     /// `public`: reached through the public listener (CON-215), whose caller checked the launch
     /// data: no token asked, no encoder, and the page served with its tunnel's headers.
-    fn serve_project_as(&self, request: tiny_http::Request, method: &str, rest: &str, token: &str, public: bool) {
+    fn serve_project_as(&self, mut request: tiny_http::Request, method: &str, rest: &str, token: &str, public: bool) {
         let respond = |request: tiny_http::Request, status: u16, kind: &str, text: String| {
             let response = tiny_http::Response::from_string(text).with_status_code(status).with_header(tiny_http::Header::from_bytes(&b"content-type"[..], kind.as_bytes()).expect("a valid header"));
             let _ = request.respond(response);
@@ -1638,6 +1638,27 @@ impl Daemon {
         if tail == "encode" && method == "POST" && !public {
             return self.encode_recording(request);
         }
+        // Prompt & Augmentation Inspector live editor (CON-234 / journal#3035): local dashboard only.
+        if (tail == "prompts/save" || tail == "prompts/reset") && method == "POST" && !public {
+            let mut body = String::new();
+            let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 2 * 1024 * 1024), &mut body);
+            let parsed: Result<Value, _> = serde_json::from_str(&body);
+            let (status, answer) = match parsed {
+                Ok(v) => {
+                    let res = if tail == "prompts/save" {
+                        project_dash::save_prompt(&project, &v)
+                    } else {
+                        project_dash::reset_prompt(&project, &v)
+                    };
+                    match res {
+                        Ok(ok) => (200, ok),
+                        Err(e) => (400, json!({"error": e})),
+                    }
+                }
+                Err(_) => (400, json!({"error": "not JSON"})),
+            };
+            return respond(request, status, "application/json", answer.to_string());
+        }
         if method != "GET" {
             return respond(request, 405, "text/plain", "only GET".to_string());
         }
@@ -1652,6 +1673,10 @@ impl Daemon {
             "search" => {
                 let (status, answer) = self.dashboard_search(&project, request.url());
                 respond(request, status, "application/json", answer.to_string())
+            }
+            "prompts" => {
+                let answer = project_dash::list_prompts(&project);
+                respond(request, 200, "application/json", answer.to_string())
             }
             "ws" => {
                 if let Some(stream) = socket(request) {

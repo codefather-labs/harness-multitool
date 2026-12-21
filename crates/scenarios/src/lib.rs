@@ -261,6 +261,7 @@ pub fn line(entry: &LogEntry) -> String {
         Event::ConversationImported { source, id, .. } => format!("imported    {source} {id}"),
         Event::FormSynced { source, id, .. } => format!("form        {source} {id}"),
         Event::ContextWindow { tokens } => format!("window      {tokens}"),
+        Event::TurnPrompt { turn, system_tokens, tools_count, .. } => format!("prompt {turn}    ~{system_tokens} sys tok, {tools_count} tools"),
     };
     format!("{:>4} {:>6}ms  {body}", entry.seq, entry.at_ms)
 }

@@ -101,6 +101,38 @@ fn parse_stdout(stdout: &str) -> HookOutcome {
     if lines.is_empty() { HookOutcome::Ok } else { HookOutcome::Context { lines } }
 }
 
+/// Normalizes Windows PowerShell `-File "C:\path\without\spaces.ps1"` commands so `cmd /C`
+/// does not pass literal quotes into PowerShell's `-File` parser (`Illegal characters in path`).
+pub fn normalize_windows_command(command: &str) -> String {
+    let lower = command.trim_start().to_ascii_lowercase();
+    if !(lower.starts_with("powershell") || lower.starts_with("pwsh")) {
+        return command.to_string();
+    }
+    let mut out = String::with_capacity(command.len());
+    let mut rest = command;
+    while let Some(idx) = rest.to_ascii_lowercase().find("-file \"") {
+        out.push_str(&rest[..idx + 6]);
+        let after_quote = &rest[idx + 7..];
+        if let Some(end_q) = after_quote.find('"') {
+            let path = &after_quote[..end_q];
+            if !path.contains(' ') {
+                out.push_str(path);
+            } else {
+                out.push('"');
+                out.push_str(path);
+                out.push('"');
+            }
+            rest = &after_quote[end_q + 1..];
+        } else {
+            out.push('"');
+            rest = after_quote;
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Hook for ShellHook {
     fn name(&self) -> &str {
         &self.name
@@ -158,7 +190,10 @@ impl Hook for ShellHook {
                 process.run(r#"printf '%s' "$HOOK_INPUT" | sh -c "$HOOK_CMD""#, Some(&self.root), &env).await
             };
             #[cfg(not(unix))]
-            let result = process.run(&self.command, Some(&self.root), &env).await;
+            let result = {
+                let normalized = normalize_windows_command(&self.command);
+                process.run(&normalized, Some(&self.root), &env).await
+            };
             match result {
                 Ok(out) => match out.code {
                     Some(0) => parse_stdout(&out.stdout),
@@ -197,5 +232,16 @@ mod tests {
             HookOutcome::Blocked { reason: "forbidden tool".into() }
         );
         assert_eq!(parse_stdout("{}"), HookOutcome::Ok);
+    }
+
+    #[test]
+    fn windows_powershell_file_quotes_are_normalized() {
+        let raw = r#"powershell -NoProfile -ExecutionPolicy Bypass -File "C:\Users\madwh\.claude\hooks\harness-selfcheck-reminder.ps1""#;
+        assert_eq!(
+            normalize_windows_command(raw),
+            r"powershell -NoProfile -ExecutionPolicy Bypass -File C:\Users\madwh\.claude\hooks\harness-selfcheck-reminder.ps1"
+        );
+        let spaced = r#"powershell -File "C:\Program Files\hook.ps1""#;
+        assert_eq!(normalize_windows_command(spaced), spaced);
     }
 }

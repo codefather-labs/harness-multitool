@@ -12,6 +12,9 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const SEARCH_TOOL: &str = "tool_search";
 /// How many tools a keyword search gives when it is not told.
 const DEFAULT_RESULTS: usize = 5;
+/// Above this count per MCP server, summarize the server instead of dumping every name inline
+/// so small local models (Ollama) are not flooded with thousands of tokens of tool names.
+const INLINE_SERVER_TOOL_CAP: usize = 40;
 
 /// tool_search's spec: what it does, and the name of every deferred tool, by server.
 pub fn spec(deferred: &[ToolSpec]) -> ToolSpec {
@@ -23,7 +26,21 @@ pub fn spec(deferred: &[ToolSpec]) -> ToolSpec {
         };
         by_server.entry(server).or_default().push(tool);
     }
-    let names: String = by_server.iter().map(|(server, tools)| format!("\n- {server}: {}", tools.join(", "))).collect();
+    let names: String = by_server
+        .iter()
+        .map(|(server, tools)| {
+            if tools.len() > INLINE_SERVER_TOOL_CAP {
+                let sample: Vec<&str> = tools.iter().take(12).map(String::as_str).collect();
+                format!(
+                    "\n- {server} ({} tools, e.g. {}, ... — search by keywords with tool_search)",
+                    tools.len(),
+                    sample.join(", ")
+                )
+            } else {
+                format!("\n- {server}: {}", tools.join(", "))
+            }
+        })
+        .collect();
     ToolSpec {
         name: SEARCH_TOOL.into(),
         description: format!(
@@ -106,5 +123,11 @@ mod tests {
         assert!(answer(&search(&deferred, &json!({"query": "select:open_binary"}))).contains("\"input_schema\""));
         let said = Message { role: harness_api::Role::Assistant, content: vec![Content::ToolUse { id: "1".into(), name: SEARCH_TOOL.into(), input: json!({"query": "select:open_binary"}) }, Content::ToolUse { id: "2".into(), name: "mcp__web__open_page".into(), input: json!({}) }, Content::ToolUse { id: "3".into(), name: "read".into(), input: json!({}) }] };
         assert_eq!(found(&[said], &deferred).into_iter().collect::<Vec<_>>(), ["mcp__rea__open_binary", "mcp__web__open_page"]);
+
+        // Large MCP server (>40 tools like REA) is summarized concisely instead of dumping every name.
+        let many: Vec<ToolSpec> = (0..55).map(|i| tool(&format!("mcp__rea__tool_{i:02}"), "RE tool")).collect();
+        let compact = spec(&many);
+        assert!(compact.description.contains("mcp__rea__ (55 tools, e.g."), "{}", compact.description);
+        assert!(!compact.description.contains("tool_54"), "{}", compact.description);
     }
 }

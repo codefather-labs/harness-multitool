@@ -638,7 +638,7 @@ impl harness_provider_ollama::GpuSlotAcquirer for DaemonOllamaSlotAcquirer {
                     }));
                 }
                 // Graceful fallback if connected to an older daemon without /ollama/queue/* yet.
-                Err(e) if e.contains("404") || e.contains("not found") || e.contains("connection") => {}
+                Err(e) if e.contains("404") || e.contains("not found") || e.contains("no such route") || e.contains("connection") => {}
                 Err(e) => return Err(harness_api::PluginError::new(e)),
             }
         }

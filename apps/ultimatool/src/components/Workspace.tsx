@@ -87,7 +87,7 @@ interface Props {
   onStopChat: (chatId: string) => void;
   onAnswerAsk: (chatId: string, answer: "once" | "always" | "deny") => void;
   onAdapterChange: (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => void;
-  onOpenDashboardTab: (tab: "mindmaps" | "flowcharts") => void;
+  onOpenDashboardTab: (tab: "mindmaps" | "flowcharts" | "prompts") => void;
   onTogglePlanMode?: (chatId: string) => void;
   onStopMonitor?: (id: string) => void;
   onUnqueueLast?: (chatId: string) => string | null;
@@ -163,6 +163,7 @@ export function Workspace({
     }
   }, [activeChatId]);
   const [showInspector, setShowInspector] = useState(false);
+  const [rawMode, setRawMode] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editTitleDraft, setEditTitleDraft] = useState("");
@@ -1249,6 +1250,31 @@ export function Workspace({
                 .zip
               </button>
             )}
+            <button
+              type="button"
+              aria-label="Toggle RAW Prompt Mode"
+              data-testid="raw-mode-trigger"
+              onClick={() => setRawMode((v) => !v)}
+              title="Toggle RAW Mode: inspect verbatim System Prompt, Hook Injections & Tool Payloads per turn"
+              style={{
+                padding: "4px 8px",
+                fontSize: 11,
+                borderColor: rawMode ? "var(--accent-amber)" : undefined,
+                color: rawMode ? "var(--accent-amber)" : undefined,
+              }}
+            >
+              RAW
+            </button>
+            <button
+              type="button"
+              aria-label="Open Prompts & Augmentations Inspector"
+              data-testid="prompts-inspector-trigger"
+              onClick={() => onOpenDashboardTab("prompts")}
+              title="Inspect & edit all System Prompts, Rules & Augmentations"
+              style={{ padding: "4px 8px", fontSize: 11 }}
+            >
+              Prompts
+            </button>
             {onToggleZenMode && (
               <button
                 type="button"
@@ -1427,6 +1453,42 @@ export function Workspace({
                         <div>{msg.text}</div>
                       </div>
                     </div>
+                  );
+                }
+
+                if (msg.kind === "turn_prompt") {
+                  if (!rawMode) return null;
+                  return (
+                    <details
+                      key={msg.id}
+                      data-testid="raw-turn-prompt-card"
+                      style={{
+                        width: "100%",
+                        padding: "10px 14px",
+                        borderRadius: 10,
+                        border: "1px dashed var(--accent-amber)",
+                        background: "var(--bg-surface)",
+                        fontSize: 12,
+                      }}
+                    >
+                      <summary style={{ cursor: "pointer", fontWeight: 600, color: "var(--accent-amber)" }}>
+                        {msg.meta || "RAW Turn Prompt"}
+                      </summary>
+                      <pre
+                        className="mono"
+                        style={{
+                          marginTop: 8,
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                          maxHeight: 420,
+                          overflow: "auto",
+                          fontSize: 11,
+                          color: "var(--text-secondary)",
+                        }}
+                      >
+                        {msg.text}
+                      </pre>
+                    </details>
                   );
                 }
 

@@ -320,6 +320,21 @@ async fn save_settings_defaults(
 }
 
 #[tauri::command]
+async fn prompts_list(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::prompts_list(&ctx)).await
+}
+
+#[tauri::command]
+async fn prompt_save(ctx: BridgeContext, input: Value) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::prompt_save(&ctx, &input)).await?
+}
+
+#[tauri::command]
+async fn prompt_reset(ctx: BridgeContext, input: Value) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::prompt_reset(&ctx, &input)).await?
+}
+
+#[tauri::command]
 async fn save_provider_api_key(
     ctx: BridgeContext,
     provider: String,
@@ -715,6 +730,9 @@ pub fn run() {
             chat_poll_events,
             settings_snapshot,
             save_settings_defaults,
+            prompts_list,
+            prompt_save,
+            prompt_reset,
             save_provider_api_key,
             sync_mcp_servers,
             install_chrome_bridge,

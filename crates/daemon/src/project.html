@@ -344,6 +344,31 @@ try {
   .back, .keys-toggle { display: none; }
   #conversation-pane { position: relative; overflow: hidden; display: flex; flex-direction: column; }
   #conversation-pane #conversation { flex: 1; }
+  .conv-bar { display: flex; align-items: center; gap: 12px; padding: 8px 18px; border-bottom: 1px solid var(--border); background: var(--surface); font-size: 12px; color: var(--muted); }
+  .conv-bar label { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; color: var(--ink); }
+  #conversation:not(.raw-on) .raw-only { display: none; }
+  .raw-card { margin: 10px 0; border: 1px dashed var(--accent); border-radius: 8px; background: var(--surface); padding: 8px 12px; font-size: 12px; }
+  .raw-card > summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+  .raw-card pre { white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; background: var(--bg); padding: 8px; border-radius: 6px; border: 1px solid var(--border); margin: 6px 0; font-size: 11px; }
+  #prompts { display: grid; grid-template-columns: 320px 1fr; height: 100%; overflow: hidden; }
+  #prompts[hidden] { display: none; }
+  .p-side { border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; background: var(--surface); }
+  .p-filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; }
+  .p-filters select, .p-filters input { flex: 1; min-width: 90px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--ink); font-size: 12px; }
+  #p-list { flex: 1; overflow: auto; padding: 6px; }
+  .p-row { padding: 8px 10px; border-radius: 6px; cursor: pointer; margin-bottom: 4px; border: 1px solid transparent; }
+  .p-row:hover { background: var(--bg); }
+  .p-row.active { background: var(--bg); border-color: var(--accent); }
+  .p-row .pt { font-size: 12px; font-weight: 600; color: var(--ink); display: flex; justify-content: space-between; gap: 6px; }
+  .p-row .pm { font-size: 11px; color: var(--muted); margin-top: 2px; display: flex; gap: 8px; }
+  .p-badge { font-size: 10px; padding: 1px 5px; border-radius: 4px; background: var(--accent); color: #111; font-weight: 600; }
+  .p-main { display: flex; flex-direction: column; overflow: hidden; padding: 14px 18px; gap: 10px; }
+  .p-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+  .p-head .p-path { font-size: 11px; color: var(--muted); font-family: monospace; word-break: break-all; }
+  .p-actions { display: flex; gap: 8px; align-items: center; }
+  .p-actions button { padding: 6px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); cursor: pointer; font-size: 12px; }
+  .p-actions button.primary { background: var(--accent); color: #111; border-color: var(--accent); font-weight: 600; }
+  #p-editor { flex: 1; width: 100%; resize: none; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.5; padding: 12px; border-radius: 8px; border: 1px solid var(--border); background: var(--surface); color: var(--ink); }
   @media (max-width: 1023px) {
     body { grid-template-columns: 64px 1fr; }
     nav { padding: 12px 8px; align-items: center; }
@@ -439,6 +464,7 @@ try {
   <button data-tab="flowcharts" title="Flowcharts"><svg viewBox="0 0 24 24"><rect x="8" y="3" width="8" height="5" rx="1"/><path d="M12 8v3M12 11l-5 3M12 11l5 3"/><rect x="3" y="14" width="8" height="5" rx="1"/><rect x="13" y="14" width="8" height="5" rx="1"/></svg><span class="label">Flowcharts</span><span class="count" id="n-flowcharts"></span></button>
   <button data-tab="games" title="Games"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="6"/><path d="M9 12h6M12 9v6"/></svg><span class="label">Games</span><span class="count" id="n-games"></span></button>
   <button data-tab="agents" title="Agents"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg><span class="label">Agents</span><span class="count" id="n-agents"></span></button>
+  <button data-tab="prompts" title="Prompts &amp; Augmentations"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h12M4 18h8"/><circle cx="18" cy="17" r="3"/></svg><span class="label">Prompts</span><span class="count" id="n-prompts"></span></button>
   <!-- extra tabs -->
   <div class="foot">Live from the daemon: nothing here polls.<br><a href="https://harness-multitool.dev/docs/daemon" target="_blank" rel="noopener">How the dashboard works</a></div>
 </nav>
@@ -514,7 +540,50 @@ try {
   <section id="games" hidden></section>
   <section id="agents" hidden>
     <div id="sessions"></div>
-    <div id="conversation-pane"><button id="back" class="back">← Sessions</button><div id="conversation"><div class="empty">Choose a session to read its conversation.</div></div></div>
+    <div id="conversation-pane">
+      <div class="conv-bar">
+        <button id="back" class="back">← Sessions</button>
+        <label><input type="checkbox" id="raw-toggle"> RAW Mode (Verbatim System Prompt, Hooks &amp; Tool Payloads)</label>
+      </div>
+      <div id="conversation"><div class="empty">Choose a session to read its conversation.</div></div>
+    </div>
+  </section>
+  <section id="prompts" hidden>
+    <div class="p-side">
+      <div class="p-filters">
+        <select id="p-cat">
+          <option value="">All sources</option>
+          <option value="tier_prompt">Tier Prompts</option>
+          <option value="project_rules">Project Rules</option>
+          <option value="claude_rules">Claude Rules</option>
+          <option value="hooks">Hooks</option>
+          <option value="journal_augmentations">Journal Specs</option>
+        </select>
+        <select id="p-tier">
+          <option value="">All tiers</option>
+          <option value="weak">Weak (Ollama/small)</option>
+          <option value="medium">Medium</option>
+          <option value="strong">Strong</option>
+        </select>
+        <input id="p-q" type="search" placeholder="Filter prompts…">
+      </div>
+      <div id="p-list"></div>
+    </div>
+    <div class="p-main">
+      <div class="p-head">
+        <div>
+          <strong id="p-title">Select a prompt or augmentation</strong>
+          <div class="p-path" id="p-meta"></div>
+        </div>
+        <div class="p-actions">
+          <span id="p-status" style="font-size:12px;color:var(--muted)"></span>
+          <button id="p-refresh">Refresh</button>
+          <button id="p-reset" hidden>Reset to Default</button>
+          <button id="p-save" class="primary" hidden>Save</button>
+        </div>
+      </div>
+      <textarea id="p-editor" spellcheck="false" readonly placeholder="Choose any prompt or augmentation on the left to inspect or edit it live…"></textarea>
+    </div>
   </section>
   <!-- extra sections -->
 </main>
@@ -1866,6 +1935,25 @@ function addItems(box, items) {
     else if (it.k === "error") node = el("div", "msg error", `<div class="who">error</div><div class="text"></div>`);
     else if (it.k === "thinking") { node = el("details", "thinking", `<summary>Thinking</summary><pre></pre>`); node.querySelector("pre").textContent = it.t; }
     else if (it.k === "turn") node = el("div", "turn", `turn · ${esc(it.model)}${it.at ? " · " + day(it.at) : ""}`);
+    else if (it.k === "turn_prompt") {
+      node = el("details", "raw-card raw-only", `<summary>RAW Turn ${esc(it.turn)} · ${esc(it.provider)}/${esc(it.model)} · ~${esc(it.system_tokens)} sys tok · ${esc(it.tools_count)} tools · ${esc(it.messages_count)} msgs</summary>`);
+      if (it.hook_injections && it.hook_injections.length) {
+        const h = el("pre"); h.textContent = "=== HOOK INJECTIONS ===\n" + it.hook_injections.join("\n---\n"); node.append(h);
+      }
+      if (it.system) {
+        const s = el("pre"); s.textContent = "=== SYSTEM PROMPT ===\n" + it.system; node.append(s);
+      }
+      if (it.tool_names && it.tool_names.length) {
+        const tn = el("pre"); tn.textContent = "=== TOOLS (" + it.tool_names.length + ") ===\n" + it.tool_names.join(", "); node.append(tn);
+      }
+      if (it.raw_messages && it.raw_messages.length) {
+        const rm = el("pre"); rm.textContent = "=== RAW MESSAGES ===\n" + JSON.stringify(it.raw_messages, null, 2); node.append(rm);
+      }
+    }
+    else if (it.k === "hook") {
+      node = el("details", "raw-card raw-only", `<summary>HOOK ${esc(it.point)} · ${esc(it.hook)}</summary><pre></pre>`);
+      node.querySelector("pre").textContent = JSON.stringify(it.outcome, null, 2);
+    }
     else if (it.k === "call") { node = el("details", "tool", `<summary>⚙ ${esc(it.name)}</summary><pre class="input"></pre>`); node.querySelector(".input").textContent = it.input; pendingCalls.set(it.id, node); }
     else if (it.k === "result") {
       const call = pendingCalls.get(it.id);
@@ -1879,6 +1967,80 @@ function addItems(box, items) {
   }
 }
 $("back").onclick = () => $("agents").classList.remove("chat-open");
+$("raw-toggle").onchange = () => $("conversation").classList.toggle("raw-on", $("raw-toggle").checked);
+
+// ---- Prompts & Augmentations Inspector + Live Editor (CON-234 / journal#3035) ----
+let promptItems = [];
+let activePrompt = null;
+async function loadPrompts() {
+  try {
+    const res = await fetch(`${base}/prompts${query}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    promptItems = data.items || [];
+    $("n-prompts").textContent = String(promptItems.length);
+    renderPromptList();
+    if (activePrompt) {
+      const same = promptItems.find((i) => i.id === activePrompt.id);
+      if (same) selectPrompt(same);
+    } else if (promptItems.length) {
+      selectPrompt(promptItems[0]);
+    }
+  } catch (e) {}
+}
+function renderPromptList() {
+  const cat = $("p-cat").value;
+  const tier = $("p-tier").value;
+  const q = $("p-q").value.trim().toLowerCase();
+  const box = $("p-list");
+  box.innerHTML = "";
+  const shown = promptItems.filter((it) =>
+    (!cat || it.category === cat) &&
+    (!tier || it.tier === tier) &&
+    (!q || it.title.toLowerCase().includes(q) || (it.content || "").toLowerCase().includes(q))
+  );
+  for (const it of shown) {
+    const row = el("div", "p-row" + (activePrompt && activePrompt.id === it.id ? " active" : ""));
+    row.innerHTML = `<div class="pt"><span>${esc(it.title)}</span>${it.overridden ? '<span class="p-badge">edited</span>' : ""}</div><div class="pm"><span>${esc(it.category)}</span><span>~${it.est_tokens} tok</span><span>${it.bytes} B</span></div>`;
+    row.onclick = () => selectPrompt(it);
+    box.append(row);
+  }
+}
+function selectPrompt(it) {
+  activePrompt = it;
+  $("p-title").textContent = it.title;
+  $("p-meta").textContent = `${it.path} · ~${it.est_tokens} tokens · ${it.bytes} bytes${it.editable ? "" : " · read-only"}`;
+  $("p-editor").value = it.content || "";
+  $("p-editor").readOnly = !it.editable;
+  $("p-save").hidden = !it.editable;
+  $("p-reset").hidden = !it.resettable;
+  $("p-status").textContent = "";
+  renderPromptList();
+}
+$("p-cat").onchange = renderPromptList;
+$("p-tier").onchange = renderPromptList;
+$("p-q").oninput = renderPromptList;
+$("p-refresh").onclick = loadPrompts;
+$("p-save").onclick = async () => {
+  if (!activePrompt || !activePrompt.editable) return;
+  $("p-status").textContent = "Saving…";
+  const body = activePrompt.tier
+    ? { tier: activePrompt.tier, key: activePrompt.key, content: $("p-editor").value }
+    : { path: activePrompt.path, content: $("p-editor").value };
+  const res = await fetch(`${base}/prompts/save${query}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  $("p-status").textContent = res.ok ? `Saved (~${data.est_tokens} tok)` : `Error: ${data.error || res.status}`;
+  if (res.ok) await loadPrompts();
+};
+$("p-reset").onclick = async () => {
+  if (!activePrompt || !activePrompt.resettable) return;
+  $("p-status").textContent = "Resetting…";
+  const res = await fetch(`${base}/prompts/reset${query}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ tier: activePrompt.tier, key: activePrompt.key }) });
+  const data = await res.json();
+  $("p-status").textContent = res.ok ? "Reset to default" : `Error: ${data.error || res.status}`;
+  if (res.ok) await loadPrompts();
+};
+document.querySelector('nav button[data-tab="prompts"]').addEventListener("click", () => { if (!promptItems.length) loadPrompts(); });
 function openConversation(id) {
   $("agents").classList.add("chat-open");
   if (logSocket) { logSocket.onclose = null; logSocket.close(); logSocket = null; }

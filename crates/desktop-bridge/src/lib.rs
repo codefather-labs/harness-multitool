@@ -1671,6 +1671,20 @@ fn normalize_daemon_event(payload: Value) -> Vec<Value> {
                     "is_error": entry["is_error"].as_bool().unwrap_or(false),
                     "output": truncate_chars(entry["output"].as_str().unwrap_or_default(), 4096),
                 })],
+                "turn_prompt" => vec![json!({
+                    "kind": "turn_prompt",
+                    "tab": tab,
+                    "turn": entry["turn"].as_u64().unwrap_or(0),
+                    "provider": entry["provider"].as_str().unwrap_or_default(),
+                    "model": entry["model"].as_str().unwrap_or_default(),
+                    "system": entry["system"].as_str().unwrap_or_default(),
+                    "system_tokens": entry["system_tokens"].as_u64().unwrap_or(0),
+                    "tools_count": entry["tools_count"].as_u64().unwrap_or(0),
+                    "tool_names": entry["tool_names"],
+                    "messages_count": entry["messages_count"].as_u64().unwrap_or(0),
+                    "hook_injections": entry["hook_injections"],
+                    "raw_messages": entry["raw_messages"],
+                })],
                 "hook_ran" => {
                     let outcome = &entry["outcome"];
                     let kind_str = outcome["kind"].as_str().unwrap_or("ok");
@@ -2344,6 +2358,42 @@ pub struct SettingsDefaultsPatch {
     pub search_max_linked: Option<u64>,
     #[serde(default)]
     pub mcp_toggle: Option<(String, bool)>,
+}
+
+/// Lists every prompt file & dynamic augmentation for the active project (CON-234 / journal#3035).
+pub fn prompts_list(ctx: &BridgeContext) -> Value {
+    let place = harness_memory_journal::project::place(&ctx.data_dir, &ctx.root, None);
+    let project = harness_daemon::project_dash::Project {
+        root: ctx.root.to_string_lossy().into_owned(),
+        file: place.file,
+        key: place.key,
+        data_dir: ctx.data_dir.clone(),
+    };
+    harness_daemon::project_dash::list_prompts(&project)
+}
+
+/// Saves an edited prompt file for the active project (path-validated).
+pub fn prompt_save(ctx: &BridgeContext, input: &Value) -> Result<Value, String> {
+    let place = harness_memory_journal::project::place(&ctx.data_dir, &ctx.root, None);
+    let project = harness_daemon::project_dash::Project {
+        root: ctx.root.to_string_lossy().into_owned(),
+        file: place.file,
+        key: place.key,
+        data_dir: ctx.data_dir.clone(),
+    };
+    harness_daemon::project_dash::save_prompt(&project, input)
+}
+
+/// Resets a tier prompt file back to its bundled default.
+pub fn prompt_reset(ctx: &BridgeContext, input: &Value) -> Result<Value, String> {
+    let place = harness_memory_journal::project::place(&ctx.data_dir, &ctx.root, None);
+    let project = harness_daemon::project_dash::Project {
+        root: ctx.root.to_string_lossy().into_owned(),
+        file: place.file,
+        key: place.key,
+        data_dir: ctx.data_dir.clone(),
+    };
+    harness_daemon::project_dash::reset_prompt(&project, input)
 }
 
 /// Safely updates targeted default keys in `config.toml` while preserving all other sections/keys.

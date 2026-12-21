@@ -85,7 +85,7 @@ impl Feed {
                 let (kind, from) = inbound_kind(label);
                 v.transcript.push(Item::Inbound(Inbound { kind, from, time, text: text.clone() }));
             }
-            Event::TaskState { .. } | Event::OpaqueBlock { .. } | Event::ModelToolCall { .. } => {}
+            Event::TaskState { .. } | Event::OpaqueBlock { .. } | Event::ModelToolCall { .. } | Event::TurnPrompt { .. } => {}
             Event::TurnStarted { provider, model, .. } => {
                 v.generating = true;
                 set_status(v, "ADAPTER", provider);

@@ -239,7 +239,7 @@ impl SessionState {
                 self.last_input_tokens = 0;
                 self.last_input_msg_count = 0;
             }
-            Event::Error { .. } => {}
+            Event::TurnPrompt { .. } | Event::Error { .. } => {}
         }
     }
 

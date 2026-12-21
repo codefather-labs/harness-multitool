@@ -242,6 +242,26 @@ pub enum Event {
     },
     /// Messages before `upto` no longer go to the model; the log keeps them.
     Compacted { upto: usize, tokens_before: u64, tokens_after: u64 },
+    /// Full verbatim prompt & augmentations sent to the LLM for one own-loop turn (CON-234 / journal#3035).
+    TurnPrompt {
+        turn: u32,
+        provider: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        system: Option<String>,
+        #[serde(default)]
+        system_tokens: u64,
+        #[serde(default)]
+        tools_count: usize,
+        #[serde(default)]
+        tool_names: Vec<String>,
+        #[serde(default)]
+        messages_count: usize,
+        #[serde(default)]
+        hook_injections: Vec<String>,
+        #[serde(default)]
+        raw_messages: Vec<crate::Message>,
+    },
     /// A plugin failed; the task's state says what it meant for the task.
     Error { source: String, message: String },
 }

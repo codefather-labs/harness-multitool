@@ -32,8 +32,8 @@ const NICK_TOOL: &str = "set_nick";
 const ASK_TOOL: &str = "ask_user";
 /// The same call failing the same way, within one user message: said at the first, stopped at
 /// the second (CON-68).
-const REPEAT_WARN: u32 = 3;
-const REPEAT_STOP: u32 = 5;
+const REPEAT_WARN: u32 = 2;
+const REPEAT_STOP: u32 = 3;
 const MAX_NICK: usize = 32;
 const ORCHESTRATE_TOOL: &str = "mode__orchestrate";
 /// What only a master has: absent from everyone else's tools (CON-100).
@@ -195,6 +195,111 @@ pub const TASK_IS_THE_MASTERS: &str = "This entry is your task, and only your or
 pub fn closes_task(tool: &str, input: &serde_json::Value, task: Option<u64>) -> bool {
     let tool = crate::plan::bare_tool_name(tool);
     matches!(tool, "journal_close" | "journal_abandon") && task.is_some() && input["id"].as_u64() == task
+}
+
+/// Strips unknown `null` extra arguments that weak models frequently hallucinate, then returns
+/// any remaining unknown argument names.
+pub fn strip_null_unknown_arguments(schema: &serde_json::Value, input: &serde_json::Value) -> serde_json::Value {
+    let (Some(known), Some(given)) = (schema["properties"].as_object(), input.as_object()) else {
+        return input.clone();
+    };
+    serde_json::Value::Object(
+        given
+            .iter()
+            .filter(|(k, v)| known.contains_key(*k) || !v.is_null())
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect(),
+    )
+}
+
+/// Formats a schema-guided argument error listing allowed and required parameters so small models
+/// recover in a single turn.
+pub fn format_unknown_args_error(tool_name: &str, schema: &serde_json::Value, unknown: &[String]) -> String {
+    let required: Vec<&str> = schema["required"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+        .unwrap_or_default();
+    let allowed: Vec<String> = schema["properties"]
+        .as_object()
+        .map(|props| {
+            let mut keys: Vec<String> = props
+                .keys()
+                .map(|k| if required.contains(&k.as_str()) { format!("{k} (required)") } else { k.clone() })
+                .collect();
+            keys.sort();
+            keys
+        })
+        .unwrap_or_default();
+    if allowed.is_empty() {
+        format!("invalid arguments: {tool_name} has no argument {}", unknown.join(", "))
+    } else {
+        format!(
+            "invalid arguments: {tool_name} has no argument {}. Allowed arguments: {}",
+            unknown.join(", "),
+            allowed.join(", ")
+        )
+    }
+}
+
+/// Resolves a tool name against `tools`: first exact match, then normalized `mcp__srv__:tool`,
+/// then a unique `mcp__*__<name>` suffix match so weak models calling `list_architectures` work
+/// seamlessly without failing on the `mcp__rea__` prefix (journal#3034).
+pub fn resolve_tool_name(name: &str, available: &std::collections::BTreeMap<String, Rc<dyn harness_api::Tool>>) -> Option<String> {
+    if available.contains_key(name) {
+        return Some(name.to_string());
+    }
+    let normalized = name.trim().replace("__:", "__").replace(' ', "");
+    if available.contains_key(&normalized) {
+        return Some(normalized);
+    }
+    let suffix = format!("__{normalized}");
+    let mut matches = available.keys().filter(|k| k.ends_with(&suffix));
+    let first = matches.next()?;
+    if matches.next().is_none() {
+        Some(first.clone())
+    } else {
+        None
+    }
+}
+
+/// Builds a helpful error message when a tool name is unknown: guides skill invocations to
+/// `skill_load` and suggests fuzzy matches across offered & deferred MCP tools via `tool_search`.
+pub fn smart_unknown_tool_hint(call_name: &str, offered: &[&str], deferred: &[ToolSpec]) -> String {
+    if let Some(hint) = harness_api::tool_names::unknown_hint(call_name, offered) {
+        return format!("no tool named {call_name}; {hint}");
+    }
+    let lower = call_name.to_ascii_lowercase();
+    let mut parts = vec![format!("no tool named {call_name}")];
+    if call_name.contains('-') && offered.contains(&"skill_load") {
+        parts.push(format!(
+            "if \"{call_name}\" is a skill, call skill_load with {{\"name\": \"{call_name}\"}}"
+        ));
+    }
+    if !deferred.is_empty() {
+        let terms: Vec<&str> = lower.split(|c: char| !c.is_alphanumeric()).filter(|s| s.len() >= 2).collect();
+        let mut scored: Vec<(usize, &str)> = deferred
+            .iter()
+            .map(|t| {
+                let n = t.name.to_ascii_lowercase();
+                let d = t.description.to_ascii_lowercase();
+                let s = terms.iter().map(|w| if n.contains(w) { 3 } else if d.contains(w) { 1 } else { 0 }).sum();
+                (s, t.name.as_str())
+            })
+            .filter(|(s, _)| *s > 0)
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+        let top: Vec<&str> = scored.into_iter().take(3).map(|(_, n)| n).collect();
+        if !top.is_empty() {
+            parts.push(format!(
+                "matching deferred MCP tools: {} — load them with tool_search({{\"query\": \"select:{}\"}})",
+                top.join(", "),
+                top.join(",")
+            ));
+        } else {
+            parts.push("to discover deferred MCP tools (e.g. rea), call tool_search({\"query\": \"keywords\"})".to_string());
+        }
+    }
+    parts.join("; ")
 }
 
 /// What a call gave that its tool's schema does not name: it would be lost with no word said.
@@ -385,7 +490,7 @@ impl Engine {
         for (id, output) in results {
             let Some(call) = calls.iter().find(|c| c.id == id) else { continue };
             let mut failures = self.failures.borrow_mut();
-            let count = failures.entry(format!("{}\n{}\n{output}", call.name, call.input)).or_insert(0);
+            let count = failures.entry(format!("{}\n{output}", call.name)).or_insert(0);
             *count += 1;
             if *count > worst.0 {
                 worst = (*count, call.name.clone());
@@ -1555,6 +1660,12 @@ impl Engine {
         let turn = self.state.borrow().turns + 1;
         self.emit(Event::TurnStarted { turn, provider: route.provider.clone(), model: route.model.clone() });
         let tools = self.tool_specs();
+        let tool_names: Vec<String> = tools.iter().map(|t| t.name.clone()).collect();
+        let tools_count = tool_names.len();
+        let hook_injections: Vec<String> = {
+            let st = self.state.borrow();
+            st.hook_context.iter().chain(st.reminders.iter()).cloned().collect()
+        };
         let request = ModelRequest {
             model: route.model.clone(),
             system: context.system,
@@ -1562,6 +1673,22 @@ impl Engine {
             tools,
             max_tokens: route.max_tokens,
         };
+        let system_tokens = request
+            .system
+            .as_deref()
+            .map_or(0, |s| (s.chars().count() as u64).div_ceil(3));
+        self.emit(Event::TurnPrompt {
+            turn,
+            provider: route.provider.clone(),
+            model: route.model.clone(),
+            system: request.system.clone(),
+            system_tokens,
+            tools_count,
+            tool_names,
+            messages_count: request.messages.len(),
+            hook_injections,
+            raw_messages: request.messages.clone(),
+        });
         let calls = RefCell::new(Vec::new());
         let mut sink = |event: ModelEvent| {
             match event {
@@ -1634,8 +1761,14 @@ impl Engine {
             self.emit(Event::ToolResult { id: call.id.clone(), output, is_error });
             return;
         }
-        let tool = self.parts.tools.get(&call.name).cloned();
-        let settled = tool.as_ref().map(|t| ToolCall { input: without_empty_optionals(&t.spec().schema, &call.input), ..call.clone() });
+        let resolved_name = resolve_tool_name(&call.name, &self.parts.tools);
+        let tool = resolved_name.as_deref().and_then(|n| self.parts.tools.get(n)).cloned();
+        let effective_name = resolved_name.unwrap_or_else(|| call.name.clone());
+        let settled = tool.as_ref().map(|t| {
+            let schema = t.spec().schema;
+            let cleaned = strip_null_unknown_arguments(&schema, &without_empty_optionals(&schema, &call.input));
+            ToolCall { name: effective_name.clone(), input: cleaned, ..call.clone() }
+        });
         let call = settled.as_ref().unwrap_or(call);
         if closes_task(&call.name, &call.input, self.state.borrow().orchestra_task) {
             self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
@@ -1643,10 +1776,11 @@ impl Engine {
             return;
         }
         if let Some(tool) = &tool {
-            let unknown = unknown_arguments(&tool.spec().schema, &call.input);
+            let schema = tool.spec().schema;
+            let unknown = unknown_arguments(&schema, &call.input);
             if !unknown.is_empty() {
                 self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
-                self.emit(Event::ToolResult { id: call.id.clone(), output: format!("invalid arguments: {} has no argument {}", call.name, unknown.join(", ")), is_error: true });
+                self.emit(Event::ToolResult { id: call.id.clone(), output: format_unknown_args_error(&call.name, &schema, &unknown), is_error: true });
                 return;
             }
         }
@@ -1659,13 +1793,12 @@ impl Engine {
             }
             None => {
                 self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
-                // The tool meant, when another program's name for it was used (CON-191).
+                // The tool meant, when another program's name for it was used (CON-191),
+                // or a skill/deferred MCP tool hint for small local models (journal#3034).
                 let specs = self.tool_specs();
                 let offered: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
-                let output = match harness_api::tool_names::unknown_hint(&call.name, &offered) {
-                    Some(hint) => format!("no tool named {}; {hint}", call.name),
-                    None => format!("no tool named {}", call.name),
-                };
+                let deferred = self.deferred_specs();
+                let output = smart_unknown_tool_hint(&call.name, &offered, &deferred);
                 self.emit(Event::ToolResult { id: call.id.clone(), output, is_error: true });
                 return;
             }
@@ -2004,5 +2137,35 @@ mod compaction_summary_tests {
         let err_p = MockSumProvider { fail: true, reply: "", seen: RefCell::new(Vec::new()) };
         let fallback = run_ready(&err_p);
         assert!(fallback.contains("- user: Ignore") && fallback.contains("- assistant: Kept safe fact 42."), "{fallback}");
+    }
+
+    #[test]
+    fn weak_ollama_resilience_helpers_resolve_suffix_guide_skills_and_format_schema_errors() {
+        struct DummyTool(&'static str);
+        impl harness_api::Tool for DummyTool {
+            fn spec(&self) -> ToolSpec {
+                ToolSpec { name: self.0.into(), description: "dummy".into(), schema: serde_json::json!({"type": "object"}) }
+            }
+            fn capabilities(&self, _input: &serde_json::Value) -> Result<Vec<Capability>, String> {
+                Ok(vec![])
+            }
+            fn execute<'a>(&'a self, _input: &'a serde_json::Value, _ctx: &'a harness_api::ToolContext) -> harness_api::BoxFuture<'a, harness_api::ToolOutput> {
+                Box::pin(std::future::ready(harness_api::ToolOutput { text: "ok".into(), is_error: false }))
+            }
+        }
+        let mut tools: std::collections::BTreeMap<String, Rc<dyn harness_api::Tool>> = std::collections::BTreeMap::new();
+        tools.insert("mcp__rea__list_architectures".into(), Rc::new(DummyTool("mcp__rea__list_architectures")));
+        assert_eq!(resolve_tool_name("list_architectures", &tools).as_deref(), Some("mcp__rea__list_architectures"));
+        assert_eq!(resolve_tool_name("mcp__rea__:list_architectures", &tools).as_deref(), Some("mcp__rea__list_architectures"));
+
+        let deferred = vec![ToolSpec { name: "mcp__rea__list_architectures".into(), description: "Lists architectures".into(), schema: serde_json::json!({}) }];
+        let skill_hint = smart_unknown_tool_hint("reverse-engineer-anything", &["skill_load", "tool_search"], &deferred);
+        assert!(skill_hint.contains("skill_load") && skill_hint.contains("tool_search"), "{skill_hint}");
+
+        let schema = serde_json::json!({"properties": {"body": {}, "category": {}, "tags": {}}, "required": ["body", "category", "tags"]});
+        let cleaned = strip_null_unknown_arguments(&schema, &serde_json::json!({"body": "hi", "id": null}));
+        assert_eq!(cleaned, serde_json::json!({"body": "hi"}));
+        let err = format_unknown_args_error("journal_add", &schema, &["id".into()]);
+        assert!(err.contains("Allowed arguments:") && err.contains("body (required)"), "{err}");
     }
 }

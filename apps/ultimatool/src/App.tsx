@@ -119,7 +119,7 @@ import { Notifications } from "./components/Notifications";
 import { ChatEditModal, LeaveModal, RoomsModal, SlaveLogModal, SpawnSlaveModal } from "./components/Overlays";
 import { SlaveWindow, type SlaveWindowParams } from "./components/SlaveWindow";
 
-export type DashboardTab = "updates" | "journal" | "mindmaps" | "flowcharts" | "games" | "agents";
+export type DashboardTab = "updates" | "journal" | "mindmaps" | "flowcharts" | "games" | "agents" | "prompts";
 export type AppView = "chat" | DashboardTab | "settings";
 
 const DASHBOARD_TABS: Array<{ id: DashboardTab; label: string; description: string; Icon: typeof Share2 }> = [
@@ -128,6 +128,7 @@ const DASHBOARD_TABS: Array<{ id: DashboardTab; label: string; description: stri
   { id: "mindmaps", label: "Mind maps", description: "3D map galaxy, agent-style search & interactive SVG mind maps", Icon: Network },
   { id: "flowcharts", label: "Flowcharts", description: "Live SVG pipeline & architecture flowcharts with zoom & export", Icon: GitBranch },
   { id: "games", label: "Games", description: "Live multi-agent games & Texas Hold'em tables", Icon: Gamepad2 },
+  { id: "prompts", label: "Prompts", description: "Inspect & live-edit all LLM prompts, rules, hooks & augmentations", Icon: BookOpen },
   { id: "agents", label: "Agents", description: "Live agent conversations & session logs", Icon: Bot },
 ];
 

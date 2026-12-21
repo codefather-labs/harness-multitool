@@ -184,6 +184,31 @@ pub fn conversation_items(lines: &[String]) -> Vec<Value> {
             Event::ModelToolCall { call } => out.push(json!({"k": "call", "id": call.id, "name": call.name, "input": clip(&serde_json::to_string_pretty(&call.input).unwrap_or_default())})),
             Event::ToolResult { id, output, is_error } => out.push(json!({"k": "result", "id": id, "t": clip(&output), "err": is_error})),
             Event::TurnStarted { model, .. } => out.push(json!({"k": "turn", "model": model, "at": entry.at_ms})),
+            Event::TurnPrompt { turn, provider, model, system, system_tokens, tools_count, tool_names, messages_count, hook_injections, raw_messages } => {
+                out.push(json!({
+                    "k": "turn_prompt",
+                    "turn": turn,
+                    "provider": provider,
+                    "model": model,
+                    "system": system,
+                    "system_tokens": system_tokens,
+                    "tools_count": tools_count,
+                    "tool_names": tool_names,
+                    "messages_count": messages_count,
+                    "hook_injections": hook_injections,
+                    "raw_messages": raw_messages,
+                    "at": entry.at_ms,
+                }));
+            }
+            Event::HookRan { point, hook, outcome, .. } => {
+                out.push(json!({
+                    "k": "hook",
+                    "point": format!("{point:?}"),
+                    "hook": hook,
+                    "outcome": outcome,
+                    "at": entry.at_ms,
+                }));
+            }
             Event::Error { source, message } => out.push(json!({"k": "error", "t": format!("{source}: {message}")})),
             _ => {}
         }
@@ -827,6 +852,209 @@ impl LogFeed {
         let items = conversation_items(&lines);
         (!items.is_empty()).then(|| json!({"t": "log", "items": items}))
     }
+}
+
+/// Rough token estimate (Cyrillic/CJK-safe, ~3 chars/token).
+fn est_prompt_tokens(text: &str) -> u64 {
+    (text.chars().count() as u64).div_ceil(3)
+}
+
+fn parse_prompt_tier(raw: &str) -> Option<harness_api::PromptLoad> {
+    harness_api::PromptLoad::parse(raw)
+}
+
+/// Enumerates every prompt file and dynamic augmentation sent to the LLM for `project`
+/// (CON-234 / journal#3035): 3-tier externalized prompts, project/user rules, hooks, and journal
+/// binding specs summary — each with byte count, estimated tokens, editability, and content.
+pub fn list_prompts(project: &Project) -> Value {
+    use harness_api::PromptLoad;
+    use harness_context_default::prompts;
+
+    let prompts_root = prompts::ensure_unpacked(&project.data_dir);
+    let mut items: Vec<Value> = Vec::new();
+
+    for tier in PromptLoad::ALL {
+        let tier_name = tier.as_str();
+        for key in prompts::KEYS {
+            let path = prompts_root.join(tier_name).join(format!("{key}.md"));
+            let bundled = prompts::bundled(tier, key);
+            let content = std::fs::read_to_string(&path).unwrap_or_else(|_| bundled.to_string());
+            let overridden = content.trim() != bundled.trim();
+            items.push(json!({
+                "id": format!("tier:{tier_name}:{key}"),
+                "category": "tier_prompt",
+                "tier": tier_name,
+                "key": key,
+                "title": format!("{tier_name}/{key}.md"),
+                "path": path.to_string_lossy(),
+                "editable": true,
+                "resettable": true,
+                "overridden": overridden,
+                "bytes": content.len(),
+                "est_tokens": est_prompt_tokens(&content),
+                "content": content,
+            }));
+        }
+    }
+
+    // Project & user rules (`CLAUDE.md`, `.claude/rules/*.md`, `.harness/protocols/*/PROTOCOL.md`).
+    let root_path = Path::new(&project.root);
+    let mut rule_candidates: Vec<(&str, PathBuf, bool)> = vec![
+        ("project_rules", root_path.join("CLAUDE.md"), true),
+        ("project_rules", root_path.join(".harness/README.md"), true),
+    ];
+    if let Ok(rd) = std::fs::read_dir(root_path.join(".claude/rules")) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                rule_candidates.push(("project_rules", p, true));
+            }
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        let home_p = PathBuf::from(home);
+        rule_candidates.push(("claude_rules", home_p.join(".claude/CLAUDE.md"), false));
+        if let Ok(rd) = std::fs::read_dir(home_p.join(".claude/rules")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("md") {
+                    rule_candidates.push(("claude_rules", p, false));
+                }
+            }
+        }
+        let settings_p = home_p.join(".claude/settings.json");
+        if settings_p.is_file() {
+            rule_candidates.push(("hooks", settings_p, false));
+        }
+    }
+    for (cat, path, editable) in rule_candidates {
+        if let Ok(content) = std::fs::read_to_string(&path) {
+            let title = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string_lossy().into_owned());
+            items.push(json!({
+                "id": format!("file:{}", path.to_string_lossy()),
+                "category": cat,
+                "tier": Value::Null,
+                "key": title,
+                "title": title,
+                "path": path.to_string_lossy(),
+                "editable": editable,
+                "resettable": false,
+                "overridden": false,
+                "bytes": content.len(),
+                "est_tokens": est_prompt_tokens(&content),
+                "content": content,
+            }));
+        }
+    }
+
+    // Dynamic journal augmentation snapshot (binding specs/constraints/invariants/principles).
+    if project.file.is_file()
+        && let Ok(conn) = Connection::open(&project.file)
+        && let Ok(mut stmt) = conn.prepare(
+            "SELECT id, body FROM entries WHERE flags LIKE '%specification%' OR flags LIKE '%constraint%' OR flags LIKE '%invariant%' OR flags LIKE '%principle%' ORDER BY id DESC LIMIT 25",
+        )
+    {
+        let mut lines = Vec::new();
+        if let Ok(rows) = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))) {
+            for row in rows.flatten() {
+                let snippet: String = row.1.replace('\n', " ").chars().take(240).collect();
+                lines.push(format!("- #{}: {snippet}", row.0));
+            }
+        }
+        let body = lines.join("\n");
+        items.push(json!({
+            "id": "dynamic:journal_binding",
+            "category": "journal_augmentations",
+            "tier": Value::Null,
+            "key": "journal_binding",
+            "title": format!("Journal Specs & Constraints ({} entries)", lines.len()),
+            "path": project.file.to_string_lossy(),
+            "editable": false,
+            "resettable": false,
+            "overridden": false,
+            "bytes": body.len(),
+            "est_tokens": est_prompt_tokens(&body),
+            "content": body,
+        }));
+    }
+
+    json!({
+        "prompts_dir": prompts_root.to_string_lossy(),
+        "items": items,
+    })
+}
+
+/// Saves an edited prompt file (strictly validated inside `<data_dir>/prompts/<tier>/` or
+/// project `<root>/CLAUDE.md` / `<root>/.claude/rules/` / `<root>/.harness/`).
+pub fn save_prompt(project: &Project, input: &Value) -> Result<Value, String> {
+    use harness_context_default::prompts;
+
+    let content = input["content"].as_str().ok_or("content is required")?;
+    if let (Some(tier_str), Some(key)) = (input["tier"].as_str(), input["key"].as_str()) {
+        let tier = parse_prompt_tier(tier_str).ok_or_else(|| format!("invalid tier: {tier_str}"))?;
+        if !prompts::KEYS.contains(&key) {
+            return Err(format!("unknown prompt key: {key}"));
+        }
+        let dir = prompts::ensure_unpacked(&project.data_dir).join(tier.as_str());
+        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+        let path = dir.join(format!("{key}.md"));
+        std::fs::write(&path, content).map_err(|e| format!("write {}: {e}", path.display()))?;
+        return Ok(json!({
+            "ok": true,
+            "path": path.to_string_lossy(),
+            "bytes": content.len(),
+            "est_tokens": est_prompt_tokens(content),
+            "overridden": content.trim() != prompts::bundled(tier, key).trim(),
+        }));
+    }
+
+    let raw_path = input["path"].as_str().filter(|s| !s.trim().is_empty()).ok_or("tier+key or path is required")?;
+    if raw_path.contains("..") {
+        return Err("path traversal is not allowed".to_string());
+    }
+    let target = PathBuf::from(raw_path);
+    let root = PathBuf::from(&project.root);
+    let allowed = target == root.join("CLAUDE.md")
+        || target.starts_with(root.join(".claude").join("rules"))
+        || target.starts_with(root.join(".harness"));
+    if !allowed {
+        return Err(format!("refused to write outside allowed project prompt paths: {}", target.display()));
+    }
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    std::fs::write(&target, content).map_err(|e| format!("write {}: {e}", target.display()))?;
+    Ok(json!({
+        "ok": true,
+        "path": target.to_string_lossy(),
+        "bytes": content.len(),
+        "est_tokens": est_prompt_tokens(content),
+    }))
+}
+
+/// Resets an externalized tier prompt file back to its bundled default content.
+pub fn reset_prompt(project: &Project, input: &Value) -> Result<Value, String> {
+    use harness_context_default::prompts;
+
+    let tier_str = input["tier"].as_str().ok_or("tier is required")?;
+    let key = input["key"].as_str().ok_or("key is required")?;
+    let tier = parse_prompt_tier(tier_str).ok_or_else(|| format!("invalid tier: {tier_str}"))?;
+    if !prompts::KEYS.contains(&key) {
+        return Err(format!("unknown prompt key: {key}"));
+    }
+    let bundled = prompts::bundled(tier, key);
+    let dir = prompts::ensure_unpacked(&project.data_dir).join(tier.as_str());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{key}.md"));
+    std::fs::write(&path, bundled).map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(json!({
+        "ok": true,
+        "path": path.to_string_lossy(),
+        "content": bundled,
+        "bytes": bundled.len(),
+        "est_tokens": est_prompt_tokens(bundled),
+        "overridden": false,
+    }))
 }
 
 #[cfg(test)]
@@ -1529,5 +1757,63 @@ mod parts {
         assert_eq!(c3.len(), c1.len() + 1, "cache must invalidate on new journal write");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prompts_list_save_reset_and_turn_prompt_raw_items_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("CLAUDE.md"), "# Project rules\nBe concise.").unwrap();
+        let proj = Project {
+            root: root.to_string_lossy().into_owned(),
+            file: data_dir.join("journals/none.sqlite"),
+            key: "test".into(),
+            data_dir,
+        };
+
+        let listed = list_prompts(&proj);
+        let items = listed["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["tier"] == "weak" && i["key"] == "agent_workflow"), "tier prompts listed");
+        assert!(items.iter().any(|i| i["category"] == "project_rules" && i["title"] == "CLAUDE.md"), "CLAUDE.md listed");
+
+        // Save override to weak/agent_workflow
+        let saved = save_prompt(&proj, &json!({"tier": "weak", "key": "agent_workflow", "content": "Custom weak workflow"})).unwrap();
+        assert_eq!(saved["overridden"], true);
+        let after = list_prompts(&proj);
+        let item = after["items"].as_array().unwrap().iter().find(|i| i["tier"] == "weak" && i["key"] == "agent_workflow").unwrap();
+        assert_eq!(item["content"], "Custom weak workflow");
+
+        // Reset restores bundled default
+        let reset = reset_prompt(&proj, &json!({"tier": "weak", "key": "agent_workflow"})).unwrap();
+        assert_eq!(reset["overridden"], false);
+        assert_ne!(reset["content"].as_str().unwrap(), "Custom weak workflow");
+
+        // Path traversal is refused
+        assert!(save_prompt(&proj, &json!({"path": "/etc/passwd", "content": "x"})).is_err());
+        assert!(save_prompt(&proj, &json!({"path": "../escape.md", "content": "x"})).is_err());
+
+        // TurnPrompt appears in conversation_items for RAW mode
+        let entry = harness_api::LogEntry {
+            seq: 1,
+            at_ms: 1_700_000_000,
+            event: harness_api::Event::TurnPrompt {
+                turn: 1,
+                provider: "ollama".into(),
+                model: "gemma4".into(),
+                system: Some("sys prompt".into()),
+                system_tokens: 4,
+                tools_count: 2,
+                tool_names: vec!["read".into(), "tool_search".into()],
+                messages_count: 1,
+                hook_injections: vec!["reminder".into()],
+                raw_messages: vec![harness_api::Message::user("hi")],
+            },
+        };
+        let conv = conversation_items(&[harness_api::event::to_line(&entry)]);
+        assert_eq!(conv.len(), 1);
+        assert_eq!(conv[0]["k"], "turn_prompt");
+        assert_eq!(conv[0]["system"], "sys prompt");
     }
 }

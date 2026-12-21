@@ -1180,6 +1180,46 @@ export async function closeSlaveWindow(nick: string): Promise<boolean> {
   return Boolean(raw?.ok);
 }
 
+export interface PromptBlock {
+  id: string;
+  category: string;
+  tier: string | null;
+  key: string;
+  title: string;
+  path: string;
+  editable: boolean;
+  resettable: boolean;
+  overridden: boolean;
+  bytes: number;
+  est_tokens: number;
+  content: string;
+}
+
+export async function promptsList(ctx: BridgeContext): Promise<{ prompts_dir: string; items: PromptBlock[] }> {
+  if (!isTauriRuntime()) return { prompts_dir: "", items: [] };
+  const raw = await invoke<Record<string, unknown>>("prompts_list", { ctx });
+  return {
+    prompts_dir: String(raw?.prompts_dir ?? ""),
+    items: Array.isArray(raw?.items) ? (raw.items as PromptBlock[]) : [],
+  };
+}
+
+export async function promptSave(
+  ctx: BridgeContext,
+  input: { tier?: string; key?: string; path?: string; content: string }
+): Promise<Record<string, unknown>> {
+  if (!isTauriRuntime()) return { ok: false };
+  return invoke<Record<string, unknown>>("prompt_save", { ctx, input });
+}
+
+export async function promptReset(
+  ctx: BridgeContext,
+  input: { tier: string; key: string }
+): Promise<Record<string, unknown>> {
+  if (!isTauriRuntime()) return { ok: false };
+  return invoke<Record<string, unknown>>("prompt_reset", { ctx, input });
+}
+
 export async function saveSettingsDefaults(
   ctx: BridgeContext,
   patch: SettingsDefaultsPatch

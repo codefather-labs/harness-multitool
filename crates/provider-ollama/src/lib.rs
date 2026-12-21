@@ -166,6 +166,8 @@ pub struct Ollama {
     auth: Option<Rc<dyn harness_api::Auth>>,
     /// Optional GPU FIFO queue acquirer (daemon-backed or in-process).
     slot_acquirer: Option<Rc<dyn GpuSlotAcquirer>>,
+    /// Optional override for Ollama's `think` parameter (`[providers.ollama] think = false | true`).
+    think_override: Option<bool>,
     /// Automatic local Ollama quantization & env tuning config (CON-190 amended, journal#3023).
     tuning: tuning::OllamaTuningConfig,
     /// Optional tuning hook invoked once before local `/api/show` + `/api/chat`.
@@ -202,6 +204,7 @@ impl Ollama {
             holds: RefCell::new(BTreeSet::new()),
             auth: None,
             slot_acquirer: None,
+            think_override: settings.get("think").and_then(Value::as_bool),
             tuning,
             tuner,
             remote,
@@ -306,8 +309,10 @@ impl Ollama {
         if facts.tools && !request.tools.is_empty() {
             body["tools"] = request.tools.iter().map(|t| json!({"type": "function", "function": {"name": t.name, "description": t.description, "parameters": t.schema}})).collect();
         }
-        if facts.thinking {
+        if self.think_override.unwrap_or(facts.thinking) {
             body["think"] = json!(true);
+        } else if self.think_override == Some(false) {
+            body["think"] = json!(false);
         }
         if !self.keep_alive.is_null() {
             body["keep_alive"] = self.keep_alive.clone();
@@ -1011,5 +1016,14 @@ mod tests {
         assert!(run(&p_err, &request(), None).1.is_err());
         assert_eq!(active.load(Ordering::SeqCst), 0);
         assert_eq!(acquires.load(Ordering::SeqCst), 3);
+    }
+
+    #[test]
+    fn think_override_false_disables_thinking_even_for_thinking_models() {
+        let net = Fake::new(show(&["completion", "tools", "thinking"], 65_536), lines(RECORDED));
+        let p = Ollama::new("ollama", net.clone(), &json!({"think": false}));
+        run(&p, &request(), None).1.unwrap();
+        let body = net.sent.borrow().iter().find(|(u, _)| u.ends_with("/api/chat")).unwrap().1.clone();
+        assert_eq!(body["think"], json!(false), "{body}");
     }
 }

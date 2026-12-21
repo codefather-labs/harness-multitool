@@ -1242,6 +1242,7 @@ dependencies = [
  "chrono",
  "harness-api",
  "harness-computer-use",
+ "harness-context-default",
  "harness-games",
  "harness-journal",
  "harness-memory-journal",
@@ -1271,6 +1272,7 @@ version = "0.1.0-dev"
 dependencies = [
  "harness-api",
  "harness-daemon",
+ "harness-memory-journal",
  "harness-provider-ollama",
  "harness-session",
  "serde",
