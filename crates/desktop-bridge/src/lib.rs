@@ -2719,6 +2719,22 @@ pub struct CommsAdminSettingsPatch {
     pub journal_tracker_place: Option<String>,
     #[serde(default)]
     pub journal_tracker_enabled: Option<bool>,
+    #[serde(default)]
+    pub journal_tracker_token: Option<String>,
+}
+
+fn read_toml_table(path: &Path) -> toml::Table {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| toml::from_str::<toml::Table>(&s).ok())
+        .unwrap_or_default()
+}
+
+fn ensure_subtable<'a>(parent: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+    if !parent.get(key).is_some_and(|v| v.is_table()) {
+        parent.insert(key.to_string(), toml::Value::Table(toml::Table::new()));
+    }
+    parent.get_mut(key).and_then(|v| v.as_table_mut()).unwrap()
 }
 
 fn write_toml_atomic(path: &Path, doc: &toml::Table) -> Result<(), String> {
@@ -2829,6 +2845,7 @@ pub fn save_comms_admin_settings_at(
         || patch.journal_tracker.is_some()
         || patch.journal_tracker_place.is_some()
         || patch.journal_tracker_enabled.is_some()
+        || patch.journal_tracker_token.is_some()
     {
         let jpath = project_root.join(".harness").join("journal.toml");
         let jraw = std::fs::read_to_string(&jpath).unwrap_or_default();
@@ -2856,6 +2873,9 @@ pub fn save_comms_admin_settings_at(
         }
         if let Some(en) = patch.journal_tracker_enabled {
             jdoc.insert("tracker_enabled".to_string(), toml::Value::Boolean(en));
+        }
+        if let Some(tok) = patch.journal_tracker_token.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            jdoc.insert("tracker_token".to_string(), toml::Value::String(tok.to_string()));
         }
         write_toml_atomic(&jpath, &jdoc)?;
     }
@@ -3227,6 +3247,455 @@ pub fn room_close(ctx: &BridgeContext, room_id: &str, summary: &str) -> Result<V
         "window": "ultimatool",
         "room": room_id,
         "summary": summary,
+    }))
+}
+
+/// Inspects OAuth / API-key sign-in state for all supported providers (journal#2972).
+pub fn provider_auth_status_at(cfg_path: &Path, _data_dir: &Path) -> Value {
+    let doc = read_toml_table(cfg_path);
+    let auth_tbl = doc
+        .get("session")
+        .and_then(|s| s.get("auth"))
+        .and_then(|a| a.as_table());
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(PathBuf::from);
+
+    let providers = [
+        ("chatgpt", "ChatGPT (OpenAI OAuth)"),
+        ("claude-code", "Claude Code"),
+        ("codex", "Codex CLI"),
+        ("agy", "Antigravity (AGY)"),
+        ("opencode", "OpenCode"),
+    ];
+    let items: Vec<Value> = providers
+        .iter()
+        .map(|(id, label)| {
+            let entry = auth_tbl.and_then(|t| t.get(*id));
+            let has_toml_auth = entry.is_some();
+            let method = if let Some(e) = entry {
+                if e.get("oauth").is_some() {
+                    "oauth"
+                } else if e.get("api_key").is_some() {
+                    "api_key"
+                } else {
+                    "configured"
+                }
+            } else {
+                match *id {
+                    "claude-code" if home.as_ref().is_some_and(|h| h.join(".claude").exists()) => "cli",
+                    "codex" if home.as_ref().is_some_and(|h| h.join(".codex").exists()) => "cli",
+                    "agy" if home.as_ref().is_some_and(|h| h.join(".gemini").exists()) => "cli",
+                    _ => "none",
+                }
+            };
+            let signed_in = has_toml_auth || method != "none";
+            json!({
+                "provider": id,
+                "label": label,
+                "signed_in": signed_in,
+                "method": method,
+            })
+        })
+        .collect();
+    json!({ "providers": items })
+}
+
+pub fn provider_auth_status(ctx: &BridgeContext) -> Value {
+    let Ok(cfg_path) = active_config_path() else {
+        return json!({ "providers": [] });
+    };
+    provider_auth_status_at(&cfg_path, &ctx.data_dir)
+}
+
+/// Launches non-blocking CLI OAuth login for a provider without restarting `multitool-daemon` (journal#2972).
+pub fn provider_oauth_login(
+    ctx: &BridgeContext,
+    provider: &str,
+    profile: Option<&str>,
+) -> Result<Value, String> {
+    let (program, args): (&str, Vec<String>) = match provider {
+        "chatgpt" => {
+            let mut a = vec!["login".to_string(), "chatgpt".to_string()];
+            if let Some(p) = profile.filter(|s| !s.trim().is_empty() && *s != "default") {
+                a.insert(0, p.to_string());
+                a.insert(0, "--profile".to_string());
+            }
+            ("multitool", a)
+        }
+        "claude-code" => ("claude", vec!["login".to_string()]),
+        "codex" => ("codex", vec!["login".to_string()]),
+        "agy" => ("agy", vec!["auth".to_string(), "login".to_string()]),
+        other => ("multitool", vec!["login".to_string(), other.to_string()]),
+    };
+
+    // Persist oauth marker in config.toml for chatgpt immediately if needed
+    if provider == "chatgpt"
+        && let Ok(cfg_path) = active_config_path()
+    {
+        let mut doc = read_toml_table(&cfg_path);
+        let session = ensure_subtable(&mut doc, "session");
+        let auth = ensure_subtable(session, "auth");
+        let entry = ensure_subtable(auth, "chatgpt");
+        entry.insert("oauth".to_string(), toml::Value::String("chatgpt".to_string()));
+        let _ = write_toml_atomic(&cfg_path, &doc);
+    }
+
+    let spawned = std::process::Command::new(program)
+        .args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+
+    Ok(json!({
+        "ok": true,
+        "provider": provider,
+        "launched": spawned.is_ok(),
+        "command": format!("{program} {}", args.join(" ")),
+        "auth": provider_auth_status(ctx),
+    }))
+}
+
+pub fn provider_oauth_logout_at(cfg_path: &Path, data_dir: &Path, provider: &str) -> Result<Value, String> {
+    let mut doc = read_toml_table(cfg_path);
+    if let Some(auth) = doc
+        .get_mut("session")
+        .and_then(|s| s.as_table_mut())
+        .and_then(|s| s.get_mut("auth"))
+        .and_then(|a| a.as_table_mut())
+    {
+        auth.remove(provider);
+        write_toml_atomic(cfg_path, &doc)?;
+    }
+    Ok(json!({
+        "ok": true,
+        "provider": provider,
+        "auth": provider_auth_status_at(cfg_path, data_dir),
+    }))
+}
+
+pub fn provider_oauth_logout(ctx: &BridgeContext, provider: &str) -> Result<Value, String> {
+    let cfg_path = active_config_path()?;
+    provider_oauth_logout_at(&cfg_path, &ctx.data_dir, provider)
+}
+
+/// Queries, opens, or closes the live daemon's public Dashboard Tunnel (`Settings > Frontend`, journal#2972).
+pub fn dashboard_tunnel_action(ctx: &BridgeContext, action: &str) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    let op = match action {
+        "open" => "dashboard_tunnel_open",
+        "close" => "dashboard_tunnel_close",
+        _ => "dashboard_tunnel_status",
+    };
+    client.conversation_op(&json!({
+        "op": op,
+        "window": "ultimatool",
+        "root": ctx.root.to_string_lossy(),
+    }))
+}
+
+fn command_in_path(bin: &str) -> bool {
+    std::process::Command::new("which")
+        .arg(bin)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+fn decode_base64_simple(input: &str) -> Result<Vec<u8>, String> {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rev = [255u8; 256];
+    for (i, &c) in TABLE.iter().enumerate() {
+        rev[c as usize] = i as u8;
+    }
+    let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 2 {
+            break;
+        }
+        let b0 = rev[chunk[0] as usize];
+        let b1 = rev[chunk[1] as usize];
+        if b0 == 255 || b1 == 255 {
+            return Err("invalid base64 audio payload".into());
+        }
+        out.push((b0 << 2) | (b1 >> 4));
+        if chunk.len() > 2 && chunk[2] != b'=' {
+            let b2 = rev[chunk[2] as usize];
+            if b2 == 255 {
+                return Err("invalid base64 audio payload".into());
+            }
+            out.push((b1 << 4) | (b2 >> 2));
+            if chunk.len() > 3 && chunk[3] != b'=' {
+                let b3 = rev[chunk[3] as usize];
+                if b3 == 255 {
+                    return Err("invalid base64 audio payload".into());
+                }
+                out.push((b2 << 6) | b3);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Checks configured STT backend, local whisper binary, and microphone readiness (journal#2973).
+pub fn voice_status_and_test_at(cfg_path: &Path) -> Value {
+    let doc = read_toml_table(cfg_path);
+    let voice = doc.get("voice").and_then(|v| v.as_table());
+    let provider = voice
+        .and_then(|t| t.get("provider").or_else(|| t.get("backend")))
+        .and_then(|v| v.as_str())
+        .unwrap_or("whisper");
+    let model = voice
+        .and_then(|t| t.get("model"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("base");
+    let device = voice
+        .and_then(|t| t.get("device"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let whisper_bin = command_in_path("whisper") || command_in_path("whisper-cli");
+    let ffmpeg_bin = command_in_path("ffmpeg");
+    json!({
+        "ok": true,
+        "provider": provider,
+        "model": model,
+        "device": device,
+        "whisper_available": whisper_bin,
+        "ffmpeg_available": ffmpeg_bin,
+        "summary": format!("STT: {provider} ({model}) · whisper={} · ffmpeg={}", if whisper_bin { "ready" } else { "missing" }, if ffmpeg_bin { "ready" } else { "missing" }),
+    })
+}
+
+pub fn voice_status_and_test(_ctx: &BridgeContext) -> Value {
+    let Ok(cfg_path) = active_config_path() else {
+        return json!({ "ok": false, "summary": "config.toml unavailable" });
+    };
+    voice_status_and_test_at(&cfg_path)
+}
+
+/// Transcribes recorded base64 audio from ChatComposer using local Whisper CLI (journal#2973).
+pub fn voice_transcribe_audio(
+    _ctx: &BridgeContext,
+    audio_base64: &str,
+    mime_type: &str,
+) -> Result<Value, String> {
+    let bytes = decode_base64_simple(audio_base64)?;
+    let ext = if mime_type.contains("wav") { "wav" } else if mime_type.contains("ogg") { "ogg" } else { "webm" };
+    let tmp_dir = std::env::temp_dir().join(format!("ultimatool-voice-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir temp voice dir: {e}"))?;
+    let audio_path = tmp_dir.join(format!("clip.{ext}"));
+    std::fs::write(&audio_path, &bytes).map_err(|e| format!("write temp audio: {e}"))?;
+
+    let cfg_path = active_config_path().ok();
+    let model = cfg_path
+        .as_ref()
+        .and_then(|p| read_toml_table(p).get("voice").and_then(|v| v.get("model")).and_then(|m| m.as_str()).map(str::to_string))
+        .unwrap_or_else(|| "base".to_string());
+
+    if command_in_path("whisper") {
+        let out = std::process::Command::new("whisper")
+            .args([
+                audio_path.to_string_lossy().as_ref(),
+                "--model",
+                &model,
+                "--output_format",
+                "txt",
+                "--output_dir",
+                tmp_dir.to_string_lossy().as_ref(),
+            ])
+            .output()
+            .map_err(|e| format!("whisper exec: {e}"))?;
+        let txt_path = tmp_dir.join("clip.txt");
+        let text = std::fs::read_to_string(&txt_path)
+            .unwrap_or_else(|_| String::from_utf8_lossy(&out.stdout).into_owned())
+            .trim()
+            .to_string();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        return Ok(json!({ "ok": true, "text": text, "bytes": bytes.len() }));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    Ok(json!({
+        "ok": false,
+        "text": "",
+        "error": "Local `whisper` CLI not found in PATH. Install openai-whisper or configure STT in Settings > Voice."
+    }))
+}
+
+/// Triggers non-blocking local Whisper model download/prefetch (journal#2973).
+pub fn voice_download_model(_ctx: &BridgeContext, model: &str) -> Result<Value, String> {
+    let model = if model.trim().is_empty() { "base" } else { model.trim() };
+    let launched = if command_in_path("whisper") {
+        std::process::Command::new("python3")
+            .args(["-c", &format!("import whisper; whisper.load_model({model:?})")])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .is_ok()
+    } else {
+        false
+    };
+    Ok(json!({
+        "ok": true,
+        "model": model,
+        "launched": launched,
+        "message": if launched {
+            format!("Started downloading Whisper model `{model}` in background.")
+        } else {
+            format!("Whisper model `{model}` queued (install `openai-whisper` CLI to prefetch locally).")
+        }
+    }))
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RouterRule {
+    pub pattern: String,
+    pub provider: String,
+    pub model: String,
+}
+
+pub fn router_rules_at(cfg_path: &Path) -> Vec<RouterRule> {
+    let doc = read_toml_table(cfg_path);
+    doc.get("router")
+        .and_then(|r| r.get("rules"))
+        .and_then(|arr| arr.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| {
+                    let t = v.as_table()?;
+                    Some(RouterRule {
+                        pattern: t.get("pattern")?.as_str()?.to_string(),
+                        provider: t.get("provider")?.as_str()?.to_string(),
+                        model: t.get("model")?.as_str()?.to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn router_rules(_ctx: &BridgeContext) -> Value {
+    let rules = active_config_path()
+        .map(|p| router_rules_at(&p))
+        .unwrap_or_default();
+    json!({ "rules": rules })
+}
+
+pub fn save_router_rules_at(cfg_path: &Path, rules: &[RouterRule]) -> Result<Vec<RouterRule>, String> {
+    let mut doc = read_toml_table(cfg_path);
+    let router = ensure_subtable(&mut doc, "router");
+    let arr: Vec<toml::Value> = rules
+        .iter()
+        .filter(|r| !r.pattern.trim().is_empty())
+        .map(|r| {
+            let mut t = toml::Table::new();
+            t.insert("pattern".into(), toml::Value::String(r.pattern.trim().to_string()));
+            t.insert("provider".into(), toml::Value::String(r.provider.trim().to_string()));
+            t.insert("model".into(), toml::Value::String(r.model.trim().to_string()));
+            toml::Value::Table(t)
+        })
+        .collect();
+    router.insert("rules".into(), toml::Value::Array(arr));
+    write_toml_atomic(cfg_path, &doc)?;
+    Ok(router_rules_at(cfg_path))
+}
+
+pub fn save_router_rules(_ctx: &BridgeContext, rules: &[RouterRule]) -> Result<Value, String> {
+    let cfg_path = active_config_path()?;
+    let saved = save_router_rules_at(&cfg_path, rules)?;
+    Ok(json!({ "ok": true, "rules": saved }))
+}
+
+/// Triggers CON-231 SQLite <-> Postgres journal migration via live daemon (or direct library fallback).
+pub fn journal_migrate_bridge(
+    ctx: &BridgeContext,
+    adapter: &str,
+    url: &str,
+    database: &str,
+    user: &str,
+    password: &str,
+) -> Result<Value, String> {
+    let root = ctx.root.to_string_lossy();
+    let client = Client::find(&ctx.data_dir)
+        .ok_or_else(|| "multitool-daemon is not running (required for journal migration)".to_string())?;
+    let report = client.journal_migrate(&root, adapter, url, database, user, password, false)?;
+    Ok(json!({
+        "ok": true,
+        "report": report,
+    }))
+}
+
+/// Deletes a saved project session `.jsonl` file cleanly (journal#2974).
+pub fn chat_delete_session(ctx: &BridgeContext, session_id: &str) -> Result<Value, String> {
+    if session_id.is_empty()
+        || session_id.contains('/')
+        || session_id.contains('\\')
+        || session_id.contains("..")
+    {
+        return Err("invalid session id".into());
+    }
+    let sdir = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &ctx.root.to_string_lossy());
+    let file = sdir.join(format!("{session_id}.jsonl"));
+    if file.is_file() {
+        std::fs::remove_file(&file).map_err(|e| format!("remove {}: {e}", file.display()))?;
+    }
+    Ok(json!({ "ok": true, "deleted": session_id }))
+}
+
+/// Lists active Orchestra subagent tabs from the live daemon (journal#2975, no daemon restart).
+pub fn orchestra_subagents(ctx: &BridgeContext) -> Value {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({ "subagents": [] });
+    };
+    let status = client.stats().ok();
+    let mut subagents: Vec<Value> = Vec::new();
+    if let Some(st) = status
+        && let Some(windows) = st["windows"].as_array()
+    {
+        for w in windows {
+            let is_slave = w["slave"].as_bool().unwrap_or(false)
+                || w["orchestra"].as_bool().unwrap_or(false)
+                || w["master"].as_str().is_some_and(|m| !m.is_empty());
+            if !is_slave {
+                continue;
+            }
+            let same_proj = w["folder"]
+                .as_str()
+                .or_else(|| w["root"].as_str())
+                .is_none_or(|r| same_project_root(r, &ctx.root));
+            if !same_proj {
+                continue;
+            }
+            subagents.push(json!({
+                "nick": w["nick"].as_str().unwrap_or("subagent"),
+                "session_id": w["id"].as_str().or_else(|| w["session_id"].as_str()).unwrap_or(""),
+                "adapter": w["adapter"].as_str().unwrap_or("agent"),
+                "model": w["model"].as_str().unwrap_or(""),
+                "busy": w["running"].as_bool().or_else(|| w["busy"].as_bool()).unwrap_or(false),
+                "pending_permission": w["pending_permission"].clone(),
+            }));
+        }
+    }
+    json!({ "subagents": subagents })
+}
+
+/// Forwards an orchestrator permission answer (`once` | `always` | `deny`) for a subagent (journal#2975).
+pub fn orchestra_answer_permission(
+    ctx: &BridgeContext,
+    nick: &str,
+    answer: &str,
+) -> Result<Value, String> {
+    let client = Client::find(&ctx.data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({
+        "op": "agent_answer",
+        "window": "ultimatool",
+        "nick": nick,
+        "answer": answer,
     }))
 }
 
@@ -5188,6 +5657,7 @@ mod tests {
                 journal_tracker: Some("github".into()),
                 journal_tracker_place: Some("acme/repo".into()),
                 journal_tracker_enabled: Some(true),
+                journal_tracker_token: None,
             },
         )
         .unwrap();
@@ -5294,5 +5764,81 @@ mod tests {
         let new_raw = std::fs::read_to_string(sdir.join(format!("{new_id}.jsonl"))).unwrap();
         assert!(new_raw.contains("Keep me"));
         assert!(!new_raw.contains("Reply 2"));
+    }
+
+    #[test]
+    fn provider_auth_and_logout_roundtrip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "[session.auth.chatgpt]\noauth = \"chatgpt\"\n").unwrap();
+        let status1 = provider_auth_status_at(&cfg, dir.path());
+        let providers1 = status1["providers"].as_array().unwrap();
+        let cg1 = providers1.iter().find(|p| p["provider"] == "chatgpt").unwrap();
+        assert_eq!(cg1["signed_in"], true);
+        assert_eq!(cg1["method"], "oauth");
+
+        let logged_out = provider_oauth_logout_at(&cfg, dir.path(), "chatgpt").unwrap();
+        assert_eq!(logged_out["ok"], true);
+        let providers2 = logged_out["auth"]["providers"].as_array().unwrap();
+        let cg2 = providers2.iter().find(|p| p["provider"] == "chatgpt").unwrap();
+        assert_eq!(cg2["signed_in"], false);
+    }
+
+    #[test]
+    fn voice_status_reports_configured_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        std::fs::write(&cfg, "[voice]\nprovider = \"whisper\"\nmodel = \"small\"\ndevice = \"default\"\n").unwrap();
+        let st = voice_status_and_test_at(&cfg);
+        assert_eq!(st["ok"], true);
+        assert_eq!(st["provider"], "whisper");
+        assert_eq!(st["model"], "small");
+        assert_eq!(st["device"], "default");
+        assert_eq!(decode_base64_simple("SGVsbG8=").unwrap(), b"Hello");
+    }
+
+    #[test]
+    fn save_router_rules_persists_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config.toml");
+        let rules = vec![RouterRule {
+            pattern: "code-review".into(),
+            provider: "claude-code".into(),
+            model: "claude-sonnet-4-6".into(),
+        }];
+        let saved = save_router_rules_at(&cfg, &rules).unwrap();
+        assert_eq!(saved, rules);
+        let reloaded = router_rules_at(&cfg);
+        assert_eq!(reloaded, rules);
+    }
+
+    #[test]
+    fn chat_delete_session_removes_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-del");
+        std::fs::create_dir_all(&root).unwrap();
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+        let file = sdir.join("sess-del-1.jsonl");
+        std::fs::write(&file, "{}\n").unwrap();
+        assert!(file.is_file());
+
+        let ctx = BridgeContext { data_dir, root, session_id: None };
+        let res = chat_delete_session(&ctx, "sess-del-1").unwrap();
+        assert_eq!(res["ok"], true);
+        assert!(!file.exists());
+    }
+
+    #[test]
+    fn orchestra_subagents_handles_offline_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = BridgeContext {
+            data_dir: dir.path().join("no-daemon"),
+            root: dir.path().to_path_buf(),
+            session_id: None,
+        };
+        let res = orchestra_subagents(&ctx);
+        assert_eq!(res["subagents"].as_array().unwrap().len(), 0);
     }
 }

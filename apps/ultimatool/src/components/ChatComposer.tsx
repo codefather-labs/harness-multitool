@@ -12,6 +12,8 @@ import {
   Check,
   ChevronDown,
   FileText,
+  Mic,
+  MicOff,
   Paperclip,
   Send,
   Sparkles,
@@ -86,6 +88,7 @@ interface Props {
   onStopChat: (chatId: string) => void;
   onAdapterChange: (chatId: string, adapter: AdapterKind, provider?: string, model?: string) => void;
   onUnqueueLast?: () => string | null;
+  onTranscribeVoice?: (audioBase64: string, mimeType: string) => Promise<string | null>;
 }
 
 /**
@@ -106,10 +109,14 @@ export const ChatComposer = memo(function ChatComposer({
   onStopChat,
   onAdapterChange,
   onUnqueueLast,
+  onTranscribeVoice,
 }: Props) {
   const [draftsByChat, setDraftsByChat] = useState<Record<string, string>>(loadSavedDrafts);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [isRecording, setIsRecording] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const modelPickerRef = useRef<HTMLDivElement | null>(null);
@@ -331,6 +338,53 @@ export const ChatComposer = memo(function ChatComposer({
     }
   };
 
+  const handleToggleVoiceRecord = async () => {
+    if (isRecording) {
+      setIsRecording(false);
+      try {
+        mediaRecorderRef.current?.stop();
+      } catch {
+        // ignore
+      }
+      return;
+    }
+    if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+      if (onTranscribeVoice) {
+        const text = await onTranscribeVoice("", "audio/webm");
+        if (text) setDraft(draft ? `${draft} ${text}` : text, true);
+      }
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) audioChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || "audio/webm" });
+        const reader = new FileReader();
+        reader.onloadend = () => {
+          const dataUrl = typeof reader.result === "string" ? reader.result : "";
+          const b64 = dataUrl.includes(",") ? dataUrl.split(",")[1] : "";
+          if (b64 && onTranscribeVoice) {
+            void onTranscribeVoice(b64, blob.type || "audio/webm").then((text) => {
+              if (text) setDraft(draft ? `${draft} ${text}` : text, true);
+            });
+          }
+        };
+        reader.readAsDataURL(blob);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+    } catch {
+      setIsRecording(false);
+    }
+  };
+
   return (
     <form
       onSubmit={handleSubmit}
@@ -440,6 +494,21 @@ export const ChatComposer = memo(function ChatComposer({
             style={{ padding: "4px 8px", border: "1px solid transparent", background: "transparent", color: "var(--text-secondary)" }}
           >
             <Paperclip size={14} />
+          </button>
+          <button
+            type="button"
+            aria-label={isRecording ? "Stop voice recording" : "Record voice message"}
+            data-testid="voice-mic-btn"
+            title={isRecording ? "Stop recording and transcribe" : "Record voice note (STT)"}
+            onClick={() => void handleToggleVoiceRecord()}
+            style={{
+              padding: "4px 8px",
+              border: "1px solid transparent",
+              background: isRecording ? "var(--accent-crimson-soft)" : "transparent",
+              color: isRecording ? "var(--accent-crimson)" : "var(--text-secondary)",
+            }}
+          >
+            {isRecording ? <MicOff size={14} /> : <Mic size={14} />}
           </button>
           <div className="model-picker" ref={modelPickerRef}>
             <button

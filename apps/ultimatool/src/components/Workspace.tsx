@@ -39,6 +39,7 @@ import {
   type JournalItem,
   type MessageHookItem,
   type OpenedProject,
+  type OrchestraSubagent,
   type VerifierGateStatus,
 } from "../lib/ipc";
 import {
@@ -95,6 +96,9 @@ interface Props {
   onOpenChatEdit?: (chatId: string) => void;
   onDumpZip?: (chatId: string) => void;
   onOpenRooms?: () => void;
+  onTranscribeVoice?: (audioBase64: string, mimeType: string) => Promise<string | null>;
+  subagents?: OrchestraSubagent[];
+  onAnswerSubagentPermission?: (nick: string, answer: "once" | "always" | "deny") => void;
 }
 
 export function Workspace({
@@ -132,6 +136,9 @@ export function Workspace({
   onOpenChatEdit,
   onDumpZip,
   onOpenRooms,
+  onTranscribeVoice,
+  subagents = [],
+  onAnswerSubagentPermission,
 }: Props) {
   const [sidebarOpen, setSidebarOpen] = useState(() => !activeChatId.startsWith("session:"));
   const prevActiveChatIdRef = useRef<string>(activeChatId);
@@ -1016,6 +1023,23 @@ export function Workspace({
                   </div>
                 );
               })}
+              {subagents.map((sa) => (
+                <div
+                  key={`sa-${sa.nick}`}
+                  className="chat-tab-pill"
+                  data-testid={`subagent-tab-${sa.nick}`}
+                  style={{ borderColor: "var(--accent-indigo-border)", background: "var(--accent-indigo-soft)" }}
+                  title={`Subagent ${sa.nick} (${sa.adapter || "agent"})`}
+                >
+                  <span
+                    className={`live-dot ${sa.busy ? "running" : ""}`}
+                    style={{ width: 6, height: 6, marginLeft: 4 }}
+                  />
+                  <span className="mono" style={{ fontSize: 11, padding: "0 6px", color: "var(--accent-indigo-bright)" }}>
+                    @{sa.nick}
+                  </span>
+                </div>
+              ))}
               <button
                 type="button"
                 className="tab-add-btn"
@@ -1463,6 +1487,49 @@ export function Workspace({
               <ChevronDown size={13} /> Jump to bottom
             </button>
           )}
+          {subagents
+            .filter((sa) => sa.pending_permission && (sa.pending_permission.tool || sa.pending_permission.summary))
+            .map((sa) => (
+              <div
+                key={`sa-ask-${sa.nick}`}
+                className="chat-column ask-card"
+                data-testid="subagent-permission-relay"
+                style={{ borderColor: "var(--accent-indigo)" }}
+              >
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 12.5 }}>
+                  <Shield size={14} color="var(--accent-indigo-bright)" />
+                  <span>Subagent @{sa.nick} requests:</span>
+                  <span className="mono">{sa.pending_permission?.tool || "tool"}</span>
+                </div>
+                {sa.pending_permission?.summary && (
+                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>{sa.pending_permission.summary}</div>
+                )}
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button
+                    type="button"
+                    className="primary"
+                    onClick={() => onAnswerSubagentPermission?.(sa.nick, "once")}
+                  >
+                    Allow once
+                  </button>
+                  <button
+                    type="button"
+                    className="emerald"
+                    onClick={() => onAnswerSubagentPermission?.(sa.nick, "always")}
+                  >
+                    Always
+                  </button>
+                  <button
+                    type="button"
+                    className="danger"
+                    onClick={() => onAnswerSubagentPermission?.(sa.nick, "deny")}
+                  >
+                    Deny
+                  </button>
+                </div>
+              </div>
+            ))}
+
           {activeChat?.pendingAsk && (() => {
             const isPlanOrProtocol = /plan_exit|protocol/i.test(activeChat.pendingAsk.toolName);
             return (
@@ -1577,6 +1644,7 @@ export function Workspace({
             onStopChat={onStopChat}
             onAdapterChange={onAdapterChange}
             onUnqueueLast={activeChat && onUnqueueLast ? () => onUnqueueLast(activeChat.id) : undefined}
+            onTranscribeVoice={onTranscribeVoice}
           />
         </div>
       </section>

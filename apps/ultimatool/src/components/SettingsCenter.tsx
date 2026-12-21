@@ -28,13 +28,17 @@ import {
   ADAPTER_MODELS,
   providerToAdapterKind,
   type AuthorizedAdapter,
+  type ChatSession,
   type CommsAdminSettingsPatch,
   type DaemonStatus,
+  type DashboardTunnelState,
   type HookEventKind,
   type HookScope,
   type MessageHookItem,
   type OpenedProject,
   type ProjectCallbackInfo,
+  type ProviderAuthItem,
+  type RouterRuleItem,
   type SettingsDefaultsPatch,
   type SettingsSnapshot,
 } from "../lib/ipc";
@@ -115,6 +119,21 @@ interface Props {
   onStopMonitor?: (id: string) => void;
   onImportZip?: () => void;
   onSaveApiKey?: (provider: string, key: string) => void;
+  providerAuth?: ProviderAuthItem[];
+  onOauthLogin?: (provider: string, profile?: string) => void;
+  onOauthLogout?: (provider: string) => void;
+  tunnelState?: DashboardTunnelState;
+  onTunnelAction?: (action: "status" | "open" | "close") => void;
+  onTestVoiceMic?: () => void;
+  onDownloadVoiceModel?: (model: string) => void;
+  routerRules?: RouterRuleItem[];
+  onSaveRouterRules?: (rules: RouterRuleItem[]) => void;
+  onMigrateJournal?: (params: { adapter: string; url: string; database: string; user: string; password: string }) => void;
+  chatsList?: ChatSession[];
+  onOpenChatFromSettings?: (chatId: string) => void;
+  onEditChatFromSettings?: (chatId: string) => void;
+  onExportChatZipFromSettings?: (chatId: string) => void;
+  onDeleteChatSession?: (chatId: string, sessionId?: string) => void;
   onSyncMcp?: () => void;
   onInstallChromeBridge?: () => void;
   projectCallbacks?: ProjectCallbackInfo[];
@@ -178,6 +197,21 @@ export function SettingsCenter({
   onStopMonitor,
   onImportZip,
   onSaveApiKey,
+  providerAuth = [],
+  onOauthLogin,
+  onOauthLogout,
+  tunnelState,
+  onTunnelAction,
+  onTestVoiceMic,
+  onDownloadVoiceModel,
+  routerRules = [],
+  onSaveRouterRules,
+  onMigrateJournal,
+  chatsList = [],
+  onOpenChatFromSettings,
+  onEditChatFromSettings,
+  onExportChatZipFromSettings,
+  onDeleteChatSession,
   onSyncMcp,
   onInstallChromeBridge,
   projectCallbacks = [],
@@ -220,6 +254,17 @@ export function SettingsCenter({
   const [teamRemoteDraft, setTeamRemoteDraft] = useState(settings?.team?.remote ?? "");
   const [teamMemberDraft, setTeamMemberDraft] = useState("");
   const [teamMemberAdmin, setTeamMemberAdmin] = useState(false);
+
+  // Router rules & Journal migration / tracker token drafts (journal#2974)
+  const [rulePattern, setRulePattern] = useState("");
+  const [ruleProvider, setRuleProvider] = useState("agy");
+  const [ruleModel, setRuleModel] = useState("gemini-4-neon-medium");
+  const [trackerTokenDraft, setTrackerTokenDraft] = useState("");
+  const [migrateAdapter, setMigrateAdapter] = useState("postgres");
+  const [migrateUrl, setMigrateUrl] = useState("postgres://localhost:5432");
+  const [migrateDb, setMigrateDb] = useState("harness");
+  const [migrateUser, setMigrateUser] = useState("postgres");
+  const [migratePass, setMigratePass] = useState("");
 
   useEffect(() => {
     if (settings?.provider?.ollama_url) setOllamaUrlDraft(settings.provider.ollama_url);
@@ -505,6 +550,60 @@ export function SettingsCenter({
                   ))
                 )}
               </div>
+
+              {/* OAuth Accounts — Sign In / Sign Out (journal#2972) */}
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                <strong style={{ fontSize: 13.5 }}>OAuth Accounts (Sign In / Sign Out)</strong>
+                {(providerAuth.length > 0
+                  ? providerAuth
+                  : [
+                      { provider: "chatgpt", label: "ChatGPT (OpenAI OAuth)", signed_in: false, method: "none" },
+                      { provider: "claude-code", label: "Claude Code", signed_in: false, method: "none" },
+                      { provider: "codex", label: "Codex CLI", signed_in: false, method: "none" },
+                      { provider: "agy", label: "Antigravity (AGY)", signed_in: false, method: "none" },
+                    ]
+                ).map((item) => (
+                  <div
+                    key={item.provider}
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                      gap: 10,
+                      padding: "7px 0",
+                      borderTop: "1px solid var(--border-subtle)",
+                    }}
+                  >
+                    <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                      <strong style={{ fontSize: 13 }}>{item.label}</strong>
+                      <span className={`pill ${item.signed_in ? "emerald" : ""}`}>
+                        {item.signed_in ? `Signed in (${item.method})` : "Not signed in"}
+                      </span>
+                    </div>
+                    <div style={{ display: "flex", gap: 6 }}>
+                      <button
+                        type="button"
+                        aria-label={`Sign in ${item.provider}`}
+                        onClick={() => onOauthLogin?.(item.provider, settings?.active_profile)}
+                        style={{ padding: "4px 10px", fontSize: 11.5 }}
+                      >
+                        Sign In
+                      </button>
+                      {item.signed_in && (
+                        <button
+                          type="button"
+                          className="danger"
+                          aria-label={`Sign out ${item.provider}`}
+                          onClick={() => onOauthLogout?.(item.provider)}
+                          style={{ padding: "4px 10px", fontSize: 11.5 }}
+                        >
+                          Sign Out
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
             </>
             );
           })()}
@@ -757,6 +856,80 @@ export function SettingsCenter({
                   value={settings?.router?.rss_mb != null ? `${settings.router.rss_mb} MB` : undefined}
                 />
               </div>
+
+              {/* Interactive Router Rules Editor (journal#2974) */}
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <strong style={{ fontSize: 13.5 }}>Task Routing Rules</strong>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                  <input
+                    aria-label="Router rule pattern"
+                    placeholder="pattern (e.g. code-review)"
+                    value={rulePattern}
+                    onChange={(e) => setRulePattern(e.target.value)}
+                    style={{ flex: 1, minWidth: 130 }}
+                  />
+                  <input
+                    aria-label="Router rule provider"
+                    placeholder="provider"
+                    value={ruleProvider}
+                    onChange={(e) => setRuleProvider(e.target.value)}
+                    style={{ width: 110 }}
+                  />
+                  <input
+                    aria-label="Router rule model"
+                    placeholder="model"
+                    value={ruleModel}
+                    onChange={(e) => setRuleModel(e.target.value)}
+                    style={{ width: 150 }}
+                  />
+                  <button
+                    type="button"
+                    className="primary"
+                    aria-label="Add Router Rule"
+                    onClick={() => {
+                      if (!rulePattern.trim()) return;
+                      onSaveRouterRules?.([
+                        ...routerRules,
+                        { pattern: rulePattern.trim(), provider: ruleProvider.trim() || "agy", model: ruleModel.trim() },
+                      ]);
+                      setRulePattern("");
+                    }}
+                  >
+                    <Plus size={12} /> Add Rule
+                  </button>
+                </div>
+                {routerRules.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>No custom routing rules configured.</div>
+                ) : (
+                  routerRules.map((r, idx) => (
+                    <div
+                      key={`${r.pattern}-${idx}`}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        padding: "6px 0",
+                        borderTop: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                        <span className="pill mono">{r.pattern}</span>
+                        <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                          → {r.provider} · {r.model}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={`Delete router rule ${r.pattern}`}
+                        onClick={() => onSaveRouterRules?.(routerRules.filter((_, i) => i !== idx))}
+                        style={{ border: "none", background: "transparent", color: "var(--text-muted)" }}
+                      >
+                        <Trash2 size={13} />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
             </>
           )}
 
@@ -785,6 +958,64 @@ export function SettingsCenter({
                 <button type="button" className="primary" onClick={onOpenProject}>
                   Open Project…
                 </button>
+              </div>
+
+              {/* Public Dashboard Tunnel Controls (CON-215 / journal#2972) */}
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
+                  <div>
+                    <strong style={{ fontSize: 13.5 }}>Public Dashboard Tunnel (CON-215)</strong>
+                    <div style={{ fontSize: 12, color: "var(--text-secondary)", marginTop: 2 }}>
+                      Open a temporary public HTTPS tunnel to share this project&apos;s live dashboard.
+                    </div>
+                  </div>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    {tunnelState?.open ? (
+                      <button
+                        type="button"
+                        className="danger"
+                        aria-label="Close Dashboard Tunnel"
+                        onClick={() => onTunnelAction?.("close")}
+                      >
+                        Close Tunnel
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="primary"
+                        aria-label="Open Dashboard Tunnel"
+                        onClick={() => onTunnelAction?.("open")}
+                      >
+                        Open Tunnel
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      aria-label="Refresh Tunnel Status"
+                      onClick={() => onTunnelAction?.("status")}
+                    >
+                      <RefreshCw size={12} />
+                    </button>
+                  </div>
+                </div>
+                <StatRow
+                  label="Tunnel Status"
+                  value={tunnelState?.open ? "Open" : "Closed"}
+                />
+                {tunnelState?.url && (
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                    <code className="mono" style={{ fontSize: 11.5, color: "var(--accent-emerald)", overflow: "hidden", textOverflow: "ellipsis" }}>
+                      {tunnelState.url}
+                    </code>
+                    <button
+                      type="button"
+                      onClick={() => void navigator.clipboard?.writeText(tunnelState.url!)}
+                      style={{ padding: "3px 8px", fontSize: 11 }}
+                    >
+                      <Copy size={11} /> Copy URL
+                    </button>
+                  </div>
+                )}
               </div>
             </>
           )}
@@ -988,7 +1219,23 @@ export function SettingsCenter({
                     style={{ width: 220 }}
                   />
                 </div>
-                <div style={{ display: "flex", justifyContent: "flex-end" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", gap: 8 }}>
+                    {onTestVoiceMic && (
+                      <button type="button" aria-label="Test Voice Mic" onClick={onTestVoiceMic}>
+                        <Mic size={12} /> Test Mic
+                      </button>
+                    )}
+                    {onDownloadVoiceModel && (
+                      <button
+                        type="button"
+                        aria-label="Download Whisper Model"
+                        onClick={() => onDownloadVoiceModel(voiceModelDraft.trim() || "base")}
+                      >
+                        <Download size={12} /> Download Model
+                      </button>
+                    )}
+                  </div>
                   <button
                     type="button"
                     className="primary"
@@ -1367,7 +1614,59 @@ export function SettingsCenter({
                     </button>
                   </div>
                 </div>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
+                  <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Tracker API Token</span>
+                  <div style={{ display: "flex", gap: 6 }}>
+                    <input
+                      type="password"
+                      aria-label="Tracker API Token"
+                      placeholder="ghp_… / token"
+                      value={trackerTokenDraft}
+                      onChange={(e) => setTrackerTokenDraft(e.target.value)}
+                      style={{ width: 180 }}
+                    />
+                    <button
+                      type="button"
+                      aria-label="Save Tracker Token"
+                      onClick={() => {
+                        if (!trackerTokenDraft.trim()) return;
+                        onSaveCommsAdmin?.({ journal_tracker_token: trackerTokenDraft.trim() });
+                        setTrackerTokenDraft("");
+                      }}
+                    >
+                      <Save size={12} /> Save
+                    </button>
+                  </div>
+                </div>
                 <StatRow label=".harness/journal.sqlite" value={settings?.journal?.has_sqlite ? "Present" : "Not present"} />
+              </div>
+
+              {/* SQLite <-> Postgres Migration (CON-231 / journal#2974) */}
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                <strong style={{ fontSize: 13.5 }}>Migrate Journal Storage (SQLite ↔ Postgres)</strong>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                  <input aria-label="Migrate Adapter" value={migrateAdapter} onChange={(e) => setMigrateAdapter(e.target.value)} placeholder="postgres" />
+                  <input aria-label="Migrate URL" value={migrateUrl} onChange={(e) => setMigrateUrl(e.target.value)} placeholder="postgres://localhost:5432" />
+                  <input aria-label="Migrate Database" value={migrateDb} onChange={(e) => setMigrateDb(e.target.value)} placeholder="harness" />
+                  <input aria-label="Migrate User" value={migrateUser} onChange={(e) => setMigrateUser(e.target.value)} placeholder="postgres" />
+                  <input type="password" aria-label="Migrate Password" value={migratePass} onChange={(e) => setMigratePass(e.target.value)} placeholder="password (optional)" />
+                  <button
+                    type="button"
+                    className="primary"
+                    aria-label="Migrate Journal Storage"
+                    onClick={() =>
+                      onMigrateJournal?.({
+                        adapter: migrateAdapter.trim() || "postgres",
+                        url: migrateUrl.trim(),
+                        database: migrateDb.trim(),
+                        user: migrateUser.trim(),
+                        password: migratePass,
+                      })
+                    }
+                  >
+                    Migrate Storage
+                  </button>
+                </div>
               </div>
             </>
           )}
@@ -1395,6 +1694,64 @@ export function SettingsCenter({
                 <StatRow label="Loaded Chats in Sidebar" value={chatsCount} />
                 <StatRow label="Active Daemon Windows" value={settings?.chats?.daemon_windows} />
                 <StatRow label="Currently Running Agents" value={settings?.chats?.daemon_busy} />
+              </div>
+
+              {/* Project Conversations Manager Table (journal#2974) */}
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
+                <strong style={{ fontSize: 13.5 }}>Project Sessions ({chatsList.length})</strong>
+                {chatsList.length === 0 ? (
+                  <div style={{ fontSize: 12, color: "var(--text-muted)" }}>No saved conversations loaded yet.</div>
+                ) : (
+                  chatsList.map((c) => (
+                    <div
+                      key={c.id}
+                      style={{
+                        display: "flex",
+                        justifyContent: "space-between",
+                        alignItems: "center",
+                        gap: 8,
+                        padding: "7px 0",
+                        borderTop: "1px solid var(--border-subtle)",
+                      }}
+                    >
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {c.title}
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: "var(--text-muted)" }}>
+                          {c.adapter} · {c.sessionId || c.id}
+                        </div>
+                      </div>
+                      <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                        {onOpenChatFromSettings && (
+                          <button type="button" onClick={() => onOpenChatFromSettings(c.id)} style={{ padding: "3px 8px", fontSize: 11 }}>
+                            Open
+                          </button>
+                        )}
+                        {c.sessionId && onEditChatFromSettings && (
+                          <button type="button" onClick={() => onEditChatFromSettings(c.id)} style={{ padding: "3px 8px", fontSize: 11 }}>
+                            Edit
+                          </button>
+                        )}
+                        {c.sessionId && onExportChatZipFromSettings && (
+                          <button type="button" onClick={() => onExportChatZipFromSettings(c.id)} style={{ padding: "3px 8px", fontSize: 11 }}>
+                            .zip
+                          </button>
+                        )}
+                        {onDeleteChatSession && (
+                          <button
+                            type="button"
+                            aria-label={`Delete session ${c.title}`}
+                            onClick={() => onDeleteChatSession(c.id, c.sessionId)}
+                            style={{ border: "none", background: "transparent", color: "var(--text-muted)", padding: 4 }}
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
               </div>
             </>
           )}

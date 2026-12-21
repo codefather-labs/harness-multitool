@@ -765,6 +765,7 @@ export interface CommsAdminSettingsPatch {
   journal_tracker?: string;
   journal_tracker_place?: string;
   journal_tracker_enabled?: boolean;
+  journal_tracker_token?: string;
 }
 
 export async function toggleHookBridge(
@@ -923,6 +924,172 @@ export async function postRoomMessage(ctx: BridgeContext, roomId: string, text: 
 
 export async function closeRoom(ctx: BridgeContext, roomId: string, summary: string): Promise<boolean> {
   const raw = await invokeBridge<Record<string, unknown>>("room_close", { ctx, roomId, summary });
+  return Boolean(raw && !raw.error);
+}
+
+export interface ProviderAuthItem {
+  provider: string;
+  label: string;
+  signed_in: boolean;
+  method: string;
+}
+
+export interface DashboardTunnelState {
+  open?: boolean;
+  url?: string | null;
+  kind?: string | null;
+  error?: string | null;
+}
+
+export async function fetchProviderAuthStatus(ctx: BridgeContext): Promise<ProviderAuthItem[]> {
+  const raw = await invokeBridge<{ providers?: ProviderAuthItem[] }>("provider_auth_status", { ctx });
+  return Array.isArray(raw?.providers) ? raw.providers : [];
+}
+
+export async function providerOauthLogin(
+  ctx: BridgeContext,
+  provider: string,
+  profile?: string
+): Promise<{ ok: boolean; command?: string; providers?: ProviderAuthItem[] }> {
+  const raw = await invokeBridge<{
+    ok?: boolean;
+    command?: string;
+    auth?: { providers?: ProviderAuthItem[] };
+  }>("provider_oauth_login", { ctx, provider, profile: profile ?? null });
+  return { ok: Boolean(raw?.ok), command: raw?.command, providers: raw?.auth?.providers };
+}
+
+export async function providerOauthLogout(
+  ctx: BridgeContext,
+  provider: string
+): Promise<{ ok: boolean; providers?: ProviderAuthItem[] }> {
+  const raw = await invokeBridge<{ ok?: boolean; auth?: { providers?: ProviderAuthItem[] } }>(
+    "provider_oauth_logout",
+    { ctx, provider }
+  );
+  return { ok: Boolean(raw?.ok), providers: raw?.auth?.providers };
+}
+
+export async function dashboardTunnelAction(
+  ctx: BridgeContext,
+  action: "status" | "open" | "close"
+): Promise<DashboardTunnelState> {
+  const raw = await invokeBridge<Record<string, unknown>>("dashboard_tunnel_action", { ctx, action });
+  if (!raw) return { open: false };
+  const url =
+    (typeof raw.url === "string" && raw.url) ||
+    (typeof raw.public_url === "string" && raw.public_url) ||
+    null;
+  return {
+    open: Boolean(raw.open ?? raw.running ?? url),
+    url,
+    kind: typeof raw.kind === "string" ? raw.kind : null,
+    error: typeof raw.error === "string" ? raw.error : null,
+  };
+}
+
+export interface VoiceStatusResult {
+  ok: boolean;
+  provider?: string;
+  model?: string;
+  whisper_available?: boolean;
+  ffmpeg_available?: boolean;
+  summary?: string;
+}
+
+export async function testVoiceStatus(ctx: BridgeContext): Promise<VoiceStatusResult> {
+  const raw = await invokeBridge<VoiceStatusResult>("voice_status_and_test", { ctx });
+  return raw ?? { ok: false, summary: "Voice status unavailable" };
+}
+
+export async function transcribeVoiceAudio(
+  ctx: BridgeContext,
+  audioBase64: string,
+  mimeType: string
+): Promise<{ ok: boolean; text?: string; error?: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; text?: string; error?: string }>(
+    "voice_transcribe_audio",
+    { ctx, audioBase64, mimeType }
+  );
+  return { ok: Boolean(raw?.ok), text: raw?.text, error: raw?.error };
+}
+
+export async function downloadVoiceModel(
+  ctx: BridgeContext,
+  model: string
+): Promise<{ ok: boolean; message?: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; message?: string }>("voice_download_model", {
+    ctx,
+    model,
+  });
+  return { ok: Boolean(raw?.ok), message: raw?.message };
+}
+
+export interface RouterRuleItem {
+  pattern: string;
+  provider: string;
+  model: string;
+}
+
+export async function fetchRouterRules(ctx: BridgeContext): Promise<RouterRuleItem[]> {
+  const raw = await invokeBridge<{ rules?: RouterRuleItem[] }>("router_rules", { ctx });
+  return Array.isArray(raw?.rules) ? raw.rules : [];
+}
+
+export async function saveRouterRules(
+  ctx: BridgeContext,
+  rules: RouterRuleItem[]
+): Promise<RouterRuleItem[] | null> {
+  const raw = await invokeBridge<{ ok?: boolean; rules?: RouterRuleItem[] }>("save_router_rules", {
+    ctx,
+    rules,
+  });
+  return Array.isArray(raw?.rules) ? raw.rules : null;
+}
+
+export async function migrateJournalStorage(
+  ctx: BridgeContext,
+  params: { adapter: string; url: string; database: string; user: string; password: string }
+): Promise<{ ok: boolean; error?: string }> {
+  const raw = await invokeBridge<{ ok?: boolean; error?: string }>("journal_migrate", {
+    ctx,
+    ...params,
+  });
+  return { ok: Boolean(raw?.ok), error: raw?.error };
+}
+
+export async function deleteChatSession(
+  ctx: BridgeContext,
+  sessionId: string
+): Promise<boolean> {
+  const raw = await invokeBridge<{ ok?: boolean }>("chat_delete_session", { ctx, sessionId });
+  return Boolean(raw?.ok);
+}
+
+export interface OrchestraSubagent {
+  nick: string;
+  session_id: string;
+  adapter?: string;
+  model?: string;
+  busy?: boolean;
+  pending_permission?: { tool?: string; summary?: string } | null;
+}
+
+export async function fetchOrchestraSubagents(ctx: BridgeContext): Promise<OrchestraSubagent[]> {
+  const raw = await invokeBridge<{ subagents?: OrchestraSubagent[] }>("orchestra_subagents", { ctx });
+  return Array.isArray(raw?.subagents) ? raw.subagents : [];
+}
+
+export async function answerOrchestraPermission(
+  ctx: BridgeContext,
+  nick: string,
+  answer: "once" | "always" | "deny"
+): Promise<boolean> {
+  const raw = await invokeBridge<Record<string, unknown>>("orchestra_answer_permission", {
+    ctx,
+    nick,
+    answer,
+  });
   return Boolean(raw && !raw.error);
 }
 

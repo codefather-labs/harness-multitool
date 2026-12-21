@@ -478,6 +478,96 @@ async fn room_close(ctx: BridgeContext, room_id: String, summary: String) -> Res
     blocking(move || harness_desktop_bridge::room_close(&ctx, &room_id, &summary)).await?
 }
 
+#[tauri::command]
+async fn provider_auth_status(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::provider_auth_status(&ctx)).await
+}
+
+#[tauri::command]
+async fn provider_oauth_login(
+    ctx: BridgeContext,
+    provider: String,
+    profile: Option<String>,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::provider_oauth_login(&ctx, &provider, profile.as_deref())).await?
+}
+
+#[tauri::command]
+async fn provider_oauth_logout(ctx: BridgeContext, provider: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::provider_oauth_logout(&ctx, &provider)).await?
+}
+
+#[tauri::command]
+async fn dashboard_tunnel_action(ctx: BridgeContext, action: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::dashboard_tunnel_action(&ctx, &action)).await?
+}
+
+#[tauri::command]
+async fn voice_status_and_test(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::voice_status_and_test(&ctx)).await
+}
+
+#[tauri::command]
+async fn voice_transcribe_audio(
+    ctx: BridgeContext,
+    audio_base64: String,
+    mime_type: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::voice_transcribe_audio(&ctx, &audio_base64, &mime_type)).await?
+}
+
+#[tauri::command]
+async fn voice_download_model(ctx: BridgeContext, model: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::voice_download_model(&ctx, &model)).await?
+}
+
+#[tauri::command]
+async fn router_rules(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::router_rules(&ctx)).await
+}
+
+#[tauri::command]
+async fn save_router_rules(
+    ctx: BridgeContext,
+    rules: Vec<harness_desktop_bridge::RouterRule>,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::save_router_rules(&ctx, &rules)).await?
+}
+
+#[tauri::command]
+async fn journal_migrate(
+    ctx: BridgeContext,
+    adapter: String,
+    url: String,
+    database: String,
+    user: String,
+    password: String,
+) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::journal_migrate_bridge(&ctx, &adapter, &url, &database, &user, &password)
+    })
+    .await?
+}
+
+#[tauri::command]
+async fn chat_delete_session(ctx: BridgeContext, session_id: String) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::chat_delete_session(&ctx, &session_id)).await?
+}
+
+#[tauri::command]
+async fn orchestra_subagents(ctx: BridgeContext) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::orchestra_subagents(&ctx)).await
+}
+
+#[tauri::command]
+async fn orchestra_answer_permission(
+    ctx: BridgeContext,
+    nick: String,
+    answer: String,
+) -> Result<Value, String> {
+    blocking(move || harness_desktop_bridge::orchestra_answer_permission(&ctx, &nick, &answer)).await?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _debug = harness_desktop_bridge::start_debug_router_if_enabled("127.0.0.1:40729", None).ok().flatten();
@@ -550,6 +640,19 @@ pub fn run() {
             room_read,
             room_post,
             room_close,
+            provider_auth_status,
+            provider_oauth_login,
+            provider_oauth_logout,
+            dashboard_tunnel_action,
+            voice_status_and_test,
+            voice_transcribe_audio,
+            voice_download_model,
+            router_rules,
+            save_router_rules,
+            journal_migrate,
+            chat_delete_session,
+            orchestra_subagents,
+            orchestra_answer_permission,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Harness Ultimatool");

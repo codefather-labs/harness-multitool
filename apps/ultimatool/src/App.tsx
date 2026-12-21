@@ -17,6 +17,7 @@ import {
 import { useTheme } from "./lib/theme";
 import {
   ADAPTER_MODELS,
+  answerOrchestraPermission,
   approveAndSubscribeCallback,
   chatAnswer,
   chatAttach,
@@ -30,17 +31,23 @@ import {
   computerStop,
   createEmptyChat,
   createHookBridge,
+  dashboardTunnelAction,
+  deleteChatSession,
   deleteHookBridge,
+  downloadVoiceModel,
   fetchAuthorizedModels,
   fetchChatEditCards,
   fetchDaemonStatus,
   fetchDashboardSnapshot,
   fetchHooks,
+  fetchOrchestraSubagents,
   fetchProjectCallbacks,
   fetchProjectDashboardUrl,
   fetchProjectSessionMessages,
   fetchProjectSessions,
+  fetchProviderAuthStatus,
   fetchRoomsList,
+  fetchRouterRules,
   fetchSettingsSnapshot,
   fetchSkillsList,
   getDefaultDataDir,
@@ -51,16 +58,20 @@ import {
   leaveSession,
   manageProfile,
   manageTeam,
+  migrateJournalStorage,
   notifyRelaunchCallback,
   pickChatZip,
   pickProjectFolder,
   postRoomMessage,
+  providerOauthLogin,
+  providerOauthLogout,
   providerToAdapterKind,
   readRoom,
   reloadProjectCallbacks,
   saveChatEdit,
   saveCommsAdminSettings,
   saveProviderApiKey,
+  saveRouterRules,
   saveSettingsDefaults,
   sendSessionControl,
   setWindowFullscreen,
@@ -68,21 +79,27 @@ import {
   syncMcpServers,
   takeRelaunchState,
   telegramMeshStepDown,
+  testVoiceStatus,
   toggleHookBridge,
+  transcribeVoiceAudio,
   type AdapterKind,
   type AttachmentItem,
   type AuthorizedAdapter,
   type ChatEditCard,
   type ChatSession,
   type DaemonStatus,
+  type DashboardTunnelState,
   type HookScope,
   type JournalItem,
   type MessageHookItem,
   type OpenedProject,
   type OrchestraRoom,
+  type OrchestraSubagent,
   type ProjectCallbackInfo,
+  type ProviderAuthItem,
   type RelaunchState,
   type RoomMessage,
+  type RouterRuleItem,
   type SettingsDefaultsPatch,
   type SettingsSnapshot,
   type ToastItem,
@@ -197,6 +214,9 @@ export default function App() {
   const [settingsSection, setSettingsSection] = useState<SettingsSection>("Provider");
   const [projectCallbacks, setProjectCallbacks] = useState<ProjectCallbackInfo[]>([]);
   const [sessionCallbackUrl, setSessionCallbackUrl] = useState<string | null>(null);
+  const [providerAuth, setProviderAuth] = useState<ProviderAuthItem[]>([]);
+  const [tunnelState, setTunnelState] = useState<DashboardTunnelState>({ open: false });
+  const [routerRules, setRouterRules] = useState<RouterRuleItem[]>([]);
   const [paletteOpen, setPaletteOpen] = useState<boolean>(false);
   const [zenMode, setZenMode] = useState<boolean>(false);
   const [leaveModalChatId, setLeaveModalChatId] = useState<string | null>(null);
@@ -205,6 +225,7 @@ export default function App() {
   const [rooms, setRooms] = useState<OrchestraRoom[]>([]);
   const [activeRoomId, setActiveRoomId] = useState<string | null>(null);
   const [roomMessages, setRoomMessages] = useState<RoomMessage[]>([]);
+  const [subagents, setSubagents] = useState<OrchestraSubagent[]>([]);
   const dashFrameRef = useRef<HTMLIFrameElement | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -327,8 +348,15 @@ export default function App() {
   const refreshSettings = useCallback(async () => {
     if (!dataDir) return;
     const root = activeProject?.root || ".";
-    const snap = await fetchSettingsSnapshot({ data_dir: dataDir, root });
+    const ctx = { data_dir: dataDir, root };
+    const [snap, authList, rulesList] = await Promise.all([
+      fetchSettingsSnapshot(ctx),
+      fetchProviderAuthStatus(ctx),
+      fetchRouterRules(ctx),
+    ]);
     if (snap) setSettingsSnapshot(snap);
+    setProviderAuth(authList);
+    setRouterRules(rulesList);
   }, [dataDir, activeProject]);
 
   useEffect(() => {
@@ -362,6 +390,7 @@ export default function App() {
       setAuthorizedAdapters(authModels.adapters);
     }
     setDashboardUrl(liveDashUrl);
+    void fetchOrchestraSubagents(ctx).then(setSubagents);
     setJournal([...dash.pending, ...dash.inProgress, ...dash.verified]);
     setVerifierGate(dash.verifierGate);
     setHooks(loadedHooks);
@@ -1693,6 +1722,27 @@ export default function App() {
             onOpenChatEdit={(id) => void handleOpenChatEdit(id)}
             onDumpZip={(id) => void handleDumpZip(id)}
             onOpenRooms={() => void handleOpenRooms()}
+            onTranscribeVoice={async (audioB64, mimeType) => {
+              if (!dataDir) return null;
+              const root = activeProject?.root || ".";
+              const res = await transcribeVoiceAudio({ data_dir: dataDir, root }, audioB64, mimeType);
+              if (!res.ok) {
+                pushToast("callback", "Voice STT", res.error || "Transcription failed");
+                return null;
+              }
+              return res.text ?? null;
+            }}
+            subagents={subagents}
+            onAnswerSubagentPermission={(nick, answer) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void answerOrchestraPermission({ data_dir: dataDir, root }, nick, answer).then(() => {
+                setSubagents((prev) =>
+                  prev.map((s) => (s.nick === nick ? { ...s, pending_permission: null } : s))
+                );
+                pushToast("callback", "Subagent Permission", `${answer} → @${nick}`);
+              });
+            }}
           />
         </div>
 
@@ -1827,6 +1877,76 @@ export default function App() {
             }}
             onStopMonitor={(id) => void handleStopMonitor(id)}
             onImportZip={() => void handleImportZip()}
+            providerAuth={providerAuth}
+            onOauthLogin={(prov, prof) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void providerOauthLogin({ data_dir: dataDir, root }, prov, prof).then((res) => {
+                if (res.providers) setProviderAuth(res.providers);
+                pushToast("callback", "OAuth Sign-In", `Started login for ${prov}`);
+              });
+            }}
+            onOauthLogout={(prov) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void providerOauthLogout({ data_dir: dataDir, root }, prov).then((res) => {
+                if (res.providers) setProviderAuth(res.providers);
+                pushToast("callback", "OAuth Sign-Out", `Signed out ${prov}`);
+              });
+            }}
+            tunnelState={tunnelState}
+            onTunnelAction={(action) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void dashboardTunnelAction({ data_dir: dataDir, root }, action).then((st) => {
+                setTunnelState(st);
+                if (action !== "status") {
+                  pushToast("callback", "Dashboard Tunnel", st.open ? `Tunnel open: ${st.url ?? "active"}` : "Tunnel closed");
+                }
+              });
+            }}
+            onTestVoiceMic={() => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void testVoiceStatus({ data_dir: dataDir, root }).then((st) => {
+                pushToast("callback", "Voice Check", st.summary || (st.ok ? "Voice ready" : "Voice unavailable"));
+              });
+            }}
+            onDownloadVoiceModel={(model) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void downloadVoiceModel({ data_dir: dataDir, root }, model).then((res) => {
+                pushToast("callback", "Whisper Model", res.message || `Downloading ${model}`);
+              });
+            }}
+            routerRules={routerRules}
+            onSaveRouterRules={(rules) => {
+              if (!dataDir) return;
+              const root = activeProject?.root || ".";
+              void saveRouterRules({ data_dir: dataDir, root }, rules).then((saved) => {
+                if (saved) setRouterRules(saved);
+                pushToast("callback", "Router Rules", `Saved ${rules.length} rule(s)`);
+              });
+            }}
+            onMigrateJournal={(params) => {
+              if (!dataDir || !activeProject) return;
+              void migrateJournalStorage({ data_dir: dataDir, root: activeProject.root }, params).then((res) => {
+                pushToast("callback", "Journal Migrate", res.ok ? `Migrated to ${params.adapter}` : res.error || "Migration failed");
+              });
+            }}
+            chatsList={chats}
+            onOpenChatFromSettings={(cid) => {
+              handleSelectChat(cid);
+              setView("chat");
+            }}
+            onEditChatFromSettings={(cid) => void handleOpenChatEdit(cid)}
+            onExportChatZipFromSettings={(cid) => void handleDumpZip(cid)}
+            onDeleteChatSession={(cid, sid) => {
+              if (sid && dataDir && activeProject) {
+                void deleteChatSession({ data_dir: dataDir, root: activeProject.root }, sid);
+              }
+              handleDeleteChat(cid);
+            }}
             onSaveApiKey={(prov, key) => {
               if (!dataDir) return;
               const root = activeProject?.root || ".";

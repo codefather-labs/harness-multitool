@@ -1633,4 +1633,217 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
       expect(calls.some((c) => c.cmd === "session_leave")).toBe(true);
     });
   });
+
+  it("supports OAuth Sign-In/Sign-Out in Provider and Dashboard Tunnel Open/Close in Frontend (journal#2972)", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push({ cmd, args });
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 901 };
+        case "provider_auth_status":
+          return {
+            providers: [
+              { provider: "chatgpt", label: "ChatGPT (OpenAI OAuth)", signed_in: true, method: "oauth" },
+              { provider: "claude-code", label: "Claude Code", signed_in: false, method: "none" },
+            ],
+          };
+        case "provider_oauth_login":
+          return {
+            ok: true,
+            command: "claude login",
+            auth: {
+              providers: [
+                { provider: "chatgpt", label: "ChatGPT (OpenAI OAuth)", signed_in: true, method: "oauth" },
+                { provider: "claude-code", label: "Claude Code", signed_in: true, method: "cli" },
+              ],
+            },
+          };
+        case "provider_oauth_logout":
+          return {
+            ok: true,
+            auth: {
+              providers: [
+                { provider: "chatgpt", label: "ChatGPT (OpenAI OAuth)", signed_in: false, method: "none" },
+              ],
+            },
+          };
+        case "dashboard_tunnel_action":
+          return args?.action === "open"
+            ? { open: true, url: "https://demo.trycloudflare.com" }
+            : { open: false, url: null };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+
+    // Provider OAuth Sign-In & Sign-Out
+    fireEvent.click(await screen.findByRole("button", { name: /Sign in claude-code/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Sign out chatgpt/i }));
+
+    // Frontend Dashboard Tunnel Open -> Close
+    const settingsNav = screen.getByLabelText("Settings sections");
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Frontend$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Open Dashboard Tunnel/i }));
+    expect((await screen.findAllByText(/demo\.trycloudflare\.com/i)).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getByRole("button", { name: /Close Dashboard Tunnel/i }));
+
+    await waitFor(() => {
+      expect(calls.some((c) => c.cmd === "provider_oauth_login")).toBe(true);
+      expect(calls.some((c) => c.cmd === "provider_oauth_logout")).toBe(true);
+      expect(calls.some((c) => c.cmd === "dashboard_tunnel_action" && c.args?.action === "open")).toBe(true);
+      expect(calls.some((c) => c.cmd === "dashboard_tunnel_action" && c.args?.action === "close")).toBe(true);
+    });
+  });
+
+  it("supports Voice Mic recording in ChatComposer and Test Mic / Download Model in Settings > Voice (journal#2973)", async () => {
+    const calls: string[] = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 902 };
+        case "voice_transcribe_audio":
+          return { ok: true, text: "dictated voice prompt" };
+        case "voice_status_and_test":
+          return { ok: true, summary: "STT: whisper (base) · whisper=ready" };
+        case "voice_download_model":
+          return { ok: true, message: "Started downloading Whisper model base" };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+
+    // Click Mic button in ChatComposer -> populates composer with transcribed text
+    fireEvent.click(screen.getByTestId("voice-mic-btn"));
+    await waitFor(() => {
+      expect((screen.getByLabelText("Message composer") as HTMLTextAreaElement).value).toContain(
+        "dictated voice prompt"
+      );
+    });
+
+    // Open Settings > Voice -> Test Mic & Download Model
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    const settingsNav = screen.getByLabelText("Settings sections");
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Voice$/i }));
+    fireEvent.click(await screen.findByRole("button", { name: /Test Voice Mic/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Download Whisper Model/i }));
+
+    await waitFor(() => {
+      expect(calls).toContain("voice_transcribe_audio");
+      expect(calls).toContain("voice_status_and_test");
+      expect(calls).toContain("voice_download_model");
+    });
+  });
+
+  it("supports Router rules editor, Journal migrate & tracker token, and Settings > Chats session manager (journal#2974)", async () => {
+    const calls: string[] = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string) => {
+      calls.push(cmd);
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 903 };
+        case "router_rules":
+          return { rules: [] };
+        case "save_router_rules":
+          return { ok: true, rules: [{ pattern: "code-review", provider: "agy", model: "gemini-4-neon-medium" }] };
+        case "save_comms_admin_settings":
+          return { journal: { backend: "sqlite", tracker: "github" } };
+        case "journal_migrate":
+          return { ok: true };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getByRole("button", { name: /^Settings$/i }));
+    const settingsNav = screen.getByLabelText("Settings sections");
+
+    // Router rules add
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Router$/i }));
+    fireEvent.change(await screen.findByLabelText("Router rule pattern"), { target: { value: "code-review" } });
+    fireEvent.click(screen.getByRole("button", { name: /Add Router Rule/i }));
+
+    // Journal tracker token
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Journal$/i }));
+    fireEvent.change(await screen.findByLabelText("Tracker API Token"), { target: { value: "ghp_test123" } });
+    fireEvent.click(screen.getByRole("button", { name: /Save Tracker Token/i }));
+
+    // Chats list rendered
+    fireEvent.click(within(settingsNav).getByRole("button", { name: /^Chats$/i }));
+    await screen.findByText(/Project Sessions/i);
+
+    await waitFor(() => {
+      expect(calls).toContain("save_router_rules");
+      expect(calls).toContain("save_comms_admin_settings");
+    });
+  });
+
+  it("renders Orchestra subagent sibling tabs and relays permission approval (journal#2975)", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__ = {};
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      calls.push({ cmd, args });
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, pid: 904 };
+        case "pick_project_folder":
+          return { root: "/tmp/orch-proj", name: "orch-proj", has_harness: true };
+        case "project_sessions":
+          return { sessions: [] };
+        case "orchestra_subagents":
+          return {
+            subagents: [
+              {
+                nick: "worker-1",
+                session_id: "sa-1",
+                adapter: "agy",
+                busy: true,
+                pending_permission: { tool: "run_command", summary: "cargo test" },
+              },
+            ],
+          };
+        case "orchestra_answer_permission":
+          return { ok: true };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project/i })[0]);
+
+    await screen.findByTestId("subagent-tab-worker-1");
+    const relay = await screen.findByTestId("subagent-permission-relay");
+    fireEvent.click(within(relay).getByRole("button", { name: /Allow once/i }));
+
+    await waitFor(() => {
+      expect(
+        calls.some(
+          (c) => c.cmd === "orchestra_answer_permission" && c.args?.nick === "worker-1" && c.args?.answer === "once"
+        )
+      ).toBe(true);
+    });
+  });
 });
