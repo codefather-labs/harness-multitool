@@ -1759,8 +1759,8 @@ textarea:focus {
 .zen-message-stack {
   width: 100%;
   max-width: 680px;
-  margin: auto auto 0;
-  padding-bottom: 12px;
+  margin: auto;
+  padding: 24px 0;
 }
 
 .zen-editorial-card {
@@ -1813,16 +1813,19 @@ textarea:focus {
 }
 
 .zen-composer-dock .composer-box {
-  background: transparent;
-  border: none;
-  border-top: 1px solid var(--border-subtle);
-  border-radius: 0;
+  background: rgba(255, 255, 255, 0.025);
+  border: 1px solid var(--border-subtle);
+  border-radius: 12px;
   box-shadow: none;
-  padding: 12px 2px 4px;
+  padding: 10px 12px;
+}
+
+:root[data-theme="light"] .zen-composer-dock .composer-box {
+  background: rgba(15, 23, 42, 0.025);
 }
 
 .zen-composer-dock .composer-box:focus-within {
-  border-top-color: var(--accent-indigo-border);
+  border-color: var(--accent-indigo-border);
   box-shadow: none;
 }
 
