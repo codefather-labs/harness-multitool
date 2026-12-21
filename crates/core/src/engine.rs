@@ -1530,9 +1530,10 @@ impl Engine {
                     .unwrap_or_default()
                     .is_empty();
             // P-5: when a project journal holds decisions, use deterministic cut. When there is no
-            // project journal (ad-hoc chat on local Ollama), run one safe summarization call with
-            // prompt-injection escaping and a deterministic extractive fallback (CON-190 amended).
-            if !has_journal && cut.upto > prev_upto {
+            // project journal (ad-hoc chat on local Ollama) and at least 4 messages are being
+            // compacted, run one safe summarization call with prompt-injection escaping and a
+            // deterministic extractive fallback (CON-190 amended).
+            if !has_journal && cut.upto.saturating_sub(prev_upto) >= 4 {
                 let (prev_summary, slice) = {
                     let st = self.state.borrow();
                     let end = cut.upto.min(st.messages.len());

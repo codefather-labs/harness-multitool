@@ -2321,6 +2321,10 @@ pub struct SettingsDefaultsPatch {
     #[serde(default)]
     pub ollama_url: Option<String>,
     #[serde(default)]
+    pub kv_cache_type: Option<String>,
+    #[serde(default)]
+    pub auto_tune: Option<bool>,
+    #[serde(default)]
     pub context_window: Option<u64>,
     #[serde(default)]
     pub delegate_own: Option<bool>,
@@ -2380,7 +2384,10 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     // `provider = "ollama"`, `ollama_url`, and `context_window` so `harness-session` picks them
     // up automatically without manual TOML edits.
     let active_provider = target.get("provider").and_then(|v| v.as_str()).unwrap_or_default().to_string();
-    let touch_ollama = active_provider == "ollama" || patch.ollama_url.is_some();
+    let touch_ollama = active_provider == "ollama"
+        || patch.ollama_url.is_some()
+        || patch.kv_cache_type.is_some()
+        || patch.auto_tune.is_some();
     if touch_ollama {
         let fallback_url = target
             .get("ollama_url")
@@ -2404,6 +2411,13 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
                 }
                 if let Some(cw) = patch.context_window {
                     ot.insert("context_window".to_string(), toml::Value::Integer(cw as i64));
+                }
+                if let Some(kv) = patch.kv_cache_type.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let clean = harness_provider_ollama::tuning::sanitize_kv_cache_type(kv);
+                    ot.insert("kv_cache_type".to_string(), toml::Value::String(clean));
+                }
+                if let Some(at) = patch.auto_tune {
+                    ot.insert("auto_tune".to_string(), toml::Value::Boolean(at));
                 }
             }
         }
@@ -3908,6 +3922,10 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
     let ollama_queue = harness_daemon::client::Client::find(&ctx.data_dir)
         .and_then(|c| c.ollama_queue_status().ok())
         .unwrap_or_else(|| json!({"active": 0, "queued": 0}));
+    let ollama_tuning_cfg = harness_provider_ollama::tuning::OllamaTuningConfig::from_settings(
+        ollama_row.unwrap_or(&Value::Null),
+    );
+    let ollama_tuning = ollama_tuning_cfg.to_json();
 
     json!({
         "config_path": config_path,
@@ -3920,6 +3938,7 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "delegate_own": src.get("delegate_own").and_then(Value::as_bool).unwrap_or(false),
             "delegate_skip": src.get("delegate_skip").and_then(Value::as_bool).unwrap_or(false),
             "ollama_queue": ollama_queue,
+            "ollama_tuning": ollama_tuning,
         },
         "tools": {
             "enabled": settings.tools,
@@ -5722,6 +5741,8 @@ mod tests {
             &cfg,
             &SettingsDefaultsPatch {
                 ollama_url: Some("http://localhost:11435".into()),
+                kv_cache_type: Some("q4_0".into()),
+                auto_tune: Some(true),
                 context_window: Some(128000),
                 delegate_own: Some(true),
                 delegate_skip: Some(false),
@@ -5754,6 +5775,8 @@ mod tests {
         assert_eq!(ollama["kind"].as_str(), Some("ollama"));
         assert_eq!(ollama["base_url"].as_str(), Some("http://localhost:11435"));
         assert_eq!(ollama["context_window"].as_integer(), Some(128000));
+        assert_eq!(ollama["kv_cache_type"].as_str(), Some("q4_0"));
+        assert_eq!(ollama["auto_tune"].as_bool(), Some(true));
     }
 
     #[test]

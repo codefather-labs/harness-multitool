@@ -6,6 +6,7 @@
 //! model's own. What a model can do, tools and thinking, comes from /api/show, read once.
 
 pub mod held;
+pub mod tuning;
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -144,6 +145,9 @@ impl ThinkStreamParser {
     }
 }
 
+/// Hook invoked before local Ollama turns to ensure optimal server environment variables.
+pub type TuningHook = Rc<dyn Fn(&str, &tuning::OllamaTuningConfig) -> tuning::TuneOutcome>;
+
 pub struct Ollama {
     name: String,
     net: Rc<dyn Net>,
@@ -162,6 +166,10 @@ pub struct Ollama {
     auth: Option<Rc<dyn harness_api::Auth>>,
     /// Optional GPU FIFO queue acquirer (daemon-backed or in-process).
     slot_acquirer: Option<Rc<dyn GpuSlotAcquirer>>,
+    /// Automatic local Ollama quantization & env tuning config (CON-190 amended, journal#3023).
+    tuning: tuning::OllamaTuningConfig,
+    /// Optional tuning hook invoked once before local `/api/show` + `/api/chat`.
+    tuner: Option<TuningHook>,
     /// The server is not on this machine (CON-190 point 12).
     remote: bool,
     facts: RefCell<HashMap<String, Facts>>,
@@ -176,6 +184,12 @@ impl Ollama {
         let base = normalize_base_url(raw_base);
         let remote = !is_local(&base);
         let own_keep_alive = settings.get("keep_alive").filter(|v| !v.is_null()).cloned();
+        let tuning = tuning::OllamaTuningConfig::from_settings(settings);
+        let tuner: Option<TuningHook> = if cfg!(test) {
+            None
+        } else {
+            Some(Rc::new(tuning::ensure_local_ollama_tuned))
+        };
         Ollama {
             name: name.to_string(),
             net,
@@ -188,9 +202,17 @@ impl Ollama {
             holds: RefCell::new(BTreeSet::new()),
             auth: None,
             slot_acquirer: None,
+            tuning,
+            tuner,
             remote,
             facts: RefCell::new(HashMap::new()),
         }
+    }
+
+    /// Overrides the automatic local Ollama tuning hook (used by tests).
+    pub fn with_tuner(mut self, tuner: TuningHook) -> Self {
+        self.tuner = Some(tuner);
+        self
     }
 
     /// Its key from `auth` (OLLAMA_API_KEY, or the configuration's), sent with every request.
@@ -492,6 +514,13 @@ impl Provider for Ollama {
 
     fn turn<'a>(&'a self, request: &'a ModelRequest, sink: &'a mut dyn FnMut(ModelEvent) -> bool) -> BoxFuture<'a, PluginResult<TurnEnd>> {
         Box::pin(async move {
+            // Ensure local Ollama has optimal quantization & env vars (idempotent, non-blocking).
+            if !self.remote
+                && self.tuning.auto_tune
+                && let Some(tuner) = &self.tuner
+            {
+                let _ = tuner(&self.base_url, &self.tuning);
+            }
             let facts = self.facts(&request.model).await?;
             // From its first request on a model, this session holds it loaded (CON-190 point 11).
             if self.holding && self.holds.borrow_mut().insert(request.model.clone()) {

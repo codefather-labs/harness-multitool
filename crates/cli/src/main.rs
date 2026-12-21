@@ -281,6 +281,20 @@ enum SearchAction {
 }
 
 #[derive(Subcommand)]
+enum OllamaAction {
+    /// Inspect or apply optimal local Ollama environment parameters (OLLAMA_FLASH_ATTENTION=1,
+    /// OLLAMA_KV_CACHE_TYPE=q8_0, OLLAMA_NUM_PARALLEL=1, OLLAMA_MAX_LOADED_MODELS=2, OLLAMA_KEEP_ALIVE=-1).
+    Tune {
+        /// Only inspect current tuning status without modifying or restarting Ollama.
+        #[arg(long)]
+        status: bool,
+        /// Override KV cache quantization type (q8_0, q4_0, or f16).
+        #[arg(long = "kv-cache")]
+        kv_cache: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
 enum GraphAction {
     /// Write .harness/graph/graph.json, one item a line, before a push of main. Only in a project
     /// that turned it on (the folder .harness/graph is there); refused when a private word is left.
@@ -707,6 +721,11 @@ enum Command {
         #[command(subcommand)]
         action: GraphAction,
     },
+    /// Local Ollama server tuning & environment provisioning (CON-190 amended, journal#3023).
+    Ollama {
+        #[command(subcommand)]
+        action: OllamaAction,
+    },
     /// The journal's search, measured (CON-227).
     Search {
         #[command(subcommand)]
@@ -1100,6 +1119,28 @@ fn main() -> Result<()> {
                 ChromeAction::Status => chrome::run_status(&data_path).map_err(|e| anyhow!(e)),
             }
         }
+        Command::Ollama { action } => match action {
+            OllamaAction::Tune { status, kv_cache } => {
+                let settings = config::load().map(|c| c.session).unwrap_or_default();
+                let base_url = provider_base_url(&settings, "ollama");
+                let row = settings.providers.get("ollama").cloned().unwrap_or_else(|| serde_json::json!({}));
+                let mut cfg = harness_provider_ollama::tuning::OllamaTuningConfig::from_settings(&row);
+                if let Some(kv) = kv_cache {
+                    cfg.kv_cache_type = harness_provider_ollama::tuning::sanitize_kv_cache_type(&kv);
+                }
+                if status {
+                    let info = harness_provider_ollama::tuning::inspect_local_ollama_tuning(&base_url, &cfg);
+                    println!("{}", serde_json::to_string_pretty(&info)?);
+                    return Ok(());
+                }
+                let outcome = harness_provider_ollama::tuning::apply_local_ollama_tuning(&base_url, &cfg, true);
+                println!("{}", serde_json::to_string_pretty(&outcome.to_json())?);
+                if let harness_provider_ollama::tuning::TuneOutcome::Error(e) = outcome {
+                    return Err(anyhow!(e));
+                }
+                Ok(())
+            }
+        },
         Command::Init => {
             let root = std::env::current_dir()?.to_string_lossy().into_owned();
             let created = init_project(&root).map_err(|e| anyhow!(e))?;
