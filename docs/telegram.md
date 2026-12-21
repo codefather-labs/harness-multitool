@@ -25,7 +25,7 @@ The bot token is the harness's own. It appears in no log, status or error, and t
 
 A message from Telegram reaches the agent as `[telegram_message]: <text>` (CON-158). In the window it shows as a Telegram card.
 
-The agent treats it as a message typed in its window: it counts as the user's words, for example for approving a plan. Callbacks and other agents' messages stay data, and a permission prompt is still answered in the window.
+The agent treats it as a message typed in its window: it counts as the user's words, for example for approving a plan. Callbacks and other agents' messages stay data; tool permission prompts also appear in Telegram with inline buttons (CON-163 amended).
 
 - **Voice notes** are transcribed on this machine by the engine chosen in Settings > Speech to text (whisper or parakeet), and arrive as `[telegram_voice_message]: <text>` (CON-89). A note of any length is heard whole: Whisper hears 30 s at a time, so a longer recording is cut at its quiet moments into pieces of at most 28 s, all of them read in one run of the engine and their words joined (journal#1733). With no engine set up, you are told in the window and in the chat; the agent is not.
 - **Pictures and files** are fetched by the daemon and saved to `<data dir>/telegram/files/` (readable only by you, removed after 30 days). On Telegram's cloud server a bot can fetch files of at most 20 MB; with a local Bot API server there is no limit (below, CON-207). The agent gets the caption with an `attached: <path> (<type>, <size>)` line per file, for its file tools (CON-160).
@@ -52,6 +52,10 @@ A plan waiting for approval is asked in two places at once, for a delegate and t
 - the plan in the session's chat, with ✅ approve, ✅ Always (per-session auto-approval), and ✏️ change buttons.
 
 The first answer decides, and the other place follows. Answered in the window, the Telegram message loses its buttons and says where it was decided. Answered on Telegram, the window's card is withdrawn and a toast says so. Choosing **Always** (in either the window or Telegram) approves this plan and auto-approves subsequent plans for that session (while still running all CON-117 / flowchart checks), posting a notice on Telegram with a `🔄 Сбросить Always` button; `/plans` lists active sessions and `/plans off` disables it. A press from someone not allowed does nothing.
+
+### Tool permission prompts
+
+Tool permission requests on own-loop adapters (Ollama, Local, OpenAI, Anthropic, ChatGPT) and user-tab delegates are also forwarded to the session's bound Telegram chat/topic with three inline buttons (`✅ Разрешить`, `🔓 Всегда`, `✖️ Отклонить`, callback `perm:y/a/n:<session>`, CON-163 amended, journal#3064). Whichever side answers first wins: answering in Telegram withdraws the TUI/Ultimatool card via `ask_withdrawn`, and answering in the terminal edits the Telegram message to clear its buttons.
 
 ## Using it
 

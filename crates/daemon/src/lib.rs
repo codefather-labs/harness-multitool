@@ -189,6 +189,11 @@ pub trait ConversationHost: Send + Sync {
     fn approve_protocol(&self, _session: &str, _done: bool, _yes: bool) -> Result<String, String> {
         Err("no conversations are hosted here".to_string())
     }
+    /// The user's answer on Telegram to a tool permission prompt (CON-163 amended):
+    /// `decision` is `"y"` (AllowOnce), `"a"` (AlwaysAllow), or `"n"` (Deny).
+    fn approve_permission(&self, _session: &str, _decision: &str) -> Result<String, String> {
+        Err("no conversations are hosted here".to_string())
+    }
     /// Something the agent of this session is told with its next message, starting no run of its
     /// own (journal#456). False if it is not open.
     fn remind(&self, _session: &str, _hook: &str, _text: &str) -> bool {

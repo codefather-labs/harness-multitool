@@ -1594,10 +1594,15 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
     };
     // A plan's buttons (CON-161, journal#1240): 'plan:y:<session>' approves once, 'plan:a:<session>'
     // approves & enables Always for this session, 'plan:n:<session>' rejects, 'plan:r:<session>'
-    // resets Always; a protocol's ('proto:', 'protodone:', CON-223) uses y/n.
+    // resets Always; a protocol's ('proto:', 'protodone:', CON-223) uses y/n;
+    // a tool permission prompt ('perm:', CON-163 amended) uses y/a/n.
     if let Some((kind, rest)) = data.split_once(':').filter(|(kind, _)| ASK_KINDS.contains(kind)) {
         let (action, session) = match rest.split_once(':') {
-            Some((a @ ("y" | "n" | "a" | "r"), session)) if kind == "plan" || matches!(a, "y" | "n") => (a, session),
+            Some((a @ ("y" | "n" | "a" | "r"), session))
+                if kind == "plan" || (kind == "perm" && matches!(a, "y" | "n" | "a")) || matches!(a, "y" | "n") =>
+            {
+                (a, session)
+            }
             _ => return,
         };
         if shared.is_some() {
@@ -1622,6 +1627,7 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
         let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| match (kind, action) {
             ("plan", "a") => host.approve_plan_always(session),
             ("plan", _) => host.approve_plan(session, action == "y"),
+            ("perm", a) => host.approve_permission(session, a),
             _ => host.approve_protocol(session, kind == "protodone", action == "y"),
         });
         // The message says how it was decided and loses its buttons: decided now, or before.
@@ -1631,9 +1637,12 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
             Ok(_) => close_plan(
                 requester,
                 &plan,
-                match action {
-                    "a" => "✅ Одобрено в Telegram (Always для этой сессии)",
-                    "y" => "✅ Одобрено в Telegram",
+                match (kind, action) {
+                    ("perm", "a") => "🔓 Разрешено всегда в Telegram",
+                    ("perm", "y") => "✅ Разрешено в Telegram",
+                    ("perm", _) => "✖️ Отклонено в Telegram",
+                    (_, "a") => "✅ Одобрено в Telegram (Always для этой сессии)",
+                    (_, "y") => "✅ Одобрено в Telegram",
                     _ => "✏️ Не одобрено в Telegram",
                 },
             ),
@@ -2301,17 +2310,18 @@ fn send_word(daemon: &Daemon, requester: &Requester, key: Key, text: &str, keybo
 }
 
 /// What a press decides, by the prefix of its buttons: a plan (CON-161), a protocol to take into
-/// work or its result to accept (CON-223).
-const ASK_KINDS: [&str; 3] = ["plan", "proto", "protodone"];
+/// work or its result to accept (CON-223), or a tool permission prompt (CON-163 amended).
+const ASK_KINDS: [&str; 4] = ["plan", "proto", "protodone", "perm"];
 
 /// Where a kind's message is kept: a plan by its session, as before; the others by kind too.
 fn ask_key(kind: &str, session: &str) -> String {
     if kind == "plan" { session.to_string() } else { format!("{kind}:{session}") }
 }
 
-/// A question with two buttons for the user (`kind` one of [`ASK_KINDS`]): a delegate's plan to
-/// approve (CON-161), a protocol (CON-223), into its session's chat. `title` is the caller's: this
-/// runs while the host may hold its windows, so it asks it nothing.
+/// A question with buttons for the user (`kind` one of [`ASK_KINDS`]): a delegate's plan to
+/// approve (CON-161), a protocol (CON-223), or a tool permission request (CON-163 amended), into
+/// its session's chat. `title` is the caller's: this runs while the host may hold its windows, so
+/// it asks it nothing.
 pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan: &str) -> Result<(), String> {
     if !ASK_KINDS.contains(&kind) {
         return Err(format!("no question of kind {kind}"));
@@ -2326,6 +2336,7 @@ pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan:
     let (text, yes_label, no_label) = match kind {
         "proto" => (format!("📜 Протокол для агента {title} ждёт одобрения:\n\n{plan}"), "✅ Взять в работу", "✖️ Не надо"),
         "protodone" => (format!("📜 Результат протокола у агента {title}:\n\n{plan}"), "✅ Принять", "✏️ Не всё"),
+        "perm" => (format!("🔐 Агент {title} запрашивает разрешение:\n\n{plan}"), "✅ Разрешить", "✖️ Отклонить"),
         _ => (format!("📋 План агента {title} ждёт одобрения:\n\n{plan}"), "✅ Одобрить", "✏️ Изменить"),
     };
     let (yes, no) = (format!("{kind}:y:{session}"), format!("{kind}:n:{session}"));
@@ -2336,6 +2347,9 @@ pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan:
     let keyboard = if kind == "plan" {
         let always = format!("plan:a:{session}");
         json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": "✅ Always", "callback_data": always}, {"text": no_label, "callback_data": no}]]})
+    } else if kind == "perm" {
+        let always = format!("perm:a:{session}");
+        json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": "🔓 Всегда", "callback_data": always}, {"text": no_label, "callback_data": no}]]})
     } else {
         json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": no_label, "callback_data": no}]]})
     };
@@ -2367,7 +2381,13 @@ pub(crate) fn ask_done(daemon: &Daemon, kind: &str, session: &str, approved: boo
         (channel.request(), channel.plans.remove(&ask_key(kind, session)))
     };
     let Some(plan) = plan else { return Ok(()) };
-    close_plan(&requester, &plan, if approved { "✅ Одобрено в терминале" } else { "✏️ Не одобрено в терминале" });
+    let label = match (kind, approved) {
+        ("perm", true) => "✅ Разрешено в терминале",
+        ("perm", false) => "✖️ Отклонено в терминале",
+        (_, true) => "✅ Одобрено в терминале",
+        (_, false) => "✏️ Не одобрено в терминале",
+    };
+    close_plan(&requester, &plan, label);
     Ok(())
 }
 

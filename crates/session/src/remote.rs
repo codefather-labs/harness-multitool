@@ -1612,7 +1612,7 @@ impl DaemonHost {
             }
             for message in &own {
                 match message {
-                    FromSession::Ask { tab, call, .. } => {
+                    FromSession::Ask { tab, call, capabilities } => {
                         let slave = window.sessions.session_of(*tab).map(str::to_string).filter(|session| self.orchestra.lock().expect("orchestra").slaves.contains_key(session));
                         // A slave's permission is its master's to give (CON-100): no card here.
                         if let Some(slave) = slave {
@@ -1641,6 +1641,19 @@ impl DaemonHost {
                                         }
                                     });
                                 }
+                            } else if let Some(session) = window.sessions.session_of(*tab).map(str::to_string) {
+                                // Regular tool permission prompts (CON-163 amended): forward to Telegram
+                                // with Allow / Always / Deny buttons so Ollama & own-loop sessions can be approved remotely.
+                                let (data, title, summary) = (
+                                    self.data_dir.clone(),
+                                    self.name_of(window, &session),
+                                    format_perm_ask(call, capabilities),
+                                );
+                                std::thread::spawn(move || {
+                                    if let Some(client) = harness_daemon::client::Client::find(&data) {
+                                        let _ = client.telegram_ask("perm", &session, &title, &summary);
+                                    }
+                                });
                             }
                         }
                     }
@@ -2345,6 +2358,40 @@ impl ConversationHost for DaemonHost {
         .to_string())
     }
 
+    fn approve_permission(&self, session: &str, decision: &str) -> Result<String, String> {
+        let mut windows = self.windows.lock().expect("windows");
+        let window = windows.values_mut().find(|w| w.sessions.open().iter().any(|(_, s)| s == session)).ok_or("that session is not open any more")?;
+        let tab = window.sessions.open().into_iter().find(|(_, s)| s == session).map(|(tab, _)| tab).ok_or("that session is not open any more")?;
+        let (ans, prog_str, approved) = match decision {
+            "a" => (Answer::AlwaysAllow, "always", true),
+            "y" => (Answer::AllowOnce, "once", true),
+            _ => (Answer::Deny, "deny", false),
+        };
+        if let Some(ask) = window.program_asks.iter_mut().find(|a| a.tab == tab && a.answer.is_none()) {
+            let ask_id = ask.id;
+            let key = ask.key.clone();
+            ask.answer = Some(prog_str.to_string());
+            if prog_str == "always" {
+                window.program_allowed.insert((tab, key));
+            }
+            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": format!("program-ask-{ask_id}"), "approved": approved}));
+        } else if let Some(asked) = window.asking.get(&tab).filter(|asked| !is_plan_ask(asked)).cloned() {
+            window.asking.remove(&tab);
+            let call_id = asked["call"]["id"].as_str().unwrap_or_default().to_string();
+            window.sessions.answer(tab, ans);
+            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": call_id, "approved": approved}));
+        } else {
+            return Err("уже решено: запрос разрешения больше не активен".to_string());
+        }
+        self.wake.notify_all();
+        Ok(match decision {
+            "a" => "🔓 Разрешено всегда в Telegram.",
+            "y" => "✅ Разрешено в Telegram.",
+            _ => "✖️ Отклонено в Telegram.",
+        }
+        .to_string())
+    }
+
     fn approve_plan(&self, session: &str, yes: bool) -> Result<String, String> {
         self.approve_plan_inner(session, yes, false)
     }
@@ -2727,6 +2774,18 @@ impl ConversationHost for DaemonHost {
                 window.program_asks.push(ProgramAsk { id, tab, key, answer: None });
                 let call = harness_api::ToolCall { id: format!("program-ask-{id}"), name: tool.to_string(), input: input.clone() };
                 window.say(json!({"kind": "ask", "tab": tab, "call": call, "capabilities": []}));
+                if let Some(session) = window.sessions.session_of(tab).map(str::to_string) {
+                    let (data, title, summary) = (
+                        self.data_dir.clone(),
+                        self.name_of(window, &session),
+                        format_perm_ask(&call, &[]),
+                    );
+                    std::thread::spawn(move || {
+                        if let Some(client) = harness_daemon::client::Client::find(&data) {
+                            let _ = client.telegram_ask("perm", &session, &title, &summary);
+                        }
+                    });
+                }
                 self.wake.notify_all();
                 return Ok(json!({"id": id, "user": true}));
             };
@@ -2864,14 +2923,30 @@ impl ConversationHost for DaemonHost {
             if let Some(ask) = window.program_asks.iter_mut().find(|ask| ask.tab == tab && ask.answer.is_none()) {
                 ask.answer = Some(answer.to_string());
             }
+            if let Some(session) = window.sessions.session_of(tab).map(str::to_string) {
+                let (data, approved) = (self.data_dir.clone(), answer != "deny");
+                std::thread::spawn(move || {
+                    if let Some(client) = harness_daemon::client::Client::find(&data) {
+                        let _ = client.telegram_ask_done("perm", &session, approved);
+                    }
+                });
+            }
             return Ok(json!({"ok": true}));
         }
         let answer_broadcast = if name == "answer" {
             let ans = answer_from_json(&op["answer"]);
             let approved = !matches!(ans, Answer::Deny);
-            let call_id = window
-                .asking
-                .remove(&tab)
+            let removed = window.asking.remove(&tab);
+            let was_perm = removed.as_ref().is_some_and(|a| !is_plan_ask(a));
+            if was_perm && let Some(session) = window.sessions.session_of(tab).map(str::to_string) {
+                let data = self.data_dir.clone();
+                std::thread::spawn(move || {
+                    if let Some(client) = harness_daemon::client::Client::find(&data) {
+                        let _ = client.telegram_ask_done("perm", &session, approved);
+                    }
+                });
+            }
+            let call_id = removed
                 .and_then(|a| a["call"]["id"].as_str().map(str::to_string))
                 .unwrap_or_default();
             let targets = window.mirrors.get(&tab).cloned().unwrap_or_default();
@@ -3787,6 +3862,38 @@ mod wire_tests {
         assert!(names.contains(&"ollama"), "local ollama must appear in model_list: {names:?}");
         assert!(!names.contains(&"anthropic"), "unauthenticated API provider must be omitted: {names:?}");
     }
+
+    #[test]
+    fn format_perm_ask_includes_tool_input_and_capabilities() {
+        let call = harness_api::ToolCall {
+            id: "c1".into(),
+            name: "mcp__rea__list_architectures".into(),
+            input: json!({"target": "Telegram.exe"}),
+        };
+        let summary = format_perm_ask(&call, &[harness_api::Capability::Command("mcp:rea/list_architectures".into())]);
+        assert!(summary.contains("mcp__rea__list_architectures"), "{summary}");
+        assert!(summary.contains("Telegram.exe"), "{summary}");
+        assert!(summary.contains("mcp:rea/list_architectures"), "{summary}");
+    }
+}
+
+/// Formats a tool permission prompt concisely for Telegram (`perm`, CON-163 amended).
+fn format_perm_ask(call: &harness_api::ToolCall, capabilities: &[harness_api::Capability]) -> String {
+    let mut out = format!("Инструмент: {}\nПараметры: {}", call.name, brief_input(&call.input));
+    if !capabilities.is_empty() {
+        let caps: Vec<String> = capabilities
+            .iter()
+            .map(|c| match c {
+                harness_api::Capability::ReadPath(p) => format!("read {p}"),
+                harness_api::Capability::WritePath(p) => format!("write {p}"),
+                harness_api::Capability::Command(s) => s.clone(),
+                harness_api::Capability::Host(h) => format!("host {h}"),
+                harness_api::Capability::Memory => "memory".to_string(),
+            })
+            .collect();
+        out.push_str(&format!("\nДействие: {}", caps.join(", ")));
+    }
+    out
 }
 
 /// Milliseconds since the epoch, for rooms (CON-203).

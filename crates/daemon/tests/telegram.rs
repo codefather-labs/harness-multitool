@@ -285,6 +285,7 @@ struct FakeHost {
     notices: Mutex<Vec<(String, String)>>,
     plans: Mutex<Vec<(String, bool)>>,
     plan_always: Mutex<std::collections::HashSet<String>>,
+    perms: Mutex<Vec<(String, String)>>,
     reloads: Mutex<u32>,
     windows: Mutex<Vec<String>>,
     /// The windows with their sessions, for Exit (CON-192), and the exits asked.
@@ -322,6 +323,10 @@ impl ConversationHost for FakeHost {
     }
     fn plan_always_clear(&self, session: &str) -> bool {
         self.plan_always.lock().unwrap().remove(session)
+    }
+    fn approve_permission(&self, session: &str, decision: &str) -> Result<String, String> {
+        self.perms.lock().unwrap().push((session.to_string(), decision.to_string()));
+        Ok("ok".to_string())
     }
     fn op(&self, _: &str, _: &Value) -> Result<Value, String> {
         Ok(Value::Null)
@@ -744,6 +749,46 @@ fn a_plan_answered_in_the_window_is_said_on_telegram() {
     let before = w.fake.lock().unwrap().edits.len();
     w.client.telegram_plan_done("s1", false).unwrap();
     assert_eq!(w.fake.lock().unwrap().edits.len(), before);
+}
+
+/// CON-163 amended: tool permission prompts (`perm`) go to Telegram with 3 buttons
+/// (`perm:y:<session>`, `perm:a:<session>`, `perm:n:<session>`), pressing a button invokes
+/// `approve_permission`, and answering in the terminal edits the Telegram message cleanly.
+#[test]
+fn tool_permission_buttons_approve_and_sync_with_terminal() {
+    let w = bound_world(vec![session("s1", "ollama-agent")], vec![message(1, -100, Some(7), "hi")]);
+    until("bound", || !w.host.got.lock().unwrap().is_empty());
+
+    // 1. Pressing `🔓 Всегда` (`perm:a:s1`) in Telegram approves via host.approve_permission.
+    w.client.telegram_ask("perm", "s1", "ollama-agent", "mcp__rea__list_architectures {}").unwrap();
+    let msg = w
+        .fake
+        .lock()
+        .unwrap()
+        .sent
+        .iter()
+        .find(|b| b["text"].as_str().unwrap_or_default().contains("mcp__rea__list_architectures"))
+        .cloned()
+        .expect("perm message sent");
+    assert_eq!((msg["chat_id"].as_i64(), msg["message_thread_id"].as_i64()), (Some(-100), Some(7)));
+    let buttons = &msg["reply_markup"]["inline_keyboard"][0];
+    assert_eq!(
+        (buttons[0]["callback_data"].as_str(), buttons[1]["callback_data"].as_str(), buttons[2]["callback_data"].as_str()),
+        (Some("perm:y:s1"), Some("perm:a:s1"), Some("perm:n:s1"))
+    );
+    w.fake.lock().unwrap().updates.push(tap(2, 42, -100, "perm:a:s1"));
+    until("perm answered", || !w.host.perms.lock().unwrap().is_empty());
+    assert_eq!(*w.host.perms.lock().unwrap(), [("s1".to_string(), "a".to_string())]);
+    until("perm message closed", || {
+        w.fake.lock().unwrap().edits.iter().any(|e| e["text"].as_str().unwrap_or_default().ends_with("🔓 Разрешено всегда в Telegram"))
+    });
+
+    // 2. Answering in the terminal closes the Telegram message with `✅ Разрешено в терминале`.
+    w.client.telegram_ask("perm", "s1", "ollama-agent", "shell {\"command\":\"ls\"}").unwrap();
+    w.client.telegram_ask_done("perm", "s1", true).unwrap();
+    let edit = w.fake.lock().unwrap().edits.last().cloned().expect("terminal edit");
+    assert!(edit["text"].as_str().unwrap().ends_with("✅ Разрешено в терминале"), "{edit}");
+    assert_eq!(edit["reply_markup"]["inline_keyboard"], json!([]));
 }
 
 /// journal#1240: pressing `✅ Always` (`plan:a:<session>`) enables per-session Always,
