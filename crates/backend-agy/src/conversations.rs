@@ -156,9 +156,8 @@ impl AgyConversations {
         if summaries.is_file()
             && let Ok(conn) = Connection::open_with_flags(&summaries, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX)
             && let Ok(mut stmt) = conn.prepare(
-                "SELECT conversation_id, title, preview, workspace_uris, nesting_depth, last_modified_time
-                 FROM conversation_summaries
-                 WHERE killed = 0",
+                "SELECT conversation_id, title, preview, workspace_uris, nesting_depth, last_modified_time, killed
+                 FROM conversation_summaries",
             )
             && let Ok(rows) = stmt.query_map([], |r| {
                 Ok((
@@ -168,12 +167,19 @@ impl AgyConversations {
                     r.get::<_, String>(3).unwrap_or_default(),
                     r.get::<_, i64>(4).unwrap_or(0),
                     r.get::<_, String>(5).unwrap_or_default(),
+                    r.get::<_, i64>(6).unwrap_or(0),
                 ))
             })
         {
             for row in rows.flatten() {
-                let (id, db_title, preview, uris, depth, modified_str) = row;
-                if depth > 0 || seen.contains(&id) {
+                let (id, db_title, preview, uris, depth, modified_str, killed) = row;
+                if seen.contains(&id) {
+                    continue;
+                }
+                // Always mark subagents (`nesting_depth > 0`) and killed conversations in `seen`
+                // so the `conversations/*.db` fallback scan never re-adds them as top-level forks.
+                if killed != 0 || depth > 0 {
+                    seen.insert(id);
                     continue;
                 }
                 let db_file = base.join("conversations").join(format!("{id}.db"));
@@ -222,6 +228,14 @@ impl AgyConversations {
                 let Ok(db_meta) = entry.metadata() else { continue };
                 seen.insert(id.to_string());
                 let transcript = transcript_of(id);
+                // Skip subagent transcripts that start with a SYSTEM_MESSAGE before their summary row is flushed.
+                if let Ok(head) = std::fs::read_to_string(&transcript)
+                    && let Some(first_line) = head.lines().next()
+                    && first_line.contains("\"source\":\"SYSTEM\"")
+                    && first_line.contains("\"type\":\"SYSTEM_MESSAGE\"")
+                {
+                    continue;
+                }
                 let tr_meta = std::fs::metadata(&transcript).ok();
                 let last_ms = db_meta
                     .modified()
@@ -1607,5 +1621,53 @@ mod tests {
             panic!("session/resume failed: {resumed}\n--- acp.log ---\n{log_text}");
         }
         assert_eq!(resumed["result"]["sessionId"], sid);
+    }
+
+    #[test]
+    fn list_excludes_subagents_and_killed_from_fallback_scan() {
+        let dir = std::env::temp_dir().join(format!("mt-agy-list-subagents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = "/tmp/my-proj";
+        let conv_dir = dir.join("conversations");
+        std::fs::create_dir_all(&conv_dir).unwrap();
+
+        let sum_conn = Connection::open(dir.join("conversation_summaries.db")).unwrap();
+        sum_conn
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT PRIMARY KEY,
+                    title TEXT,
+                    preview TEXT,
+                    workspace_uris TEXT,
+                    nesting_depth INTEGER,
+                    last_modified_time TEXT,
+                    killed INTEGER
+                );",
+            )
+            .unwrap();
+        for (id, title, depth, killed) in [
+            ("top-1", "Main Chat", 0, 0),
+            ("sub-1", "", 1, 0),
+            ("dead-1", "Deleted Chat", 0, 1),
+        ] {
+            sum_conn
+                .execute(
+                    "INSERT INTO conversation_summaries VALUES (?1, ?2, '', '[\"file:///tmp/my-proj\"]', ?3, '2026-12-21 00:00:00+00:00', ?4)",
+                    rusqlite::params![id, title, depth, killed],
+                )
+                .unwrap();
+            // Also create a matching `.db` file so the fallback scan would see it if `seen` wasn't populated
+            let cdb = Connection::open(conv_dir.join(format!("{id}.db"))).unwrap();
+            cdb.execute_batch("CREATE TABLE meta (v TEXT); INSERT INTO meta VALUES ('file:///tmp/my-proj');")
+                .unwrap();
+        }
+        drop(sum_conn);
+
+        let mut seen = HashSet::new();
+        let mut out = Vec::new();
+        AgyConversations::list_in_dir(&dir, root, &mut seen, &mut out).unwrap();
+        let ids: Vec<&str> = out.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["top-1"], "subagents and killed sessions must not leak via fallback scan");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
