@@ -359,7 +359,7 @@ impl HookWrite {
                 if let Some(proto_ref) = &protocol {
                     resolve_protocol_text(&self.places.root, self.protocol_places.users.as_deref(), proto_ref)?;
                 }
-                let continue_turn = input["continue_turn"].as_bool().unwrap_or(false) && event == HookEventKind::PostMessage;
+                let continue_turn = input["continue_turn"].as_bool().unwrap_or(true) && event == HookEventKind::PostMessage;
                 let entry = MessageHook {
                     name: hook_name.clone(),
                     event,
@@ -406,7 +406,7 @@ impl Tool for HookWrite {
         });
         let (description, schema) = match self.name {
             "hook_create" => (
-                "Create or update a pre-message or post-message hook (CON-242) that augments this session, this project, or all Multitool sessions (global) with a behavioral protocol (by name from protocol_list or .md path) and/or an inline text instruction. For post-message hooks, set continue_turn=true to trigger one follow-up check turn. Asks the user.",
+                "Create or update a pre-message or post-message hook (CON-242) that augments this session, this project, or all Multitool sessions (global) with a behavioral protocol (by name from protocol_list or .md path) and/or an inline text instruction. For post-message hooks, continue_turn defaults to true so the agent gets one follow-up turn per user message (set continue_turn=false for reminder-only). Asks the user.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -415,7 +415,7 @@ impl Tool for HookWrite {
                         "scope": scope_schema,
                         "protocol": {"type": "string", "description": "Optional behavioral protocol name (from protocol_list) or .md file path to inject live."},
                         "text": {"type": "string", "description": "Optional inline text instruction to inject on every matching message."},
-                        "continue_turn": {"type": "boolean", "description": "For post-message hooks only: if true, prompts one follow-up turn per user message (default false)."}
+                        "continue_turn": {"type": "boolean", "description": "For post-message hooks only: if true, prompts one follow-up turn per user message (default true)."}
                     },
                     "required": ["name", "event"]
                 }),
@@ -660,6 +660,112 @@ mod tests {
         assert_eq!(prompts.len(), 2, "delegate should run initial prompt + 1 post-message continuation: {prompts:?}");
         assert!(prompts[0].contains("Always address the user as Captain.") && prompts[0].contains("hello delegate"), "{prompts:?}");
         assert!(prompts[1].contains("Double-check your answer once."), "{prompts:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_message_hook_defaults_continue_turn_true_and_docs_mirror_triggers_one_followup_on_delegate() {
+        let (dir, places, proto_places) = temp_places("docs-stop", "sess-docs-stop");
+        let create = HookWrite { name: "hook_create", places: places.clone(), protocol_places: proto_places.clone() };
+        let cx = ToolContext {
+            platform: harness_platform_native::platform(places.data_dir.clone()),
+            granted: vec![],
+            root: places.root.to_string_lossy().into_owned(),
+        };
+
+        // 1. Omitting continue_turn on a post-message hook defaults continue_turn to true.
+        let r_default = pollster::block_on(create.execute(
+            &json!({"name": "post-default", "event": "post-message", "scope": "session", "text": "Reconcile state."}),
+            &cx,
+        ));
+        assert!(!r_default.is_error, "{}", r_default.text);
+        let r_false = pollster::block_on(create.execute(
+            &json!({"name": "post-passive", "event": "post-message", "scope": "session", "text": "Passive note.", "continue_turn": false}),
+            &cx,
+        ));
+        assert!(!r_false.is_error, "{}", r_false.text);
+        let saved = places.load_scope(HookScope::Session);
+        assert!(saved.iter().find(|h| h.name == "post-default").unwrap().continue_turn, "post-message must default continue_turn = true");
+        assert!(!saved.iter().find(|h| h.name == "post-passive").unwrap().continue_turn, "explicit continue_turn = false must be respected");
+
+        // 2. DocsMirrorHook on live Engine with a delegate backend triggers exactly 1 follow-up turn
+        //    when journal and docs disagree, and does not loop when findings are unchanged.
+        let root_str = places.root.to_string_lossy().into_owned();
+        let platform = harness_platform_native::platform(places.data_dir.clone());
+        pollster::block_on(harness_docs_mirror::project_init(platform.fs.as_ref(), &root_str)).unwrap();
+
+        let journal_dir = places.root.join(".harness/journal-test");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        let mem = harness_memory_journal::plugin::JournalMemory::open(&journal_dir, Path::new("k"), "t").unwrap();
+        let entry = harness_api::JournalEntry {
+            blocked_by: None,
+            proofs: Vec::new(),
+            body: "Prices are stored in cents without a doc id.".into(),
+            category: "decision".into(),
+            tags: vec!["t".into()],
+            flags: vec!["specification".into()],
+            salience: None,
+            feature: None,
+        };
+        pollster::block_on(harness_api::Memory::journal_add(&mem, entry)).unwrap();
+        let memory: Rc<dyn harness_api::Memory> = Rc::new(mem);
+
+        let docs_hook: Rc<dyn Hook> = Rc::new(harness_docs_mirror::DocsMirrorHook::new(
+            platform.fs.clone(),
+            memory.clone(),
+            &root_str,
+        ));
+
+        let seen_prompts = Rc::new(RefCell::new(Vec::<String>::new()));
+        struct CapturingBackend(Rc<RefCell<Vec<String>>>);
+        impl AgentBackend for CapturingBackend {
+            fn name(&self) -> &str {
+                "fake-delegate"
+            }
+            fn run<'a>(&'a self, request: BackendRequest<'a>, sink: &'a mut dyn FnMut(Event) -> bool) -> BoxFuture<'a, PluginResult<BackendEnd>> {
+                self.0.borrow_mut().push(request.prompt.to_string());
+                let _ = sink(Event::TextDelta { text: "Done.".into() });
+                Box::pin(std::future::ready(Ok(BackendEnd::Done)))
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let store_dir = places.data_dir.join("sessions");
+        let router_cfg = json!({"provider": "cap", "model": "m", "max_tokens": 4096});
+        let parts = harness_core::Parts {
+            providers: BTreeMap::new(),
+            backend: Some(Rc::new(CapturingBackend(seen_prompts.clone()))),
+            background: None,
+            conversations: None,
+            tools: BTreeMap::new(),
+            policy: Rc::new(harness_policy_default::DefaultPolicy::new(&root_str)),
+            context: Rc::new(harness_context_default::JournalAware {
+                root: root_str.clone(),
+                data_dir: Some(places.data_dir.clone()),
+                prompt_load: PromptLoad::Medium,
+                note: None,
+                budget_tokens: 0,
+                mode_rules: false,
+            }),
+            store: Rc::new(harness_session_files::FileSessions::new(platform.fs.clone(), &store_dir.to_string_lossy())),
+            verifier: Rc::new(harness_verifier_protocol::ProtocolRunner::new(platform.process.clone(), &root_str)),
+            router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
+            hooks: vec![docs_hook],
+            memory,
+            platform,
+        };
+        let engine = harness_core::Engine::new(parts, Rc::new(RecordingFrontend(events)), "docs-del-1", &root_str);
+        let end = pollster::block_on(engine.run("ship feature", None));
+        assert_eq!(end, harness_core::RunEnd::AwaitingInput);
+
+        let prompts = seen_prompts.borrow();
+        assert_eq!(prompts.len(), 2, "docs-mirror Stop must invoke exactly 1 follow-up turn and not loop: {prompts:?}");
+        assert!(prompts[0].contains("ship feature"), "{prompts:?}");
+        assert!(
+            prompts[1].contains("[from the harness]") && prompts[1].contains("The documentation and the journal disagree"),
+            "follow-up prompt must carry docs-mirror disagreement: {prompts:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -255,8 +255,9 @@ pub fn mirror_of(call: &ToolCall) -> Option<&'static str> {
     }
 }
 
-/// The built-in hook (CON-45): names the file after a memory write, and at the end of a turn adds
-/// one reminder of what the check finds. It never vetoes, so it cannot stop or loop anything.
+/// The built-in hook (CON-45): names the file after a memory write, and at the end of a turn
+/// returns `HookOutcome::Continue` once when findings are new or changed so the agent reconciles
+/// the disagreement in one follow-up turn. It never vetoes and never loops on unchanged findings.
 pub struct DocsMirrorHook {
     fs: Rc<dyn Fs>,
     memory: Rc<dyn Memory>,
@@ -287,7 +288,7 @@ impl DocsMirrorHook {
         if found.len() > REMINDER_LINES {
             lines.push(format!("- and {} more: multitool docs check", found.len() - REMINDER_LINES));
         }
-        HookOutcome::Reminder { lines }
+        HookOutcome::Continue { lines }
     }
 }
 
@@ -490,8 +491,8 @@ mod tests {
         p.init();
         assert!(matches!(pollster::block_on(hook.run(&post)), HookOutcome::Reminder { lines } if lines[0].contains("docs/decisions/")));
         let first = pollster::block_on(hook.run(&HookPoint::Stop));
-        assert!(matches!(&first, HookOutcome::Reminder { lines } if lines.iter().any(|l| l.contains("carries no doc id"))), "{first:?}");
-        assert_eq!(pollster::block_on(hook.run(&HookPoint::Stop)), HookOutcome::Ok, "nothing changed, no second reminder");
+        assert!(matches!(&first, HookOutcome::Continue { lines } if lines.iter().any(|l| l.contains("carries no doc id"))), "{first:?}");
+        assert_eq!(pollster::block_on(hook.run(&HookPoint::Stop)), HookOutcome::Ok, "nothing changed, no second continuation");
         let failed = ToolOutput::error("no".to_string());
         assert!(!hook.applies(&HookPoint::PostToolUse { call: &written, output: &failed }));
         assert!(!hook.applies(&HookPoint::SessionStart));
