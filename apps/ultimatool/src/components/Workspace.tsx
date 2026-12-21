@@ -1253,17 +1253,37 @@ export function Workspace({
 
                 if (msg.role === "user") {
                   return (
-                    <div key={msg.id} style={{ display: "flex", flexDirection: "column", alignItems: "flex-end" }}>
+                    <div
+                      key={msg.id}
+                      style={{
+                        display: "flex",
+                        flexDirection: "column",
+                        alignItems: zenMode ? "stretch" : "flex-end",
+                      }}
+                    >
                       <div
-                        style={{
-                          maxWidth: "82%",
-                          padding: "10px 14px",
-                          borderRadius: 14,
-                          background: "var(--bg-elevated)",
-                          border: `1px solid ${selectedMsgIds.has(msg.id) ? "var(--accent-emerald)" : "var(--border-strong)"}`,
-                          whiteSpace: "pre-wrap",
-                          lineHeight: 1.55,
-                        }}
+                        className={zenMode ? "zen-user-card" : undefined}
+                        style={
+                          zenMode
+                            ? {
+                                width: "100%",
+                                padding: "12px 16px",
+                                borderRadius: 12,
+                                background: "rgba(255, 255, 255, 0.03)",
+                                border: "1px solid var(--border-subtle)",
+                                whiteSpace: "pre-wrap",
+                                lineHeight: 1.65,
+                              }
+                            : {
+                                maxWidth: "82%",
+                                padding: "10px 14px",
+                                borderRadius: 14,
+                                background: "var(--bg-elevated)",
+                                border: `1px solid ${selectedMsgIds.has(msg.id) ? "var(--accent-emerald)" : "var(--border-strong)"}`,
+                                whiteSpace: "pre-wrap",
+                                lineHeight: 1.55,
+                              }
+                        }
                       >
                         <div
                           style={{
