@@ -2477,6 +2477,34 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     }
     if let Some(skip) = patch.delegate_skip {
         target.insert("delegate_skip".to_string(), toml::Value::Boolean(skip));
+        let sync_provider = if active_provider.is_empty() {
+            "ollama".to_string()
+        } else {
+            active_provider.clone()
+        };
+        let providers_tbl = target
+            .entry("providers".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(pt) = providers_tbl {
+            let p_tbl = pt
+                .entry(sync_provider)
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let toml::Value::Table(obj) = p_tbl {
+                obj.insert(
+                    "permissions".to_string(),
+                    toml::Value::String(if skip { "skip" } else { "ask" }.to_string()),
+                );
+            }
+            if touch_ollama
+                && active_provider != "ollama"
+                && let Some(toml::Value::Table(ot)) = pt.get_mut("ollama")
+            {
+                ot.insert(
+                    "permissions".to_string(),
+                    toml::Value::String(if skip { "skip" } else { "ask" }.to_string()),
+                );
+            }
+        }
     }
     if let Some(mt) = patch.max_tokens {
         target.insert("max_tokens".to_string(), toml::Value::Integer(mt as i64));
@@ -3976,6 +4004,12 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
         ollama_row.unwrap_or(&Value::Null),
     );
     let ollama_tuning = ollama_tuning_cfg.to_json();
+    let active_provider_row = src.get("providers").and_then(|p| p.get(&settings.provider));
+    let delegate_skip = active_provider_row
+        .and_then(|row| row.get("permissions"))
+        .and_then(Value::as_str)
+        .map(|s| s == "skip")
+        .unwrap_or_else(|| src.get("delegate_skip").and_then(Value::as_bool).unwrap_or(false));
 
     json!({
         "config_path": config_path,
@@ -3986,7 +4020,7 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "ollama_url": ollama_url,
             "context_window": effective_context_window,
             "delegate_own": src.get("delegate_own").and_then(Value::as_bool).unwrap_or(false),
-            "delegate_skip": src.get("delegate_skip").and_then(Value::as_bool).unwrap_or(false),
+            "delegate_skip": delegate_skip,
             "ollama_queue": ollama_queue,
             "ollama_tuning": ollama_tuning,
         },
@@ -5827,6 +5861,22 @@ mod tests {
         assert_eq!(ollama["context_window"].as_integer(), Some(128000));
         assert_eq!(ollama["kv_cache_type"].as_str(), Some("q4_0"));
         assert_eq!(ollama["auto_tune"].as_bool(), Some(true));
+        assert_eq!(ollama["permissions"].as_str(), Some("ask"));
+
+        // Toggling `delegate_skip: Some(true)` with `provider = "ollama"` writes `permissions = "skip"` into `[session.providers.ollama]`.
+        save_settings_defaults_at(
+            &cfg,
+            &SettingsDefaultsPatch {
+                provider: Some("ollama".into()),
+                delegate_skip: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let parsed2: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let sess2 = parsed2["session"].as_table().unwrap();
+        assert_eq!(sess2["delegate_skip"].as_bool(), Some(true));
+        assert_eq!(sess2["providers"]["ollama"]["permissions"].as_str(), Some("skip"));
     }
 
     #[test]

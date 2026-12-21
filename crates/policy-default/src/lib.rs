@@ -9,12 +9,29 @@ use harness_api::{Answer, Capability, Decision, Policy, ToolCall};
 pub struct DefaultPolicy {
     root: String,
     remembered: RefCell<HashSet<(String, Capability)>>,
+    /// MCP server prefixes (`"mcp:<server>/"`) granted for the rest of this session via AlwaysAllow.
+    remembered_mcp_servers: RefCell<HashSet<String>>,
     readable: Option<String>,
+    /// When true (`permissions = "skip"` / `delegate_skip = true`), every capability is allowed
+    /// without prompting (CON-190 amended, journal#3054).
+    allow_all: bool,
 }
 
 impl DefaultPolicy {
     pub fn new(root: &str) -> Self {
-        DefaultPolicy { root: root.trim_end_matches('/').to_string(), remembered: RefCell::default(), readable: None }
+        DefaultPolicy {
+            root: root.trim_end_matches('/').to_string(),
+            remembered: RefCell::default(),
+            remembered_mcp_servers: RefCell::default(),
+            readable: None,
+            allow_all: false,
+        }
+    }
+
+    /// Enables or disables auto-allowing all capabilities without permission prompts.
+    pub fn allow_all(mut self, allow: bool) -> Self {
+        self.allow_all = allow;
+        self
     }
 
     /// This one file may be read wherever it is: the harness's own, and it says how to work.
@@ -53,11 +70,27 @@ fn normalize(path: &str) -> Vec<&str> {
     parts
 }
 
+/// Extracts `"mcp:<server>/"` from an MCP tool capability (`"mcp:<server>/<tool>"`).
+fn mcp_server_prefix(cap: &Capability) -> Option<String> {
+    let Capability::Command(cmd) = cap else { return None };
+    let rest = cmd.strip_prefix("mcp:")?;
+    let (server, _) = rest.split_once('/')?;
+    if server.is_empty() {
+        return None;
+    }
+    Some(format!("mcp:{server}/"))
+}
+
 impl Policy for DefaultPolicy {
     fn decide(&self, call: &ToolCall, capabilities: &[Capability]) -> Decision {
+        if self.allow_all {
+            return Decision::Allow;
+        }
         let remembered = self.remembered.borrow();
+        let mcp_servers = self.remembered_mcp_servers.borrow();
         let settled = |c: &Capability| {
             remembered.contains(&(call.name.clone(), c.clone()))
+                || mcp_server_prefix(c).is_some_and(|prefix| mcp_servers.contains(&prefix))
                 || match c {
                     Capability::ReadPath(p) => self.inside_project(p) || self.readable.as_deref() == Some(p.as_str()),
                     Capability::Memory => true,
@@ -70,8 +103,12 @@ impl Policy for DefaultPolicy {
     fn remember(&self, call: &ToolCall, capabilities: &[Capability], answer: Answer) {
         if answer == Answer::AlwaysAllow {
             let mut remembered = self.remembered.borrow_mut();
+            let mut mcp_servers = self.remembered_mcp_servers.borrow_mut();
             for c in capabilities {
                 remembered.insert((call.name.clone(), c.clone()));
+                if let Some(prefix) = mcp_server_prefix(c) {
+                    mcp_servers.insert(prefix);
+                }
             }
         }
     }
@@ -120,5 +157,22 @@ mod tests {
         assert_eq!(p.decide(&call("shell"), &c), Decision::Allow);
         assert_eq!(p.decide(&call("shell"), &[Capability::Command("rm -rf /".into())]), Decision::Ask);
         assert_eq!(p.decide(&call("other"), &c), Decision::Ask);
+    }
+
+    #[test]
+    fn allow_all_skips_every_prompt_and_mcp_always_allow_covers_server() {
+        let open = DefaultPolicy::new("/work").allow_all(true);
+        assert_eq!(open.decide(&call("shell"), &[Capability::Command("rm -rf /tmp/x".into())]), Decision::Allow);
+        assert_eq!(open.decide(&call("edit"), &[Capability::WritePath("/etc/foo".into())]), Decision::Allow);
+        assert_eq!(open.decide(&call("mcp__rea__open_binary"), &[Capability::Command("mcp:rea/open_binary".into())]), Decision::Allow);
+
+        let p = DefaultPolicy::new("/work");
+        let rea_open = [Capability::Command("mcp:rea/open_binary".into())];
+        let rea_list = [Capability::Command("mcp:rea/list_procedures".into())];
+        let other_mcp = [Capability::Command("mcp:github/create_issue".into())];
+        assert_eq!(p.decide(&call("mcp__rea__open_binary"), &rea_open), Decision::Ask);
+        p.remember(&call("mcp__rea__open_binary"), &rea_open, Answer::AlwaysAllow);
+        assert_eq!(p.decide(&call("mcp__rea__list_procedures"), &rea_list), Decision::Allow, "AlwaysAllow on one MCP tool covers its server");
+        assert_eq!(p.decide(&call("mcp__github__create_issue"), &other_mcp), Decision::Ask, "another MCP server still asks");
     }
 }

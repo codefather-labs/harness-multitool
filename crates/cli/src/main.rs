@@ -2909,6 +2909,22 @@ impl Live {
         page.contexts = session.providers.iter().filter(|(_, row)| row["context_chosen"] == true).filter_map(|(id, row)| Some((id.clone(), row["context_window"].as_u64()?))).collect();
         page.prompt_load = session.prompt_load;
         page.ollama_url = provider_base_url(&session, "ollama");
+        page.own_loop_skip = session
+            .providers
+            .get(&session.provider)
+            .filter(|_| !matches!(session.provider.as_str(), "claude-code" | "codex" | "agy" | "opencode"))
+            .and_then(|row| row.get("permissions"))
+            .and_then(|v| v.as_str())
+            .map(|s| s == "skip")
+            .or_else(|| {
+                session
+                    .providers
+                    .get("ollama")
+                    .and_then(|row| row.get("permissions"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s == "skip")
+            })
+            .unwrap_or(session.delegate_skip);
         if let Ok(dir) = config::data_dir() {
             (page.signed_in, page.plan_status) = harness_auth_chatgpt::status(&harness_session_store(&dir));
         }
@@ -3267,6 +3283,16 @@ impl Live {
             } else {
                 object.remove("permissions");
             }
+        }
+        // Own-loop providers (Ollama, Local, OpenAI, Anthropic, ChatGPT): persist "No permission prompts" (CON-190).
+        if matches!(provider, "ollama" | "local" | "openai" | "anthropic" | "chatgpt")
+            && let Some((_, skip)) = delegate
+        {
+            let row = c.session.providers.entry(provider.to_string()).or_insert_with(|| serde_json::json!({}));
+            if let Some(object) = row.as_object_mut() {
+                object.insert("permissions".to_string(), serde_json::json!(if skip { "skip" } else { "ask" }));
+            }
+            c.session.delegate_skip = skip;
         }
         // Or what the user chose, which outranks it (CON-80).
         let row = c.session.providers.entry(provider.to_string()).or_insert_with(|| serde_json::json!({}));

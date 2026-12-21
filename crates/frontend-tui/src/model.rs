@@ -489,6 +489,8 @@ pub struct AuthPage {
     pub ollama_url: String,
     /// An Ollama server address being typed.
     pub address: Option<String>,
+    /// Whether own-loop providers (Ollama, Local, Anthropic, OpenAI, ChatGPT) skip permission prompts (CON-190).
+    pub own_loop_skip: bool,
 }
 
 /// Prints no key.

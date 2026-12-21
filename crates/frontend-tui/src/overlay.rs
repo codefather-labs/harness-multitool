@@ -184,8 +184,10 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
         s.auth.opencode_row
     } else if on_agy(&s) {
         s.auth.agy_row
-    } else {
+    } else if on_delegate(&s) {
         s.auth.delegate_row
+    } else {
+        (false, s.auth.own_loop_skip)
     };
     (s.delegate_own, s.delegate_skip) = delegate_flags;
     s.saved_delegate = delegate_flags;
@@ -1951,6 +1953,10 @@ fn on_ollama(s: &SettingsView) -> bool {
     s.providers.get(s.provider).is_some_and(|p| p.name == "Ollama")
 }
 
+fn on_own_loop(s: &SettingsView) -> bool {
+    !on_delegate(s) && !on_codex(s) && !on_agy(s) && !on_opencode(s)
+}
+
 /// Whether a server address is this machine: a loopback host, or localhost (as the Ollama
 /// provider's own check).
 fn is_local_address(url: &str) -> bool {
@@ -2242,6 +2248,8 @@ fn choose_provider(w: &mut Workspace, i: usize) {
         (s.delegate_own, s.delegate_skip) = s.auth.agy_row;
     } else if on_delegate(s) {
         (s.delegate_own, s.delegate_skip) = s.auth.delegate_row;
+    } else if on_own_loop(s) {
+        s.delegate_skip = s.auth.own_loop_skip;
     }
     save_now(w);
 }
@@ -2383,6 +2391,16 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
             out.hits.push(Hit { rect: Rect::new(r.x, y, r.width, 1), target });
             y += 1;
         }
+    } else if on_own_loop(s) && y < r.y + r.height {
+        let n = s.providers.len() + 1;
+        let on = s.delegate_skip;
+        let under = page_focus && s.cursor == n + 5;
+        let mut row = vec![Span::styled(format!("{:<22}", "No permission prompts"), Style::default().fg(t.text))];
+        row.push(Span::styled(if on { "[x]" } else { "[ ]" }, Style::default().fg(if on { t.success } else { t.text_muted })));
+        row.push(Span::styled("  auto-approve all tool calls without asking", Style::default().fg(if on { t.text } else { t.text_muted })));
+        text(f, r.x, y, r.width, row, if under { t.surface_raised } else { bg });
+        out.hits.push(Hit { rect: Rect::new(r.x, y, r.width, 1), target: Target::DelegateSkip });
+        y += 1;
     }
     if on_opencode(s) && y < r.y + r.height {
         text(f, r.x, y, r.width, vec![Span::styled(OPENCODE_PRIVACY_NOTE, Style::default().fg(t.text_muted))], bg);
@@ -3096,7 +3114,16 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             },
             Key::Down => match s.focus {
                 SettingsPane::Sections => s.section = (s.section + 1).min(s.sections.len() - 1),
-                SettingsPane::Page => s.cursor = (s.cursor + 1).min(s.providers.len() + if on_delegate(s) || on_agy(s) || on_opencode(s) { 7 } else { 5 }),
+                SettingsPane::Page => s.cursor = (s.cursor + 1).min(
+                    s.providers.len()
+                        + if on_delegate(s) || on_agy(s) || on_opencode(s) {
+                            7
+                        } else if on_own_loop(s) {
+                            6
+                        } else {
+                            5
+                        },
+                ),
             },
             // Enter types a model's name; the list only knows a few.
             Key::Enter if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() + 1 && !on_plan(s) && models_for(s).is_empty() => s.editing_model = true,
@@ -3158,8 +3185,13 @@ fn activate(w: &mut Workspace) {
             s.delegate_own = !s.delegate_own;
             save_now(w);
         }
-        i if i == n + 7 && (on_delegate(s) || on_agy(s) || on_opencode(s)) => {
+        i if (i == n + 7 && (on_delegate(s) || on_agy(s) || on_opencode(s)))
+            || (i == n + 6 && on_own_loop(s)) =>
+        {
             s.delegate_skip = !s.delegate_skip;
+            if on_own_loop(s) {
+                s.auth.own_loop_skip = s.delegate_skip;
+            }
             save_now(w);
         }
         _ => {}
@@ -3283,6 +3315,9 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
         }
         (Some(Overlay::Settings(s)), Target::DelegateSkip) => {
             s.delegate_skip = !s.delegate_skip;
+            if on_own_loop(s) {
+                s.auth.own_loop_skip = s.delegate_skip;
+            }
             save_now(w);
         }
         (Some(Overlay::Settings(s)), Target::ToolsUpdate) => {
@@ -5142,5 +5177,46 @@ mod tests {
         let buffer = terminal.backend().buffer().clone();
         let screen = (0..28).map(|y| (0..110).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
         assert!(screen.contains("retain and train on prompt data"), "privacy note must be rendered:\n{screen}");
+    }
+
+    #[test]
+    fn ollama_provider_shows_and_toggles_no_permission_prompts() {
+        let mut w = on_provider_page();
+        w.live = true;
+        w.overlay = None;
+        w.auth = Some(AuthPage {
+            profile: "default".into(),
+            own_loop_skip: false,
+            ..Default::default()
+        });
+        let s = settings_for(&w);
+        let ollama_idx = s.providers.iter().position(|p| p.name == "Ollama").expect("Ollama row present");
+        w.overlay = Some(Overlay::Settings(s));
+        choose_provider(&mut w, ollama_idx);
+        assert_eq!(page(&w).provider, ollama_idx);
+        assert!(!page(&w).delegate_skip);
+        if let Some(Overlay::Settings(s)) = &mut w.overlay {
+            s.model = "huihui_ai/gemma-4-abliterated:e4b".into();
+        }
+
+        let backend = ratatui::backend::TestBackend::new(110, 28);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::builtin("dark").unwrap();
+        let mut drawn = Drawn::default();
+        let s_draw = page(&w).clone();
+        terminal.draw(|f| provider_page(f, f.area(), &s_draw, &theme, Color::Reset, &mut drawn)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..28).map(|y| (0..110).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("No permission prompts"), "Ollama must show No permission prompts toggle:\n{screen}");
+        assert!(drawn.hits.iter().any(|h| h.target == Target::DelegateSkip), "DelegateSkip hit target must exist for Ollama");
+
+        click(&mut w, Target::DelegateSkip);
+        assert!(page(&w).delegate_skip);
+        assert!(page(&w).auth.own_loop_skip);
+        assert!(
+            matches!(w.outbox.last(), Some(Outgoing::SaveSettings { provider, delegate: (_, true), .. }) if provider == "Ollama"),
+            "toggling No permission prompts on Ollama must emit SaveSettings with skip=true: {:?}",
+            w.outbox
+        );
     }
 }

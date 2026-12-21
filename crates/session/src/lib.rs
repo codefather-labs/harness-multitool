@@ -140,6 +140,9 @@ pub struct Settings {
     pub mcp_off: Vec<String>,
     /// Harness prompt load tier (`strong` / `medium` / `weak`, CON-234).
     pub prompt_load: PromptLoad,
+    /// Session-wide skip-permissions flag (CON-190 amended, journal#3054).
+    #[serde(default)]
+    pub delegate_skip: bool,
 }
 
 impl Default for Settings {
@@ -161,6 +164,7 @@ impl Default for Settings {
             mcp_servers: BTreeMap::new(),
             mcp_off: Vec::new(),
             prompt_load: PromptLoad::default(),
+            delegate_skip: false,
         }
     }
 }
@@ -188,6 +192,20 @@ impl Settings {
             128_000
         };
         row.and_then(|p| p["context_window"].as_u64()).unwrap_or(usual)
+    }
+
+    /// Whether the active own-loop provider skips permission prompts (`[providers.<active>].permissions == "skip"`
+    /// or `delegate_skip == true` unless explicitly overridden to `"ask"` / `"prompt"`, CON-190 amended, journal#3054).
+    pub fn skip_permissions(&self) -> bool {
+        if let Some(perm) = self.providers.get(&self.provider).and_then(|p| p.get("permissions")) {
+            if perm == "skip" || perm == &Value::Bool(true) {
+                return true;
+            }
+            if perm == "ask" || perm == "prompt" || perm == &Value::Bool(false) {
+                return false;
+            }
+        }
+        self.delegate_skip
     }
 
     /// Whether the chosen provider row is a delegate program: Claude Code (ADR 0020) or Codex
@@ -481,6 +499,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     let mut r = Registry::new();
     let (root_a, root_b, root_c) = (root.to_string(), root.to_string(), root.to_string());
     let delegate_session = settings.runs_delegate();
+    let skip_permissions = settings.skip_permissions();
     let context_budget = settings.compact_at_tokens.unwrap_or(settings.context_window() * 7 / 10);
     let sessions_dir = sessions_dir(data_dir, root);
     let (root_d, data_d) = (root.to_string(), std::path::PathBuf::from(data_dir));
@@ -494,7 +513,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
         .tool("shell", |_| Ok(Rc::new(harness_tools_builtin::Shell::default())))
         .tool("search", |_| Ok(Rc::new(harness_tools_builtin::Search)))
         .tool("fetch", |_| Ok(Rc::new(harness_tools_builtin::Fetch)))
-        .policy("default", move |_| Ok(Rc::new(harness_policy_default::DefaultPolicy::new(&root_a).may_read(&spec_read))))
+        .policy("default", move |_| Ok(Rc::new(harness_policy_default::DefaultPolicy::new(&root_a).may_read(&spec_read).allow_all(skip_permissions))))
         .memory("none", |_| Ok(Rc::new(harness_context_default::NoMemory)))
         .memory("journal", move |_| {
             // CON-20: the daemon owns the store. With none running (a debug run, a test) the
@@ -2517,5 +2536,18 @@ command = "echo project-hook-context"
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ollama_skip_permissions_honors_provider_row_and_delegate_skip() {
+        let mut s = Settings { provider: "ollama".into(), ..Default::default() };
+        assert!(!s.skip_permissions());
+        s.delegate_skip = true;
+        assert!(s.skip_permissions(), "session delegate_skip enables allow_all for ollama");
+        s.providers.insert("ollama".into(), serde_json::json!({"kind": "ollama", "permissions": "ask"}));
+        assert!(!s.skip_permissions(), "explicit provider permissions=ask overrides delegate_skip");
+        s.delegate_skip = false;
+        s.providers.insert("ollama".into(), serde_json::json!({"kind": "ollama", "permissions": "skip"}));
+        assert!(s.skip_permissions(), "provider permissions=skip enables allow_all");
     }
 }
