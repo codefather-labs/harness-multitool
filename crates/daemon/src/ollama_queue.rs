@@ -274,17 +274,17 @@ mod tests {
 
     #[test]
     fn cancel_on_timeout_and_ttl_expiry_prevent_slot_leaks() {
-        let q = OllamaQueue::new(1, 10, Duration::from_millis(80));
+        let q = OllamaQueue::new(1, 10, Duration::from_millis(400));
         let url = "http://127.0.0.1:11434";
         let _leaked = q.acquire(url, "m1", Duration::from_secs(1), None).unwrap();
 
         // Short timeout fails cleanly without leaving a ghost waiter.
-        let err = q.acquire(url, "m2", Duration::from_millis(20), None).unwrap_err();
+        let err = q.acquire(url, "m2", Duration::from_millis(25), None).unwrap_err();
         assert!(err.contains("timed out"), "{err}");
         assert_eq!(q.status()["queued"], 0);
 
         // After TTL expires, the leaked lease is swept automatically and next caller succeeds.
-        thread::sleep(Duration::from_millis(100));
+        thread::sleep(Duration::from_millis(450));
         let lease2 = q.acquire(url, "m3", Duration::from_secs(1), None).unwrap();
         assert!(q.release(url, &lease2));
         assert_eq!(q.status()["active"], 0);

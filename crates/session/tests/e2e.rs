@@ -750,7 +750,8 @@ fn the_user_switches_plan_mode_and_a_task_does_not_finish_in_it() {
     assert!(entries.iter().any(|e| matches!(&e.event, Event::PlanMode { on: false, .. })));
 }
 
-/// ADR 0017: in an initialized project the agent is told the file, reminded once, and never stopped.
+/// ADR 0017 / CON-45 amended (journal#3000): in an initialized project the agent is told the file,
+/// continued once at Stop with the disagreement, and never blocked.
 #[test]
 fn the_docs_mirror_prompts_for_one_turn_and_blocks_nothing() {
     let root = temp_dir("mirror");
@@ -759,11 +760,11 @@ fn the_docs_mirror_prompts_for_one_turn_and_blocks_nothing() {
     let (url, seen) = fake_endpoint(vec![
         anthropic_turn(Some(("m1", "journal_add", json!({"body": "Never on weekends.", "category": "decision", "tags": ["x"], "flags": ["constraint"]}))), "Noting."),
         anthropic_turn(None, "Noted."),
+        anthropic_turn(None, "Follow-up after Stop Continue."),
         anthropic_turn(None, "On the next message."),
-        anthropic_turn(None, "And the one after."),
     ]);
     let mut sessions = Sessions::new(hermetic_factory(settings(&url, "k"), root.clone(), data.clone().into()), root.clone());
-    let (entries, ends, _) = drive(&mut sessions, &["note it", "next", "after"], Answer::Deny);
+    let (entries, ends, _) = drive(&mut sessions, &["note it", "next"], Answer::Deny);
     assert!(ends.iter().all(|e| e == "AwaitingInput"), "{ends:?}");
     let system = |i: usize| -> String {
         let requests = seen.lock().unwrap();
@@ -772,8 +773,8 @@ fn the_docs_mirror_prompts_for_one_turn_and_blocks_nothing() {
     };
     assert!(!system(0).contains("Mirror what"));
     assert!(system(1).contains("docs/spec/constraints.md"), "the turn after the write names the file");
-    assert!(system(2).contains("carries no doc id") && !system(2).contains("Mirror what"), "the reminder, for one turn: {}", system(2));
-    assert!(!system(3).contains("carries no doc id"), "and gone");
+    assert!(system(2).contains("carries no doc id") && !system(2).contains("Mirror what"), "the Stop Continue follow-up turn: {}", system(2));
+    assert!(!system(3).contains("carries no doc id"), "and gone on the next message");
     assert!(!entries.iter().any(|e| matches!(&e.event, Event::HookRan { outcome: event_kinds::HookOutcome::Blocked { .. }, .. })));
 }
 
