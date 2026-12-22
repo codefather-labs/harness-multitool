@@ -136,9 +136,19 @@ impl Feed {
                         DecidedBy::Policy => "denied by policy".to_string(),
                         DecidedBy::Hook => "blocked by a hook".to_string(),
                         DecidedBy::Mode => "refused in plan mode".to_string(),
+                        DecidedBy::Reviewer => "blocked by security reviewer".to_string(),
                     };
                     card.outcome_tone = Tone::Error;
                     card.state = ToolState::Failed;
+                    if let Some(reason) = reason {
+                        card.body = ToolBody::Note(reason.clone());
+                    }
+                }
+            }
+            Event::ToolDecision { id, allowed: true, by: DecidedBy::Reviewer, reason } => {
+                if let Some(card) = self.card(v, id) {
+                    card.outcome = "reviewer ✓".to_string();
+                    card.outcome_tone = Tone::Success;
                     if let Some(reason) = reason {
                         card.body = ToolBody::Note(reason.clone());
                     }

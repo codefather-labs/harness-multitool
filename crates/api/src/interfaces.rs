@@ -172,6 +172,138 @@ pub trait Policy {
     fn remember(&self, call: &ToolCall, capabilities: &[Capability], answer: Answer);
 }
 
+/// Zero Trust approval mode (CON-252): who approves every tool call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZeroTrustMode {
+    /// Standard policy (default).
+    #[default]
+    Off,
+    /// Every tool call requires explicit human approval (`AllowOnce` / `Deny`, no `AlwaysAllow`).
+    Human,
+    /// Every tool call is audited by an isolated zero-tool security reviewer subagent.
+    Reviewer,
+}
+
+impl ZeroTrustMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ZeroTrustMode::Off => "off",
+            ZeroTrustMode::Human => "human",
+            ZeroTrustMode::Reviewer => "reviewer",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "false" | "disabled" | "none" => Some(ZeroTrustMode::Off),
+            "human" | "user" | "manual" => Some(ZeroTrustMode::Human),
+            "reviewer" | "subagent" | "agent" | "ai" => Some(ZeroTrustMode::Reviewer),
+            _ => None,
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        self != ZeroTrustMode::Off
+    }
+}
+
+/// What Zero Trust `Reviewer` mode does when a tool call is flagged as dangerous or uncertain (CON-252).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ZeroTrustOnDanger {
+    /// Escalate dangerous/uncertain calls to the human user with the reviewer's warning (default).
+    #[default]
+    Escalate,
+    /// Hard-deny dangerous/uncertain calls immediately without prompting the user.
+    Deny,
+}
+
+impl ZeroTrustOnDanger {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ZeroTrustOnDanger::Escalate => "escalate",
+            ZeroTrustOnDanger::Deny => "deny",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "escalate" | "ask" | "human" => Some(ZeroTrustOnDanger::Escalate),
+            "deny" | "block" | "hard-deny" | "hard_deny" => Some(ZeroTrustOnDanger::Deny),
+            _ => None,
+        }
+    }
+}
+
+/// Persisted `[session.zero_trust]` configuration (CON-252).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ZeroTrustConfig {
+    pub mode: ZeroTrustMode,
+    pub on_danger: ZeroTrustOnDanger,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reviewer_model: Option<String>,
+}
+
+impl ZeroTrustConfig {
+    pub fn is_active(&self) -> bool {
+        self.mode.is_active()
+    }
+}
+
+/// Risk level reported by a Zero Trust `ToolReviewer` (CON-252).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RiskLevel {
+    Low,
+    Medium,
+    High,
+    Critical,
+}
+
+impl RiskLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RiskLevel::Low => "low",
+            RiskLevel::Medium => "medium",
+            RiskLevel::High => "high",
+            RiskLevel::Critical => "critical",
+        }
+    }
+}
+
+/// Verdict returned by an isolated `ToolReviewer` subagent for one proposed tool call (CON-252).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewVerdict {
+    pub allow: bool,
+    pub risk: RiskLevel,
+    pub reason: String,
+}
+
+impl ReviewVerdict {
+    pub fn deny(risk: RiskLevel, reason: impl Into<String>) -> Self {
+        ReviewVerdict { allow: false, risk, reason: reason.into() }
+    }
+
+    pub fn allow(risk: RiskLevel, reason: impl Into<String>) -> Self {
+        ReviewVerdict { allow: true, risk, reason: reason.into() }
+    }
+}
+
+/// Isolated zero-tool security reviewer subagent that inspects every tool call in Zero Trust
+/// `Reviewer` mode before execution (CON-252). Must fail closed (`allow: false`) on any error.
+pub trait ToolReviewer {
+    fn review<'a>(
+        &'a self,
+        call: &'a ToolCall,
+        capabilities: &'a [Capability],
+        user_goal: &'a str,
+    ) -> BoxFuture<'a, ReviewVerdict>;
+}
+
 /// The moment a hook runs on (IF-6).
 #[derive(Debug, Clone, PartialEq)]
 pub enum HookPoint<'a> {

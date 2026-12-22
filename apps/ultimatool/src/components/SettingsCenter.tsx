@@ -240,6 +240,8 @@ export function SettingsCenter({
   const [maxTokensDraft, setMaxTokensDraft] = useState(String(settings?.policy?.max_tokens ?? 64000));
   const [maxTurnsDraft, setMaxTurnsDraft] = useState(settings?.policy?.max_turns != null ? String(settings.policy.max_turns) : "");
   const [maxCostDraft, setMaxCostDraft] = useState(settings?.policy?.max_cost_usd != null ? String(settings.policy.max_cost_usd) : "");
+  const [reviewerProviderDraft, setReviewerProviderDraft] = useState(settings?.policy?.zero_trust?.reviewer_provider ?? "");
+  const [reviewerModelDraft, setReviewerModelDraft] = useState(settings?.policy?.zero_trust?.reviewer_model ?? "");
   const [compactDraft, setCompactDraft] = useState(settings?.memory?.compact_at_tokens != null ? String(settings.memory.compact_at_tokens) : "");
   const [mapMaxNodesDraft, setMapMaxNodesDraft] = useState(String(settings?.memory?.map_max_nodes ?? 200));
   const [searchMaxLinkedDraft, setSearchMaxLinkedDraft] = useState(String(settings?.memory?.search_max_linked ?? 100));
@@ -772,13 +774,103 @@ export function SettingsCenter({
             </>
           )}
 
-          {section === "Policy" && (
+          {section === "Policy" && (() => {
+            const zt = settings?.policy?.zero_trust;
+            const ztMode = zt?.mode ?? "off";
+            const ztEnabled = ztMode !== "off";
+            const ztApprover: "human" | "reviewer" = ztMode === "human" ? "human" : "reviewer";
+            const ztOnDanger = zt?.on_danger ?? "escalate";
+            return (
             <>
               <SectionHeading
                 title="Execution Policy"
-                subtitle="Guardrails governing plan-first behavior, output token limits, and per-run caps."
+                subtitle="Guardrails governing Zero Trust tool approval, plan-first behavior, and per-run caps."
               />
               <div className="card" style={{ padding: 18 }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                  <div>
+                    <div style={{ color: "var(--text-primary)", fontSize: 13, fontWeight: 500 }}>Zero Trust Mode</div>
+                    <div style={{ color: "var(--text-muted)", fontSize: 11.5 }}>
+                      Require explicit approval on every tool call (overrides always-allow and skip-permissions).
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={ztEnabled}
+                    aria-label="Toggle Zero Trust Mode"
+                    className="v2-switch"
+                    onClick={() =>
+                      onSaveDefaults?.({
+                        zero_trust_mode: ztEnabled ? "off" : ztApprover,
+                      })
+                    }
+                  >
+                    <span className="v2-switch-thumb" />
+                  </button>
+                </div>
+                {ztEnabled && (
+                  <>
+                    <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                      <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Zero Trust Approver</span>
+                      <SelectMenu
+                        ariaLabel="Zero Trust Approver"
+                        value={ztApprover}
+                        options={[
+                          { value: "human", label: "Human — ask user on every tool call" },
+                          { value: "reviewer", label: "Security Subagent — isolated AI reviewer" },
+                        ]}
+                        minWidth={260}
+                        onChange={(nextApprover) => {
+                          onSaveDefaults?.({
+                            zero_trust_mode: nextApprover === "human" ? "human" : "reviewer",
+                          });
+                        }}
+                      />
+                    </div>
+                    {ztApprover === "reviewer" && (
+                      <>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                          <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>On Dangerous Call</span>
+                          <SelectMenu
+                            ariaLabel="On Dangerous Call"
+                            value={ztOnDanger}
+                            options={[
+                              { value: "escalate", label: "Escalate to human (recommended)" },
+                              { value: "deny", label: "Hard deny automatically" },
+                            ]}
+                            minWidth={260}
+                            onChange={(nextOnDanger) => {
+                              onSaveDefaults?.({
+                                zero_trust_on_danger: nextOnDanger === "deny" ? "deny" : "escalate",
+                              });
+                            }}
+                          />
+                        </div>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                          <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Reviewer Provider (optional)</span>
+                          <input
+                            aria-label="Reviewer Provider"
+                            placeholder="session default"
+                            value={reviewerProviderDraft}
+                            onChange={(e) => setReviewerProviderDraft(e.target.value)}
+                            style={{ width: 200 }}
+                          />
+                        </div>
+                        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
+                          <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Reviewer Model (optional)</span>
+                          <input
+                            aria-label="Reviewer Model"
+                            placeholder="provider default"
+                            value={reviewerModelDraft}
+                            onChange={(e) => setReviewerModelDraft(e.target.value)}
+                            style={{ width: 200 }}
+                          />
+                        </div>
+                      </>
+                    )}
+                  </>
+                )}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Plan First Guard</span>
                   <SelectMenu
@@ -838,6 +930,8 @@ export function SettingsCenter({
                         max_tokens: Number(maxTokensDraft) || 64000,
                         max_turns: maxTurnsDraft.trim() ? Number(maxTurnsDraft) : 0,
                         max_cost_usd: maxCostDraft.trim() ? Number(maxCostDraft) : 0,
+                        reviewer_provider: reviewerProviderDraft.trim(),
+                        reviewer_model: reviewerModelDraft.trim(),
                       })
                     }
                   >
@@ -846,7 +940,8 @@ export function SettingsCenter({
                 </div>
               </div>
             </>
-          )}
+            );
+          })()}
 
           {section === "Memory" && (
             <>

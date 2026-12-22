@@ -15,6 +15,9 @@ pub struct DefaultPolicy {
     /// When true (`permissions = "skip"` / `delegate_skip = true`), every capability is allowed
     /// without prompting (CON-190 amended, journal#3054).
     allow_all: bool,
+    /// When true (CON-252), every tool call ALWAYS returns `Decision::Ask` and `remember()` is
+    /// a no-op (no project-read, memory, `allow_all`, or `AlwaysAllow` bypass).
+    zero_trust: bool,
 }
 
 impl DefaultPolicy {
@@ -25,7 +28,14 @@ impl DefaultPolicy {
             remembered_mcp_servers: RefCell::default(),
             readable: None,
             allow_all: false,
+            zero_trust: false,
         }
+    }
+
+    /// Enables or disables Zero Trust mode (CON-252): fail-closed, every call asks, nothing remembered.
+    pub fn zero_trust(mut self, on: bool) -> Self {
+        self.zero_trust = on;
+        self
     }
 
     /// Enables or disables auto-allowing all capabilities without permission prompts.
@@ -83,6 +93,9 @@ fn mcp_server_prefix(cap: &Capability) -> Option<String> {
 
 impl Policy for DefaultPolicy {
     fn decide(&self, call: &ToolCall, capabilities: &[Capability]) -> Decision {
+        if self.zero_trust {
+            return Decision::Ask;
+        }
         if self.allow_all {
             return Decision::Allow;
         }
@@ -101,6 +114,9 @@ impl Policy for DefaultPolicy {
     }
 
     fn remember(&self, call: &ToolCall, capabilities: &[Capability], answer: Answer) {
+        if self.zero_trust {
+            return;
+        }
         if answer == Answer::AlwaysAllow {
             let mut remembered = self.remembered.borrow_mut();
             let mut mcp_servers = self.remembered_mcp_servers.borrow_mut();
@@ -157,6 +173,19 @@ mod tests {
         assert_eq!(p.decide(&call("shell"), &c), Decision::Allow);
         assert_eq!(p.decide(&call("shell"), &[Capability::Command("rm -rf /".into())]), Decision::Ask);
         assert_eq!(p.decide(&call("other"), &c), Decision::Ask);
+    }
+
+    #[test]
+    fn zero_trust_always_asks_and_never_remembers_or_skips() {
+        let p = DefaultPolicy::new("/work/app").allow_all(true).zero_trust(true);
+        let read_cap = [Capability::ReadPath("/work/app/src/a.rs".into())];
+        let mem_cap = [Capability::Memory];
+        let cmd_cap = [Capability::Command("ls".into())];
+        assert_eq!(p.decide(&call("read"), &read_cap), Decision::Ask, "zero trust overrides project reads & allow_all");
+        assert_eq!(p.decide(&call("journal_add"), &mem_cap), Decision::Ask, "zero trust overrides memory");
+        assert_eq!(p.decide(&call("shell"), &cmd_cap), Decision::Ask);
+        p.remember(&call("shell"), &cmd_cap, Answer::AlwaysAllow);
+        assert_eq!(p.decide(&call("shell"), &cmd_cap), Decision::Ask, "zero trust ignores AlwaysAllow");
     }
 
     #[test]

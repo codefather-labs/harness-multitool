@@ -91,6 +91,8 @@ pub enum DecidedBy {
     Hook,
     /// Plan mode: refused before anyone is asked.
     Mode,
+    /// Isolated Zero Trust security reviewer subagent (CON-252).
+    Reviewer,
 }
 
 /// The loop events a hook can run on (docs/tui.md, ADR 0010).

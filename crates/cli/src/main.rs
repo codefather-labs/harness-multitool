@@ -1865,6 +1865,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
             w.auth = Some(self.auth_page(w.auth.clone()));
             self.fetch_models();
@@ -1973,6 +1974,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
         self.fetch_models();
         state
@@ -2292,6 +2294,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
             if w.auth.is_none() {
                 w.auth = Some(self.auth_page(None));
@@ -2546,6 +2549,23 @@ impl Live {
             });
         }
         frontend_tui::model::ProtocolsPage { rows, status, ..Default::default() }
+    }
+
+    /// The Policy tab (CON-252): Zero Trust mode, approver, on_danger, reviewer model, plan_first.
+    fn policy_page(&self, status: String) -> frontend_tui::model::PolicyPage {
+        let session = config::load().map(|c| c.session).unwrap_or_default();
+        let zt = session.zero_trust;
+        frontend_tui::model::PolicyPage {
+            zero_trust_enabled: zt.is_active(),
+            approver: if zt.mode == harness_api::ZeroTrustMode::Human { "human".into() } else { "reviewer".into() },
+            on_danger: zt.on_danger.as_str().to_string(),
+            reviewer_provider: zt.reviewer_provider.unwrap_or_default(),
+            reviewer_model: zt.reviewer_model.unwrap_or_default(),
+            plan_first: session.plan_first.unwrap_or_else(|| "remind".into()),
+            cursor: 0,
+            editing: false,
+            status,
+        }
     }
 
     /// The Profiles tab as the profiles stand now (CON-125), with a line to say.
@@ -4281,6 +4301,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::SaveMapLimit { limit } => {
@@ -4301,6 +4322,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::SaveMcpServer { name, on } => {
@@ -4396,6 +4418,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::DownloadVoiceModel { model } => {
@@ -4448,6 +4471,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::StartVoiceTest { model, device } => {
@@ -4482,6 +4506,7 @@ impl Live {
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
             w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
+            w.policy = Some(self.policy_page(String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                     w.view_mut().transcript.push(frontend_tui::model::Item::Tips { label: "CALLBACKS".into(), lines: vec![note] });
                 }
@@ -4625,6 +4650,26 @@ impl Live {
                     };
                     w.protocols_page = Some(self.protocols_page(sid, status));
                     show_protocols(w);
+                }
+                Outgoing::SavePolicy { zero_trust_mode, zero_trust_on_danger, reviewer_provider, reviewer_model, plan_first } => {
+                    let res = config::load().and_then(|mut c| {
+                        c.session.zero_trust.mode = harness_api::ZeroTrustMode::parse(&zero_trust_mode).unwrap_or_default();
+                        c.session.zero_trust.on_danger = harness_api::ZeroTrustOnDanger::parse(&zero_trust_on_danger).unwrap_or_default();
+                        c.session.zero_trust.reviewer_provider = (!reviewer_provider.trim().is_empty()).then(|| reviewer_provider.trim().to_string());
+                        c.session.zero_trust.reviewer_model = (!reviewer_model.trim().is_empty()).then(|| reviewer_model.trim().to_string());
+                        c.session.plan_first = (!plan_first.trim().is_empty()).then(|| plan_first.trim().to_string());
+                        config::save(&c)
+                    });
+                    let status = match res {
+                        Ok(_) => format!("Saved: Zero Trust = {zero_trust_mode} ({zero_trust_on_danger}), plan_first = {plan_first}."),
+                        Err(e) => format!("Not saved: {e:#}"),
+                    };
+                    let page = self.policy_page(status);
+                    w.policy = Some(page.clone());
+                    if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
+                        let cursor = s.policy.cursor;
+                        s.policy = frontend_tui::model::PolicyPage { cursor, ..page };
+                    }
                 }
             }
         }

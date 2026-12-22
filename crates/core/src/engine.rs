@@ -11,8 +11,8 @@ use std::sync::atomic::Ordering;
 
 use harness_api::event::{DecidedBy, HookOutcome, HookPointKind};
 use harness_api::{
-    Answer, Capability, Content, Decision, Event, Frontend, HookPoint, JournalEntry, LogEntry, ModelEvent, ModelRequest, Protocol, Route, SessionState, Spent, StopReason, TaskState, ToolCall,
-    ToolContext, ToolOutput, ToolSpec,
+    Answer, Capability, Content, Decision, Event, Frontend, HookPoint, JournalEntry, LogEntry, ModelEvent, ModelRequest, Protocol, ReviewVerdict, RiskLevel, Role, Route, SessionState, Spent,
+    StopReason, TaskState, ToolCall, ToolContext, ToolOutput, ToolSpec, ZeroTrustMode, ZeroTrustOnDanger,
 };
 
 use crate::plan;
@@ -1924,6 +1924,69 @@ impl Engine {
 
     async fn approve(&self, call: &ToolCall, capabilities: &[Capability]) -> Result<(), String> {
         let decided = |allowed: bool, by: DecidedBy, reason: Option<String>| self.emit(Event::ToolDecision { id: call.id.clone(), allowed, by, reason });
+        // Zero Trust mode (CON-252): EVERY tool call must be explicitly approved either by the
+        // human user or by the isolated security reviewer subagent (no slave/policy/AlwaysAllow bypass).
+        match self.parts.zero_trust.mode {
+            ZeroTrustMode::Human => {
+                let answer = self.frontend.ask(call, capabilities).await;
+                if answer == Answer::Deny {
+                    decided(false, DecidedBy::User, Some("Zero Trust: denied by user".into()));
+                    return Err("Zero Trust: the user said no".into());
+                }
+                decided(true, DecidedBy::User, Some("Zero Trust: approved once by user".into()));
+                return Ok(());
+            }
+            ZeroTrustMode::Reviewer => {
+                let user_goal = self
+                    .state
+                    .borrow()
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .map(|m| {
+                        m.content
+                            .iter()
+                            .filter_map(|c| match c {
+                                Content::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let verdict = match &self.parts.reviewer {
+                    Some(reviewer) => reviewer.review(call, capabilities, &user_goal).await,
+                    None => ReviewVerdict::deny(
+                        RiskLevel::High,
+                        "Zero Trust reviewer is not configured (fail-closed)",
+                    ),
+                };
+                let summary = format!("[Zero Trust · {}] {}", verdict.risk.as_str(), verdict.reason);
+                if verdict.allow {
+                    decided(true, DecidedBy::Reviewer, Some(summary));
+                    return Ok(());
+                }
+                match self.parts.zero_trust.on_danger {
+                    ZeroTrustOnDanger::Deny => {
+                        decided(false, DecidedBy::Reviewer, Some(summary.clone()));
+                        return Err(summary);
+                    }
+                    ZeroTrustOnDanger::Escalate => {
+                        let mut escalated_caps = capabilities.to_vec();
+                        escalated_caps.push(Capability::Command(format!("SECURITY WARNING: {summary}")));
+                        let answer = self.frontend.ask(call, &escalated_caps).await;
+                        if answer == Answer::Deny {
+                            decided(false, DecidedBy::User, Some(summary.clone()));
+                            return Err(format!("Zero Trust escalated and user denied: {summary}"));
+                        }
+                        decided(true, DecidedBy::User, Some(format!("Escalated ({summary}) — approved once by user")));
+                        return Ok(());
+                    }
+                }
+            }
+            ZeroTrustMode::Off => {}
+        }
         // A slave has its basics from the start, so its master is asked only what matters (CON-103).
         if self.state.borrow().orchestra_role.as_deref() == Some("slave") && plan::slave_basics(capabilities, &self.root) {
             decided(true, DecidedBy::Policy, Some("what an agent of an orchestra may do by default".to_string()));
@@ -2242,5 +2305,150 @@ mod compaction_summary_tests {
         assert_eq!(cleaned, serde_json::json!({"body": "hi"}));
         let err = format_unknown_args_error("journal_add", &schema, &["id".into()]);
         assert!(err.contains("Allowed arguments:") && err.contains("body (required)"), "{err}");
+    }
+
+    #[test]
+    fn zero_trust_approve_covers_human_reviewer_allow_deny_and_escalate() {
+        use std::collections::BTreeMap;
+        use harness_api::platform::{Clock, Fs, Net, NetRequest, NetResponse, Platform, Storage};
+        use harness_api::{BoxFuture, ContextStrategy, JournalFilter, JournalRecord, MapData, MapKind, Memory, NewMapNode, PluginError, PluginResult, Policy, Router, SessionStore, ToolReviewer, TurnContext, Verification, Verifier, ZeroTrustConfig};
+
+        struct MockFrontend {
+            answer: Answer,
+            asked: RefCell<Vec<Vec<Capability>>>,
+            events: RefCell<Vec<Event>>,
+        }
+        impl Frontend for MockFrontend {
+            fn on_entry(&self, entry: &LogEntry) {
+                self.events.borrow_mut().push(entry.event.clone());
+            }
+            fn ask<'a>(&'a self, _call: &'a ToolCall, caps: &'a [Capability]) -> BoxFuture<'a, Answer> {
+                self.asked.borrow_mut().push(caps.to_vec());
+                Box::pin(std::future::ready(self.answer))
+            }
+        }
+        struct AllowAllPolicy;
+        impl Policy for AllowAllPolicy {
+            fn decide(&self, _: &ToolCall, _: &[Capability]) -> Decision { Decision::Allow }
+            fn remember(&self, _: &ToolCall, _: &[Capability], _: Answer) {}
+        }
+        struct DummyRouter;
+        impl Router for DummyRouter {
+            fn route(&self, _: &Spent) -> Result<Route, String> { Err("unused".into()) }
+        }
+        struct DummyMemory;
+        impl Memory for DummyMemory {
+            fn journal_add<'a>(&'a self, _: JournalEntry) -> BoxFuture<'a, PluginResult<JournalRecord>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+            fn journal_search<'a>(&'a self, _: &str) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn journal_list<'a>(&'a self, _: JournalFilter) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn journal_binding<'a>(&'a self, _: usize) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn journal_get<'a>(&'a self, _: u64) -> BoxFuture<'a, PluginResult<Option<JournalRecord>>> { Box::pin(std::future::ready(Ok(None))) }
+            fn journal_close<'a>(&'a self, _: u64, _: &str) -> BoxFuture<'a, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn map_list(&self) -> BoxFuture<'_, PluginResult<Vec<(u64, String)>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn map_new(&self, _: MapKind, _: &str, _: Option<&str>) -> BoxFuture<'_, PluginResult<MapData>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+            fn map_add(&self, _: u64, _: NewMapNode) -> BoxFuture<'_, PluginResult<MapData>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+            fn map_read(&self, _: u64) -> BoxFuture<'_, PluginResult<Option<MapData>>> { Box::pin(std::future::ready(Ok(None))) }
+        }
+        struct DummyContext;
+        impl ContextStrategy for DummyContext {
+            fn build<'a>(&'a self, _: &'a SessionState, _: &'a dyn Memory, _: u64) -> BoxFuture<'a, PluginResult<TurnContext>> {
+                Box::pin(std::future::ready(Ok(TurnContext { system: None, messages: vec![], compacted: None })))
+            }
+        }
+        struct DummyStore;
+        impl SessionStore for DummyStore {
+            fn append<'a>(&'a self, _: &'a str, _: &'a [LogEntry]) -> BoxFuture<'a, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn load<'a>(&'a self, _: &'a str) -> BoxFuture<'a, PluginResult<Vec<LogEntry>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn list<'a>(&'a self) -> BoxFuture<'a, PluginResult<Vec<String>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+        }
+        struct DummyVerifier;
+        impl Verifier for DummyVerifier {
+            fn verify<'a>(&'a self, _: &'a Protocol, _: &'a SessionState) -> BoxFuture<'a, PluginResult<Verification>> {
+                Box::pin(std::future::ready(Ok(Verification { pass: true, evidence: String::new() })))
+            }
+        }
+        struct DummyFs;
+        impl Fs for DummyFs {
+            fn read(&self, _: &str) -> BoxFuture<'_, PluginResult<Vec<u8>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn write(&self, _: &str, _: &[u8]) -> BoxFuture<'_, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn append(&self, _: &str, _: &[u8]) -> BoxFuture<'_, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn list(&self, _: &str) -> BoxFuture<'_, PluginResult<Vec<String>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+        }
+        struct DummyNet;
+        impl Net for DummyNet {
+            fn send(&self, _: NetRequest) -> BoxFuture<'_, PluginResult<NetResponse>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+        }
+        struct DummyStorage;
+        impl Storage for DummyStorage {
+            fn get(&self, _: &str) -> BoxFuture<'_, PluginResult<Option<Vec<u8>>>> { Box::pin(std::future::ready(Ok(None))) }
+            fn put(&self, _: &str, _: &[u8]) -> BoxFuture<'_, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+        }
+        struct DummyClock;
+        impl Clock for DummyClock {
+            fn now_ms(&self) -> u64 { 0 }
+            fn sleep(&self, _: u64) -> BoxFuture<'_, ()> { Box::pin(std::future::ready(())) }
+        }
+        struct FixedReviewer(ReviewVerdict);
+        impl ToolReviewer for FixedReviewer {
+            fn review<'a>(&'a self, _: &'a ToolCall, _: &'a [Capability], _: &'a str) -> BoxFuture<'a, ReviewVerdict> {
+                Box::pin(std::future::ready(self.0.clone()))
+            }
+        }
+
+        let make_engine = |zt: ZeroTrustConfig, rev: Option<Rc<dyn ToolReviewer>>, answer: Answer| {
+            let fe = Rc::new(MockFrontend { answer, asked: RefCell::new(vec![]), events: RefCell::new(vec![]) });
+            let parts = Parts {
+                backend: None,
+                background: None,
+                conversations: None,
+                providers: BTreeMap::new(),
+                router: Rc::new(DummyRouter),
+                tools: BTreeMap::new(),
+                policy: Rc::new(AllowAllPolicy),
+                hooks: vec![],
+                repeat_guard: true,
+                zero_trust: zt,
+                reviewer: rev,
+                memory: Rc::new(DummyMemory),
+                context: Rc::new(DummyContext),
+                store: Rc::new(DummyStore),
+                verifier: Rc::new(DummyVerifier),
+                platform: Platform { fs: Rc::new(DummyFs), process: None, net: Rc::new(DummyNet), clock: Rc::new(DummyClock), storage: Rc::new(DummyStorage) },
+            };
+            (Engine::new(parts, fe.clone(), "zt-1", "/work"), fe)
+        };
+        let poll_ready = |mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + '_>>| {
+            match fut.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(v) => v,
+                std::task::Poll::Pending => panic!("future must be ready"),
+            }
+        };
+        let call = ToolCall { id: "c1".into(), name: "shell".into(), input: serde_json::json!({"command": "rm -rf /tmp/x"}) };
+        let caps = [Capability::Command("rm -rf /tmp/x".into())];
+
+        // 1. Human mode: asks even when policy is AllowAll; Deny blocks.
+        let (e, fe) = make_engine(ZeroTrustConfig { mode: ZeroTrustMode::Human, ..Default::default() }, None, Answer::Deny);
+        assert!(poll_ready(Box::pin(e.approve(&call, &caps))).is_err());
+        assert_eq!(fe.asked.borrow().len(), 1);
+
+        // 2. Reviewer + Allow: approves with DecidedBy::Reviewer without prompting human.
+        let rev_ok = Some(Rc::new(FixedReviewer(ReviewVerdict::allow(RiskLevel::Low, "safe read"))) as Rc<dyn ToolReviewer>);
+        let (e, fe) = make_engine(ZeroTrustConfig { mode: ZeroTrustMode::Reviewer, on_danger: ZeroTrustOnDanger::Escalate, ..Default::default() }, rev_ok, Answer::Deny);
+        assert!(poll_ready(Box::pin(e.approve(&call, &caps))).is_ok());
+        assert_eq!(fe.asked.borrow().len(), 0);
+        assert!(fe.events.borrow().iter().any(|ev| matches!(ev, Event::ToolDecision { allowed: true, by: DecidedBy::Reviewer, .. })));
+
+        // 3. Reviewer + Deny on danger: hard-blocks without asking human.
+        let rev_bad = Some(Rc::new(FixedReviewer(ReviewVerdict::deny(RiskLevel::Critical, "destructive rm"))) as Rc<dyn ToolReviewer>);
+        let (e, fe) = make_engine(ZeroTrustConfig { mode: ZeroTrustMode::Reviewer, on_danger: ZeroTrustOnDanger::Deny, ..Default::default() }, rev_bad.clone(), Answer::AllowOnce);
+        assert!(poll_ready(Box::pin(e.approve(&call, &caps))).is_err());
+        assert_eq!(fe.asked.borrow().len(), 0);
+        assert!(fe.events.borrow().iter().any(|ev| matches!(ev, Event::ToolDecision { allowed: false, by: DecidedBy::Reviewer, .. })));
+
+        // 4. Reviewer + Escalate on danger: prompts human with SECURITY WARNING capability.
+        let (e, fe) = make_engine(ZeroTrustConfig { mode: ZeroTrustMode::Reviewer, on_danger: ZeroTrustOnDanger::Escalate, ..Default::default() }, rev_bad, Answer::AllowOnce);
+        assert!(poll_ready(Box::pin(e.approve(&call, &caps))).is_ok());
+        assert_eq!(fe.asked.borrow().len(), 1);
+        assert!(fe.asked.borrow()[0].iter().any(|c| matches!(c, Capability::Command(s) if s.contains("SECURITY WARNING") && s.contains("destructive rm"))));
     }
 }

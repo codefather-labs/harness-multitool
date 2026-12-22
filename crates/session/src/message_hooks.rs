@@ -799,6 +799,8 @@ mod tests {
                 router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
                 hooks: vec![Rc::new(MessageHooks::new(places.clone(), proto_places.clone()))],
                 repeat_guard: true,
+                zero_trust: ZeroTrustConfig::default(),
+                reviewer: None,
                 memory: Rc::new(harness_context_default::NoMemory),
                 platform,
             }
@@ -937,6 +939,8 @@ mod tests {
             router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
             hooks: vec![docs_hook],
             repeat_guard: true,
+            zero_trust: ZeroTrustConfig::default(),
+            reviewer: None,
             memory,
             platform,
         };
@@ -1023,6 +1027,8 @@ mod tests {
             router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
             hooks: vec![Rc::new(ContextAndPostToolHook(post_tool_seen.clone()))],
             repeat_guard: true,
+            zero_trust: ZeroTrustConfig::default(),
+            reviewer: None,
             memory: Rc::new(harness_context_default::NoMemory),
             platform,
         };

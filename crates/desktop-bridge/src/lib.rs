@@ -2365,6 +2365,14 @@ pub struct SettingsDefaultsPatch {
     pub mcp_toggle: Option<(String, bool)>,
     #[serde(default)]
     pub hooks_off: Option<Vec<String>>,
+    #[serde(default)]
+    pub zero_trust_mode: Option<String>,
+    #[serde(default)]
+    pub zero_trust_on_danger: Option<String>,
+    #[serde(default)]
+    pub reviewer_provider: Option<String>,
+    #[serde(default)]
+    pub reviewer_model: Option<String>,
 }
 
 /// Lists every prompt file & dynamic augmentation for the active project (CON-234 / journal#3035).
@@ -2440,6 +2448,46 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     }
     if let Some(pf) = patch.plan_first.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         target.insert("plan_first".to_string(), toml::Value::String(pf.to_string()));
+    }
+    if patch.zero_trust_mode.is_some()
+        || patch.zero_trust_on_danger.is_some()
+        || patch.reviewer_provider.is_some()
+        || patch.reviewer_model.is_some()
+    {
+        let zt_tbl = target
+            .entry("zero_trust".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if let toml::Value::Table(zt) = zt_tbl {
+            if let Some(mode) = patch.zero_trust_mode.as_deref().map(str::trim) {
+                let norm = match mode.to_ascii_lowercase().as_str() {
+                    "human" => "human",
+                    "reviewer" | "subagent" => "reviewer",
+                    _ => "off",
+                };
+                zt.insert("mode".to_string(), toml::Value::String(norm.to_string()));
+            }
+            if let Some(od) = patch.zero_trust_on_danger.as_deref().map(str::trim) {
+                let norm = match od.to_ascii_lowercase().as_str() {
+                    "deny" => "deny",
+                    _ => "escalate",
+                };
+                zt.insert("on_danger".to_string(), toml::Value::String(norm.to_string()));
+            }
+            if let Some(rp) = patch.reviewer_provider.as_deref().map(str::trim) {
+                if rp.is_empty() {
+                    zt.remove("reviewer_provider");
+                } else {
+                    zt.insert("reviewer_provider".to_string(), toml::Value::String(rp.to_string()));
+                }
+            }
+            if let Some(rm) = patch.reviewer_model.as_deref().map(str::trim) {
+                if rm.is_empty() {
+                    zt.remove("reviewer_model");
+                } else {
+                    zt.insert("reviewer_model".to_string(), toml::Value::String(rm.to_string()));
+                }
+            }
+        }
     }
     if let Some(url) = patch.ollama_url.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         target.insert("ollama_url".to_string(), toml::Value::String(url.to_string()));
@@ -4068,6 +4116,19 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "max_tokens": settings.max_tokens,
             "max_turns": settings.max_turns,
             "max_cost_usd": settings.max_cost_usd,
+            "zero_trust": {
+                "mode": match settings.zero_trust.mode {
+                    harness_api::ZeroTrustMode::Off => "off",
+                    harness_api::ZeroTrustMode::Human => "human",
+                    harness_api::ZeroTrustMode::Reviewer => "reviewer",
+                },
+                "on_danger": match settings.zero_trust.on_danger {
+                    harness_api::ZeroTrustOnDanger::Escalate => "escalate",
+                    harness_api::ZeroTrustOnDanger::Deny => "deny",
+                },
+                "reviewer_provider": settings.zero_trust.reviewer_provider,
+                "reviewer_model": settings.zero_trust.reviewer_model,
+            },
         },
         "memory": {
             "compact_at_tokens": settings.compact_at_tokens,
@@ -5910,6 +5971,41 @@ mod tests {
         let sess2 = parsed2["session"].as_table().unwrap();
         assert_eq!(sess2["delegate_skip"].as_bool(), Some(true));
         assert_eq!(sess2["providers"]["ollama"]["permissions"].as_str(), Some("skip"));
+
+        // CON-252: Zero Trust settings persist under `[session.zero_trust]` and clear empty reviewer overrides.
+        save_settings_defaults_at(
+            &cfg,
+            &SettingsDefaultsPatch {
+                zero_trust_mode: Some("reviewer".into()),
+                zero_trust_on_danger: Some("deny".into()),
+                reviewer_provider: Some("anthropic".into()),
+                reviewer_model: Some("claude-haiku-4-5".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let parsed3: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let zt = parsed3["session"]["zero_trust"].as_table().expect("zero_trust table");
+        assert_eq!(zt["mode"].as_str(), Some("reviewer"));
+        assert_eq!(zt["on_danger"].as_str(), Some("deny"));
+        assert_eq!(zt["reviewer_provider"].as_str(), Some("anthropic"));
+        assert_eq!(zt["reviewer_model"].as_str(), Some("claude-haiku-4-5"));
+
+        save_settings_defaults_at(
+            &cfg,
+            &SettingsDefaultsPatch {
+                zero_trust_mode: Some("off".into()),
+                reviewer_provider: Some(String::new()),
+                reviewer_model: Some(String::new()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let parsed4: toml::Table = toml::from_str(&std::fs::read_to_string(&cfg).unwrap()).unwrap();
+        let zt4 = parsed4["session"]["zero_trust"].as_table().expect("zero_trust table");
+        assert_eq!(zt4["mode"].as_str(), Some("off"));
+        assert!(!zt4.contains_key("reviewer_provider"));
+        assert!(!zt4.contains_key("reviewer_model"));
     }
 
     #[test]

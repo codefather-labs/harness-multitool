@@ -675,6 +675,49 @@ fn command(w: &mut Workspace, cmd: &str) {
                 w.view_mut().transcript.push(Item::Tips { label: "MONITORS".into(), lines: vec!["Daemon-hosted monitors are listed in a live window.".to_string()] });
             }
         }
+        "zerotrust" | "zt" => {
+            let mut parts = arg.split_whitespace();
+            let first = parts.next();
+            let second = parts.next();
+            let cur = w.policy.clone().unwrap_or_default();
+            match first {
+                None => {
+                    w.view_mut().transcript.push(Item::Tips {
+                        label: "ZERO TRUST".into(),
+                        lines: vec![
+                            format!("Mode: {} (on danger: {})", cur.zero_trust_mode(), cur.on_danger),
+                            "Usage: /zerotrust off | human | reviewer [escalate|deny]".into(),
+                        ],
+                    });
+                }
+                Some(m) => {
+                    let Some(mode) = harness_api::ZeroTrustMode::parse(m) else {
+                        w.view_mut().transcript.push(Item::Tips {
+                            label: "ZERO TRUST".into(),
+                            lines: vec![format!("Unknown mode {m:?}. Use: off | human | reviewer")],
+                        });
+                        return;
+                    };
+                    let on_danger = second
+                        .and_then(harness_api::ZeroTrustOnDanger::parse)
+                        .map(|d| d.as_str().to_string())
+                        .unwrap_or(cur.on_danger.clone());
+                    if w.live {
+                        w.outbox.push(Outgoing::SavePolicy {
+                            zero_trust_mode: mode.as_str().to_string(),
+                            zero_trust_on_danger: on_danger.clone(),
+                            reviewer_provider: cur.reviewer_provider.clone(),
+                            reviewer_model: cur.reviewer_model.clone(),
+                            plan_first: cur.plan_first.clone(),
+                        });
+                    }
+                    w.view_mut().transcript.push(Item::Tips {
+                        label: "ZERO TRUST".into(),
+                        lines: vec![format!("Zero Trust set to {} (on danger: {on_danger}).", mode.as_str())],
+                    });
+                }
+            }
+        }
         "skills" => {
             // ADR 0030: the harness's own skills, as an agent's skill_list sees them.
             let lines = match &w.skills {

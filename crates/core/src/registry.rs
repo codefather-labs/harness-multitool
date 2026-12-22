@@ -6,7 +6,7 @@ use std::fmt;
 use std::rc::Rc;
 
 use harness_api::platform::Platform;
-use harness_api::{Auth, ContextStrategy, Frontend, Hook, Memory, Policy, Provider, Router, SessionStore, Tool, Verifier};
+use harness_api::{Auth, ContextStrategy, Frontend, Hook, Memory, Policy, Provider, Router, SessionStore, Tool, ToolReviewer, Verifier, ZeroTrustConfig};
 use serde_json::Value;
 
 /// Which implementation of each interface a session uses.
@@ -91,6 +91,10 @@ pub struct Parts {
     pub hooks: Vec<Rc<dyn Hook>>,
     /// Whether the built-in `repeat-guard` failure detector is enabled (CON-234 amended).
     pub repeat_guard: bool,
+    /// Zero Trust approval configuration (CON-252).
+    pub zero_trust: ZeroTrustConfig,
+    /// Isolated security reviewer subagent used when `zero_trust.mode == ZeroTrustMode::Reviewer` (CON-252).
+    pub reviewer: Option<Rc<dyn ToolReviewer>>,
     pub memory: Rc<dyn Memory>,
     pub context: Rc<dyn ContextStrategy>,
     pub store: Rc<dyn SessionStore>,
@@ -198,6 +202,8 @@ impl Registry {
             policy: self.policies.build(&selection.policy, &cx("policy", &selection.policy))?,
             hooks,
             repeat_guard: true,
+            zero_trust: ZeroTrustConfig::default(),
+            reviewer: None,
             memory,
             context: self.contexts.build(&selection.context, &cx("context", &selection.context))?,
             store: self.stores.build(&selection.store, &cx("store", &selection.store))?,

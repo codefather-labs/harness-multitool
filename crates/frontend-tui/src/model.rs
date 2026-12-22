@@ -131,6 +131,8 @@ pub struct Workspace {
     pub protocols: Option<Vec<(String, String, String)>>,
     /// The Protocols settings page (CON-242 amended): boolean hook/protocol list + Add/Edit/Delete.
     pub protocols_page: Option<ProtocolsPage>,
+    /// The Policy settings page (CON-252): Zero Trust toggle, approver, on_danger, reviewer model.
+    pub policy: Option<PolicyPage>,
     /// The profiles, as the running harness reads them (CON-125).
     pub profiles: Option<ProfilesPage>,
     /// The sign-in state as the running harness knows it.
@@ -285,6 +287,8 @@ pub enum Outgoing {
     ProtocolHookSave { original_name: Option<String>, original_scope: Option<String>, name: String, event: String, scope: String, matcher: String, text: String },
     /// Settings > Protocols: detach/delete a hook from its scope (CON-242 amended).
     ProtocolHookDelete { name: String, scope: String },
+    /// Settings > Policy / `/zerotrust` saved (CON-252).
+    SavePolicy { zero_trust_mode: String, zero_trust_on_danger: String, reviewer_provider: String, reviewer_model: String, plan_first: String },
 }
 
 /// A press on a map, until the release: where it started, what it started on.
@@ -390,6 +394,7 @@ pub struct SettingsView {
     pub voice: VoicePage,
     pub memory: MemoryPage,
     pub tools: ToolsPage,
+    pub policy: PolicyPage,
     pub journal: JournalPage,
     pub games: GamesPage,
     pub pipelines: PipelinesPage,
@@ -606,7 +611,7 @@ pub struct ProviderOption {
 
 impl Workspace {
     pub fn one(view: SessionView, title: &str) -> Workspace {
-        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, team: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, protocols: None, protocols_page: None, profiles: None }
+        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, team: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, protocols: None, protocols_page: None, policy: None, profiles: None }
     }
 
     pub fn view(&self) -> &SessionView {
@@ -1676,6 +1681,52 @@ pub struct ProtocolsPage {
     /// Focused button beside the list: 0 Add, 1 Edit, 2 Delete, 3 Toggle.
     pub button: Option<usize>,
     pub status: String,
+}
+
+/// The settings' Policy tab (CON-252): boolean Zero Trust toggle, approver (`human` / `reviewer`),
+/// danger handling (`escalate` / `deny`), reviewer provider/model, and `plan_first`.
+#[derive(Debug, Clone)]
+pub struct PolicyPage {
+    pub zero_trust_enabled: bool,
+    /// `"human"` or `"reviewer"` (used when `zero_trust_enabled == true`).
+    pub approver: String,
+    /// `"escalate"` or `"deny"` (used when `approver == "reviewer"`).
+    pub on_danger: String,
+    pub reviewer_provider: String,
+    pub reviewer_model: String,
+    /// `"remind"` | `"enforce"` | `"off"`.
+    pub plan_first: String,
+    pub cursor: usize,
+    pub editing: bool,
+    pub status: String,
+}
+
+impl Default for PolicyPage {
+    fn default() -> Self {
+        PolicyPage {
+            zero_trust_enabled: false,
+            approver: "reviewer".into(),
+            on_danger: "escalate".into(),
+            reviewer_provider: String::new(),
+            reviewer_model: String::new(),
+            plan_first: "remind".into(),
+            cursor: 0,
+            editing: false,
+            status: String::new(),
+        }
+    }
+}
+
+impl PolicyPage {
+    pub fn zero_trust_mode(&self) -> &'static str {
+        if !self.zero_trust_enabled {
+            "off"
+        } else if self.approver == "human" {
+            "human"
+        } else {
+            "reviewer"
+        }
+    }
 }
 
 /// The settings' Telegram page. A saved token is never here, only whether there is one.

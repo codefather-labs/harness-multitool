@@ -602,6 +602,12 @@ export interface SettingsSnapshot {
     max_tokens?: number;
     max_turns?: number | null;
     max_cost_usd?: number | null;
+    zero_trust?: {
+      mode?: "off" | "human" | "reviewer";
+      on_danger?: "escalate" | "deny";
+      reviewer_provider?: string | null;
+      reviewer_model?: string | null;
+    };
   };
   memory?: {
     compact_at_tokens?: number | null;
@@ -673,6 +679,10 @@ export interface SettingsDefaultsPatch {
   search_max_linked?: number;
   mcp_toggle?: [string, boolean];
   hooks_off?: string[];
+  zero_trust_mode?: "off" | "human" | "reviewer";
+  zero_trust_on_danger?: "escalate" | "deny";
+  reviewer_provider?: string;
+  reviewer_model?: string;
 }
 
 export interface ProjectCallbackInfo {

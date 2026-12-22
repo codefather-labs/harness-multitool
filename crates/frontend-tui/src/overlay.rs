@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::input::{Key, Outcome};
-use crate::model::{AGY_PROVIDER, AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, OPENCODE_PROVIDER, PLAN_PROVIDER, PROTOCOL_HOOK_EVENTS, PROTOCOL_HOOK_SCOPES, ProfilesMode, ProfilesPage, ProtocolDraft, ProtocolsMode, ProtocolsPage, Toast};
+use crate::model::{AGY_PROVIDER, AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, OPENCODE_PROVIDER, PLAN_PROVIDER, PROTOCOL_HOOK_EVENTS, PROTOCOL_HOOK_SCOPES, PolicyPage, ProfilesMode, ProfilesPage, ProtocolDraft, ProtocolsMode, ProtocolsPage, Toast};
 use crate::model::{
     Item, Overlay, PermissionView, ProviderOption, Role, SettingsPane, SettingsView, Tone, ToolBody, ToolCall, ToolIcon, ToolState, Workspace, Outgoing, CallbacksPage, StandardRow, CustomRow, ConditionRow, ProjectCallbackRow,
 };
@@ -114,6 +114,9 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     }
     if let Some(page) = &w.protocols_page {
         s.protocols = page.clone();
+    }
+    if let Some(page) = &w.policy {
+        s.policy = page.clone();
     }
     // Settings > Team only where the daemon has members and this window may change them (CON-225).
     if let Some(page) = &w.team {
@@ -249,6 +252,7 @@ pub fn sample_settings() -> SettingsView {
         voice: Default::default(),
         memory: MemoryPage { map_max_nodes: 200, search_max_linked: 100, ..Default::default() },
         tools: crate::model::ToolsPage::default(),
+        policy: PolicyPage::default(),
         journal: Default::default(),
         games: crate::model::GamesPage { texas_holdem: true, ..Default::default() },
         pipelines: crate::model::PipelinesPage { keep_days: 30, ..Default::default() },
@@ -971,6 +975,148 @@ fn protocols_key(p: &mut ProtocolsPage, k: Key, outbox: &mut Vec<Outgoing>) {
                     text: row.text.clone(),
                 });
             }
+        }
+        _ => {}
+    }
+}
+
+/// The settings section of tool-approval & Zero Trust policies (CON-252).
+pub const POLICY_SECTION: &str = "Policy";
+
+fn policy_visible_rows(p: &PolicyPage) -> Vec<usize> {
+    // 0: Zero Trust boolean, 1: Approver, 2: On danger, 3: Reviewer provider, 4: Reviewer model, 5: Plan first
+    if !p.zero_trust_enabled {
+        vec![0, 5]
+    } else if p.approver == "human" {
+        vec![0, 1, 5]
+    } else {
+        vec![0, 1, 2, 3, 4, 5]
+    }
+}
+
+fn policy_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color) {
+    let p = &s.policy;
+    let focus = s.focus == SettingsPane::Page;
+    let muted = Style::default().fg(t.text_muted);
+    let strong = Style::default().fg(t.text);
+    text(f, r.x, r.y, r.width, vec![Span::styled("Tool approval & Zero Trust security gate (CON-252).", muted)], bg);
+    let visible = policy_visible_rows(p);
+    let mut y = r.y + 2;
+    for (vis_idx, &row_id) in visible.iter().enumerate() {
+        if y >= r.y + r.height {
+            break;
+        }
+        let under = focus && p.cursor == vis_idx;
+        let row_bg = if under { t.surface_raised } else { bg };
+        let cur = if under && p.editing { "█" } else { "" };
+        let spans = match row_id {
+            0 => vec![
+                Span::styled(format!("{:<22}", "Zero Trust mode"), strong),
+                Span::styled(if p.zero_trust_enabled { "[x]" } else { "[ ]" }, Style::default().fg(if p.zero_trust_enabled { t.success } else { t.text_muted })),
+                Span::styled(
+                    if p.zero_trust_enabled { "  Every tool call requires explicit approval" } else { "  Off (standard project policy)" },
+                    if p.zero_trust_enabled { strong } else { muted },
+                ),
+            ],
+            1 => {
+                let label = if p.approver == "human" { "Human (every call)" } else { "Security Subagent (isolated)" };
+                vec![
+                    Span::styled(format!("{:<22}", "Approver"), strong),
+                    Span::styled(format!("[ ◂ {label} ▸ ]"), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+                ]
+            }
+            2 => {
+                let label = if p.on_danger == "deny" { "Hard deny" } else { "Escalate to human" };
+                vec![
+                    Span::styled(format!("{:<22}", "On dangerous call"), strong),
+                    Span::styled(format!("[ ◂ {label} ▸ ]"), Style::default().fg(t.accent).add_modifier(Modifier::BOLD)),
+                ]
+            }
+            3 => {
+                let val = if p.reviewer_provider.is_empty() && !(under && p.editing) {
+                    "(active provider)".to_string()
+                } else {
+                    format!("{}{cur}", p.reviewer_provider)
+                };
+                vec![Span::styled(format!("{:<22}", "Reviewer provider"), strong), Span::styled(val, if under { strong.add_modifier(Modifier::BOLD) } else { muted })]
+            }
+            4 => {
+                let val = if p.reviewer_model.is_empty() && !(under && p.editing) {
+                    "(active model)".to_string()
+                } else {
+                    format!("{}{cur}", p.reviewer_model)
+                };
+                vec![Span::styled(format!("{:<22}", "Reviewer model"), strong), Span::styled(val, if under { strong.add_modifier(Modifier::BOLD) } else { muted })]
+            }
+            _ => vec![
+                Span::styled(format!("{:<22}", "Plan before edits"), strong),
+                Span::styled(format!("[ ◂ {} ▸ ]", p.plan_first), strong),
+            ],
+        };
+        text(f, r.x, y, r.width, spans, row_bg);
+        y += 1;
+    }
+    if y + 1 < r.y + r.height {
+        text(f, r.x, y + 1, r.width, vec![Span::styled("Space/Enter toggle or edit · ←→ cycle · Ctrl+S save", muted)], bg);
+    }
+    if !p.status.is_empty() && y + 3 < r.y + r.height {
+        text(f, r.x, y + 3, r.width, vec![Span::styled(p.status.clone(), strong)], bg);
+    }
+}
+
+fn policy_key(p: &mut PolicyPage, k: Key, outbox: &mut Vec<Outgoing>) {
+    let visible = policy_visible_rows(p);
+    if p.cursor >= visible.len() {
+        p.cursor = visible.len().saturating_sub(1);
+    }
+    let row_id = visible.get(p.cursor).copied().unwrap_or(0);
+    if p.editing {
+        match k {
+            Key::Esc | Key::Enter => p.editing = false,
+            Key::Backspace => match row_id {
+                3 => { p.reviewer_provider.pop(); }
+                4 => { p.reviewer_model.pop(); }
+                _ => {}
+            },
+            Key::Char(c) => match row_id {
+                3 => p.reviewer_provider.push(c),
+                4 => p.reviewer_model.push(c),
+                _ => {}
+            },
+            _ => {}
+        }
+        return;
+    }
+    match k {
+        Key::Up => p.cursor = p.cursor.saturating_sub(1),
+        Key::Down => p.cursor = (p.cursor + 1).min(visible.len().saturating_sub(1)),
+        Key::Char(' ') | Key::Enter | Key::Right => match row_id {
+            0 => {
+                p.zero_trust_enabled = !p.zero_trust_enabled;
+                let nv = policy_visible_rows(p);
+                p.cursor = p.cursor.min(nv.len().saturating_sub(1));
+            }
+            1 => p.approver = if p.approver == "human" { "reviewer".into() } else { "human".into() },
+            2 => p.on_danger = if p.on_danger == "deny" { "escalate".into() } else { "deny".into() },
+            3 | 4 if !matches!(k, Key::Right) => p.editing = true,
+            5 => {
+                p.plan_first = match p.plan_first.as_str() {
+                    "remind" => "enforce".into(),
+                    "enforce" => "off".into(),
+                    _ => "remind".into(),
+                };
+            }
+            _ => {}
+        },
+        Key::Ctrl('s') => {
+            p.status = "Saved.".to_string();
+            outbox.push(Outgoing::SavePolicy {
+                zero_trust_mode: p.zero_trust_mode().to_string(),
+                zero_trust_on_danger: p.on_danger.clone(),
+                reviewer_provider: p.reviewer_provider.trim().to_string(),
+                reviewer_model: p.reviewer_model.trim().to_string(),
+                plan_first: p.plan_first.clone(),
+            });
         }
         _ => {}
     }
@@ -2155,6 +2301,8 @@ fn settings(f: &mut Frame, area: Rect, s: &SettingsView, t: &Theme, out: &mut Dr
         behaviour_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == PROTOCOLS_SECTION {
         protocols_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg, out);
+    } else if name == POLICY_SECTION {
+        policy_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == JOURNAL_SECTION {
         journal_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == PROFILES_SECTION {
@@ -3003,6 +3151,14 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             } else {
                 profiles_key(&mut s.profiles, k, &mut w.outbox);
                 open_provider_if_asked(s);
+            }
+        }
+        // The Policy tab (CON-252): Zero Trust boolean toggle, approver, on_danger, reviewer model.
+        Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == POLICY_SECTION) && (s.focus == SettingsPane::Page || matches!(k, Key::Ctrl('s'))) && (!matches!(k, Key::Esc) || s.policy.editing) => {
+            if matches!(k, Key::Tab | Key::Left) && !s.policy.editing {
+                s.focus = SettingsPane::Sections;
+            } else {
+                policy_key(&mut s.policy, k, &mut w.outbox);
             }
         }
         // The Protocols tab (CON-242 amended): Esc leaves Editing/Deleting before closing Settings.
@@ -5696,5 +5852,46 @@ mod tests {
         assert_eq!(page(&w).protocols.mode, ProtocolsMode::Deleting);
         let _ = key(&mut w, Key::Char('y'));
         assert!(matches!(w.outbox.last(), Some(Outgoing::ProtocolHookDelete { name, scope }) if name == "facts-first" && scope == "session"));
+    }
+
+    #[test]
+    fn policy_page_toggles_zero_trust_approver_on_danger_and_saves() {
+        let mut w = on_provider_page();
+        w.live = true;
+        w.overlay = None;
+        w.policy = Some(PolicyPage::default());
+        let mut s = settings_for(&w);
+        s.section = s.sections.iter().position(|n| n == POLICY_SECTION).expect("Policy section");
+        s.focus = SettingsPane::Page;
+        w.overlay = Some(Overlay::Settings(s));
+
+        // Initially Zero Trust is off -> toggle ON with Space.
+        let _ = key(&mut w, Key::Char(' '));
+        assert!(page(&w).policy.zero_trust_enabled);
+        assert_eq!(page(&w).policy.zero_trust_mode(), "reviewer");
+
+        // Move to On danger (cursor 2) and cycle to Hard deny.
+        let _ = key(&mut w, Key::Down);
+        let _ = key(&mut w, Key::Down);
+        let _ = key(&mut w, Key::Char(' '));
+        assert_eq!(page(&w).policy.on_danger, "deny");
+
+        // Render and verify Zero Trust UI text.
+        let backend = ratatui::backend::TestBackend::new(110, 20);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::builtin("dark").unwrap();
+        let s_draw = page(&w).clone();
+        terminal.draw(|f| policy_page(f, f.area(), &s_draw, &theme, Color::Reset)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..20).map(|y| (0..110).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("Zero Trust mode") && screen.contains("Security Subagent") && screen.contains("Hard deny"), "{screen}");
+
+        // Save emits Outgoing::SavePolicy.
+        let _ = key(&mut w, Key::Ctrl('s'));
+        assert!(matches!(
+            w.outbox.last(),
+            Some(Outgoing::SavePolicy { zero_trust_mode, zero_trust_on_danger, .. })
+                if zero_trust_mode == "reviewer" && zero_trust_on_danger == "deny"
+        ));
     }
 }

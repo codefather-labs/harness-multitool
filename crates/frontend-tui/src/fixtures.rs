@@ -651,6 +651,7 @@ pub fn session_tabs() -> AppState {
         skills: None,
         protocols: None,
         protocols_page: None,
+        policy: None,
         profiles: None,
         auth: None,
     };

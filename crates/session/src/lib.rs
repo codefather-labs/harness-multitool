@@ -20,6 +20,7 @@ pub mod mcp;
 pub mod message_hooks;
 pub mod skills;
 pub mod protocols;
+pub mod reviewer;
 
 pub mod remote;
 pub mod rooms;
@@ -198,6 +199,9 @@ pub struct Settings {
     /// Session-wide skip-permissions flag (CON-190 amended, journal#3054).
     #[serde(default)]
     pub delegate_skip: bool,
+    /// Zero Trust tool approval configuration (CON-252): `off` | `human` | `reviewer`.
+    #[serde(default)]
+    pub zero_trust: harness_api::ZeroTrustConfig,
 }
 
 impl Default for Settings {
@@ -221,6 +225,7 @@ impl Default for Settings {
             hooks_off: Vec::new(),
             prompt_load: PromptLoad::default(),
             delegate_skip: false,
+            zero_trust: harness_api::ZeroTrustConfig::default(),
         }
     }
 }
@@ -252,7 +257,11 @@ impl Settings {
 
     /// Whether the active own-loop provider skips permission prompts (`[providers.<active>].permissions == "skip"`
     /// or `delegate_skip == true` unless explicitly overridden to `"ask"` / `"prompt"`, CON-190 amended, journal#3054).
+    /// Always `false` when Zero Trust mode is active (CON-252).
     pub fn skip_permissions(&self) -> bool {
+        if self.zero_trust.is_active() {
+            return false;
+        }
         if let Some(perm) = self.providers.get(&self.provider).and_then(|p| p.get("permissions")) {
             if perm == "skip" || perm == &Value::Bool(true) {
                 return true;
@@ -304,10 +313,18 @@ impl Settings {
                 hooks.push(name.to_string());
             }
         }
+        let mut providers = if self.runs_delegate() { Vec::new() } else { vec![self.provider.clone()] };
+        if self.zero_trust.mode == harness_api::ZeroTrustMode::Reviewer
+            && let Some(rp) = self.zero_trust.reviewer_provider.as_deref().map(str::trim).filter(|s| !s.is_empty())
+            && !self.providers.get(rp).is_some_and(is_delegate_row)
+            && !providers.iter().any(|p| p == rp)
+        {
+            providers.push(rp.to_string());
+        }
         Selection {
             auth: "api-key".into(),
             // A delegate is no provider: the engine hands its turns over (IF-17).
-            providers: if self.runs_delegate() { Vec::new() } else { vec![self.provider.clone()] },
+            providers,
             router: "one-model".into(),
             // A plan's model takes the whole set of the journal's tools; a small local one need not.
             tools: self.tools.iter().map(String::as_str).chain(if self.on_large_model() { harness_tools_memory::MORE.as_slice() } else { &[] }.iter().copied()).map(String::from).collect(),
@@ -603,6 +620,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     let (root_a, root_b, root_c) = (root.to_string(), root.to_string(), root.to_string());
     let delegate_session = settings.runs_delegate();
     let skip_permissions = settings.skip_permissions();
+    let zero_trust_active = settings.zero_trust.is_active();
     let context_budget = settings.compact_at_tokens.unwrap_or(settings.context_window() * 7 / 10);
     let sessions_dir = sessions_dir(data_dir, root);
     let (root_d, data_d) = (root.to_string(), std::path::PathBuf::from(data_dir));
@@ -616,7 +634,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
         .tool("shell", |_| Ok(Rc::new(harness_tools_builtin::Shell::default())))
         .tool("search", |_| Ok(Rc::new(harness_tools_builtin::Search)))
         .tool("fetch", |_| Ok(Rc::new(harness_tools_builtin::Fetch)))
-        .policy("default", move |_| Ok(Rc::new(harness_policy_default::DefaultPolicy::new(&root_a).may_read(&spec_read).allow_all(skip_permissions))))
+        .policy("default", move |_| Ok(Rc::new(harness_policy_default::DefaultPolicy::new(&root_a).may_read(&spec_read).allow_all(skip_permissions).zero_trust(zero_trust_active))))
         .memory("none", |_| Ok(Rc::new(harness_context_default::NoMemory)))
         .memory("journal", move |_| {
             // CON-20: the daemon owns the store. With none running (a debug run, a test) the
@@ -1287,6 +1305,26 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         registry.tool("shell", move |_| Ok(Rc::new(harness_tools_builtin::Shell { background: shell_background.clone() })));
         let mut parts = registry.resolve(&selection, platform).map_err(|e| e.to_string())?;
         parts.repeat_guard = settings.hook_enabled("repeat-guard");
+        parts.zero_trust = settings.zero_trust.clone();
+        if settings.zero_trust.mode == harness_api::ZeroTrustMode::Reviewer {
+            let rev_provider = settings
+                .zero_trust
+                .reviewer_provider
+                .as_deref()
+                .and_then(|p| parts.providers.get(p).cloned())
+                .or_else(|| parts.providers.get(&settings.provider).cloned())
+                .or_else(|| parts.providers.values().next().cloned());
+            if let Some(prov) = rev_provider {
+                let rev_model = settings
+                    .zero_trust
+                    .reviewer_model
+                    .as_deref()
+                    .filter(|m| !m.trim().is_empty())
+                    .unwrap_or(&settings.model)
+                    .to_string();
+                parts.reviewer = Some(Rc::new(reviewer::ProviderReviewer::new(prov, rev_model, root.clone())));
+            }
+        }
         parts.background = background.map(|b| b as Rc<dyn harness_api::BackgroundWatch>);
         if settings.runs_delegate() {
             // The harness's own tools go with it, whichever way the row runs.
@@ -1297,9 +1335,14 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             let mut settings = settings.clone();
             if host.window.is_some()
                 && let Some(row) = settings.providers.get_mut(&settings.provider).and_then(|row| row.as_object_mut())
-                && !row.contains_key("permission_prompt_tool")
             {
-                row.insert("permission_prompt_tool".to_string(), json!(host_tools::PROMPT_TOOL));
+                if !row.contains_key("permission_prompt_tool") {
+                    row.insert("permission_prompt_tool".to_string(), json!(host_tools::PROMPT_TOOL));
+                }
+                // Zero Trust (CON-252) forbids permission bypass on delegate adapters.
+                if settings.zero_trust.is_active() {
+                    row.insert("permissions".to_string(), json!("ask"));
+                }
             }
             let permission_gate: Option<harness_backend_agy::PermissionGate> = host.window.as_ref().and_then(|window| {
                 let client = harness_daemon::client::Client::find(&data_dir)?;
@@ -2763,5 +2806,27 @@ command = "echo project-hook-context"
         assert!(encoded.contains("hooks_off"), "{encoded}");
         let decoded: Settings = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.hooks_off, s.hooks_off);
+    }
+
+    #[test]
+    fn zero_trust_settings_round_trip_and_disables_skip_permissions() {
+        let mut s = Settings {
+            provider: "ollama".into(),
+            delegate_skip: true,
+            ..Default::default()
+        };
+        assert!(s.skip_permissions());
+        s.zero_trust = harness_api::ZeroTrustConfig {
+            mode: harness_api::ZeroTrustMode::Reviewer,
+            on_danger: harness_api::ZeroTrustOnDanger::Deny,
+            reviewer_provider: Some("anthropic".into()),
+            reviewer_model: Some("claude-haiku-4-5".into()),
+        };
+        assert!(!s.skip_permissions(), "Zero Trust must override delegate_skip");
+        let sel = s.selection();
+        assert!(sel.providers.iter().any(|p| p == "anthropic"), "reviewer provider included in selection: {:?}", sel.providers);
+        let encoded = toml::to_string(&s).unwrap();
+        let decoded: Settings = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.zero_trust, s.zero_trust);
     }
 }
