@@ -18,6 +18,30 @@ const MAX_TEXT: usize = 4096;
 /// The longest flood-control wait a send sits through; more than this is an error for the agent.
 const MAX_SEND_WAIT_S: u64 = 30;
 const ERROR_WAIT: Duration = Duration::from_secs(5);
+/// Interval at which a configured Peer that temporarily promoted to Master (with no attached slaves)
+/// probes its configured `hub_url` to fail back cleanly once the primary Master returns (CON-241 amended).
+const SPLIT_BRAIN_PROBE_INTERVAL: Duration = Duration::from_secs(30);
+/// Number of cold-start `probe_hub` attempts a configured Peer makes before auto-promoting to Master.
+const COLD_START_PROBE_RETRIES: u32 = 2;
+/// Pause between cold-start `probe_hub` attempts so a transient LAN hiccup does not cause split-brain.
+const COLD_START_PROBE_PAUSE: Duration = Duration::from_millis(500);
+
+/// Resolves a split-brain target when a node in `ActiveRole::Master` encounters HTTP 409 Conflict
+/// (another poller on the same bot token) or runs a periodic configured-hub recovery probe (CON-241 amended).
+///
+/// A configured Peer (`is_configured_peer && !force_master`) yields to the first reachable Master Hub
+/// in `known_urls` (configured `hub_url` is first). A configured Hub or forced Master returns `None`.
+pub(crate) fn resolve_split_brain_target(
+    is_configured_peer: bool,
+    force_master: bool,
+    known_urls: &[String],
+    mut probe: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    if !is_configured_peer || force_master {
+        return None;
+    }
+    known_urls.iter().find(|u| probe(u)).cloned()
+}
 /// Messages kept for one chat with no session to go to; the oldest makes way, and it is said.
 const MAX_HELD: usize = 20;
 /// The Bot API gives bots files up to this size.
@@ -816,6 +840,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
             Peer { target_url: String },
         }
 
+        let is_configured_peer = matches!(initial_role, HubRole::Peer { .. });
         let probe_timeout = Duration::from_secs(2);
         let mut active = if force_master {
             for u in &known_urls {
@@ -825,10 +850,21 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
             }
             ActiveRole::Master { epoch: saved_topo.epoch.saturating_add(1) }
         } else {
-            // Sticky Master (CON-241): probe configured hub_url & known peers first. If any live
-            // Master answers, join as Peer; if none answer (cold start without Master), auto-promote!
-            match known_urls.iter().find(|u| crate::telegram_hub::probe_hub(u, &requester.token, probe_timeout)) {
-                Some(live_url) => ActiveRole::Peer { target_url: live_url.clone() },
+            // Sticky Master (CON-241): probe configured hub_url & known peers first. Configured
+            // Peers try twice with a brief pause so a single LAN hiccup does not cause split-brain.
+            let attempts = if is_configured_peer && !known_urls.is_empty() { COLD_START_PROBE_RETRIES } else { 1 };
+            let mut live = None;
+            for attempt in 0..attempts {
+                if let Some(url) = known_urls.iter().find(|u| crate::telegram_hub::probe_hub(u, &requester.token, probe_timeout)) {
+                    live = Some(url.clone());
+                    break;
+                }
+                if attempt + 1 < attempts && current() && !daemon.channels_stopped.load(Ordering::Relaxed) {
+                    std::thread::sleep(COLD_START_PROBE_PAUSE);
+                }
+            }
+            match live {
+                Some(live_url) => ActiveRole::Peer { target_url: live_url },
                 None => ActiveRole::Master { epoch: saved_topo.epoch.saturating_add(1) },
             }
         };
@@ -922,6 +958,7 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                         }
                     };
                     let mut stepped_down: Option<String> = None;
+                    let mut last_split_brain_probe = std::time::Instant::now();
                     while current() && !daemon.channels_stopped.load(Ordering::Relaxed) {
                         if let Some(target) = hub.as_ref().and_then(|h| h.step_down_target()) {
                             stepped_down = Some(target.url);
@@ -930,6 +967,16 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                         say_done(&daemon, &requester, started);
                         release_held(&daemon, &requester);
                         let has_peers = hub.as_ref().is_some_and(|h| h.peer_count() > 0);
+                        // CON-241 amended: if a configured Peer temporarily promoted to Master and
+                        // has no attached slaves, periodically check whether its configured hub_url
+                        // is back online so split-brain heals automatically even while idle.
+                        if is_configured_peer && !force_master && !has_peers && last_split_brain_probe.elapsed() >= SPLIT_BRAIN_PROBE_INTERVAL {
+                            last_split_brain_probe = std::time::Instant::now();
+                            if let Some(target_url) = resolve_split_brain_target(is_configured_peer, force_master, &known_urls, |u| crate::telegram_hub::probe_hub(u, &requester.token, probe_timeout)) {
+                                stepped_down = Some(target_url);
+                                break;
+                            }
+                        }
                         if !has_peers && daemon.listening_window().is_none() && daemon.conversations().is_none_or(|host| host.open_sessions().is_empty()) {
                             std::thread::sleep(Duration::from_millis(200));
                             continue;
@@ -950,6 +997,16 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                             }
                             Answer::Conflict => {
                                 daemon.with_channel(|c| c.last_error = Some(CONFLICT_MESSAGE.to_string()));
+                                // CON-241 amended: heal split-brain immediately on HTTP 409 Conflict.
+                                if let Some(target_url) = resolve_split_brain_target(is_configured_peer, force_master, &known_urls, |u| crate::telegram_hub::probe_hub(u, &requester.token, probe_timeout)) {
+                                    stepped_down = Some(target_url);
+                                    break;
+                                }
+                                if !is_configured_peer && !has_peers {
+                                    for u in &known_urls {
+                                        let _ = crate::telegram_hub::send_step_down(u, &requester.token, &my_peer, probe_timeout);
+                                    }
+                                }
                                 std::thread::sleep(ERROR_WAIT);
                                 continue;
                             }
@@ -2546,5 +2603,25 @@ mod done_tests {
         // Single-daemon mode leaves callbacks unscoped.
         assert_eq!(scope_callback(None, "switch:sess-w"), "switch:sess-w");
         assert_eq!(unscope_callback(None, "switch:sess-w"), CallbackTarget::Mine("switch:sess-w"));
+    }
+
+    #[test]
+    fn resolve_split_brain_target_yields_configured_peer_only() {
+        let urls = vec!["ws://192.168.0.102:40726/telegram/hub".to_string(), "ws://192.168.0.105:40726/telegram/hub".to_string()];
+        // Configured Peer yields to the first reachable Master Hub.
+        assert_eq!(
+            resolve_split_brain_target(true, false, &urls, |u| u.contains("192.168.0.102")),
+            Some("ws://192.168.0.102:40726/telegram/hub".to_string())
+        );
+        // Falls through to the second URL when the first is unreachable.
+        assert_eq!(
+            resolve_split_brain_target(true, false, &urls, |u| u.contains("192.168.0.105")),
+            Some("ws://192.168.0.105:40726/telegram/hub".to_string())
+        );
+        // Returns None when no peer answers.
+        assert_eq!(resolve_split_brain_target(true, false, &urls, |_| false), None);
+        // Configured Hub and forced Master never yield via this helper.
+        assert_eq!(resolve_split_brain_target(false, false, &urls, |_| true), None);
+        assert_eq!(resolve_split_brain_target(true, true, &urls, |_| true), None);
     }
 }

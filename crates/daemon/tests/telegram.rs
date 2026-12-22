@@ -1454,3 +1454,74 @@ fn master_and_slave_agents_list_and_message_across_machines() {
     let err = daemon_m.send_to_remote("win", "skyrim-dev", "linux-arch", "after drop").unwrap_err();
     assert!(err.contains("not connected"), "{err}");
 }
+
+#[test]
+fn master_conflict_409_steps_down_to_live_configured_hub() {
+    use harness_daemon::telegram::{HubRole, SharedBot};
+
+    let (url, fake) = fake_api();
+
+    // Reserve a free loopback port that is NOT listening during the Peer's cold start.
+    let probe_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hub_port = probe_listener.local_addr().unwrap().port();
+    drop(probe_listener);
+    let hub_listen = format!("127.0.0.1:{hub_port}");
+    let hub_ws_url = format!("ws://{hub_listen}/telegram/hub");
+
+    // 1. Start configured Peer while Master is offline -> auto-promotes to Master (`role: hub`).
+    let data_s = tempfile::tempdir().unwrap();
+    let daemon_s = Daemon::start(data_s.path(), 0).unwrap();
+    let client_s = Client::find(data_s.path()).unwrap();
+    let host_s = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { nick: Some("skyrimai".into()), ..session("s-win", "skyrimai") }]), ..Default::default() });
+    daemon_s.host_conversations(host_s);
+    let mut cfg_s = config(&url, &[42]);
+    cfg_s.shared = Some(SharedBot {
+        node: "windows".into(),
+        role: HubRole::Peer { url: hub_ws_url.clone() },
+        failover_listen: Some("127.0.0.1:0".into()),
+        advertise_url: None,
+        force_master: false,
+    });
+    daemon_s.start_telegram(cfg_s);
+    until("cold-start peer promotes to master", || client_s.stats().unwrap()["telegram"]["role"] == "hub");
+
+    // 2. Primary Master comes online on the configured hub port.
+    let data_m = tempfile::tempdir().unwrap();
+    let daemon_m = Daemon::start(data_m.path(), 0).unwrap();
+    let client_m = Client::find(data_m.path()).unwrap();
+    let host_m = Arc::new(FakeHost { open: Mutex::new(vec![OpenSession { nick: Some("linux-arch".into()), ..session("s-linux", "linux-arch") }]), ..Default::default() });
+    daemon_m.host_conversations(host_m);
+    let mut cfg_m = config(&url, &[42]);
+    cfg_m.shared = Some(SharedBot {
+        node: "linux".into(),
+        role: HubRole::Hub { listen: hub_listen },
+        failover_listen: None,
+        advertise_url: Some(hub_ws_url),
+        force_master: false,
+    });
+    daemon_m.start_telegram(cfg_m);
+    until("primary master starts hub server", || {
+        let tg = &client_m.stats().unwrap()["telegram"];
+        tg["role"] == "hub" && tg["hub_port"].as_u64() == Some(hub_port as u64)
+    });
+
+    // 3. Simulate Telegram HTTP 409 Conflict from dual-polling -> promoted Peer heals split-brain
+    //    immediately by stepping down to Peer and attaching to the live configured Master.
+    fake.lock().unwrap().conflict = true;
+    until("promoted peer steps down to peer on 409 conflict", || {
+        let stats = client_s.stats().unwrap();
+        let st = &stats["telegram"];
+        st["role"] == "peer" && st["hub_connected"] == true
+    });
+    fake.lock().unwrap().conflict = false;
+
+    until("master sees healed windows slave and skyrimai agent", || {
+        client_m.stats().unwrap()["telegram"]["peers"].as_u64() == Some(1)
+            && daemon_m.remote_agents().iter().any(|a| a["node"] == "windows" && a["nick"] == "skyrimai")
+    });
+    let final_s = client_s.stats().unwrap()["telegram"].clone();
+    assert!(final_s["last_error"].is_null(), "healed peer should have no error: {final_s}");
+
+    daemon_s.shut_down();
+    daemon_m.shut_down();
+}
