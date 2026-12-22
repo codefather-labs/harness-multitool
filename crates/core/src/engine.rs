@@ -343,6 +343,8 @@ pub struct Engine {
     started: Cell<bool>,
     /// It came back to a conversation and has not told its hooks yet.
     resumed: Cell<bool>,
+    /// How many `state.hook_context` lines have already been delivered to a live delegate process.
+    sent_hook_context: Cell<usize>,
     started_ms: u64,
     stop: StopFlag,
 }
@@ -366,6 +368,7 @@ impl Engine {
             unsaved: RefCell::default(),
             started: Cell::new(false),
             resumed: Cell::new(false),
+            sent_hook_context: Cell::new(0),
             started_ms,
             stop: StopFlag::default(),
         }
@@ -1239,6 +1242,7 @@ impl Engine {
                 }
                 if self.form().map(|(_, link)| link.cursor) != before && before.is_some() {
                     backend.reset();
+                    self.sent_hook_context.set(0);
                 }
             }
             if let Err(message) = self.flush().await {
@@ -1252,9 +1256,21 @@ impl Engine {
             let stopped = || self.stop.take();
             // Calls it made and gave no result for, should it be cut off.
             let open_calls = std::cell::RefCell::new(Vec::new());
+            // Track completed tool calls during this delegate turn so PostToolUse hooks fire (CON-201).
+            let requested_calls = std::cell::RefCell::new(std::collections::BTreeMap::<String, ToolCall>::new());
+            let completed_tools = std::cell::RefCell::new(Vec::<(ToolCall, harness_api::ToolOutput)>::new());
+            // Combine newly added `hook_context` (e.g. Claude `additionalContext`) and turn `reminders`
+            // so hooks reach `agy`, `codex`, `opencode`, and `claude-code` reliably (CON-201 / CON-229).
+            let sent_ctx = self.sent_hook_context.get().min(state.hook_context.len());
+            let turn_injections: Vec<String> = state.hook_context[sent_ctx..]
+                .iter()
+                .chain(&state.reminders)
+                .cloned()
+                .collect();
+            self.sent_hook_context.set(state.hook_context.len());
             // A turn it began by itself has no prompt to carry what hooks said for the agent: it goes as a
             // message of its own, or it would be cleared with this turn, unread (journal#572).
-            let unsaid = Cell::new((woken && !state.reminders.is_empty()).then(|| state.reminders.join(" ")));
+            let unsaid = Cell::new((woken && !turn_injections.is_empty()).then(|| turn_injections.join("\n")));
             // A message that came during the run goes to it, and into the log as it goes.
             let next_message = || -> Option<String> {
                 // A mode changed over MCP during the run is said now, not when the run ends: what
@@ -1285,18 +1301,55 @@ impl Engine {
                         continue;
                     }
                     self.emit(message.event());
-                    return Some(message.model_text());
+                    let mut out = message.model_text();
+                    let extra: Vec<String> = {
+                        let st = self.state.borrow();
+                        let prev = self.sent_hook_context.get().min(st.hook_context.len());
+                        self.sent_hook_context.set(st.hook_context.len());
+                        st.hook_context[prev..].iter().chain(&st.reminders).cloned().collect()
+                    };
+                    if !extra.is_empty() && !out.starts_with("[from the harness] ") {
+                        out = format!("[from the harness] {}\n\n{out}", extra.join("\n"));
+                    }
+                    return Some(out);
                 }
             };
             // A live process read its system prompt when it started: what is for this turn goes with
             // the message.
-            let prompt = if state.reminders.is_empty() || prompt.is_empty() || prompt.starts_with("[from the harness] ") { prompt } else { format!("[from the harness] {}\n\n{prompt}", state.reminders.join(" ")) };
+            let prompt = if turn_injections.is_empty() || prompt.is_empty() || prompt.starts_with("[from the harness] ") {
+                prompt
+            } else {
+                format!("[from the harness] {}\n\n{prompt}", turn_injections.join("\n"))
+            };
+            let turn = state.turns + 1;
+            let system_tokens = system.as_deref().map_or(0, |s| (s.chars().count() as u64).div_ceil(3));
+            let raw_messages = if prompt.is_empty() { Vec::new() } else { vec![harness_api::Message::user(&prompt)] };
+            self.emit(Event::TurnPrompt {
+                turn,
+                provider: source.clone(),
+                model: state.turn_model.as_ref().map(|(_, m)| m.clone()).unwrap_or_else(|| source.clone()),
+                system: system.clone(),
+                system_tokens,
+                tools_count: 0,
+                tool_names: Vec::new(),
+                messages_count: state.messages.len(),
+                hook_injections: turn_injections,
+                raw_messages,
+            });
             let compacted = Cell::new(false);
-            let request = harness_api::BackendRequest { prompt: &prompt, session: state.backend_session.as_deref(), fork: state.backend_fork, next_message: &next_message, cost_total_micro_usd: state.backend_cost_total, system: system.as_deref(), plan_mode: state.plan_mode, protocol: state.protocol.as_ref().map(|p| p.name.as_str()), turn: state.turns + 1, stopped: &stopped, woken };
+            let request = harness_api::BackendRequest { prompt: &prompt, session: state.backend_session.as_deref(), fork: state.backend_fork, next_message: &next_message, cost_total_micro_usd: state.backend_cost_total, system: system.as_deref(), plan_mode: state.plan_mode, protocol: state.protocol.as_ref().map(|p| p.name.as_str()), turn, stopped: &stopped, woken };
             let mut sink = |event: Event| {
                 match &event {
-                    Event::ToolRequested { call, .. } => open_calls.borrow_mut().push(call.id.clone()),
-                    Event::ToolResult { id, .. } => open_calls.borrow_mut().retain(|open| open != id),
+                    Event::ToolRequested { call, .. } => {
+                        open_calls.borrow_mut().push(call.id.clone());
+                        requested_calls.borrow_mut().insert(call.id.clone(), call.clone());
+                    }
+                    Event::ToolResult { id, output, is_error } => {
+                        open_calls.borrow_mut().retain(|open| open != id);
+                        if let Some(call) = requested_calls.borrow_mut().remove(id) {
+                            completed_tools.borrow_mut().push((call, harness_api::ToolOutput { text: output.clone(), is_error: *is_error }));
+                        }
+                    }
                     _ => {}
                 }
                 if event == Event::BackendCompacted {
@@ -1306,6 +1359,9 @@ impl Engine {
                 true
             };
             let end = backend.run(request, &mut sink).await;
+            for (call, output) in completed_tools.take() {
+                self.hooks(HookPoint::PostToolUse { call: &call, output: &output }).await;
+            }
             if compacted.get() {
                 self.hooks(HookPoint::PostCompact).await;
             }
@@ -1324,6 +1380,7 @@ impl Engine {
                 match self.compact_for_delegate(!strip_only, strip_only, true).await {
                     Ok(true) => {
                         backend.reset();
+                        self.sent_hook_context.set(0);
                         let _ = self.flush().await;
                         continue;
                     }

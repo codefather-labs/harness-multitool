@@ -45,6 +45,21 @@ pub struct HookSetting {
 /// (when `include_claude` is true, never for isolated slaves) Claude Code's `settings.json` hooks
 /// (`<claude_dir>/settings.json`, `<root>/.claude/settings.json`, `<root>/.claude/settings.local.json`)
 /// (journal#1607, journal#1660, CON-201).
+/// Decides whether to discover `.harness/hooks.toml` / `~/.harness/hooks.toml` and whether to
+/// also bridge Claude Code `settings.json` hooks for the active session (CON-201 / CON-229 amended).
+/// - Isolated orchestra slaves get neither (CON-100).
+/// - All non-slave adapters (`ollama`, `local`, `openai`, `anthropic`, `chatgpt`, `agy`, `codex`,
+///   `opencode`, `claude-code`) load `.harness/hooks.toml` & `~/.harness/hooks.toml`.
+/// - Claude Code `settings.json` hooks are bridged for every non-slave adapter in `user_scope`
+///   EXCEPT native `claude-code` (which already runs its own `settings.json` hooks natively).
+pub fn should_discover_hooks(is_slave: bool, user_scope: bool, active_kind: Option<&str>) -> (bool, bool) {
+    if is_slave {
+        return (false, false);
+    }
+    let include_claude = user_scope && active_kind != Some("claude-code");
+    (true, include_claude)
+}
+
 pub fn discover_hooks(root: &str, home: Option<&Path>, claude_dir: Option<&Path>, include_claude: bool) -> Vec<HookSetting> {
     #[derive(Deserialize)]
     struct HooksFile {
@@ -1024,11 +1039,16 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         registry.tool("plugins_list", move |_| Ok(Rc::new(host_tools::PluginsList(plugins.clone()))));
         registry.tool("plugins_reload", move |_| Ok(Rc::new(host_tools::PluginsReload(reload.clone()))));
         // Custom hooks (.harness/hooks.toml, ~/.harness/hooks.toml) & Claude Code settings.json
-        // hooks on the own loop (journal#1607, journal#1660, CON-201). Isolated slaves get none.
-        if !settings.runs_delegate() {
+        // hooks across ALL adapters (own-loop + agy/codex/opencode/claude-code, CON-201 / CON-229).
+        // Isolated slaves get none (CON-100); native claude-code skips Claude settings.json bridging
+        // so it does not double-fire its own hooks.
+        let is_slave = host.choices.lock().ok().and_then(|c| c.get(&tab).map(|ch| ch.slave)).unwrap_or(false)
+            || settings.providers.get(&settings.provider).is_some_and(|r| r["slave"] == true);
+        let (discover_any, include_claude) = should_discover_hooks(is_slave, user_scope, active_kind);
+        if discover_any {
             let home_dir = read("HOME").or_else(|| read("USERPROFILE")).filter(|s| !s.is_empty()).map(PathBuf::from);
             let claude_dir = places.as_ref().and_then(|p| p.claude_dir.clone());
-            let discovered = discover_hooks(&root, home_dir.as_deref(), claude_dir.as_deref(), user_scope);
+            let discovered = discover_hooks(&root, home_dir.as_deref(), claude_dir.as_deref(), include_claude);
             for (i, hook) in discovered.into_iter().enumerate() {
                 let id = format!("discovered-hook-{i}");
                 let root_h = root.clone();
@@ -2613,5 +2633,16 @@ command = "echo project-hook-context"
         s.prompt_load = PromptLoad::Medium;
         s.model = "qwen2.5-coder:32b".into();
         assert_eq!(s.effective_prompt_load(), PromptLoad::Medium);
+    }
+
+    #[test]
+    fn should_discover_hooks_enables_all_non_slave_adapters_and_deduplicates_claude_code() {
+        assert_eq!(should_discover_hooks(false, true, Some("agy")), (true, true));
+        assert_eq!(should_discover_hooks(false, true, Some("codex")), (true, true));
+        assert_eq!(should_discover_hooks(false, true, Some("opencode")), (true, true));
+        assert_eq!(should_discover_hooks(false, true, Some("ollama")), (true, true));
+        assert_eq!(should_discover_hooks(false, true, Some("claude-code")), (true, false));
+        assert_eq!(should_discover_hooks(false, false, Some("agy")), (true, false));
+        assert_eq!(should_discover_hooks(true, true, Some("agy")), (false, false));
     }
 }

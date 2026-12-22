@@ -780,4 +780,101 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn delegate_receives_hook_context_post_tool_use_and_emits_turn_prompt() {
+        let (dir, places, _) = temp_places("del-ctx-raw", "sess-del-ctx");
+        let root_str = places.root.to_string_lossy().into_owned();
+        let store_dir = places.data_dir.join("sessions");
+
+        let post_tool_seen = Rc::new(RefCell::new(Vec::<String>::new()));
+        struct ContextAndPostToolHook(Rc<RefCell<Vec<String>>>);
+        impl Hook for ContextAndPostToolHook {
+            fn name(&self) -> &str {
+                "claude-user:UserPromptSubmit"
+            }
+            fn applies(&self, point: &HookPoint<'_>) -> bool {
+                matches!(point, HookPoint::UserPromptSubmit { .. } | HookPoint::PostToolUse { .. })
+            }
+            fn run<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, HookOutcome> {
+                match point {
+                    HookPoint::UserPromptSubmit { .. } => {
+                        Box::pin(std::future::ready(HookOutcome::Context { lines: vec!["[self-check reminder] verify facts".into()] }))
+                    }
+                    HookPoint::PostToolUse { call, .. } => {
+                        self.0.borrow_mut().push(call.name.clone());
+                        Box::pin(std::future::ready(HookOutcome::Ok))
+                    }
+                    _ => Box::pin(std::future::ready(HookOutcome::Ok)),
+                }
+            }
+        }
+
+        let seen_prompts = Rc::new(RefCell::new(Vec::<String>::new()));
+        struct ToolCallingDelegate(Rc<RefCell<Vec<String>>>);
+        impl AgentBackend for ToolCallingDelegate {
+            fn name(&self) -> &str {
+                "agy"
+            }
+            fn run<'a>(&'a self, request: BackendRequest<'a>, sink: &'a mut dyn FnMut(Event) -> bool) -> BoxFuture<'a, PluginResult<BackendEnd>> {
+                self.0.borrow_mut().push(request.prompt.to_string());
+                let call = ToolCall { id: "t1".into(), name: "read_file".into(), input: json!({"Path": "README.md"}) };
+                let _ = sink(Event::ToolRequested { call, capabilities: Vec::new() });
+                let _ = sink(Event::ToolResult { id: "t1".into(), output: "ok".into(), is_error: false });
+                let _ = sink(Event::TextDelta { text: "Done.".into() });
+                Box::pin(std::future::ready(Ok(BackendEnd::Done)))
+            }
+        }
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let platform = harness_platform_native::platform(places.data_dir.clone());
+        let router_cfg = json!({"provider": "agy", "model": "gemini-4-neon-medium", "max_tokens": 4096});
+        let parts = harness_core::Parts {
+            providers: BTreeMap::new(),
+            backend: Some(Rc::new(ToolCallingDelegate(seen_prompts.clone()))),
+            background: None,
+            conversations: None,
+            tools: BTreeMap::new(),
+            policy: Rc::new(harness_policy_default::DefaultPolicy::new(&root_str)),
+            context: Rc::new(harness_context_default::JournalAware {
+                root: root_str.clone(),
+                data_dir: Some(places.data_dir.clone()),
+                prompt_load: PromptLoad::Medium,
+                note: None,
+                budget_tokens: 0,
+                mode_rules: false,
+            }),
+            store: Rc::new(harness_session_files::FileSessions::new(platform.fs.clone(), &store_dir.to_string_lossy())),
+            verifier: Rc::new(harness_verifier_protocol::ProtocolRunner::new(platform.process.clone(), &root_str)),
+            router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
+            hooks: vec![Rc::new(ContextAndPostToolHook(post_tool_seen.clone()))],
+            memory: Rc::new(harness_context_default::NoMemory),
+            platform,
+        };
+        let engine = harness_core::Engine::new(parts, Rc::new(RecordingFrontend(events.clone())), "agy-1", &root_str);
+        assert_eq!(pollster::block_on(engine.run("check readme", None)), harness_core::RunEnd::AwaitingInput);
+
+        // 1. HookOutcome::Context reached the delegate prompt.
+        let prompts = seen_prompts.borrow();
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("[self-check reminder] verify facts") && prompts[0].contains("check readme"), "{prompts:?}");
+
+        // 2. PostToolUse fired for the delegate's completed tool call.
+        assert_eq!(*post_tool_seen.borrow(), vec!["read_file".to_string()]);
+
+        // 3. Event::TurnPrompt was emitted for RAW Mode inspection.
+        let tp = events.borrow().iter().find_map(|e| match e {
+            Event::TurnPrompt { provider, system, hook_injections, raw_messages, .. } => {
+                Some((provider.clone(), system.clone(), hook_injections.clone(), raw_messages.clone()))
+            }
+            _ => None,
+        });
+        let (provider, system, hook_injections, raw_messages) = tp.expect("delegate must emit Event::TurnPrompt for RAW Mode");
+        assert_eq!(provider, "agy");
+        assert!(system.is_some());
+        assert!(hook_injections.iter().any(|h| h.contains("[self-check reminder]")), "{hook_injections:?}");
+        assert_eq!(raw_messages.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
