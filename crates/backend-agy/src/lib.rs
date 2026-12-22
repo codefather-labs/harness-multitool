@@ -92,6 +92,47 @@ const INTERRUPT_WAIT: Duration = Duration::from_secs(2);
 #[cfg(unix)]
 const ENDING: Duration = Duration::from_secs(3);
 
+/// Internal error prefix used by `Mapper` to signal a transient upstream Antigravity API error
+/// (`NOT_FOUND 404`, `UNAVAILABLE 503`, `INTERNAL 500`, `DEADLINE_EXCEEDED 504`,
+/// `RESOURCE_EXHAUSTED 429`, `ABORTED`, `UNKNOWN`) for bounded automatic retry in `run_blocking`.
+const TRANSIENT_AGY_ERROR_PREFIX: &str = "agy_transient_error:";
+const MAX_TRANSIENT_RETRIES: u8 = 2;
+
+/// True when `text` is an upstream Antigravity transient API error banner emitted either inline as
+/// `agent_message_chunk` (e.g. `"\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"`) or
+/// as a JSON-RPC `error.message`. Rejects ordinary assistant warnings like `"⚠ minor lint warning"`
+/// and non-transient `400` / `FAILED_PRECONDITION` errors (handled by `is_prompt_too_long`).
+pub fn is_transient_agy_error(text: &str) -> bool {
+    let trimmed = text.trim();
+    let body = trimmed.strip_prefix('⚠').map(str::trim_start).unwrap_or(trimmed);
+    const GRPC_STATUSES: &[&str] = &[
+        "NOT_FOUND",
+        "UNAVAILABLE",
+        "INTERNAL",
+        "DEADLINE_EXCEEDED",
+        "RESOURCE_EXHAUSTED",
+        "ABORTED",
+        "UNKNOWN",
+    ];
+    for status in GRPC_STATUSES {
+        if let Some(rest) = body.strip_prefix(status).and_then(|s| s.strip_prefix(" (code "))
+            && rest.len() >= 5
+            && rest.as_bytes()[..3].iter().all(u8::is_ascii_digit)
+            && rest[3..].starts_with("):")
+        {
+            return true;
+        }
+    }
+    if let Some(rest) = body.strip_prefix("request failed (code ") {
+        for code in ["404", "429", "500", "502", "503", "504"] {
+            if rest.strip_prefix(code).is_some_and(|s| s.starts_with("):")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Context window in tokens for an Antigravity model id (`claude-*` = 1,000,000;
 /// `gpt-oss-*` = 128,000; `gemini-*` and default = 1,048,576).
 pub fn model_context_window(model: &str) -> u64 {
@@ -126,11 +167,23 @@ pub struct Mapper {
     last_window_tokens: Option<u64>,
     error_probe: String,
     probe_released: bool,
+    had_tool_calls: bool,
 }
 
 impl Mapper {
     pub fn new(turn: u32, model: &str) -> Self {
         Mapper { turn, model: model.to_string(), ..Default::default() }
+    }
+
+    pub fn had_tool_calls(&self) -> bool {
+        self.had_tool_calls
+    }
+
+    pub fn reset_for_retry(&mut self) {
+        self.started = false;
+        self.probe_released = false;
+        self.error_probe.clear();
+        self.had_tool_calls = false;
     }
 
     fn ensure_started(&mut self, out: &mut Vec<Mapped>) {
@@ -178,6 +231,10 @@ impl Mapper {
                     self.probe_released = false;
                     self.started = false;
                     out.push(Mapped::End(Err(format!("{} {err_msg}", harness_api::PROMPT_TOO_LONG_PREFIX))));
+                } else if is_transient_agy_error(&err_msg) {
+                    self.error_probe.clear();
+                    self.probe_released = false;
+                    out.push(Mapped::End(Err(format!("{TRANSIENT_AGY_ERROR_PREFIX} {err_msg}"))));
                 } else {
                     self.flush_probe(&mut out);
                     out.push(Mapped::Event(Event::Error { source: NAME.to_string(), message: err_msg.clone() }));
@@ -190,6 +247,12 @@ impl Mapper {
                 self.probe_released = false;
                 self.started = false;
                 out.push(Mapped::End(Err(format!("{} {detail}", harness_api::PROMPT_TOO_LONG_PREFIX))));
+                return out;
+            }
+            if !self.probe_released && !self.error_probe.is_empty() && is_transient_agy_error(&self.error_probe) {
+                let detail = std::mem::take(&mut self.error_probe).trim().to_string();
+                self.probe_released = false;
+                out.push(Mapped::End(Err(format!("{TRANSIENT_AGY_ERROR_PREFIX} {detail}"))));
                 return out;
             }
             self.flush_probe(&mut out);
@@ -225,6 +288,7 @@ impl Mapper {
         self.started = false;
         self.probe_released = false;
         self.error_probe.clear();
+        self.had_tool_calls = false;
         self.turn += 1;
     }
 
@@ -283,6 +347,7 @@ impl Mapper {
                 let status = update["status"].as_str().unwrap_or_default();
 
                 if !raw_name.is_empty() && self.seen_calls.insert(id.clone()) {
+                    self.had_tool_calls = true;
                     let call = ToolCall { id: id.clone(), name: name.clone(), input: input.clone() };
                     out.push(Mapped::Event(Event::ModelToolCall { call: call.clone() }));
                     out.push(Mapped::Event(Event::ToolRequested { call, capabilities: vec![] }));
@@ -311,6 +376,10 @@ impl Mapper {
                         }));
                         out.push(Mapped::Event(Event::BackgroundTasks { tasks: self.active_bg.values().cloned().collect() }));
                     }
+                    // Re-arm the inline error probe for the post-tool model API call so transient
+                    // banners like `⚠ NOT_FOUND (code 404)` right after a tool result are caught.
+                    self.error_probe.clear();
+                    self.probe_released = false;
                 }
             }
             _ => {}
@@ -426,6 +495,7 @@ pub struct Agy {
     sandbox: bool,
     harness_plans: bool,
     is_slave: bool,
+    retry_backoff_ms: Option<u64>,
     environment: Option<Arc<BTreeMap<String, String>>>,
     mcp: Option<String>,
     discovered_mcp: Option<Vec<DiscoveredMcp>>,
@@ -460,6 +530,7 @@ impl Agy {
             // flowcharts (CON-117) instead of Antigravity's internal implementation_plan.md artifact.
             harness_plans: settings.get("harness_plans").and_then(Value::as_bool).unwrap_or(true),
             is_slave,
+            retry_backoff_ms: settings.get("retry_ms").and_then(Value::as_u64),
             environment: None,
             mcp: None,
             discovered_mcp: None,
@@ -883,6 +954,7 @@ impl Agy {
         // background tasks or subagents run, and natively accepts a concurrent `session/prompt`
         // to deliver new user input immediately while background tasks stay alive (journal#2562).
         let mut in_flight: VecDeque<(u64, String)> = VecDeque::new();
+        let mut transient_retries: u8 = 0;
 
         while !unechoed.is_empty() || !in_flight.is_empty() {
             while let Some(raw_prompt) = unechoed.pop_front() {
@@ -987,11 +1059,46 @@ impl Agy {
                                     return Ok(stopped_end(&unechoed));
                                 }
                                 if let Err(err) = res {
+                                    if let Some(detail) = err.strip_prefix(TRANSIENT_AGY_ERROR_PREFIX).map(str::trim) {
+                                        if transient_retries < MAX_TRANSIENT_RETRIES && !(request.stopped)() {
+                                            transient_retries += 1;
+                                            let base_ms = self
+                                                .retry_backoff_ms
+                                                .or_else(|| std::env::var("MULTITOOL_AGY_RETRY_MS").ok().and_then(|v| v.parse::<u64>().ok()))
+                                                .unwrap_or(1500);
+                                            let wait = Duration::from_millis(base_ms.saturating_mul(u64::from(transient_retries)));
+                                            let until = Instant::now() + wait;
+                                            while Instant::now() < until {
+                                                if (request.stopped)() {
+                                                    return Ok(stopped_end(&unechoed));
+                                                }
+                                                let remaining = until.saturating_duration_since(Instant::now());
+                                                std::thread::sleep(Duration::from_millis(50).min(remaining));
+                                            }
+                                            let retry_prompt = if mapper.had_tool_calls() {
+                                                format!(
+                                                    "[from the harness] The previous Antigravity API call failed transiently ({detail}) right after tool execution; do not re-run tools that already succeeded, just continue and finish your response."
+                                                )
+                                            } else {
+                                                raw_prompt
+                                            };
+                                            mapper.reset_for_retry();
+                                            unechoed.push_front(retry_prompt);
+                                            if in_flight.is_empty() {
+                                                break;
+                                            }
+                                            continue;
+                                        }
+                                        let clean = detail.to_string();
+                                        let _ = sink(Event::Error { source: NAME.to_string(), message: clean.clone() });
+                                        return Err(PluginError::new(clean));
+                                    }
                                     if harness_api::is_prompt_too_long(&err) {
                                         *slot = None;
                                     }
                                     return Err(PluginError::new(err));
                                 }
+                                transient_retries = 0;
                                 // Keep looping if another concurrent `session/prompt` is still in flight.
                                 if in_flight.is_empty() {
                                     break;
@@ -1703,5 +1810,187 @@ for line in sys.stdin:
             assert_eq!(chosen(&slave.handle_permission_request(&perm_msg(blocked), false, &never)), "deny", "slave {blocked} must be denied");
         }
         assert_eq!(chosen(&slave.handle_permission_request(&perm_msg("mcp_harness_journal_add"), false, &never)), "allow");
+    }
+
+    #[test]
+    fn transient_agy_error_detection_and_post_tool_rearm() {
+        for sample in [
+            "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n",
+            "⚠ UNAVAILABLE (code 503): Service unavailable",
+            "⚠ INTERNAL (code 500): Internal error encountered.",
+            "⚠ DEADLINE_EXCEEDED (code 504): Deadline exceeded",
+            "⚠ RESOURCE_EXHAUSTED (code 429): Rate limit exceeded",
+            "⚠ ABORTED (code 409): Operation aborted",
+            "⚠ request failed (code 503): upstream reset",
+            "NOT_FOUND (code 404): Requested entity was not found.",
+        ] {
+            assert!(is_transient_agy_error(sample), "should be transient: {sample:?}");
+        }
+        for benign in [
+            "⚠ minor lint warning",
+            "⚠ Note: check your config",
+            "\n⚠ FAILED_PRECONDITION (code 400): The message size (32390511 bytes) exceeds 31.457MB limit.\n",
+            "\n⚠ request failed (code 400): prompt is too long: 1176509 tokens > 1000000 maximum\n",
+            "Everything succeeded.",
+        ] {
+            assert!(!is_transient_agy_error(benign), "must not match transient error: {benign:?}");
+        }
+
+        // Mid-turn reproduction of seq 223852: tool call completes, then agy emits
+        // `\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n` + `end_turn`.
+        let mut mapper = Mapper::new(606, "gemini-4-neon-medium");
+        let call = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": "c1",
+                    "name": "mcp_harness_monitor_start",
+                    "args": {"name": "release"},
+                    "status": "in_progress"
+                }
+            }
+        });
+        let _ = mapper.message(&call, Some(5));
+        let done_tool = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "c1",
+                    "status": "completed",
+                    "rawOutput": {"output": "{\"id\":\"mon-16\"}"}
+                }
+            }
+        });
+        let _ = mapper.message(&done_tool, Some(5));
+        assert!(mapper.had_tool_calls());
+
+        let err_chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "s1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"}
+                }
+            }
+        });
+        assert!(mapper.message(&err_chunk, Some(5)).is_empty(), "transient banner held until prompt finishes");
+
+        let prompt_done = json!({"jsonrpc": "2.0", "id": 5, "result": {"stopReason": "end_turn", "usage": {}}});
+        let mapped = mapper.message(&prompt_done, Some(5));
+        assert!(
+            !mapped.iter().any(|m| matches!(m, Mapped::Event(Event::TextDelta { .. }))),
+            "transient error banner must not leak as TextDelta: {mapped:?}"
+        );
+        assert!(
+            mapped.iter().any(|m| matches!(m, Mapped::End(Err(e)) if e.starts_with(TRANSIENT_AGY_ERROR_PREFIX) && e.contains("NOT_FOUND (code 404)"))),
+            "expected transient error end: {mapped:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fake_agy_retries_mid_turn_not_found_pre_tool_unavailable_and_fails_on_exhaustion() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("agy");
+        let script = r#"#!/usr/bin/env python3
+import json, sys
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+attempt = 0
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    mid = msg.get("id")
+    if m == "initialize":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {}}})
+    elif m == "session/new":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-retry-1"}})
+    elif m == "session/set_model":
+        emit({"jsonrpc": "2.0", "id": mid, "result": {}})
+    elif m == "session/prompt":
+        text = msg["params"]["prompt"][0]["text"]
+        attempt += 1
+        if "CASE_POST_TOOL" in text and attempt == 1:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-retry-1", "update": {"sessionUpdate": "tool_call", "toolCallId": "tc1", "name": "mcp_harness_monitor_start", "args": {}, "status": "in_progress"}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-retry-1", "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed", "rawOutput": {"output": "ok"}}}})
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-retry-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n"}}}})
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+        elif "do not re-run tools that already succeeded" in text:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-retry-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CONTINUED_AFTER_404"}}}})
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+        elif "CASE_PRE_TOOL" in text and attempt == 1:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-retry-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ UNAVAILABLE (code 503): backend busy\n"}}}})
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+        elif "CASE_PRE_TOOL" in text:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-retry-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "RETRIED_ORIGINAL_PROMPT"}}}})
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+        elif "CASE_EXHAUST" in text:
+            emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": "agy-retry-1", "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "\n⚠ INTERNAL (code 500): persistent outage\n"}}}})
+            emit({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn", "usage": {}}})
+"#;
+        std::fs::write(&fake, script).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let never = || false;
+        let none_msg = || None;
+        let run_case = |prompt: &str| {
+            let agy = Agy::new(
+                "gemini-4-neon-medium",
+                &dir.path().to_string_lossy(),
+                &json!({"binary": fake.to_string_lossy(), "retry_ms": 10}),
+            );
+            let mut events = Vec::new();
+            let req = BackendRequest {
+                prompt,
+                session: None,
+                system: None,
+                plan_mode: false,
+                protocol: None,
+                fork: false,
+                cost_total_micro_usd: 0,
+                turn: 1,
+                stopped: &never,
+                next_message: &none_msg,
+                woken: false,
+            };
+            let res = pollster::block_on(agy.run(req, &mut |e| {
+                events.push(e);
+                true
+            }));
+            (res, events)
+        };
+
+        // (a) Mid-turn NOT_FOUND (404) after a tool call -> continuation prompt succeeds, banner hidden.
+        let (res_a, ev_a) = run_case("CASE_POST_TOOL");
+        assert_eq!(res_a.unwrap(), BackendEnd::Done);
+        assert!(ev_a.iter().any(|e| matches!(e, Event::TextDelta { text } if text.contains("CONTINUED_AFTER_404"))), "{ev_a:?}");
+        assert!(!ev_a.iter().any(|e| matches!(e, Event::TextDelta { text } if text.contains("NOT_FOUND"))), "banner leaked: {ev_a:?}");
+
+        // (b) Pre-tool UNAVAILABLE (503) -> original prompt retried and succeeds.
+        let (res_b, ev_b) = run_case("CASE_PRE_TOOL");
+        assert_eq!(res_b.unwrap(), BackendEnd::Done);
+        assert!(ev_b.iter().any(|e| matches!(e, Event::TextDelta { text } if text.contains("RETRIED_ORIGINAL_PROMPT"))), "{ev_b:?}");
+        assert!(!ev_b.iter().any(|e| matches!(e, Event::TextDelta { text } if text.contains("UNAVAILABLE"))), "banner leaked: {ev_b:?}");
+
+        // (c) Exhausted retries -> emits Event::Error and returns Err.
+        let (res_c, ev_c) = run_case("CASE_EXHAUST");
+        assert!(res_c.is_err(), "exhausted retries must return Err");
+        assert!(ev_c.iter().any(|e| matches!(e, Event::Error { message, .. } if message.contains("INTERNAL (code 500)"))), "expected Event::Error: {ev_c:?}");
     }
 }
