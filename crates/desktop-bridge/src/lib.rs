@@ -40,6 +40,8 @@ pub struct CreateHookRequest {
     #[serde(default)]
     pub text: Option<String>,
     #[serde(default)]
+    pub matcher: Option<String>,
+    #[serde(default)]
     pub continue_turn: bool,
 }
 
@@ -398,6 +400,7 @@ pub fn hooks_list(ctx: &BridgeContext) -> Value {
                 "event": h.event.as_str(),
                 "protocol": h.protocol,
                 "text": h.text,
+                "matcher": h.matcher,
                 "continue_turn": h.continue_turn,
                 "enabled": !disabled.contains(&key),
             })
@@ -445,6 +448,11 @@ pub fn hooks_create(ctx: &BridgeContext, req: CreateHookRequest) -> Result<Value
         event,
         protocol,
         text,
+        matcher: if matches!(event, HookEventKind::PreToolCall | HookEventKind::PostToolCall) {
+            req.matcher.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        } else {
+            None
+        },
         continue_turn: req.continue_turn && event == HookEventKind::PostMessage,
     };
     if let Some(slot) = hooks.iter_mut().find(|h| h.name == name) {
@@ -4774,6 +4782,7 @@ mod tests {
                 scope: "session".into(),
                 protocol: None,
                 text: Some("Address user as Captain.".into()),
+                matcher: None,
                 continue_turn: false,
             },
         )
@@ -5995,6 +6004,7 @@ mod tests {
                 event: "pre-message".into(),
                 protocol: None,
                 text: Some("Check PII".into()),
+                matcher: None,
                 continue_turn: false,
             },
         )

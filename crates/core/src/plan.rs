@@ -470,6 +470,35 @@ impl Hook for WorkflowSpec {
     }
 }
 
+/// Concise one-line-per-point self-check reminder for weak models (`PromptLoad::Weak`, CON-234).
+/// Fires only on `SessionStart` and `PostCompact` (never on medium/strong models or per-message).
+pub struct SelfCheck;
+
+impl Hook for SelfCheck {
+    fn name(&self) -> &str {
+        "self-check"
+    }
+
+    fn quiet_when_ok(&self) -> bool {
+        true
+    }
+
+    fn run<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, HookOutcome> {
+        let outcome = match point {
+            HookPoint::SessionStart | HookPoint::PostCompact => HookOutcome::Context {
+                lines: vec![
+                    "[self-check] For the entire session:".into(),
+                    "- Facts-first: verify every claim against files, commands, docs, or tool output from this session; never ship assumptions as facts.".into(),
+                    "- Inbound: challenge the request before acting; push back if a task is incoherent, wrong, or a hack.".into(),
+                    "- Decisions: fix the root cause rather than the symptom, weigh alternatives, keep complexity proportional, and never ship an untracked hack.".into(),
+                ],
+            },
+            _ => HookOutcome::Ok,
+        };
+        Box::pin(std::future::ready(outcome))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -744,5 +773,19 @@ mod tests {
         assert_eq!(plan_unlinked(unlinked_calls.into_iter(), &serde_json::json!({})), None);
 
         assert!(crate::engine::closes_task("mcp_harness_journal_close", &serde_json::json!({"id": 42}), Some(42)));
+    }
+
+    #[test]
+    fn self_check_fires_on_session_start_and_post_compact_only() {
+        let run = |p: HookPoint<'_>| match SelfCheck.run(&p).as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+            std::task::Poll::Ready(o) => o,
+            std::task::Poll::Pending => panic!(),
+        };
+        assert_eq!(SelfCheck.name(), "self-check");
+        assert!(matches!(run(HookPoint::SessionStart), HookOutcome::Context { lines } if lines.iter().any(|l| l.contains("Facts-first"))));
+        assert!(matches!(run(HookPoint::PostCompact), HookOutcome::Context { lines } if lines.iter().any(|l| l.contains("Facts-first"))));
+        assert_eq!(run(HookPoint::UserPromptSubmit { text: "hi" }), HookOutcome::Ok);
+        assert_eq!(run(HookPoint::SessionResume), HookOutcome::Ok);
+        assert_eq!(run(HookPoint::Stop), HookOutcome::Ok);
     }
 }

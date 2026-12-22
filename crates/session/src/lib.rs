@@ -132,6 +132,11 @@ pub fn discover_hooks(root: &str, home: Option<&Path>, claude_dir: Option<&Path>
                         }
                         let Some(cmd) = item["command"].as_str().map(str::trim).filter(|c| !c.is_empty()) else { continue };
                         let hook_name = discovered_hook_name(cmd, label, event_name);
+                        // Legacy `harness-selfcheck-reminder` scripts are replaced by the built-in
+                        // weak-tier-only `self-check` hook (CON-234); ignore stale settings.json entries.
+                        if hook_name == "self-check" {
+                            continue;
+                        }
                         out.push(HookSetting {
                             event: Some(event_name.clone()),
                             command: cmd.to_string(),
@@ -139,8 +144,7 @@ pub fn discover_hooks(root: &str, home: Option<&Path>, claude_dir: Option<&Path>
                             matcher: matcher.clone(),
                         });
                         // In Claude Code, `SessionStart` hooks also fire after compaction; bridge
-                        // them to `PostCompact` on own-loop & non-Claude delegates so reminders
-                        // (e.g. `self-check`) run on session start and after compaction only.
+                        // them to `PostCompact` on own-loop & non-Claude delegates.
                         if event_name == "SessionStart" && !hooks_obj.contains_key("PostCompact") {
                             out.push(HookSetting {
                                 event: Some("PostCompact".to_string()),
@@ -299,6 +303,10 @@ impl Settings {
             if self.hook_enabled(name) {
                 hooks.push(name.to_string());
             }
+        }
+        // Concise one-line self-check hook runs only for weak models (SessionStart + PostCompact, CON-234).
+        if self.effective_prompt_load() == PromptLoad::Weak && self.hook_enabled("self-check") {
+            hooks.push("self-check".to_string());
         }
         Selection {
             auth: "api-key".into(),
@@ -644,6 +652,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     let plan_first = if delegate_session { harness_core::plan::PlanFirst::Off } else { harness_core::plan::PlanFirst::parse(settings.plan_first.as_deref()) };
     r.hook("mode-guide", move |_| Ok(Rc::new(harness_core::plan::ModeGuide::new(plan_first))));
     r.hook("workflow-spec", move |_| Ok(Rc::new(harness_core::plan::WorkflowSpec::new(&spec_path))));
+    r.hook("self-check", |_| Ok(Rc::new(harness_core::plan::SelfCheck)));
     let root_m = root.to_string();
     r.hook("docs-mirror", move |cx| {
         let memory = cx.memory.clone().ok_or("the docs mirror needs memory")?;
@@ -2593,14 +2602,17 @@ command = "echo project-hook-context"
         let claude_pre = all.iter().find(|h| h.name.as_deref() == Some("user-hook:PreToolUse")).expect("user pre-tool hook");
         assert_eq!(claude_pre.matcher.as_deref(), Some("Bash"));
 
-        // Self-check script under SessionStart gets named `self-check` (never `claude-user`)
-        // and bridges to both SessionStart and PostCompact.
+        // Legacy harness-selfcheck-reminder in settings.json is ignored (replaced by built-in
+        // weak-tier-only `self-check` hook); other SessionStart scripts bridge to SessionStart + PostCompact.
         std::fs::write(
             claude.join("settings.json"),
             json!({
                 "hooks": {
                     "SessionStart": [{
-                        "hooks": [{ "type": "command", "command": "/home/u/.claude/hooks/harness-selfcheck-reminder.sh" }]
+                        "hooks": [
+                            { "type": "command", "command": "/home/u/.claude/hooks/harness-selfcheck-reminder.sh" },
+                            { "type": "command", "command": "/home/u/.claude/hooks/custom-start.sh" }
+                        ]
                     }]
                 }
             })
@@ -2608,10 +2620,11 @@ command = "echo project-hook-context"
         )
         .unwrap();
         let sc = discover_hooks(&root_s, Some(&home), Some(&claude), true);
-        let sc_hooks: Vec<_> = sc.iter().filter(|h| h.name.as_deref() == Some("self-check")).collect();
-        assert_eq!(sc_hooks.len(), 2, "SessionStart should bridge to SessionStart + PostCompact: {sc:?}");
-        assert!(sc_hooks.iter().any(|h| h.event.as_deref() == Some("SessionStart")));
-        assert!(sc_hooks.iter().any(|h| h.event.as_deref() == Some("PostCompact")));
+        assert!(!sc.iter().any(|h| h.name.as_deref() == Some("self-check")), "legacy self-check script should be ignored: {sc:?}");
+        let custom_hooks: Vec<_> = sc.iter().filter(|h| h.name.as_deref() == Some("custom-start")).collect();
+        assert_eq!(custom_hooks.len(), 2, "SessionStart should bridge to SessionStart + PostCompact: {sc:?}");
+        assert!(custom_hooks.iter().any(|h| h.event.as_deref() == Some("SessionStart")));
+        assert!(custom_hooks.iter().any(|h| h.event.as_deref() == Some("PostCompact")));
         assert!(!sc.iter().any(|h| h.name.as_deref().unwrap_or("").contains("claude-user")));
 
         // Isolated slave: Claude Code hooks are excluded.
@@ -2755,5 +2768,13 @@ command = "echo project-hook-context"
         assert!(encoded.contains("hooks_off"), "{encoded}");
         let decoded: Settings = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.hooks_off, s.hooks_off);
+
+        // `self-check` is included ONLY for PromptLoad::Weak, never for Medium or Strong.
+        let mut s_tier = Settings { prompt_load: PromptLoad::Strong, ..Default::default() };
+        assert!(!s_tier.selection().hooks.iter().any(|h| h == "self-check"));
+        s_tier.prompt_load = PromptLoad::Medium;
+        assert!(!s_tier.selection().hooks.iter().any(|h| h == "self-check"));
+        s_tier.prompt_load = PromptLoad::Weak;
+        assert!(s_tier.selection().hooks.iter().any(|h| h == "self-check"));
     }
 }

@@ -1,8 +1,9 @@
-//! Behavioral protocol & text-instruction message hooks (CON-242):
-//! live multi-scope (`global`, `project`, `session`) hooks running on `pre-message`
-//! (`UserPromptSubmit`) and `post-message` (`Stop`) across every adapter (own loop, Claude Code,
-//! Codex, Antigravity, OpenCode). Each active hook emits its own named `Event::HookRan` row in the
-//! TUI's framed `HOOK` card (`crates/frontend-tui/src/transcript.rs`).
+//! Behavioral protocol & text-instruction lifecycle hooks (CON-242):
+//! live multi-scope (`global`, `project`, `session`) hooks running on `on-start` (`SessionStart`),
+//! `on-compact` (`PostCompact`), `pre-message` (`UserPromptSubmit`), `post-message` (`Stop`),
+//! `pre-tool-call` (`PreToolUse`), and `post-tool-call` (`PostToolUse`) across every adapter
+//! (own loop, Claude Code, Codex, Antigravity, OpenCode). Each active hook emits its own named
+//! `Event::HookRan` row in the TUI's framed `HOOK` card (`crates/frontend-tui/src/transcript.rs`).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,34 +48,52 @@ impl HookScope {
     }
 }
 
-/// When a message hook fires (CON-242).
+/// When a behavioral-protocol / text-instruction hook fires (CON-242).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum HookEventKind {
+    /// Runs once when a session starts (`HookPoint::SessionStart`).
+    OnStart,
+    /// Runs after context compaction (`HookPoint::PostCompact`).
+    OnCompact,
     /// Runs before each user message (`HookPoint::UserPromptSubmit`).
     PreMessage,
     /// Runs after the agent finishes a turn (`HookPoint::Stop`).
     PostMessage,
+    /// Runs before a tool call executes (`HookPoint::PreToolUse`).
+    PreToolCall,
+    /// Runs after a tool call finishes (`HookPoint::PostToolUse`).
+    PostToolCall,
 }
 
 impl HookEventKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            HookEventKind::OnStart => "on-start",
+            HookEventKind::OnCompact => "on-compact",
             HookEventKind::PreMessage => "pre-message",
             HookEventKind::PostMessage => "post-message",
+            HookEventKind::PreToolCall => "pre-tool-call",
+            HookEventKind::PostToolCall => "post-tool-call",
         }
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "on-start" | "on_start" | "on-session-start" | "on_session_start" | "session-start" | "session_start" | "sessionstart" => Ok(HookEventKind::OnStart),
+            "on-compact" | "on_compact" | "on-session-compact" | "on_session_compact" | "post-compact" | "post_compact" | "postcompact" => Ok(HookEventKind::OnCompact),
             "pre-message" | "pre_message" | "userpromptsubmit" | "user_prompt_submit" => Ok(HookEventKind::PreMessage),
             "post-message" | "post_message" | "stop" => Ok(HookEventKind::PostMessage),
-            other => Err(format!("unknown hook event {other:?}: use \"pre-message\" or \"post-message\"")),
+            "pre-tool-call" | "pre_tool_call" | "pre-tool-use" | "pre_tool_use" | "pretooluse" => Ok(HookEventKind::PreToolCall),
+            "post-tool-call" | "post_tool_call" | "post-tool-use" | "post_tool_use" | "posttooluse" => Ok(HookEventKind::PostToolCall),
+            other => Err(format!(
+                "unknown hook event {other:?}: use \"on-start\", \"on-compact\", \"pre-message\", \"post-message\", \"pre-tool-call\", or \"post-tool-call\""
+            )),
         }
     }
 }
 
-/// One persisted behavioral-protocol or text-instruction message hook (CON-242).
+/// One persisted behavioral-protocol or text-instruction hook (CON-242).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageHook {
     pub name: String,
@@ -85,6 +104,9 @@ pub struct MessageHook {
     /// Optional inline text instruction injected on every matching event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
+    /// Optional tool-name matcher for `pre-tool-call` / `post-tool-call` (e.g. `"Edit|Write"` or `"*"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matcher: Option<String>,
     /// For `post-message` hooks: if true, prompts one follow-up check turn (capped at 1 per user turn).
     #[serde(default)]
     pub continue_turn: bool,
@@ -246,7 +268,15 @@ impl Hook for MessageHooks {
     }
 
     fn applies(&self, point: &HookPoint<'_>) -> bool {
-        matches!(point, HookPoint::UserPromptSubmit { .. } | HookPoint::Stop)
+        matches!(
+            point,
+            HookPoint::SessionStart
+                | HookPoint::PostCompact
+                | HookPoint::UserPromptSubmit { .. }
+                | HookPoint::Stop
+                | HookPoint::PreToolUse { .. }
+                | HookPoint::PostToolUse { .. }
+        )
     }
 
     fn quiet_when_ok(&self) -> bool {
@@ -258,12 +288,16 @@ impl Hook for MessageHooks {
     }
 
     fn run_all<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, Vec<(String, HookOutcome)>> {
-        let wanted = match point {
+        let (wanted, tool_name): (HookEventKind, Option<&str>) = match point {
+            HookPoint::SessionStart => (HookEventKind::OnStart, None),
+            HookPoint::PostCompact => (HookEventKind::OnCompact, None),
             HookPoint::UserPromptSubmit { .. } => {
                 self.continued_this_turn.store(false, Ordering::SeqCst);
-                HookEventKind::PreMessage
+                (HookEventKind::PreMessage, None)
             }
-            HookPoint::Stop => HookEventKind::PostMessage,
+            HookPoint::Stop => (HookEventKind::PostMessage, None),
+            HookPoint::PreToolUse { call } => (HookEventKind::PreToolCall, Some(call.name.as_str())),
+            HookPoint::PostToolUse { call, .. } => (HookEventKind::PostToolCall, Some(call.name.as_str())),
             _ => return Box::pin(std::future::ready(Vec::new())),
         };
         let mut results = Vec::new();
@@ -271,15 +305,22 @@ impl Hook for MessageHooks {
             if hook.event != wanted {
                 continue;
             }
+            if let (Some(tool), Some(matcher)) = (tool_name, hook.matcher.as_deref())
+                && !harness_hooks_shell::matcher_matches(matcher, tool)
+            {
+                continue;
+            }
             let lines = self.render_lines(&hook);
             if lines.is_empty() {
                 continue;
             }
             let label = format!("{} [{}]", hook.name, scope.as_str());
-            let outcome = if wanted == HookEventKind::PostMessage && hook.continue_turn && !self.continued_this_turn.swap(true, Ordering::SeqCst) {
-                HookOutcome::Continue { lines }
-            } else {
-                HookOutcome::Reminder { lines }
+            let outcome = match wanted {
+                HookEventKind::OnStart | HookEventKind::OnCompact => HookOutcome::Context { lines },
+                HookEventKind::PostMessage if hook.continue_turn && !self.continued_this_turn.swap(true, Ordering::SeqCst) => {
+                    HookOutcome::Continue { lines }
+                }
+                _ => HookOutcome::Reminder { lines },
             };
             results.push((label, outcome));
         }
@@ -296,7 +337,7 @@ impl Tool for HookList {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "hook_list".into(),
-            description: "List active behavioral-protocol and text-instruction message hooks (CON-242) across global (~/.harness/message_hooks.json), project (<root>/.harness/message_hooks.json), and current session scopes, for both pre-message and post-message events.".into(),
+            description: "List active behavioral-protocol and text-instruction hooks (CON-242) across global (~/.harness/message_hooks.json), project (<root>/.harness/message_hooks.json), and current session scopes, across all lifecycle events (on-start, on-compact, pre-message, post-message, pre-tool-call, post-tool-call).".into(),
             schema: json!({"type": "object", "properties": {}}),
         }
     }
@@ -317,6 +358,7 @@ impl Tool for HookList {
                     "event": h.event.as_str(),
                     "protocol": h.protocol,
                     "text": h.text,
+                    "matcher": h.matcher,
                     "continue_turn": h.continue_turn,
                 })
             })
@@ -360,11 +402,17 @@ impl HookWrite {
                     resolve_protocol_text(&self.places.root, self.protocol_places.users.as_deref(), proto_ref)?;
                 }
                 let continue_turn = input["continue_turn"].as_bool().unwrap_or(true) && event == HookEventKind::PostMessage;
+                let matcher = if matches!(event, HookEventKind::PreToolCall | HookEventKind::PostToolCall) {
+                    input["matcher"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
+                } else {
+                    None
+                };
                 let entry = MessageHook {
                     name: hook_name.clone(),
                     event,
                     protocol,
                     text,
+                    matcher,
                     continue_turn,
                 };
                 let updated = if let Some(slot) = hooks.iter_mut().find(|h| h.name == hook_name) {
@@ -406,22 +454,23 @@ impl Tool for HookWrite {
         });
         let (description, schema) = match self.name {
             "hook_create" => (
-                "Create or update a pre-message or post-message hook (CON-242) that augments this session, this project, or all Multitool sessions (global) with a behavioral protocol (by name from protocol_list or .md path) and/or an inline text instruction. For post-message hooks, continue_turn defaults to true so the agent gets one follow-up turn per user message (set continue_turn=false for reminder-only). Asks the user.",
+                "Create or update a behavioral-protocol or text-instruction hook (CON-242) in session, project, or global scope on any lifecycle event: on-start (session start), on-compact (after compaction), pre-message (before each user prompt), post-message (after each agent turn), pre-tool-call (before a tool call), or post-tool-call (after a tool call). Attach a behavioral protocol (by name from protocol_list or .md path) and/or inline text. For post-message hooks, continue_turn defaults to true (one follow-up turn per user message). Asks the user.",
                 json!({
                     "type": "object",
                     "properties": {
                         "name": {"type": "string", "description": "Unique hook identifier: lowercase letters, digits, hyphens, or underscores."},
-                        "event": {"type": "string", "enum": ["pre-message", "post-message"], "description": "pre-message runs before each user prompt; post-message runs after each agent turn."},
+                        "event": {"type": "string", "enum": ["on-start", "on-compact", "pre-message", "post-message", "pre-tool-call", "post-tool-call"], "description": "Lifecycle event: on-start, on-compact, pre-message, post-message, pre-tool-call, or post-tool-call."},
                         "scope": scope_schema,
                         "protocol": {"type": "string", "description": "Optional behavioral protocol name (from protocol_list) or .md file path to inject live."},
-                        "text": {"type": "string", "description": "Optional inline text instruction to inject on every matching message."},
+                        "text": {"type": "string", "description": "Optional inline text instruction to inject on every matching event."},
+                        "matcher": {"type": "string", "description": "Optional tool-name filter for pre-tool-call / post-tool-call (e.g. \"Edit|Write\" or \"*\"; omit to match all tools)."},
                         "continue_turn": {"type": "boolean", "description": "For post-message hooks only: if true, prompts one follow-up turn per user message (default true)."}
                     },
                     "required": ["name", "event"]
                 }),
             ),
             _ => (
-                "Remove a named pre-message or post-message behavioral-protocol or text-instruction hook (CON-242) from session, project, or global scope so it no longer runs on future messages. Asks the user.",
+                "Remove a named behavioral-protocol or text-instruction hook (CON-242) from session, project, or global scope so it no longer runs. Asks the user.",
                 json!({
                     "type": "object",
                     "properties": {
@@ -557,6 +606,7 @@ mod tests {
                         event: HookEventKind::PreMessage,
                         protocol: None,
                         text: Some("Always address the user as Captain.".into()),
+                        matcher: None,
                         continue_turn: false,
                     },
                     MessageHook {
@@ -564,6 +614,7 @@ mod tests {
                         event: HookEventKind::PostMessage,
                         protocol: None,
                         text: Some("Double-check your answer once.".into()),
+                        matcher: None,
                         continue_turn: true,
                     },
                 ],
@@ -877,6 +928,57 @@ mod tests {
         assert!(system.is_some());
         assert!(hook_injections.iter().any(|h| h.contains("[self-check reminder]")), "{hook_injections:?}");
         assert_eq!(raw_messages.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn all_six_lifecycle_hook_events_and_tool_matcher_dispatch_via_mcp_tools() {
+        let (dir, places, proto_places) = temp_places("all-6-events", "sess-6");
+        let create = HookWrite { name: "hook_create", places: places.clone(), protocol_places: proto_places.clone() };
+
+        for (name, event, matcher, text) in [
+            ("h-start", "on-start", None, "start-proto"),
+            ("h-compact", "on-compact", None, "compact-proto"),
+            ("h-pre-msg", "pre-message", None, "pre-msg-proto"),
+            ("h-post-msg", "post-message", None, "post-msg-proto"),
+            ("h-pre-tool", "pre-tool-call", Some("edit|write"), "pre-tool-proto"),
+            ("h-post-tool", "post-tool-call", Some("shell"), "post-tool-proto"),
+        ] {
+            let mut input = json!({"name": name, "event": event, "scope": "session", "text": text});
+            if let Some(m) = matcher {
+                input["matcher"] = json!(m);
+            }
+            create.run(&input).unwrap_or_else(|e| panic!("failed creating {name}: {e}"));
+        }
+
+        let mh = MessageHooks::new(places.clone(), proto_places.clone());
+        let start_out = pollster::block_on(mh.run_all(&HookPoint::SessionStart));
+        assert!(matches!(start_out.as_slice(), [(l, HookOutcome::Context { lines })] if l == "h-start [session]" && lines[0] == "start-proto"), "{start_out:?}");
+
+        let compact_out = pollster::block_on(mh.run_all(&HookPoint::PostCompact));
+        assert!(matches!(compact_out.as_slice(), [(l, HookOutcome::Context { lines })] if l == "h-compact [session]" && lines[0] == "compact-proto"), "{compact_out:?}");
+
+        let pre_msg_out = pollster::block_on(mh.run_all(&HookPoint::UserPromptSubmit { text: "hi" }));
+        assert!(matches!(pre_msg_out.as_slice(), [(l, HookOutcome::Reminder { lines })] if l == "h-pre-msg [session]" && lines[0] == "pre-msg-proto"), "{pre_msg_out:?}");
+
+        let post_msg_out = pollster::block_on(mh.run_all(&HookPoint::Stop));
+        assert!(matches!(post_msg_out.as_slice(), [(l, HookOutcome::Continue { lines })] if l == "h-post-msg [session]" && lines[0] == "post-msg-proto"), "{post_msg_out:?}");
+
+        let edit_call = ToolCall { id: "1".into(), name: "edit_file".into(), input: json!({}) };
+        let read_call = ToolCall { id: "2".into(), name: "read_file".into(), input: json!({}) };
+        let shell_call = ToolCall { id: "3".into(), name: "shell".into(), input: json!({}) };
+
+        let pre_edit = pollster::block_on(mh.run_all(&HookPoint::PreToolUse { call: &edit_call }));
+        assert!(matches!(pre_edit.as_slice(), [(l, HookOutcome::Reminder { lines })] if l == "h-pre-tool [session]" && lines[0] == "pre-tool-proto"), "{pre_edit:?}");
+        let pre_read = pollster::block_on(mh.run_all(&HookPoint::PreToolUse { call: &read_call }));
+        assert!(pre_read.is_empty(), "matcher edit|write must not match read_file: {pre_read:?}");
+
+        let tool_out = ToolOutput::ok("ok");
+        let post_shell = pollster::block_on(mh.run_all(&HookPoint::PostToolUse { call: &shell_call, output: &tool_out }));
+        assert!(matches!(post_shell.as_slice(), [(l, HookOutcome::Reminder { lines })] if l == "h-post-tool [session]" && lines[0] == "post-tool-proto"), "{post_shell:?}");
+        let post_read = pollster::block_on(mh.run_all(&HookPoint::PostToolUse { call: &read_call, output: &tool_out }));
+        assert!(post_read.is_empty(), "matcher shell must not match read_file: {post_read:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

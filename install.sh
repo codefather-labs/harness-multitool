@@ -89,9 +89,9 @@ WHAT GETS INSTALLED:
   ~/.bash_profile, fish ~/.config/fish/conf.d, other shells ~/.profile)
   the daemon as a user service: $SYSTEMD_UNIT (Linux),
   or $LAUNCH_PLIST (macOS); with neither, it is started in the background
-  $CLAUDE_DIR/rules/project-journal.md, cognitive-self-check.md and
-  $CLAUDE_DIR/hooks/$HOOK_NAME, its SessionStart entry merged into
-  $CLAUDE_DIR/settings.json; a file there that differs is backed up first
+  $CLAUDE_DIR/rules/project-journal.md (any legacy cognitive-self-check.md or
+  $HOOK_NAME entry in $CLAUDE_DIR/settings.json is cleaned up; self-check now runs
+  built-in for weak models only)
 HELP
 }
 
@@ -558,14 +558,19 @@ agent_setup() {
   [ -d "$src" ] || { log_warn "no assets/claude in the source: Claude Code's agent setup skipped"; return 0; }
   mkdir -p "$DATA_HOME"
   put_file "$src/rules/project-journal.md" "$CLAUDE_DIR/rules/project-journal.md"
-  put_file "$src/rules/cognitive-self-check.md" "$CLAUDE_DIR/rules/cognitive-self-check.md"
-  put_file "$src/hooks/$HOOK_NAME" "$CLAUDE_DIR/hooks/$HOOK_NAME"
-  chmod 755 "$CLAUDE_DIR/hooks/$HOOK_NAME"
-  # Without python3 settings_hook only warned: nothing to report as done (journal#1465).
-  case "$(settings_hook add)" in
-    changed) log_ok "$CLAUDE_DIR/settings.json: the self-check hook added" ;;
-    present) log_ok "$CLAUDE_DIR/settings.json: the self-check hook is there" ;;
-  esac
+  # Self-check is now built into Multitool for weak models only (SessionStart + PostCompact):
+  # remove any legacy cognitive-self-check.md rule, hook script, and settings.json hook entry.
+  if [ -f "$CLAUDE_DIR/rules/cognitive-self-check.md" ]; then
+    rm -f "$CLAUDE_DIR/rules/cognitive-self-check.md"
+    log_ok "removed legacy $CLAUDE_DIR/rules/cognitive-self-check.md"
+  fi
+  if [ -f "$CLAUDE_DIR/hooks/$HOOK_NAME" ]; then
+    rm -f "$CLAUDE_DIR/hooks/$HOOK_NAME"
+    log_ok "removed legacy $CLAUDE_DIR/hooks/$HOOK_NAME"
+  fi
+  if [ "$(settings_hook remove)" = changed ]; then
+    log_ok "removed legacy self-check hook from $CLAUDE_DIR/settings.json"
+  fi
 }
 
 agent_unsetup() {
@@ -831,12 +836,7 @@ fi
 optional_tools
 
 if [ "$WITH_AGENT_SETUP" = true ] && [ -d "$src/assets/claude" ]; then
-  check "the rules are in $CLAUDE_DIR/rules" "[ -f \"$CLAUDE_DIR/rules/project-journal.md\" ] && [ -f \"$CLAUDE_DIR/rules/cognitive-self-check.md\" ]"
-  check "the self-check hook runs" "echo '{}' | \"$CLAUDE_DIR/hooks/$HOOK_NAME\""
-  # Without python3, settings_hook did not edit settings.json and said so: no failure (journal#1465).
-  if command -v python3 >/dev/null 2>&1; then
-    check "settings.json calls it" "grep -qF \"$CLAUDE_DIR/hooks/$HOOK_NAME\" \"$CLAUDE_DIR/settings.json\""
-  fi
+  check "the rules are in $CLAUDE_DIR/rules" "[ -f \"$CLAUDE_DIR/rules/project-journal.md\" ]"
 fi
 
 echo ""

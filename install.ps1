@@ -83,10 +83,9 @@ OPTIONS:
 WHAT GETS INSTALLED:
   $Exe and $Launcher, with that folder on your user PATH
   the daemon as the Windows Service $ServiceName (or fallback Scheduled Task)
-  $ClaudeDir\rules\project-journal.md and cognitive-self-check.md,
-  the hook $HookPath, and its UserPromptSubmit entry in
-  $ClaudeDir\settings.json; a file of yours that differs is kept beside it
-  as <name>.before-multitool-<time> first
+  $ClaudeDir\rules\project-journal.md (any legacy cognitive-self-check.md or
+  $HookName entry in $ClaudeDir\settings.json is cleaned up; self-check now runs
+  built-in for weak models only)
 "@
     exit 0
 }
@@ -391,9 +390,12 @@ function Install-AgentSetup($src) {
     $assets = Join-Path $src 'assets/claude'
     if (-not (Test-Path $assets)) { Log-Warn "no assets/claude in the source: Claude Code's agent setup skipped"; return }
     Put-File (Join-Path $assets 'rules/project-journal.md') (Join-Path $ClaudeDir 'rules/project-journal.md')
-    Put-File (Join-Path $assets 'rules/cognitive-self-check.md') (Join-Path $ClaudeDir 'rules/cognitive-self-check.md')
-    Put-File (Join-Path $assets "hooks/$HookName") $HookPath
-    if (Set-SettingsHook 'add') { Log-Ok "$ClaudeDir\settings.json: the self-check hook added" } else { Log-Ok "$ClaudeDir\settings.json: the self-check hook is there" }
+    # Self-check is now built into Multitool for weak models only (SessionStart + PostCompact):
+    # remove any legacy cognitive-self-check.md rule, hook script, and settings.json hook entry.
+    $legacyRule = Join-Path $ClaudeDir 'rules/cognitive-self-check.md'
+    if (Test-Path $legacyRule) { Remove-Item $legacyRule -Force; Log-Ok "removed legacy $legacyRule" }
+    if (Test-Path $HookPath) { Remove-Item $HookPath -Force; Log-Ok "removed legacy $HookPath" }
+    if (Set-SettingsHook 'remove') { Log-Ok "removed legacy self-check hook from $ClaudeDir\settings.json" }
 }
 
 function Uninstall-AgentSetup {
@@ -640,9 +642,7 @@ try {
         }
     }
     if (-not $NoAgentSetup -and (Test-Path (Join-Path $src 'assets/claude'))) {
-        Check "the rules are in $ClaudeDir\rules" { (Test-Path (Join-Path $ClaudeDir 'rules/project-journal.md')) -and (Test-Path (Join-Path $ClaudeDir 'rules/cognitive-self-check.md')) }
-        Check 'the self-check hook runs' { (powershell -NoProfile -ExecutionPolicy Bypass -File $HookPath | ConvertFrom-Json).hookSpecificOutput.hookEventName -eq 'UserPromptSubmit' }
-        Check 'settings.json calls it' { (Get-Content (Join-Path $ClaudeDir 'settings.json') -Raw).Contains($HookPath.Replace('\', '\\')) }
+        Check "the rules are in $ClaudeDir\rules" { Test-Path (Join-Path $ClaudeDir 'rules/project-journal.md') }
     }
 } finally {
     if ($clone) { Remove-Item $clone -Recurse -Force -ErrorAction SilentlyContinue }
