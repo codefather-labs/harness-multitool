@@ -257,7 +257,11 @@ fn process_lives(pid: u64) -> bool {
     #[cfg(unix)]
     let answer = std::process::Command::new("kill").args(["-0", &pid.to_string()]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success());
     #[cfg(not(unix))]
-    let answer = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()));
+    let answer = {
+        let mut c = std::process::Command::new("tasklist");
+        harness_platform_native::no_window(&mut c);
+        c.args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+    };
     answer
 }
 

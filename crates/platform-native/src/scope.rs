@@ -119,7 +119,9 @@ pub fn agent_command(program: &str, adapter: &str) -> Command {
     // A program that is not there fails to start as it always did, saying so, not as a scope
     // whose program then cannot be run.
     if !available() || !found(program) {
-        return Command::new(program_path(program));
+        let mut c = Command::new(program_path(program));
+        crate::no_window(&mut c);
+        return c;
     }
     let mut command = Command::new("systemd-run");
     command.args(wrapper_args(program, adapter));
@@ -131,7 +133,9 @@ pub fn agent_command(program: &str, adapter: &str) -> Command {
 /// ends what a gone daemon left; else the handler itself. Answers the unit's name too.
 pub fn callback_command(handler: &str, name: &str) -> (Command, Option<String>) {
     if !available() || !std::path::Path::new(handler).is_file() {
-        return (Command::new(handler), None);
+        let mut c = Command::new(handler);
+        crate::no_window(&mut c);
+        return (c, None);
     }
     let unit = unit_name(name).replacen("multitool-agent-", "multitool-callback-", 1);
     let mut command = Command::new("systemd-run");

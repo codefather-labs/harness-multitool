@@ -290,7 +290,9 @@ fn wire_log_path(env: &WindowEnvRead) -> Option<PathBuf> {
 
 /// The folder's `origin` URL, if it is a repository with one.
 fn git_origin(root: &str) -> Option<String> {
-    let out = std::process::Command::new("git").args(["-C", root, "config", "--get", "remote.origin.url"]).output().ok()?;
+    let mut c = std::process::Command::new("git");
+    harness_platform_native::no_window(&mut c);
+    let out = c.args(["-C", root, "config", "--get", "remote.origin.url"]).output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim().to_string()).filter(|u| !u.is_empty())
 }
 

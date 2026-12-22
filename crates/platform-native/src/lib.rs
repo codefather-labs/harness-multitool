@@ -132,6 +132,19 @@ impl Drop for Running {
     }
 }
 
+/// Prevents Windows from flashing a transient console window (`CREATE_NO_WINDOW = 0x0800_0000`)
+/// when spawning non-interactive probes, tools, MCP servers, or delegates (CON-228 amended).
+#[inline]
+pub fn no_window(cmd: &mut std::process::Command) -> &mut std::process::Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 /// Formats `command` as a single outer-quoted raw argument for `cmd /S /C`.
 /// With `/S`, `cmd.exe` strips ONLY the first and last `"` and executes the inner string verbatim,
 /// preserving double-quoted paths with spaces (`copy /y "C:\Program Files\a" "C:\b c\d"`).
@@ -145,6 +158,7 @@ fn shell_command(command: &str) -> std::process::Command {
     {
         use std::os::windows::process::CommandExt;
         let mut c = std::process::Command::new("cmd");
+        no_window(&mut c);
         c.arg("/S").arg("/C").raw_arg(windows_cmd_raw_arg(command));
         c
     }
@@ -240,7 +254,9 @@ fn end_group(child: &mut std::process::Child) {
     }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+        let mut c = std::process::Command::new("taskkill");
+        no_window(&mut c);
+        let _ = c.args(["/T", "/F", "/PID", &child.id().to_string()]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
     }
     let _ = child.kill();
     let _ = child.wait();

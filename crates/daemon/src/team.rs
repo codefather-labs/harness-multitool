@@ -122,7 +122,9 @@ pub fn set_feed_policy(data_dir: &Path, kind: &str, how: &str) -> Result<(), Str
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String, String> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
+    let mut c = std::process::Command::new("git");
+    harness_platform_native::no_window(&mut c);
+    let out = c.arg("-C").arg(dir).args(args).output().map_err(|e| format!("git: {e}"))?;
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
     } else {

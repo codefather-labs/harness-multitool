@@ -142,6 +142,7 @@ fn strip_ansi(s: &str) -> String {
 /// the command fails or returns no models.
 pub fn list_models(bin: &str, env: Option<&BTreeMap<String, String>>) -> Vec<(String, String)> {
     let mut command = Command::new(harness_platform_native::scope::program_path(bin));
+    harness_platform_native::no_window(&mut command);
     command.arg("models").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(base) = env {
         command.env_clear();

@@ -354,6 +354,11 @@ pub fn transcribe_samples(data_dir: &Path, chosen: Model, samples: &[f32]) -> Re
         let written = ranges.iter().zip(&sounds).try_for_each(|(range, sound)| write_wav(sound, &samples[range.clone()]));
         let output = written.and_then(|()| {
             let mut command = Command::new(runtime_program(data_dir));
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                command.creation_flags(0x0800_0000);
+            }
             command.arg(format!("--tokens={}", tokens.display())).arg(format!("--num-threads={THREADS}"));
             match &joiner {
                 None => {
@@ -530,7 +535,13 @@ impl Recording {
     pub fn start(device: Option<&str>) -> Result<Recording, String> {
         let mut tried = Vec::new();
         for (program, args) in recorders(device) {
-            match Command::new(program).args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            let mut cmd = Command::new(program);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            match cmd.args(&args).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
                 Ok(child) => return Ok(Recording::reading(child)),
                 Err(_) => tried.push(program),
             }

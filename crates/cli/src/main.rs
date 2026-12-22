@@ -160,7 +160,9 @@ const GRAPH_README: &str = "# The project's knowledge graph\n\nThis folder holds
 
 /// The repository's top folder of a path, if it is in one.
 fn git_toplevel(dir: &std::path::Path) -> Option<std::path::PathBuf> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;
+    let mut c = std::process::Command::new("git");
+    harness_platform_native::no_window(&mut c);
+    let out = c.arg("-C").arg(dir).args(["rev-parse", "--show-toplevel"]).output().ok()?;
     out.status.success().then(|| std::path::PathBuf::from(String::from_utf8_lossy(&out.stdout).trim()))
 }
 
@@ -3065,7 +3067,9 @@ impl Live {
         // the Antigravity / Google Gemini model dropdown (journal#2539).
         let agy_sender = self.plan_models.0.clone();
         std::thread::spawn(move || {
-            if let Ok(out) = std::process::Command::new(harness_platform_native::scope::program_path(&agy_bin))
+            let mut agy_cmd = std::process::Command::new(harness_platform_native::scope::program_path(&agy_bin));
+            harness_platform_native::no_window(&mut agy_cmd);
+            if let Ok(out) = agy_cmd
                 .arg("models")
                 .stdin(std::process::Stdio::null())
                 .output()

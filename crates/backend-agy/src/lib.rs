@@ -609,6 +609,7 @@ impl Agy {
             return Ok(());
         }
         let mut command = Command::new(harness_platform_native::scope::program_path(&self.binary));
+        harness_platform_native::no_window(&mut command);
         command.args(["login", "--status"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
         if let Some(base) = &self.environment {
             command.env_clear();

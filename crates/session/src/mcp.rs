@@ -119,6 +119,7 @@ impl Tool for UltimatoolReload {
             Err(e) => return Box::pin(std::future::ready(ToolOutput::error(format!("locate multitool binary: {e}")))),
         };
         let mut cmd = std::process::Command::new(exe);
+        harness_platform_native::no_window(&mut cmd);
         cmd.current_dir(&project)
             .args(["desktop", "reload", "--project"])
             .arg(&project);

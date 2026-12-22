@@ -698,7 +698,9 @@ impl WorkerPool {
         };
         if needs_spawn {
             guard.remove(adapter);
-            let mut child = Command::new(&found.handler)
+            let mut cmd = Command::new(&found.handler);
+            harness_platform_native::no_window(&mut cmd);
+            let mut child = cmd
                 .current_dir(&found.folder)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())

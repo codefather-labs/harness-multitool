@@ -70,12 +70,16 @@ fn alive(pid: u32) -> bool {
 
 #[cfg(windows)]
 fn signal(pid: u32, _kill: bool) {
-    let _ = std::process::Command::new("taskkill").args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
+    let mut c = std::process::Command::new("taskkill");
+    crate::no_window(&mut c);
+    let _ = c.args(["/PID", &pid.to_string(), "/T", "/F"]).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status();
 }
 
 #[cfg(windows)]
 fn alive(pid: u32) -> bool {
-    std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
+    let mut c = std::process::Command::new("tasklist");
+    crate::no_window(&mut c);
+    c.args(["/FI", &format!("PID eq {pid}"), "/NH"]).output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&pid.to_string()))
 }
 
 #[cfg(test)]

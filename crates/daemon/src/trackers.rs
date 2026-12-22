@@ -369,6 +369,7 @@ pub struct GitHub {
 impl GitHub {
     fn run(&self, args: &[&str], input: Option<&str>) -> Result<String, String> {
         let mut command = Command::new(&self.binary);
+        harness_platform_native::no_window(&mut command);
         command.args(args).env("GH_CONFIG_DIR", &self.config_dir).env("GH_PROMPT_DISABLED", "1").env_remove("GH_TOKEN").env_remove("GITHUB_TOKEN");
         command.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() }).stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = command.spawn().map_err(|e| format!("could not run {}: {e}", self.binary))?;

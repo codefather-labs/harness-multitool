@@ -223,11 +223,14 @@ pub fn active(kind: Kind) -> bool {
         Kind::Systemd => run("systemctl", &["--user", "is-active", "--quiet", UNIT]).is_ok(),
         Kind::Launchd => gui_domain().is_ok_and(|domain| run("launchctl", &["print", &domain]).is_ok()),
         Kind::WindowsService => query_windows_service() == Some("RUNNING"),
-        Kind::Task => std::process::Command::new("schtasks")
-            .args(["/Query", "/TN", TASK, "/FO", "CSV", "/NH"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).contains("\"Running\"")),
+        Kind::Task => {
+            let mut cmd = std::process::Command::new("schtasks");
+            harness_platform_native::no_window(&mut cmd);
+            cmd.args(["/Query", "/TN", TASK, "/FO", "CSV", "/NH"])
+                .stdin(std::process::Stdio::null())
+                .output()
+                .is_ok_and(|out| out.status.success() && String::from_utf8_lossy(&out.stdout).contains("\"Running\""))
+        }
     }
 }
 

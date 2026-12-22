@@ -151,6 +151,7 @@ impl Client {
     /// and `env` over it, then initializes it. What it writes to stderr goes to `log`.
     pub fn start(command: &str, args: &[String], env: &BTreeMap<String, String>, base: Option<&BTreeMap<String, String>>, cwd: &str, log: Option<&std::path::Path>, timeout: Duration) -> Result<Client, String> {
         let mut c = Command::new(command);
+        harness_platform_native::no_window(&mut c);
         c.args(args).current_dir(cwd).stdin(Stdio::piped()).stdout(Stdio::piped());
         if let Some(base) = base {
             c.env_clear();

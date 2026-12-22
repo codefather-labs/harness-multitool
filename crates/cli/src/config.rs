@@ -440,6 +440,7 @@ pub fn opencode_binary(c: &Config) -> String {
 #[allow(dead_code)]
 pub fn opencode_installed(binary: &str) -> bool {
     let mut command = std::process::Command::new(harness_platform_native::scope::program_path(binary));
+    harness_platform_native::no_window(&mut command);
     command
         .arg("--version")
         .stdin(std::process::Stdio::null())
@@ -463,6 +464,7 @@ pub fn agy_binary(c: &Config) -> String {
 /// account summary (`email (Google OAuth)`): `None` when `agy` cannot be run.
 pub fn agy_account(binary: &str) -> Option<(bool, Option<String>)> {
     let mut command = std::process::Command::new(harness_platform_native::scope::program_path(binary));
+    harness_platform_native::no_window(&mut command);
     command.args(["login", "--status"]).stdin(std::process::Stdio::null());
     let out = command.output().ok()?;
     let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
@@ -498,6 +500,7 @@ pub fn prepare_codex(dir: &std::path::Path, users: &std::path::Path) -> Result<(
 /// None when the program cannot be run. Nothing of its answer but that is kept.
 pub fn codex_signed_in(binary: &str, dir: &std::path::Path) -> Option<bool> {
     let mut command = std::process::Command::new(harness_platform_native::scope::program_path(binary));
+    harness_platform_native::no_window(&mut command);
     command.args(["login", "status"]).env("CODEX_HOME", dir).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     command.status().ok().map(|s| s.success())
 }
@@ -633,6 +636,7 @@ pub struct ClaudeAccount {
 /// cannot be run or answers nothing readable.
 pub fn claude_account(binary: &str, dir: &std::path::Path) -> Option<ClaudeAccount> {
     let mut command = std::process::Command::new(harness_platform_native::scope::program_path(binary));
+    harness_platform_native::no_window(&mut command);
     command.args(["auth", "status", "--json"]).stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null());
     for (name, _) in std::env::vars_os() {
         if name.to_string_lossy().starts_with("CLAUDE") {
@@ -778,6 +782,7 @@ pub fn delete(name: &str) -> Result<()> {
     let binary = load_profile(name).map(|c| claude_binary(&c)).unwrap_or_else(|_| "claude".to_string());
     if claude_signed_in(&binary, &claude) == Some(true) {
         let mut command = std::process::Command::new(harness_platform_native::scope::program_path(&binary));
+        harness_platform_native::no_window(&mut command);
         command.args(["auth", "logout"]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
         for (var, _) in std::env::vars_os() {
             if var.to_string_lossy().starts_with("CLAUDE") {

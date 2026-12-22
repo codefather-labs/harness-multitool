@@ -817,7 +817,9 @@ impl AgentBackend for ClaudeCode {
 
 /// What `binary <arg>` prints within 5 s; nothing when it takes longer, is not there or fails.
 fn said_within(binary: &str, arg: &str) -> String {
-    let Ok(mut child) = std::process::Command::new(binary).arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return String::new() };
+    let mut cmd = std::process::Command::new(binary);
+    harness_platform_native::no_window(&mut cmd);
+    let Ok(mut child) = cmd.arg(arg).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return String::new() };
     let mut out = child.stdout.take().expect("piped above");
     let reader = std::thread::spawn(move || {
         let mut text = String::new();

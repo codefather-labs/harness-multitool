@@ -69,8 +69,13 @@ pub fn home_for(data_dir: &Path) -> PathBuf {
 
 /// Whether `root` is inside a git work tree.
 pub fn in_work_tree(root: &Path) -> bool {
-    std::process::Command::new("git")
-        .arg("-C")
+    let mut cmd = std::process::Command::new("git");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    cmd.arg("-C")
         .arg(root)
         .args(["rev-parse", "--is-inside-work-tree"])
         .stderr(std::process::Stdio::null())

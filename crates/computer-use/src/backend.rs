@@ -679,7 +679,13 @@ foreach ($s in [System.Windows.Forms.Screen]::AllScreens) {
 }
 $out | ConvertTo-Json -Compress
 "#;
-        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output();
+        let mut cmd = Command::new("powershell");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.args(["-NoProfile", "-Command", ps]).output();
         if let Ok(o) = out
             && o.status.success()
         {
@@ -723,7 +729,13 @@ for ($i = 0; $i -lt [Math]::Min($kids.Count, 40); $i++) {
 }
 if ($nodes.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject @($nodes) -Compress }
 "#;
-        let out = Command::new("powershell").args(["-NoProfile", "-Command", ps]).output();
+        let mut cmd = Command::new("powershell");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.args(["-NoProfile", "-Command", ps]).output();
         if let Ok(o) = out
             && o.status.success()
             && let Ok(nodes) = serde_json::from_slice::<Vec<A11yNode>>(&o.stdout)
@@ -739,7 +751,13 @@ if ($nodes.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject @($nodes) -C
             "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; $b=[System.Windows.Forms.Screen]::PrimaryScreen.Bounds; $bmp=New-Object System.Drawing.Bitmap $b.Width,$b.Height; $g=[System.Drawing.Graphics]::FromImage($bmp); $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size); $bmp.Save('{}',[System.Drawing.Imaging.ImageFormat]::Png); $g.Dispose(); $bmp.Dispose();",
             tmp.to_string_lossy().replace('\'', "''")
         );
-        let status = Command::new("powershell")
+        let mut cmd = Command::new("powershell");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd
             .args(["-NoProfile", "-Command", &ps])
             .status()
             .map_err(|e| format!("powershell capture: {e}"))?;
@@ -784,7 +802,13 @@ if ($nodes.Count -eq 0) { "[]" } else { ConvertTo-Json -InputObject @($nodes) -C
             ),
             InputAction::FocusWindow { .. } => "exit 0".into(),
         };
-        let status = Command::new("powershell")
+        let mut cmd = Command::new("powershell");
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd
             .args(["-NoProfile", "-Command", &ps])
             .status()
             .map_err(|e| format!("powershell input: {e}"))?;

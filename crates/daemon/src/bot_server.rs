@@ -89,7 +89,9 @@ fn stop_pid(pid: u32) {
     }
     #[cfg(not(unix))]
     {
-        let _ = Command::new("taskkill").args(["/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let mut c = Command::new("taskkill");
+        harness_platform_native::no_window(&mut c);
+        let _ = c.args(["/F", "/PID", &pid.to_string()]).stdout(Stdio::null()).stderr(Stdio::null()).status();
     }
 }
 
@@ -155,6 +157,7 @@ pub fn start(server: &LocalServer, token: &Secret, wait: Duration) -> Result<Run
     }
     let port = free_port()?;
     let mut command = Command::new(&server.binary);
+    harness_platform_native::no_window(&mut command);
     command
         .args(arguments(port, &server.dir))
         .env("TELEGRAM_API_ID", &server.api_id)

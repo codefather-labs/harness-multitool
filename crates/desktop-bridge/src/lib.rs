@@ -2703,9 +2703,13 @@ pub fn sync_mcp_servers(ctx: &BridgeContext) -> Result<Value, String> {
 
 /// Installs or reinstalls the Multitool Chrome Extension Native Messaging bridge (journal#2657, journal#2951).
 pub fn install_chrome_bridge(ctx: &BridgeContext) -> Result<Value, String> {
-    let out = std::process::Command::new("multitool")
-        .args(["chrome", "install"])
-        .output();
+    let mut cmd = std::process::Command::new("multitool");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = cmd.args(["chrome", "install"]).output();
     match out {
         Ok(o) => {
             let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
@@ -3466,7 +3470,13 @@ pub fn provider_oauth_login(
         let _ = write_toml_atomic(&cfg_path, &doc);
     }
 
-    let spawned = std::process::Command::new(program)
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let spawned = cmd
         .args(&args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())

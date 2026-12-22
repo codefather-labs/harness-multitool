@@ -294,7 +294,9 @@ pub fn install_into(data_dir: &Path, home: &Path, exe: &Path, extra_extension_id
         std::fs::write(&target, format!("{manifest_json}\n")).map_err(|e| format!("write {}: {e}", target.display()))?;
         manifests.push(target.clone());
         let reg_key = format!("HKCU\\Software\\Google\\Chrome\\NativeMessagingHosts\\{HOST_NAME}");
-        let _ = std::process::Command::new("reg").args(["add", &reg_key, "/ve", "/t", "REG_SZ", "/d", &target.to_string_lossy(), "/f"]).output();
+        let mut reg_cmd = std::process::Command::new("reg");
+        harness_platform_native::no_window(&mut reg_cmd);
+        let _ = reg_cmd.args(["add", &reg_key, "/ve", "/t", "REG_SZ", "/d", &target.to_string_lossy(), "/f"]).output();
     }
 
     Ok(InstallReport { ext_dir, wrapper, manifests })

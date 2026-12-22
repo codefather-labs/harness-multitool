@@ -496,9 +496,14 @@ impl SystemOps for NativeSystemOps {
         let mut out = BTreeMap::new();
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             for k in keys {
                 let ps = format!("[Environment]::GetEnvironmentVariable('{k}', 'User')");
-                if let Ok(res) = Command::new("powershell").args(["-NoProfile", "-Command", &ps]).output()
+                if let Ok(res) = Command::new("powershell")
+                    .args(["-NoProfile", "-Command", &ps])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
                     && res.status.success()
                 {
                     let val = String::from_utf8_lossy(&res.stdout).trim().to_string();
@@ -535,6 +540,8 @@ impl SystemOps for NativeSystemOps {
     fn persist_user_env_and_restart(&self, env: &BTreeMap<String, String>) -> Result<String, String> {
         #[cfg(target_os = "windows")]
         {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             let mut ps_lines = Vec::new();
             for (k, v) in env {
                 let safe_v = v.replace('\'', "''");
@@ -543,14 +550,15 @@ impl SystemOps for NativeSystemOps {
             let ps_script = ps_lines.join("; ");
             let status = Command::new("powershell")
                 .args(["-NoProfile", "-Command", &ps_script])
+                .creation_flags(CREATE_NO_WINDOW)
                 .status()
                 .map_err(|e| format!("powershell SetEnvironmentVariable: {e}"))?;
             if !status.success() {
                 return Err("failed to persist Windows user OLLAMA_* environment variables".to_string());
             }
             // Restart user-owned ollama.exe cleanly so the new env vars take effect immediately.
-            let _ = Command::new("taskkill").args(["/F", "/IM", "ollama.exe"]).status();
-            let _ = Command::new("taskkill").args(["/F", "/IM", "ollama app.exe"]).status();
+            let _ = Command::new("taskkill").args(["/F", "/IM", "ollama.exe"]).creation_flags(CREATE_NO_WINDOW).status();
+            let _ = Command::new("taskkill").args(["/F", "/IM", "ollama app.exe"]).creation_flags(CREATE_NO_WINDOW).status();
             std::thread::sleep(Duration::from_millis(500));
             self.spawn_ollama_serve(env)?;
             Ok("windows-hkcu-env".to_string())

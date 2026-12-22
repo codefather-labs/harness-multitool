@@ -664,7 +664,9 @@ impl Feed {
 /// The commits of the repository at `root`, oldest first (CON-209): hash, parents, time, author,
 /// subject, and the files and lines it changed. None when it is no repository or git is missing.
 pub fn commits(root: &Path) -> Vec<Value> {
-    let output = std::process::Command::new("git")
+    let mut git_cmd = std::process::Command::new("git");
+    harness_platform_native::no_window(&mut git_cmd);
+    let output = git_cmd
         .arg("-C")
         .arg(root)
         .args(["log", "--all", "--reverse", "--date-order", "--format=%x1e%H%x1f%P%x1f%at%x1f%an%x1f%s", "--shortstat"])
@@ -728,6 +730,7 @@ pub fn encode(input: &[u8], to: &str) -> Result<Vec<u8>, Option<String>> {
     let result = (|| {
         std::fs::write(&source, input).map_err(|e| Some(e.to_string()))?;
         let mut command = std::process::Command::new(&program);
+        harness_platform_native::no_window(&mut command);
         command.args(["-loglevel", "error", "-y", "-i"]).arg(&source);
         match to {
             "gif" => command.args(["-vf", "fps=15,split[a][b];[a]palettegen=stats_mode=diff[p];[b][p]paletteuse=dither=sierra2_4a", "-loop", "0"]),
