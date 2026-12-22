@@ -4535,7 +4535,7 @@ impl Live {
                                     protocol,
                                     text: if text.trim().is_empty() { None } else { Some(text) },
                                     matcher: None,
-                                    continue_turn: ev == harness_session::message_hooks::HookEventKind::PostMessage,
+                                    continue_turn: ev.is_post_turn(),
                                     enabled,
                                 });
                                 places.save_scope(sc, &hooks).map(|_| ())

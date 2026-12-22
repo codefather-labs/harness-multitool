@@ -1609,13 +1609,21 @@ pub struct ProfilesPage {
 }
 
 /// Lifecycle events available for behavioral protocol hooks (CON-242 amended).
-pub const PROTOCOL_HOOK_EVENTS: [&str; 6] = [
+pub const PROTOCOL_HOOK_EVENTS: [&str; 14] = [
     "on-start",
     "on-compact",
     "pre-message",
     "post-message",
     "pre-tool-call",
     "post-tool-call",
+    "pre-cron",
+    "post-cron",
+    "pre-monitor",
+    "post-monitor",
+    "pre-callback",
+    "post-callback",
+    "pre-a2a-message",
+    "post-a2a-message",
 ];
 
 /// Scopes available for behavioral protocol hooks (CON-242 amended).

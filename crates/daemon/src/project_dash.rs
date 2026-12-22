@@ -1061,13 +1061,21 @@ pub fn reset_prompt(project: &Project, input: &Value) -> Result<Value, String> {
 }
 
 /// Valid hook lifecycle event names for `CON-242` amended.
-const VALID_HOOK_EVENTS: [&str; 6] = [
+const VALID_HOOK_EVENTS: [&str; 14] = [
     "on-start",
     "on-compact",
     "pre-message",
     "post-message",
     "pre-tool-call",
     "post-tool-call",
+    "pre-cron",
+    "post-cron",
+    "pre-monitor",
+    "post-monitor",
+    "pre-callback",
+    "post-callback",
+    "pre-a2a-message",
+    "post-a2a-message",
 ];
 
 fn normalize_hook_event(raw: &str) -> Result<&'static str, String> {
@@ -1078,6 +1086,14 @@ fn normalize_hook_event(raw: &str) -> Result<&'static str, String> {
         "post-message" | "post_message" | "stop" => Ok("post-message"),
         "pre-tool-call" | "pre_tool_call" | "pre-tool-use" | "pretooluse" => Ok("pre-tool-call"),
         "post-tool-call" | "post_tool_call" | "post-tool-use" | "posttooluse" => Ok("post-tool-call"),
+        "pre-cron" | "pre_cron" => Ok("pre-cron"),
+        "post-cron" | "post_cron" => Ok("post-cron"),
+        "pre-monitor" | "pre_monitor" => Ok("pre-monitor"),
+        "post-monitor" | "post_monitor" => Ok("post-monitor"),
+        "pre-callback" | "pre_callback" => Ok("pre-callback"),
+        "post-callback" | "post_callback" => Ok("post-callback"),
+        "pre-a2a-message" | "pre_a2a_message" | "pre-a2a" | "pre_a2a" => Ok("pre-a2a-message"),
+        "post-a2a-message" | "post_a2a_message" | "post-a2a" | "post_a2a" => Ok("post-a2a-message"),
         other => Err(format!("unknown hook event {other:?}: use one of {}", VALID_HOOK_EVENTS.join(", "))),
     }
 }
@@ -1180,7 +1196,8 @@ pub fn save_hook(project: &Project, input: &Value) -> Result<Value, String> {
         None
     };
     let enabled = input["enabled"].as_bool().unwrap_or(true);
-    let continue_turn = input["continue_turn"].as_bool().unwrap_or(event == "post-message") && event == "post-message";
+    let is_post = matches!(event, "post-message" | "post-cron" | "post-monitor" | "post-callback" | "post-a2a-message");
+    let continue_turn = input["continue_turn"].as_bool().unwrap_or(is_post) && is_post;
     let mut entry = json!({
         "name": name,
         "event": event,

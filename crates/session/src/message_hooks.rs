@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use harness_api::event::HookOutcome;
 use harness_api::*;
@@ -58,12 +58,28 @@ pub enum HookEventKind {
     OnCompact,
     /// Runs before each user message (`HookPoint::UserPromptSubmit`).
     PreMessage,
-    /// Runs after the agent finishes a turn (`HookPoint::Stop`).
+    /// Runs after the agent finishes a user-message turn (`HookPoint::Stop`).
     PostMessage,
     /// Runs before a tool call executes (`HookPoint::PreToolUse`).
     PreToolCall,
     /// Runs after a tool call finishes (`HookPoint::PostToolUse`).
     PostToolCall,
+    /// Runs before a cron/scheduled trigger turn.
+    PreCron,
+    /// Runs after a cron/scheduled trigger turn finishes.
+    PostCron,
+    /// Runs before a daemon monitor callback turn (`[callback:monitor:...]`).
+    PreMonitor,
+    /// Runs after a daemon monitor callback turn finishes.
+    PostMonitor,
+    /// Runs before any inbound callback turn (`[callback:...]`).
+    PreCallback,
+    /// Runs after any inbound callback turn finishes.
+    PostCallback,
+    /// Runs before an agent-to-agent (A2A / room) message turn.
+    PreA2aMessage,
+    /// Runs after an agent-to-agent (A2A / room) message turn finishes.
+    PostA2aMessage,
 }
 
 impl HookEventKind {
@@ -75,7 +91,26 @@ impl HookEventKind {
             HookEventKind::PostMessage => "post-message",
             HookEventKind::PreToolCall => "pre-tool-call",
             HookEventKind::PostToolCall => "post-tool-call",
+            HookEventKind::PreCron => "pre-cron",
+            HookEventKind::PostCron => "post-cron",
+            HookEventKind::PreMonitor => "pre-monitor",
+            HookEventKind::PostMonitor => "post-monitor",
+            HookEventKind::PreCallback => "pre-callback",
+            HookEventKind::PostCallback => "post-callback",
+            HookEventKind::PreA2aMessage => "pre-a2a-message",
+            HookEventKind::PostA2aMessage => "post-a2a-message",
         }
+    }
+
+    pub fn is_post_turn(self) -> bool {
+        matches!(
+            self,
+            HookEventKind::PostMessage
+                | HookEventKind::PostCron
+                | HookEventKind::PostMonitor
+                | HookEventKind::PostCallback
+                | HookEventKind::PostA2aMessage
+        )
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -86,10 +121,47 @@ impl HookEventKind {
             "post-message" | "post_message" | "stop" => Ok(HookEventKind::PostMessage),
             "pre-tool-call" | "pre_tool_call" | "pre-tool-use" | "pre_tool_use" | "pretooluse" => Ok(HookEventKind::PreToolCall),
             "post-tool-call" | "post_tool_call" | "post-tool-use" | "post_tool_use" | "posttooluse" => Ok(HookEventKind::PostToolCall),
+            "pre-cron" | "pre_cron" => Ok(HookEventKind::PreCron),
+            "post-cron" | "post_cron" => Ok(HookEventKind::PostCron),
+            "pre-monitor" | "pre_monitor" => Ok(HookEventKind::PreMonitor),
+            "post-monitor" | "post_monitor" => Ok(HookEventKind::PostMonitor),
+            "pre-callback" | "pre_callback" => Ok(HookEventKind::PreCallback),
+            "post-callback" | "post_callback" => Ok(HookEventKind::PostCallback),
+            "pre-a2a-message" | "pre_a2a_message" | "pre-a2a" | "pre_a2a" => Ok(HookEventKind::PreA2aMessage),
+            "post-a2a-message" | "post_a2a_message" | "post-a2a" | "post_a2a" => Ok(HookEventKind::PostA2aMessage),
             other => Err(format!(
-                "unknown hook event {other:?}: use \"on-start\", \"on-compact\", \"pre-message\", \"post-message\", \"pre-tool-call\", or \"post-tool-call\""
+                "unknown hook event {other:?}: use on-start, on-compact, pre-message, post-message, pre-tool-call, post-tool-call, pre-cron, post-cron, pre-monitor, post-monitor, pre-callback, post-callback, pre-a2a-message, or post-a2a-message"
             )),
         }
+    }
+}
+
+const TURN_USER: u8 = 1 << 0;
+const TURN_CRON: u8 = 1 << 1;
+const TURN_MONITOR: u8 = 1 << 2;
+const TURN_CALLBACK: u8 = 1 << 3;
+const TURN_A2A: u8 = 1 << 4;
+
+/// Classifies an incoming turn prompt into a bitmask of matching turn-level hook kinds.
+fn classify_turn(text: &str) -> u8 {
+    let t = text.trim_start();
+    let lower = t.to_ascii_lowercase();
+    if lower.starts_with("[callback:monitor:") {
+        TURN_MONITOR | TURN_CALLBACK
+    } else if lower.starts_with("[callback:cron") || lower.starts_with("[callback:schedule") {
+        TURN_CRON | TURN_CALLBACK
+    } else if lower.starts_with("[cron:") || lower.starts_with("[schedule:") {
+        TURN_CRON
+    } else if lower.starts_with("[callback:") {
+        TURN_CALLBACK
+    } else if lower.starts_with("[from ") && !lower.starts_with("[from the harness]")
+        || lower.starts_with("[room ")
+        || lower.starts_with("[a2a:")
+        || lower.starts_with("[agent:")
+    {
+        TURN_A2A
+    } else {
+        TURN_USER
     }
 }
 
@@ -253,11 +325,17 @@ pub struct MessageHooks {
     pub places: Arc<HookPlaces>,
     pub protocol_places: Arc<crate::protocols::Places>,
     continued_this_turn: AtomicBool,
+    active_turn_mask: AtomicU8,
 }
 
 impl MessageHooks {
     pub fn new(places: Arc<HookPlaces>, protocol_places: Arc<crate::protocols::Places>) -> Self {
-        Self { places, protocol_places, continued_this_turn: AtomicBool::new(false) }
+        Self {
+            places,
+            protocol_places,
+            continued_this_turn: AtomicBool::new(false),
+            active_turn_mask: AtomicU8::new(TURN_USER),
+        }
     }
 
     fn render_lines(&self, hook: &MessageHook) -> Vec<String> {
@@ -305,21 +383,42 @@ impl Hook for MessageHooks {
     }
 
     fn run_all<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, Vec<(String, HookOutcome)>> {
-        let (wanted, tool_name): (HookEventKind, Option<&str>) = match point {
-            HookPoint::SessionStart => (HookEventKind::OnStart, None),
-            HookPoint::PostCompact => (HookEventKind::OnCompact, None),
-            HookPoint::UserPromptSubmit { .. } => {
+        let mut wanted: Vec<HookEventKind> = Vec::new();
+        let mut tool_name: Option<&str> = None;
+        match point {
+            HookPoint::SessionStart => wanted.push(HookEventKind::OnStart),
+            HookPoint::PostCompact => wanted.push(HookEventKind::OnCompact),
+            HookPoint::UserPromptSubmit { text } => {
                 self.continued_this_turn.store(false, Ordering::SeqCst);
-                (HookEventKind::PreMessage, None)
+                let mask = classify_turn(text);
+                self.active_turn_mask.store(mask, Ordering::SeqCst);
+                if mask & TURN_USER != 0 { wanted.push(HookEventKind::PreMessage); }
+                if mask & TURN_CRON != 0 { wanted.push(HookEventKind::PreCron); }
+                if mask & TURN_MONITOR != 0 { wanted.push(HookEventKind::PreMonitor); }
+                if mask & TURN_CALLBACK != 0 { wanted.push(HookEventKind::PreCallback); }
+                if mask & TURN_A2A != 0 { wanted.push(HookEventKind::PreA2aMessage); }
             }
-            HookPoint::Stop => (HookEventKind::PostMessage, None),
-            HookPoint::PreToolUse { call } => (HookEventKind::PreToolCall, Some(call.name.as_str())),
-            HookPoint::PostToolUse { call, .. } => (HookEventKind::PostToolCall, Some(call.name.as_str())),
+            HookPoint::Stop => {
+                let mask = self.active_turn_mask.load(Ordering::SeqCst);
+                if mask & TURN_USER != 0 { wanted.push(HookEventKind::PostMessage); }
+                if mask & TURN_CRON != 0 { wanted.push(HookEventKind::PostCron); }
+                if mask & TURN_MONITOR != 0 { wanted.push(HookEventKind::PostMonitor); }
+                if mask & TURN_CALLBACK != 0 { wanted.push(HookEventKind::PostCallback); }
+                if mask & TURN_A2A != 0 { wanted.push(HookEventKind::PostA2aMessage); }
+            }
+            HookPoint::PreToolUse { call } => {
+                wanted.push(HookEventKind::PreToolCall);
+                tool_name = Some(call.name.as_str());
+            }
+            HookPoint::PostToolUse { call, .. } => {
+                wanted.push(HookEventKind::PostToolCall);
+                tool_name = Some(call.name.as_str());
+            }
             _ => return Box::pin(std::future::ready(Vec::new())),
-        };
+        }
         let mut results = Vec::new();
         for (scope, hook) in self.places.load_all() {
-            if !hook.enabled || hook.event != wanted {
+            if !hook.enabled || !wanted.contains(&hook.event) {
                 continue;
             }
             if let (Some(tool), Some(matcher)) = (tool_name, hook.matcher.as_deref())
@@ -332,9 +431,9 @@ impl Hook for MessageHooks {
                 continue;
             }
             let label = format!("{} [{}]", hook.name, scope.as_str());
-            let outcome = match wanted {
+            let outcome = match hook.event {
                 HookEventKind::OnStart | HookEventKind::OnCompact => HookOutcome::Context { lines },
-                HookEventKind::PostMessage if hook.continue_turn && !self.continued_this_turn.swap(true, Ordering::SeqCst) => {
+                ev if ev.is_post_turn() && hook.continue_turn && !self.continued_this_turn.swap(true, Ordering::SeqCst) => {
                     HookOutcome::Continue { lines }
                 }
                 _ => HookOutcome::Reminder { lines },
@@ -419,7 +518,7 @@ impl HookWrite {
                 if let Some(proto_ref) = &protocol {
                     resolve_protocol_text(&self.places.root, self.protocol_places.users.as_deref(), proto_ref)?;
                 }
-                let continue_turn = input["continue_turn"].as_bool().unwrap_or(true) && event == HookEventKind::PostMessage;
+                let continue_turn = input["continue_turn"].as_bool().unwrap_or(true) && event.is_post_turn();
                 let matcher = if matches!(event, HookEventKind::PreToolCall | HookEventKind::PostToolCall) {
                     input["matcher"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
                 } else {
@@ -474,17 +573,17 @@ impl Tool for HookWrite {
         });
         let (description, schema) = match self.name {
             "hook_create" => (
-                "Create or update a behavioral-protocol or text-instruction hook (CON-242) in session, project, or global scope on any lifecycle event: on-start (session start), on-compact (after compaction), pre-message (before each user prompt), post-message (after each agent turn), pre-tool-call (before a tool call), or post-tool-call (after a tool call). Attach a behavioral protocol (by name from protocol_list or .md path) and/or inline text. For post-message hooks, continue_turn defaults to true (one follow-up turn per user message). Asks the user.",
+                "Create or update a behavioral-protocol or text-instruction hook (CON-242) in session, project, or global scope on any lifecycle event: on-start, on-compact, pre-message, post-message, pre-tool-call, post-tool-call, pre-cron, post-cron, pre-monitor, post-monitor, pre-callback, post-callback, pre-a2a-message, or post-a2a-message. Attach a behavioral protocol (by name from protocol_list or .md path) and/or inline text. For post-* turn hooks, continue_turn defaults to true (one follow-up turn). Asks the user.",
                 json!({
                     "type": "object",
                     "properties": {
                         "name": {"type": "string", "description": "Unique hook identifier: lowercase letters, digits, hyphens, or underscores."},
-                        "event": {"type": "string", "enum": ["on-start", "on-compact", "pre-message", "post-message", "pre-tool-call", "post-tool-call"], "description": "Lifecycle event: on-start, on-compact, pre-message, post-message, pre-tool-call, or post-tool-call."},
+                        "event": {"type": "string", "enum": ["on-start", "on-compact", "pre-message", "post-message", "pre-tool-call", "post-tool-call", "pre-cron", "post-cron", "pre-monitor", "post-monitor", "pre-callback", "post-callback", "pre-a2a-message", "post-a2a-message"], "description": "Lifecycle event."},
                         "scope": scope_schema,
                         "protocol": {"type": "string", "description": "Optional behavioral protocol name (from protocol_list) or .md file path to inject live."},
                         "text": {"type": "string", "description": "Optional inline text instruction to inject on every matching event."},
                         "matcher": {"type": "string", "description": "Optional tool-name filter for pre-tool-call / post-tool-call (e.g. \"Edit|Write\" or \"*\"; omit to match all tools)."},
-                        "continue_turn": {"type": "boolean", "description": "For post-message hooks only: if true, prompts one follow-up turn per user message (default true)."}
+                        "continue_turn": {"type": "boolean", "description": "For post-* turn hooks only: if true, prompts one follow-up turn (default true)."}
                     },
                     "required": ["name", "event"]
                 }),
@@ -1008,6 +1107,34 @@ mod tests {
         assert!(!places.load_scope(HookScope::Session).iter().find(|h| h.name == "h-start").unwrap().enabled);
         places.set_enabled(HookScope::Session, "h-start", true).unwrap();
         assert_eq!(pollster::block_on(mh.run_all(&HookPoint::SessionStart)).len(), 1, "re-enabled hook fires again");
+
+        // Cron, monitor, callback, and A2A message hooks dispatch cleanly on matching inbound turns.
+        for (name, event, text) in [
+            ("h-pre-cron", "pre-cron", "pre-cron-rule"),
+            ("h-post-cron", "post-cron", "post-cron-rule"),
+            ("h-pre-mon", "pre-monitor", "pre-mon-rule"),
+            ("h-post-mon", "post-monitor", "post-mon-rule"),
+            ("h-pre-cb", "pre-callback", "pre-cb-rule"),
+            ("h-post-cb", "post-callback", "post-cb-rule"),
+            ("h-pre-a2a", "pre-a2a-message", "pre-a2a-rule"),
+            ("h-post-a2a", "post-a2a-message", "post-a2a-rule"),
+        ] {
+            create.run(&json!({"name": name, "event": event, "scope": "session", "text": text})).unwrap();
+        }
+        let mon_pre = pollster::block_on(mh.run_all(&HookPoint::UserPromptSubmit { text: "[callback:monitor:ci]: done" }));
+        assert!(mon_pre.iter().any(|(l, _)| l == "h-pre-mon [session]") && mon_pre.iter().any(|(l, _)| l == "h-pre-cb [session]"), "{mon_pre:?}");
+        let mon_post = pollster::block_on(mh.run_all(&HookPoint::Stop));
+        assert!(mon_post.iter().any(|(l, _)| l == "h-post-mon [session]") && mon_post.iter().any(|(l, _)| l == "h-post-cb [session]"), "{mon_post:?}");
+
+        let cron_pre = pollster::block_on(mh.run_all(&HookPoint::UserPromptSubmit { text: "[cron:nightly]: check" }));
+        assert!(cron_pre.iter().any(|(l, _)| l == "h-pre-cron [session]"), "{cron_pre:?}");
+        let cron_post = pollster::block_on(mh.run_all(&HookPoint::Stop));
+        assert!(cron_post.iter().any(|(l, _)| l == "h-post-cron [session]"), "{cron_post:?}");
+
+        let a2a_pre = pollster::block_on(mh.run_all(&HookPoint::UserPromptSubmit { text: "[from worker-1]: done" }));
+        assert!(a2a_pre.iter().any(|(l, _)| l == "h-pre-a2a [session]"), "{a2a_pre:?}");
+        let a2a_post = pollster::block_on(mh.run_all(&HookPoint::Stop));
+        assert!(a2a_post.iter().any(|(l, _)| l == "h-post-a2a [session]"), "{a2a_post:?}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

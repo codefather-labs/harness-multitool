@@ -304,10 +304,6 @@ impl Settings {
                 hooks.push(name.to_string());
             }
         }
-        // Concise one-line self-check hook runs only for weak models (SessionStart + PostCompact, CON-234).
-        if self.effective_prompt_load() == PromptLoad::Weak && self.hook_enabled("self-check") {
-            hooks.push("self-check".to_string());
-        }
         Selection {
             auth: "api-key".into(),
             // A delegate is no provider: the engine hands its turns over (IF-17).
@@ -652,7 +648,6 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     let plan_first = if delegate_session { harness_core::plan::PlanFirst::Off } else { harness_core::plan::PlanFirst::parse(settings.plan_first.as_deref()) };
     r.hook("mode-guide", move |_| Ok(Rc::new(harness_core::plan::ModeGuide::new(plan_first))));
     r.hook("workflow-spec", move |_| Ok(Rc::new(harness_core::plan::WorkflowSpec::new(&spec_path))));
-    r.hook("self-check", |_| Ok(Rc::new(harness_core::plan::SelfCheck)));
     let root_m = root.to_string();
     r.hook("docs-mirror", move |cx| {
         let memory = cx.memory.clone().ok_or("the docs mirror needs memory")?;
@@ -2768,13 +2763,5 @@ command = "echo project-hook-context"
         assert!(encoded.contains("hooks_off"), "{encoded}");
         let decoded: Settings = toml::from_str(&encoded).unwrap();
         assert_eq!(decoded.hooks_off, s.hooks_off);
-
-        // `self-check` is included ONLY for PromptLoad::Weak, never for Medium or Strong.
-        let mut s_tier = Settings { prompt_load: PromptLoad::Strong, ..Default::default() };
-        assert!(!s_tier.selection().hooks.iter().any(|h| h == "self-check"));
-        s_tier.prompt_load = PromptLoad::Medium;
-        assert!(!s_tier.selection().hooks.iter().any(|h| h == "self-check"));
-        s_tier.prompt_load = PromptLoad::Weak;
-        assert!(s_tier.selection().hooks.iter().any(|h| h == "self-check"));
     }
 }

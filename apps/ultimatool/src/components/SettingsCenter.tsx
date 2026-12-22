@@ -1511,6 +1511,14 @@ export function SettingsCenter({
                           { value: "post-message", label: "post-message" },
                           { value: "pre-tool-call", label: "pre-tool-call" },
                           { value: "post-tool-call", label: "post-tool-call" },
+                          { value: "pre-cron", label: "pre-cron" },
+                          { value: "post-cron", label: "post-cron" },
+                          { value: "pre-monitor", label: "pre-monitor" },
+                          { value: "post-monitor", label: "post-monitor" },
+                          { value: "pre-callback", label: "pre-callback" },
+                          { value: "post-callback", label: "post-callback" },
+                          { value: "pre-a2a-message", label: "pre-a2a-message" },
+                          { value: "post-a2a-message", label: "post-a2a-message" },
                         ]}
                         onChange={setEvent}
                         minWidth={150}
@@ -1765,6 +1773,14 @@ export function SettingsCenter({
                           { value: "post-message", label: "post-message" },
                           { value: "pre-tool-call", label: "pre-tool-call" },
                           { value: "post-tool-call", label: "post-tool-call" },
+                          { value: "pre-cron", label: "pre-cron" },
+                          { value: "post-cron", label: "post-cron" },
+                          { value: "pre-monitor", label: "pre-monitor" },
+                          { value: "post-monitor", label: "post-monitor" },
+                          { value: "pre-callback", label: "pre-callback" },
+                          { value: "post-callback", label: "post-callback" },
+                          { value: "pre-a2a-message", label: "pre-a2a-message" },
+                          { value: "post-a2a-message", label: "post-a2a-message" },
                         ]}
                         onChange={setEvent}
                         minWidth={150}

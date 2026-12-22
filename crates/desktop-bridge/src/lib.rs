@@ -449,7 +449,7 @@ pub fn hooks_create(ctx: &BridgeContext, req: CreateHookRequest) -> Result<Value
         } else {
             None
         },
-        continue_turn: req.continue_turn && event == HookEventKind::PostMessage,
+        continue_turn: req.continue_turn && event.is_post_turn(),
         enabled: true,
     };
     if let Some(slot) = hooks.iter_mut().find(|h| h.name == name) {
