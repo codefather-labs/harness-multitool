@@ -257,30 +257,52 @@ function Put-File($from, $to) {
     Log-Ok $to
 }
 
-# Adds the hook's UserPromptSubmit entry to settings.json, or takes it out: the rest is left as it is.
-# Answers whether it changed the file.
+# Adds the hook's SessionStart entry to settings.json (migrating any legacy UserPromptSubmit entry),
+# or takes it out: the rest is left as it is. Answers whether it changed the file.
 function Set-SettingsHook([string]$action) {
     $path = Join-Path $ClaudeDir 'settings.json'
     if ($action -eq 'remove' -and -not (Test-Path $path)) { return $false }
     $settings = if (Test-Path $path) { Get-Content $path -Raw | ConvertFrom-Json } else { [pscustomobject]@{} }
     if (-not $settings.PSObject.Properties['hooks']) { $settings | Add-Member -NotePropertyName hooks -NotePropertyValue ([pscustomobject]@{}) }
-    $groups = @()
-    if ($settings.hooks.PSObject.Properties['UserPromptSubmit']) { $groups = @($settings.hooks.UserPromptSubmit) }
-    $present = @($groups | ForEach-Object { $_.hooks } | Where-Object { $_.command -eq $HookCommand }).Count -gt 0
-    if ($action -eq 'add' -and -not $present) {
-        $groups += [pscustomobject]@{ hooks = @([pscustomobject]@{ type = 'command'; command = $HookCommand }) }
-    } elseif ($action -eq 'remove' -and $present) {
-        $groups = @($groups | ForEach-Object {
-            $_.hooks = @($_.hooks | Where-Object { $_.command -ne $HookCommand }); $_
-        } | Where-Object { @($_.hooks).Count -gt 0 })
-    } else {
-        return $false
+    $changed = $false
+    function Remove-FromEvent([string]$ev) {
+        if (-not $settings.hooks.PSObject.Properties[$ev]) { return $false }
+        $evChanged = $false
+        $groups = @($settings.hooks.$ev)
+        $keptGroups = @()
+        foreach ($g in $groups) {
+            $orig = @($g.hooks)
+            $kept = @($orig | Where-Object { $_.command -ne $HookCommand })
+            if ($kept.Count -ne $orig.Count) { $evChanged = $true }
+            if ($kept.Count -gt 0) {
+                $g.hooks = $kept
+                $keptGroups += $g
+            }
+        }
+        if ($keptGroups.Count -gt 0) {
+            $settings.hooks | Add-Member -NotePropertyName $ev -NotePropertyValue $keptGroups -Force
+        } else {
+            $settings.hooks.PSObject.Properties.Remove($ev)
+            $evChanged = $true
+        }
+        return $evChanged
     }
-    if ($groups.Count -gt 0) {
-        $settings.hooks | Add-Member -NotePropertyName UserPromptSubmit -NotePropertyValue $groups -Force
-    } elseif ($settings.hooks.PSObject.Properties['UserPromptSubmit']) {
-        $settings.hooks.PSObject.Properties.Remove('UserPromptSubmit')
+    if ($action -eq 'add') {
+        if (Remove-FromEvent 'UserPromptSubmit') { $changed = $true }
+        $groups = @()
+        if ($settings.hooks.PSObject.Properties['SessionStart']) { $groups = @($settings.hooks.SessionStart) }
+        $present = @($groups | ForEach-Object { $_.hooks } | Where-Object { $_.command -eq $HookCommand }).Count -gt 0
+        if (-not $present) {
+            $groups += [pscustomobject]@{ hooks = @([pscustomobject]@{ type = 'command'; command = $HookCommand }) }
+            $settings.hooks | Add-Member -NotePropertyName SessionStart -NotePropertyValue $groups -Force
+            $changed = $true
+        }
+    } elseif ($action -eq 'remove') {
+        foreach ($ev in @('SessionStart', 'PostCompact', 'UserPromptSubmit')) {
+            if (Remove-FromEvent $ev) { $changed = $true }
+        }
     }
+    if (-not $changed) { return $false }
     if (Test-Path $path) { Copy-Item $path "$path.before-multitool-$(Stamp)" }
     New-Item -ItemType Directory -Force -Path $ClaudeDir | Out-Null
     $tmp = "$path.tmp"

@@ -793,7 +793,7 @@ mod tests {
         struct ContextAndPostToolHook(Rc<RefCell<Vec<String>>>);
         impl Hook for ContextAndPostToolHook {
             fn name(&self) -> &str {
-                "claude-user:UserPromptSubmit"
+                "self-check"
             }
             fn applies(&self, point: &HookPoint<'_>) -> bool {
                 matches!(point, HookPoint::UserPromptSubmit { .. } | HookPoint::PostToolUse { .. })

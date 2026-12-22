@@ -1,14 +1,15 @@
 #!/usr/bin/env bash
-# The harness's UserPromptSubmit hook: the cognitive-self-check reminder.
+# The harness's SessionStart / PostCompact hook: the cognitive-self-check reminder.
 #
-# Fires before the agent answers a user prompt and adds a short, agent-only reminder of the three
-# cognitive-self-check protocols, so the agent does not drift from them over a long session. The
-# rule itself is ~/.claude/rules/cognitive-self-check.md.
+# Fires when a session starts and after context compaction (not on every user message) and adds a
+# short, agent-only reminder of the three cognitive-self-check protocols. The rule itself is
+# ~/.claude/rules/cognitive-self-check.md.
 #
-# Channel: hookSpecificOutput.additionalContext (agent-only), no systemMessage: it fires on every
-# prompt, and a bubble each time would be noise. Exit code 0 always: it never blocks the prompt.
+# Channel: hookSpecificOutput.additionalContext (agent-only), no systemMessage. Exit code 0 always.
 
 set -u
+
+event_name="${HOOK_EVENT:-SessionStart}"
 
 reminder='[self-check reminder] Before you respond, confirm you are running the three cognitive-self-check protocols (~/.claude/rules/cognitive-self-check.md):
   • Protocol 3 (Inbound) — challenge the task BEFORE executing; push-back is not failure.
@@ -17,7 +18,7 @@ reminder='[self-check reminder] Before you respond, confirm you are running the 
 If you have drifted from these over the session, re-read the rule now.'
 
 if command -v jq >/dev/null 2>&1; then
-  jq -n --arg ctx "$reminder" '{ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: $ctx } }'
+  jq -n --arg ev "$event_name" --arg ctx "$reminder" '{ hookSpecificOutput: { hookEventName: $ev, additionalContext: $ctx } }'
 else
   printf '%s\n' "$reminder"
 fi

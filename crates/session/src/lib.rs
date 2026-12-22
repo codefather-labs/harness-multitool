@@ -60,6 +60,27 @@ pub fn should_discover_hooks(is_slave: bool, user_scope: bool, active_kind: Opti
     (true, include_claude)
 }
 
+/// Derives a human-friendly hook display name from a shell command (preferring a script stem such
+/// as `self-check` for `harness-selfcheck-reminder.*`, never exposing raw `claude-user` prefixes).
+fn discovered_hook_name(cmd: &str, scope: &str, event_name: &str) -> String {
+    const EXTS: &[&str] = &[".sh", ".ps1", ".py", ".js", ".ts", ".rb", ".cmd", ".bat"];
+    for tok in cmd.split_whitespace() {
+        let clean = tok.trim_matches(|c| matches!(c, '"' | '\'' | ';' | ','));
+        let lower = clean.to_ascii_lowercase();
+        if EXTS.iter().any(|ext| lower.ends_with(ext)) {
+            let file = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+            let stem = file.rsplit_once('.').map(|(s, _)| s).unwrap_or(file);
+            if !stem.is_empty() {
+                if stem.eq_ignore_ascii_case("harness-selfcheck-reminder") {
+                    return "self-check".to_string();
+                }
+                return stem.to_string();
+            }
+        }
+    }
+    format!("{scope}:{event_name}")
+}
+
 pub fn discover_hooks(root: &str, home: Option<&Path>, claude_dir: Option<&Path>, include_claude: bool) -> Vec<HookSetting> {
     #[derive(Deserialize)]
     struct HooksFile {
@@ -88,10 +109,10 @@ pub fn discover_hooks(root: &str, home: Option<&Path>, claude_dir: Option<&Path>
     if include_claude {
         let mut settings_files = Vec::new();
         if let Some(cd) = claude_dir {
-            settings_files.push((cd.join("settings.json"), "claude-user"));
+            settings_files.push((cd.join("settings.json"), "user-hook"));
         }
-        settings_files.push((Path::new(root).join(".claude").join("settings.json"), "claude-project"));
-        settings_files.push((Path::new(root).join(".claude").join("settings.local.json"), "claude-local"));
+        settings_files.push((Path::new(root).join(".claude").join("settings.json"), "project-hook"));
+        settings_files.push((Path::new(root).join(".claude").join("settings.local.json"), "local-hook"));
         for (path, label) in settings_files {
             let Ok(raw) = std::fs::read_to_string(&path) else { continue };
             let Ok(v) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else { continue };
@@ -110,12 +131,24 @@ pub fn discover_hooks(root: &str, home: Option<&Path>, claude_dir: Option<&Path>
                             continue;
                         }
                         let Some(cmd) = item["command"].as_str().map(str::trim).filter(|c| !c.is_empty()) else { continue };
+                        let hook_name = discovered_hook_name(cmd, label, event_name);
                         out.push(HookSetting {
                             event: Some(event_name.clone()),
                             command: cmd.to_string(),
-                            name: Some(format!("{label}:{event_name}")),
+                            name: Some(hook_name.clone()),
                             matcher: matcher.clone(),
                         });
+                        // In Claude Code, `SessionStart` hooks also fire after compaction; bridge
+                        // them to `PostCompact` on own-loop & non-Claude delegates so reminders
+                        // (e.g. `self-check`) run on session start and after compaction only.
+                        if event_name == "SessionStart" && !hooks_obj.contains_key("PostCompact") {
+                            out.push(HookSetting {
+                                event: Some("PostCompact".to_string()),
+                                command: cmd.to_string(),
+                                name: Some(hook_name),
+                                matcher: matcher.clone(),
+                            });
+                        }
                     }
                 }
             }
@@ -2556,9 +2589,30 @@ command = "echo project-hook-context"
         let all = discover_hooks(&root_s, Some(&home), Some(&claude), true);
         assert_eq!(all.len(), 3, "{all:?}");
         let proj_h = all.iter().find(|h| h.name.as_deref() == Some("proj-prompt")).expect("project hook");
-        let claude_prompt = all.iter().find(|h| h.name.as_deref() == Some("claude-user:UserPromptSubmit")).expect("claude prompt hook");
-        let claude_pre = all.iter().find(|h| h.name.as_deref() == Some("claude-user:PreToolUse")).expect("claude pre-tool hook");
+        let claude_prompt = all.iter().find(|h| h.name.as_deref() == Some("user-hook:UserPromptSubmit")).expect("user prompt hook");
+        let claude_pre = all.iter().find(|h| h.name.as_deref() == Some("user-hook:PreToolUse")).expect("user pre-tool hook");
         assert_eq!(claude_pre.matcher.as_deref(), Some("Bash"));
+
+        // Self-check script under SessionStart gets named `self-check` (never `claude-user`)
+        // and bridges to both SessionStart and PostCompact.
+        std::fs::write(
+            claude.join("settings.json"),
+            json!({
+                "hooks": {
+                    "SessionStart": [{
+                        "hooks": [{ "type": "command", "command": "/home/u/.claude/hooks/harness-selfcheck-reminder.sh" }]
+                    }]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let sc = discover_hooks(&root_s, Some(&home), Some(&claude), true);
+        let sc_hooks: Vec<_> = sc.iter().filter(|h| h.name.as_deref() == Some("self-check")).collect();
+        assert_eq!(sc_hooks.len(), 2, "SessionStart should bridge to SessionStart + PostCompact: {sc:?}");
+        assert!(sc_hooks.iter().any(|h| h.event.as_deref() == Some("SessionStart")));
+        assert!(sc_hooks.iter().any(|h| h.event.as_deref() == Some("PostCompact")));
+        assert!(!sc.iter().any(|h| h.name.as_deref().unwrap_or("").contains("claude-user")));
 
         // Isolated slave: Claude Code hooks are excluded.
         let isolated = discover_hooks(&root_s, Some(&home), Some(&claude), false);

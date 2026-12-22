@@ -90,7 +90,7 @@ WHAT GETS INSTALLED:
   the daemon as a user service: $SYSTEMD_UNIT (Linux),
   or $LAUNCH_PLIST (macOS); with neither, it is started in the background
   $CLAUDE_DIR/rules/project-journal.md, cognitive-self-check.md and
-  $CLAUDE_DIR/hooks/$HOOK_NAME, its UserPromptSubmit entry merged into
+  $CLAUDE_DIR/hooks/$HOOK_NAME, its SessionStart entry merged into
   $CLAUDE_DIR/settings.json; a file there that differs is backed up first
 HELP
 }
@@ -348,11 +348,12 @@ put_file() {
   log_ok "$to"
 }
 
-# Adds the hook's UserPromptSubmit entry to settings.json, or takes it out: the rest is left as it is.
+# Adds the hook's SessionStart entry to settings.json (migrating any legacy UserPromptSubmit entry),
+# or takes it out: the rest is left as it is.
 settings_hook() {
   local action="$1" settings="$CLAUDE_DIR/settings.json" hook="$CLAUDE_DIR/hooks/$HOOK_NAME"
   if ! command -v python3 >/dev/null 2>&1; then
-    [ "$action" = add ] && log_warn "no python3 to edit $settings: add a UserPromptSubmit hook running $hook yourself" >&2
+    [ "$action" = add ] && log_warn "no python3 to edit $settings: add a SessionStart hook running $hook yourself" >&2
     return 0
   fi
   [ "$action" = remove ] && [ ! -f "$settings" ] && return 0
@@ -360,17 +361,42 @@ settings_hook() {
 import json, os, shutil, sys, time
 action, path, hook = sys.argv[1:]
 settings = json.load(open(path)) if os.path.exists(path) else {}
-groups = settings.setdefault("hooks", {}).setdefault("UserPromptSubmit", [])
-present = any(h.get("command") == hook for g in groups for h in g.get("hooks", []))
-if action == "add" and not present:
-    groups.append({"hooks": [{"type": "command", "command": hook}]})
-elif action == "remove" and present:
+hooks = settings.setdefault("hooks", {})
+changed = False
+
+def remove_from(ev):
+    global changed
+    groups = hooks.get(ev)
+    if not isinstance(groups, list):
+        return
+    new_groups = []
     for g in groups:
-        g["hooks"] = [h for h in g.get("hooks", []) if h.get("command") != hook]
-    settings["hooks"]["UserPromptSubmit"] = [g for g in groups if g["hooks"]]
-    if not settings["hooks"]["UserPromptSubmit"]:
-        del settings["hooks"]["UserPromptSubmit"]
-else:
+        orig = g.get("hooks", [])
+        kept = [h for h in orig if h.get("command") != hook]
+        if len(kept) != len(orig):
+            changed = True
+        if kept:
+            g["hooks"] = kept
+            new_groups.append(g)
+    if new_groups:
+        hooks[ev] = new_groups
+    elif ev in hooks:
+        del hooks[ev]
+        changed = True
+
+if action == "add":
+    # Migrate any legacy per-message UserPromptSubmit registration to SessionStart.
+    remove_from("UserPromptSubmit")
+    groups = hooks.setdefault("SessionStart", [])
+    present = any(h.get("command") == hook for g in groups for h in g.get("hooks", []))
+    if not present:
+        groups.append({"hooks": [{"type": "command", "command": hook}]})
+        changed = True
+elif action == "remove":
+    for ev in ("SessionStart", "PostCompact", "UserPromptSubmit"):
+        remove_from(ev)
+
+if not changed:
     if action == "add":
         print("present")
     sys.exit(0)
