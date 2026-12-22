@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 export type AdapterKind = "Antigravity" | "Claude Code" | "Codex" | "OpenCode" | "Ollama";
 export type ActiveMode = "chat" | "plan" | "debug";
 export type HookScope = "session" | "project" | "global";
-export type HookEventKind = "pre-message" | "post-message";
+export type HookEventKind = "on-start" | "on-compact" | "pre-message" | "post-message" | "pre-tool-call" | "post-tool-call";
 export type VerifyPhaseKind = "pending" | "spawning" | "in_review" | "rework_requested" | "approved";
 
 export type InboundKind =

@@ -388,7 +388,7 @@ fn load_disabled_hooks(data_dir: &Path) -> std::collections::HashSet<String> {
 
 pub fn hooks_list(ctx: &BridgeContext) -> Value {
     let places = hook_places(ctx);
-    let disabled = load_disabled_hooks(&ctx.data_dir);
+    let legacy_disabled = load_disabled_hooks(&ctx.data_dir);
     let items: Vec<Value> = places
         .load_all()
         .into_iter()
@@ -402,32 +402,28 @@ pub fn hooks_list(ctx: &BridgeContext) -> Value {
                 "text": h.text,
                 "matcher": h.matcher,
                 "continue_turn": h.continue_turn,
-                "enabled": !disabled.contains(&key),
+                "enabled": h.enabled && !legacy_disabled.contains(&key),
             })
         })
         .collect();
     json!({ "hooks": items })
 }
 
-/// Persists enabled/disabled state of a named hook on disk (journal#2952).
+/// Persists enabled/disabled state of a named hook directly on disk (`MessageHook.enabled`, CON-242 amended).
 pub fn hooks_toggle(ctx: &BridgeContext, name: &str, scope_raw: &str, enabled: bool) -> Result<Value, String> {
     let name = validate_name(name)?;
     let scope = HookScope::parse(scope_raw)?;
+    let places = hook_places(ctx);
+    places.set_enabled(scope, &name, enabled)?;
+    // Also keep legacy `disabled_hooks.json` cleared for this key so it never masks `MessageHook.enabled`.
     let key = format!("{}:{}", scope.as_str(), name);
-    let mut disabled = load_disabled_hooks(&ctx.data_dir);
-    if enabled {
-        disabled.remove(&key);
-    } else {
-        disabled.insert(key);
+    let mut legacy = load_disabled_hooks(&ctx.data_dir);
+    if legacy.remove(&key) {
+        let path = disabled_hooks_path(&ctx.data_dir);
+        let mut sorted: Vec<String> = legacy.into_iter().collect();
+        sorted.sort();
+        let _ = std::fs::write(&path, serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into()));
     }
-    let path = disabled_hooks_path(&ctx.data_dir);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
-    }
-    let mut sorted: Vec<String> = disabled.into_iter().collect();
-    sorted.sort();
-    std::fs::write(&path, serde_json::to_string_pretty(&sorted).unwrap_or_else(|_| "[]".into()))
-        .map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(json!({ "ok": true, "hooks": hooks_list(ctx)["hooks"] }))
 }
 
@@ -454,6 +450,7 @@ pub fn hooks_create(ctx: &BridgeContext, req: CreateHookRequest) -> Result<Value
             None
         },
         continue_turn: req.continue_turn && event == HookEventKind::PostMessage,
+        enabled: true,
     };
     if let Some(slot) = hooks.iter_mut().find(|h| h.name == name) {
         *slot = entry;

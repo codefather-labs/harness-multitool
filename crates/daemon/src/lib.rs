@@ -1643,17 +1643,20 @@ impl Daemon {
         if tail == "encode" && method == "POST" && !public {
             return self.encode_recording(request);
         }
-        // Prompt & Augmentation Inspector live editor (CON-234 / journal#3035): local dashboard only.
-        if (tail == "prompts/save" || tail == "prompts/reset") && method == "POST" && !public {
+        // Prompt & Augmentation Inspector live editor (CON-234 / journal#3035) and
+        // Protocols & Hooks manager (CON-242 amended): local dashboard only.
+        if matches!(tail, "prompts/save" | "prompts/reset" | "hooks/save" | "hooks/toggle" | "hooks/delete") && method == "POST" && !public {
             let mut body = String::new();
             let _ = std::io::Read::read_to_string(&mut std::io::Read::take(request.as_reader(), 2 * 1024 * 1024), &mut body);
             let parsed: Result<Value, _> = serde_json::from_str(&body);
             let (status, answer) = match parsed {
                 Ok(v) => {
-                    let res = if tail == "prompts/save" {
-                        project_dash::save_prompt(&project, &v)
-                    } else {
-                        project_dash::reset_prompt(&project, &v)
+                    let res = match tail {
+                        "prompts/save" => project_dash::save_prompt(&project, &v),
+                        "prompts/reset" => project_dash::reset_prompt(&project, &v),
+                        "hooks/save" => project_dash::save_hook(&project, &v),
+                        "hooks/toggle" => project_dash::toggle_hook(&project, &v),
+                        _ => project_dash::delete_hook(&project, &v),
                     };
                     match res {
                         Ok(ok) => (200, ok),
@@ -1681,6 +1684,10 @@ impl Daemon {
             }
             "prompts" => {
                 let answer = project_dash::list_prompts(&project);
+                respond(request, 200, "application/json", answer.to_string())
+            }
+            "hooks" => {
+                let answer = project_dash::list_hooks(&project);
                 respond(request, 200, "application/json", answer.to_string())
             }
             "ws" => {

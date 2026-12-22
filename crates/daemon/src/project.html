@@ -352,6 +352,8 @@ try {
   .raw-card pre { white-space: pre-wrap; word-break: break-word; max-height: 420px; overflow: auto; background: var(--bg); padding: 8px; border-radius: 6px; border: 1px solid var(--border); margin: 6px 0; font-size: 11px; }
   #prompts { display: grid; grid-template-columns: 320px 1fr; height: 100%; overflow: hidden; }
   #prompts[hidden] { display: none; }
+  #protocols { display: grid; grid-template-columns: 340px 1fr; height: 100%; overflow: hidden; }
+  #protocols[hidden] { display: none; }
   .p-side { border-right: 1px solid var(--border); display: flex; flex-direction: column; overflow: hidden; background: var(--surface); }
   .p-filters { padding: 10px; border-bottom: 1px solid var(--border); display: flex; gap: 6px; flex-wrap: wrap; }
   .p-filters select, .p-filters input { flex: 1; min-width: 90px; padding: 5px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg); color: var(--ink); font-size: 12px; }
@@ -465,6 +467,7 @@ try {
   <button data-tab="games" title="Games"><svg viewBox="0 0 24 24"><ellipse cx="12" cy="12" rx="9" ry="6"/><path d="M9 12h6M12 9v6"/></svg><span class="label">Games</span><span class="count" id="n-games"></span></button>
   <button data-tab="agents" title="Agents"><svg viewBox="0 0 24 24"><path d="M4 5h16v10H9l-5 4z"/><path d="M8 9h8M8 12h5"/></svg><span class="label">Agents</span><span class="count" id="n-agents"></span></button>
   <button data-tab="prompts" title="Prompts &amp; Augmentations"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h12M4 18h8"/><circle cx="18" cy="17" r="3"/></svg><span class="label">Prompts</span><span class="count" id="n-prompts"></span></button>
+  <button data-tab="protocols" title="Protocols &amp; Hooks"><svg viewBox="0 0 24 24"><path d="M6 4h12v16H6z"/><path d="M9 9h6M9 13h6M9 17h4"/></svg><span class="label">Protocols</span><span class="count" id="n-protocols"></span></button>
   <!-- extra tabs -->
   <div class="foot">Live from the daemon: nothing here polls.<br><a href="https://harness-multitool.dev/docs/daemon" target="_blank" rel="noopener">How the dashboard works</a></div>
 </nav>
@@ -583,6 +586,44 @@ try {
         </div>
       </div>
       <textarea id="p-editor" spellcheck="false" readonly placeholder="Choose any prompt or augmentation on the left to inspect or edit it live…"></textarea>
+    </div>
+  </section>
+  <section id="protocols" hidden>
+    <div class="p-side">
+      <div class="p-filters">
+        <button id="h-new" class="primary">+ New Protocol Hook</button>
+        <button id="h-refresh">Refresh</button>
+      </div>
+      <div id="h-list"></div>
+    </div>
+    <div class="p-main" style="padding:16px;gap:10px;display:flex;flex-direction:column">
+      <strong id="h-form-title">Create / Edit Protocol Hook</strong>
+      <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px">
+        <input id="h-name" placeholder="hook-name (lowercase)">
+        <select id="h-event">
+          <option value="on-start">on-start</option>
+          <option value="on-compact">on-compact</option>
+          <option value="pre-message">pre-message</option>
+          <option value="post-message">post-message</option>
+          <option value="pre-tool-call">pre-tool-call</option>
+          <option value="post-tool-call">post-tool-call</option>
+        </select>
+        <select id="h-scope">
+          <option value="project">project</option>
+          <option value="global">global</option>
+          <option value="session">session</option>
+        </select>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+        <input id="h-session" placeholder="session_id (for session scope)">
+        <input id="h-matcher" placeholder="tool matcher (optional, e.g. Edit|Write)">
+      </div>
+      <textarea id="h-text" spellcheck="false" style="flex:1;min-height:160px" placeholder="Protocol / hook instructions injected when the event fires…"></textarea>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button id="h-save" class="primary">Save Hook</button>
+        <button id="h-del" hidden>Detach / Delete</button>
+        <span id="h-status" style="font-size:12px;color:var(--muted)"></span>
+      </div>
     </div>
   </section>
   <!-- extra sections -->
@@ -2041,6 +2082,70 @@ $("p-reset").onclick = async () => {
   if (res.ok) await loadPrompts();
 };
 document.querySelector('nav button[data-tab="prompts"]').addEventListener("click", () => { if (!promptItems.length) loadPrompts(); });
+// ---- Protocols & Hooks Manager (CON-242 amended) ----
+let hookItems = [];
+let activeHook = null;
+async function loadHooks() {
+  try {
+    const res = await fetch(`${base}/hooks${query}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    hookItems = data.hooks || [];
+    $("n-protocols").textContent = String(hookItems.length);
+    const list = $("h-list");
+    list.innerHTML = "";
+    for (const h of hookItems) {
+      const row = document.createElement("div");
+      row.className = "p-item" + (activeHook && activeHook.name === h.name && activeHook.scope === h.scope ? " active" : "");
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = h.enabled !== false;
+      cb.onclick = async (ev) => {
+        ev.stopPropagation();
+        await fetch(`${base}/hooks/toggle${query}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: h.name, scope: h.scope, session_id: h.session_id, enabled: cb.checked }) });
+        await loadHooks();
+      };
+      const meta = document.createElement("div");
+      meta.innerHTML = `<strong>${h.name}</strong><div class="p-path">${h.event} · ${h.scope}${h.session_id ? ` (${h.session_id})` : ""}</div>`;
+      row.style.display = "flex"; row.style.gap = "8px"; row.style.alignItems = "center";
+      row.append(cb, meta);
+      row.onclick = () => {
+        activeHook = h;
+        $("h-form-title").textContent = `Edit Hook: ${h.name}`;
+        $("h-name").value = h.name || "";
+        $("h-event").value = h.event || "on-start";
+        $("h-scope").value = h.scope || "project";
+        $("h-session").value = h.session_id || "";
+        $("h-matcher").value = h.matcher || "";
+        $("h-text").value = h.text || "";
+        $("h-del").hidden = false;
+        loadHooks();
+      };
+      list.appendChild(row);
+    }
+  } catch (e) { console.error(e); }
+}
+$("h-refresh").onclick = loadHooks;
+$("h-new").onclick = () => {
+  activeHook = null;
+  $("h-form-title").textContent = "New Protocol Hook";
+  $("h-name").value = ""; $("h-event").value = "on-start"; $("h-scope").value = openSession ? "session" : "project";
+  $("h-session").value = openSession || ""; $("h-matcher").value = ""; $("h-text").value = ""; $("h-del").hidden = true;
+};
+$("h-save").onclick = async () => {
+  $("h-status").textContent = "Saving…";
+  const body = { name: $("h-name").value, event: $("h-event").value, scope: $("h-scope").value, session_id: $("h-session").value || undefined, matcher: $("h-matcher").value || undefined, text: $("h-text").value };
+  const res = await fetch(`${base}/hooks/save${query}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  const data = await res.json();
+  $("h-status").textContent = res.ok ? "Saved" : `Error: ${data.error || res.status}`;
+  if (res.ok) await loadHooks();
+};
+$("h-del").onclick = async () => {
+  if (!activeHook) return;
+  const res = await fetch(`${base}/hooks/delete${query}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ name: activeHook.name, scope: activeHook.scope, session_id: activeHook.session_id }) });
+  if (res.ok) { activeHook = null; $("h-del").hidden = true; $("h-status").textContent = "Removed"; await loadHooks(); }
+};
+document.querySelector('nav button[data-tab="protocols"]').addEventListener("click", loadHooks);
 function openConversation(id) {
   $("agents").classList.add("chat-open");
   if (logSocket) { logSocket.onclose = null; logSocket.close(); logSocket = null; }

@@ -129,6 +129,8 @@ pub struct Workspace {
     pub skills: Option<Vec<(String, String, String)>>,
     /// The protocols here, as protocol_list sees them: name, title, from (CON-223).
     pub protocols: Option<Vec<(String, String, String)>>,
+    /// The Protocols settings page (CON-242 amended): boolean hook/protocol list + Add/Edit/Delete.
+    pub protocols_page: Option<ProtocolsPage>,
     /// The profiles, as the running harness reads them (CON-125).
     pub profiles: Option<ProfilesPage>,
     /// The sign-in state as the running harness knows it.
@@ -277,6 +279,12 @@ pub enum Outgoing {
     ReloadCallbacks,
     /// Settings saved: the provider's option name and the model, for new sessions.
     SaveSettings { provider: String, model: String, context: Option<u64>, delegate: (bool, bool), prompt_load: harness_api::PromptLoad, hooks_off: Vec<String> },
+    /// Settings > Protocols: toggle a protocol/hook on or off (attaching if unattached, CON-242 amended).
+    ProtocolHookToggle { name: String, scope: String, event: String, enabled: bool, attached: bool, protocol: Option<String>, text: String },
+    /// Settings > Protocols: create or edit a protocol/hook (CON-242 amended).
+    ProtocolHookSave { original_name: Option<String>, original_scope: Option<String>, name: String, event: String, scope: String, matcher: String, text: String },
+    /// Settings > Protocols: detach/delete a hook from its scope (CON-242 amended).
+    ProtocolHookDelete { name: String, scope: String },
 }
 
 /// A press on a map, until the release: where it started, what it started on.
@@ -387,6 +395,7 @@ pub struct SettingsView {
     pub pipelines: PipelinesPage,
     pub team: TeamPage,
     pub behaviour: BehaviourPage,
+    pub protocols: ProtocolsPage,
     pub chats: ChatsPage,
     pub profiles: ProfilesPage,
     pub auth: AuthPage,
@@ -597,7 +606,7 @@ pub struct ProviderOption {
 
 impl Workspace {
     pub fn one(view: SessionView, title: &str) -> Workspace {
-        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, team: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, protocols: None, profiles: None }
+        Workspace { new_tab_runs_on: None, tabs: vec![Tab::new(title, TabIcon::Prompt, TabMark::None, view)], active: 0, toast: None, reconnecting: None, moving: Vec::new(), archiving: Vec::new(), overlay: None, drag: None, press: None, selection: None, journal: Vec::new(), live: false, outbox: Vec::new(), auth: None, callbacks: None, telegram: None, voice: None, memory: None, tools: None, journal_issues: None, games: None, pipelines: None, team: None, behaviour: None, on_exit: None, in_daemon: false, chats: None, skills: None, protocols: None, protocols_page: None, profiles: None }
     }
 
     pub fn view(&self) -> &SessionView {
@@ -1595,6 +1604,68 @@ pub struct ProfilesPage {
     /// Edit asked for the Provider page, where the profile's sign-ins are (journal#794).
     pub open_provider: bool,
     /// The keyboard is on the buttons beside the list: 0 Add, 1 Edit, 2 Delete, 3 Use (journal#802).
+    pub button: Option<usize>,
+    pub status: String,
+}
+
+/// Lifecycle events available for behavioral protocol hooks (CON-242 amended).
+pub const PROTOCOL_HOOK_EVENTS: [&str; 6] = [
+    "on-start",
+    "on-compact",
+    "pre-message",
+    "post-message",
+    "pre-tool-call",
+    "post-tool-call",
+];
+
+/// Scopes available for behavioral protocol hooks (CON-242 amended).
+pub const PROTOCOL_HOOK_SCOPES: [&str; 3] = ["session", "project", "global"];
+
+/// One row of the Settings → Protocols boolean list (CON-242 amended).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProtocolRow {
+    pub name: String,
+    pub event: String,
+    pub scope: String,
+    pub enabled: bool,
+    pub protocol: Option<String>,
+    pub text: String,
+    pub matcher: String,
+    /// True if persisted as a hook; false if an unattached library protocol (toggling attaches it).
+    pub attached: bool,
+}
+
+/// Inline Add/Edit draft on the Settings → Protocols tab (CON-242 amended).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProtocolDraft {
+    pub original_name: Option<String>,
+    pub original_scope: Option<String>,
+    pub name: String,
+    /// Index into `PROTOCOL_HOOK_EVENTS`.
+    pub event: usize,
+    /// Index into `PROTOCOL_HOOK_SCOPES`.
+    pub scope: usize,
+    pub matcher: String,
+    pub text: String,
+    /// Focused form field: 0 name, 1 event, 2 scope, 3 matcher, 4 text.
+    pub field: usize,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ProtocolsMode {
+    #[default]
+    List,
+    Editing(ProtocolDraft),
+    Deleting,
+}
+
+/// The settings' Protocols tab (CON-242 amended): Profiles-style boolean list + Add/Edit/Delete/Toggle.
+#[derive(Debug, Clone, Default)]
+pub struct ProtocolsPage {
+    pub rows: Vec<ProtocolRow>,
+    pub cursor: usize,
+    pub mode: ProtocolsMode,
+    /// Focused button beside the list: 0 Add, 1 Edit, 2 Delete, 3 Toggle.
     pub button: Option<usize>,
     pub status: String,
 }

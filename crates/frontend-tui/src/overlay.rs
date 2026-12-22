@@ -10,7 +10,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph};
 
 use crate::input::{Key, Outcome};
-use crate::model::{AGY_PROVIDER, AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, OPENCODE_PROVIDER, PLAN_PROVIDER, ProfilesMode, ProfilesPage, Toast};
+use crate::model::{AGY_PROVIDER, AuthPage, ChatsPage, CODEX_PROVIDER, DELEGATE_PROVIDER, InboundKind, MemoryPage, ModelChoice, OPENCODE_PROVIDER, PLAN_PROVIDER, PROTOCOL_HOOK_EVENTS, PROTOCOL_HOOK_SCOPES, ProfilesMode, ProfilesPage, ProtocolDraft, ProtocolsMode, ProtocolsPage, Toast};
 use crate::model::{
     Item, Overlay, PermissionView, ProviderOption, Role, SettingsPane, SettingsView, Tone, ToolBody, ToolCall, ToolIcon, ToolState, Workspace, Outgoing, CallbacksPage, StandardRow, CustomRow, ConditionRow, ProjectCallbackRow,
 };
@@ -111,6 +111,9 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     }
     if let Some(page) = &w.behaviour {
         s.behaviour = page.clone();
+    }
+    if let Some(page) = &w.protocols_page {
+        s.protocols = page.clone();
     }
     // Settings > Team only where the daemon has members and this window may change them (CON-225).
     if let Some(page) = &w.team {
@@ -226,7 +229,7 @@ fn chosen_context(s: &SettingsView) -> Option<u64> {
 pub fn sample_settings() -> SettingsView {
     let p = |name: &str, description: &str, local_build: bool| ProviderOption { name: name.into(), description: description.into(), local_build, disabled: None };
     SettingsView {
-        sections: ["Provider", "Tools", "Policy", "Memory", "Router", "Frontend", "Callbacks", "Telegram", VOICE_SECTION, PROFILES_SECTION, "Theme", BEHAVIOUR_SECTION, JOURNAL_SECTION, CHATS_SECTION, GAMES_SECTION, PIPELINES_SECTION].iter().map(|s| s.to_string()).collect(),
+        sections: ["Provider", "Tools", "Policy", "Memory", "Router", "Frontend", "Callbacks", "Telegram", VOICE_SECTION, PROFILES_SECTION, "Theme", BEHAVIOUR_SECTION, PROTOCOLS_SECTION, JOURNAL_SECTION, CHATS_SECTION, GAMES_SECTION, PIPELINES_SECTION].iter().map(|s| s.to_string()).collect(),
         section: 0,
         focus: SettingsPane::Sections,
         providers: vec![
@@ -251,6 +254,7 @@ pub fn sample_settings() -> SettingsView {
         pipelines: crate::model::PipelinesPage { keep_days: 30, ..Default::default() },
         team: Default::default(),
         behaviour: Default::default(),
+        protocols: ProtocolsPage::default(),
         chats: Default::default(),
         profiles: ProfilesPage::default(),
         auth: AuthPage::default(),
@@ -722,6 +726,252 @@ fn profiles_key(p: &mut ProfilesPage, k: Key, outbox: &mut Vec<Outgoing>) {
             }
             None => {}
         },
+        _ => {}
+    }
+}
+
+/// The settings section of behavioral protocols & lifecycle hooks (CON-242 amended):
+/// Profiles-style framed boolean list + Add/Edit/Delete/Toggle buttons + inline editor.
+pub const PROTOCOLS_SECTION: &str = "Protocols";
+
+const PROTOCOL_BUTTONS: [&str; 4] = ["Add", "Edit", "Delete", "Toggle"];
+
+fn protocols_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color, out: &mut Drawn) {
+    let p = &s.protocols;
+    let focus = s.focus == SettingsPane::Page;
+    let muted = Style::default().fg(t.text_muted);
+    let strong = Style::default().fg(t.text);
+    let list_w = r.width.saturating_sub(BUTTONS_W + 2);
+    let list_h = r.height.saturating_sub(9).max(4);
+    text(f, r.x, r.y + 1, list_w, vec![Span::styled(format!("┌{}┐", "─".repeat(list_w.saturating_sub(2) as usize)), Style::default().fg(t.border_subtle))], bg);
+    for i in 0..list_h.saturating_sub(2) {
+        let y = r.y + 2 + i;
+        let inner = list_w.saturating_sub(2);
+        let (spans, row_bg) = match p.rows.get(i as usize) {
+            Some(row) => {
+                let under = p.cursor == i as usize;
+                let check = if row.enabled { "[x]" } else { "[ ]" };
+                let check_style = Style::default().fg(if row.enabled { t.success } else { t.text_muted });
+                let rest = format!(" {:<18} {:<14} ({})", row.name, row.event, row.scope);
+                let clipped: String = rest.chars().take(inner.saturating_sub(4) as usize).collect();
+                let pad = inner.saturating_sub(4 + clipped.chars().count() as u16) as usize;
+                (
+                    vec![
+                        Span::styled(" ", strong),
+                        Span::styled(check, check_style),
+                        Span::styled(format!("{clipped}{}", " ".repeat(pad)), if under { strong.add_modifier(Modifier::BOLD) } else { strong }),
+                    ],
+                    if under && focus { t.surface_raised } else { bg },
+                )
+            }
+            None => (vec![Span::styled(" ".repeat(inner as usize), strong)], bg),
+        };
+        text(f, r.x, y, 1, vec![Span::styled("│", Style::default().fg(t.border_subtle))], bg);
+        text(f, r.x + 1, y, inner, spans, row_bg);
+        text(f, r.x + 1 + inner, y, 1, vec![Span::styled("│", Style::default().fg(t.border_subtle))], bg);
+        if (i as usize) < p.rows.len() {
+            out.hits.push(Hit { rect: Rect::new(r.x + 1, y, inner, 1), target: Target::ProtocolRow(i as usize) });
+        }
+    }
+    text(f, r.x, r.y + list_h, list_w, vec![Span::styled(format!("└{}┘", "─".repeat(list_w.saturating_sub(2) as usize)), Style::default().fg(t.border_subtle))], bg);
+    let bx = r.x + list_w + 2;
+    for (i, label) in PROTOCOL_BUTTONS.iter().enumerate() {
+        let y = r.y + 1 + i as u16 * 2;
+        let under = focus && p.button == Some(i);
+        let style = if under { Style::default().fg(t.surface).bg(t.accent).add_modifier(Modifier::BOLD) } else { Style::default().fg(t.accent).add_modifier(Modifier::BOLD) };
+        text(f, bx, y, BUTTONS_W, vec![Span::styled(format!("[ {label:<6} ]"), style)], bg);
+        out.hits.push(Hit { rect: Rect::new(bx, y, BUTTONS_W, 1), target: Target::ProtocolButton(i) });
+    }
+    let y = r.y + list_h + 1;
+    match &p.mode {
+        ProtocolsMode::Editing(draft) => {
+            let ev = PROTOCOL_HOOK_EVENTS.get(draft.event).copied().unwrap_or("on-start");
+            let sc = PROTOCOL_HOOK_SCOPES.get(draft.scope).copied().unwrap_or("session");
+            let cursor_mark = |active: bool| if active { "█" } else { "" };
+            let fields = [
+                ("Name", format!("{}{}", draft.name, cursor_mark(draft.field == 0))),
+                ("Event", format!("◂ {ev} ▸")),
+                ("Scope", format!("◂ {sc} ▸")),
+                ("Matcher", format!("{}{}", draft.matcher, cursor_mark(draft.field == 3))),
+                ("Instructions", format!("{}{}", draft.text, cursor_mark(draft.field == 4))),
+            ];
+            for (idx, (label, val)) in fields.iter().enumerate() {
+                let row_y = y + idx as u16;
+                if row_y >= r.y + r.height {
+                    break;
+                }
+                let row_bg = if draft.field == idx { t.surface_raised } else { bg };
+                text(
+                    f,
+                    r.x,
+                    row_y,
+                    r.width,
+                    vec![
+                        Span::styled(format!(" {label:<13}"), muted),
+                        Span::styled(val.clone(), if draft.field == idx { strong.add_modifier(Modifier::BOLD) } else { strong }),
+                    ],
+                    row_bg,
+                );
+            }
+            if y + 5 < r.y + r.height {
+                text(f, r.x, y + 5, r.width, vec![Span::styled(" ↑↓/Tab field · ←→ cycle event/scope · Ctrl+S/Enter save · Esc cancel", muted)], bg);
+            }
+        }
+        ProtocolsMode::Deleting => {
+            let row = p.rows.get(p.cursor);
+            let name = row.map_or(String::new(), |r| r.name.clone());
+            let scope = row.map_or(String::new(), |r| r.scope.clone());
+            text(f, r.x, y, r.width, vec![Span::styled(format!(" Detach/delete hook {name} ({scope})?"), strong)], bg);
+            text(f, r.x, y + 1, r.width, vec![Span::styled(" Enter or y deletes, Esc keeps it.", muted)], bg);
+        }
+        ProtocolsMode::List => {
+            if let Some(row) = p.rows.get(p.cursor) {
+                let state = if row.enabled { "enabled" } else if row.attached { "disabled" } else { "unattached" };
+                let matcher_s = if row.matcher.is_empty() { String::new() } else { format!(" · matcher: {}", row.matcher) };
+                text(f, r.x, y, r.width, vec![Span::styled(format!(" {} · {} · {} ({state}){matcher_s}", row.name, row.event, row.scope), strong)], bg);
+                let preview: String = row.text.lines().next().unwrap_or("").chars().take(r.width.saturating_sub(2) as usize).collect();
+                if !preview.is_empty() {
+                    text(f, r.x, y + 1, r.width, vec![Span::styled(format!(" {preview}"), muted)], bg);
+                }
+            } else {
+                text(f, r.x, y, r.width, vec![Span::styled(" No protocol hooks yet. Press a or Add to create one.", muted)], bg);
+            }
+            text(f, r.x, y + 2, r.width, vec![Span::styled(" Space/Enter toggles · a Add · e Edit · d Delete · → buttons", muted)], bg);
+        }
+    }
+    if !p.status.is_empty() && y + 6 < r.y + r.height {
+        text(f, r.x, y + 6, r.width, vec![Span::styled(format!(" {}", p.status), strong)], bg);
+    }
+}
+
+fn protocols_key(p: &mut ProtocolsPage, k: Key, outbox: &mut Vec<Outgoing>) {
+    if let (Some(at), ProtocolsMode::List) = (p.button, &p.mode) {
+        match k {
+            Key::Up => p.button = Some(at.saturating_sub(1)),
+            Key::Down => p.button = Some((at + 1).min(PROTOCOL_BUTTONS.len() - 1)),
+            Key::Left | Key::Esc => p.button = None,
+            Key::Enter | Key::Char(' ') => {
+                p.button = None;
+                protocols_key(p, [Key::Char('a'), Key::Char('e'), Key::Char('d'), Key::Char(' ')][at.min(3)], outbox);
+            }
+            _ => {}
+        }
+        return;
+    }
+    match (&mut p.mode, k) {
+        (ProtocolsMode::Editing(draft), Key::Esc) => {
+            let _ = draft;
+            p.mode = ProtocolsMode::List;
+            p.status.clear();
+        }
+        (ProtocolsMode::Editing(draft), Key::Up) => draft.field = draft.field.saturating_sub(1),
+        (ProtocolsMode::Editing(draft), Key::Down | Key::Tab) => draft.field = (draft.field + 1) % 5,
+        (ProtocolsMode::Editing(draft), Key::Left) if draft.field == 1 => {
+            draft.event = (draft.event + PROTOCOL_HOOK_EVENTS.len() - 1) % PROTOCOL_HOOK_EVENTS.len();
+        }
+        (ProtocolsMode::Editing(draft), Key::Right | Key::Char(' ')) if draft.field == 1 => {
+            draft.event = (draft.event + 1) % PROTOCOL_HOOK_EVENTS.len();
+        }
+        (ProtocolsMode::Editing(draft), Key::Left) if draft.field == 2 => {
+            draft.scope = (draft.scope + PROTOCOL_HOOK_SCOPES.len() - 1) % PROTOCOL_HOOK_SCOPES.len();
+        }
+        (ProtocolsMode::Editing(draft), Key::Right | Key::Char(' ')) if draft.field == 2 => {
+            draft.scope = (draft.scope + 1) % PROTOCOL_HOOK_SCOPES.len();
+        }
+        (ProtocolsMode::Editing(draft), Key::Backspace) => match draft.field {
+            0 => { draft.name.pop(); }
+            3 => { draft.matcher.pop(); }
+            4 => { draft.text.pop(); }
+            _ => {}
+        },
+        (ProtocolsMode::Editing(draft), Key::Char(c)) => match draft.field {
+            0 if (c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')) && draft.name.len() < 64 => {
+                draft.name.push(c);
+                p.status.clear();
+            }
+            0 => p.status = "Name: lowercase letters, digits, - or _ only.".to_string(),
+            3 => draft.matcher.push(c),
+            4 => draft.text.push(c),
+            _ => {}
+        },
+        (ProtocolsMode::Editing(draft), Key::Ctrl('s') | Key::Enter) => {
+            if draft.name.trim().is_empty() {
+                p.status = "Enter a hook/protocol name first.".to_string();
+                draft.field = 0;
+            } else if draft.text.trim().is_empty() {
+                p.status = "Enter instructions for the hook/protocol.".to_string();
+                draft.field = 4;
+            } else {
+                let d = draft.clone();
+                p.mode = ProtocolsMode::List;
+                p.status = format!("Saving {}...", d.name);
+                outbox.push(Outgoing::ProtocolHookSave {
+                    original_name: d.original_name,
+                    original_scope: d.original_scope,
+                    name: d.name,
+                    event: PROTOCOL_HOOK_EVENTS[d.event].to_string(),
+                    scope: PROTOCOL_HOOK_SCOPES[d.scope].to_string(),
+                    matcher: d.matcher,
+                    text: d.text,
+                });
+            }
+        }
+        (ProtocolsMode::Deleting, Key::Esc) => p.mode = ProtocolsMode::List,
+        (ProtocolsMode::Deleting, Key::Enter | Key::Char('y')) => {
+            p.mode = ProtocolsMode::List;
+            if let Some(row) = p.rows.get(p.cursor) {
+                p.status = format!("Removing {}...", row.name);
+                outbox.push(Outgoing::ProtocolHookDelete { name: row.name.clone(), scope: row.scope.clone() });
+            }
+        }
+        (ProtocolsMode::Deleting, _) => p.mode = ProtocolsMode::List,
+        (ProtocolsMode::List, Key::Right) => p.button = Some(0),
+        (ProtocolsMode::List, Key::Up) => p.cursor = p.cursor.saturating_sub(1),
+        (ProtocolsMode::List, Key::Down) => p.cursor = (p.cursor + 1).min(p.rows.len().saturating_sub(1)),
+        (ProtocolsMode::List, Key::Char('a')) => {
+            p.status.clear();
+            p.mode = ProtocolsMode::Editing(ProtocolDraft::default());
+        }
+        (ProtocolsMode::List, Key::Char('e')) => {
+            if let Some(row) = p.rows.get(p.cursor) {
+                p.status.clear();
+                p.mode = ProtocolsMode::Editing(ProtocolDraft {
+                    original_name: row.attached.then(|| row.name.clone()),
+                    original_scope: row.attached.then(|| row.scope.clone()),
+                    name: row.name.clone(),
+                    event: PROTOCOL_HOOK_EVENTS.iter().position(|e| *e == row.event).unwrap_or(0),
+                    scope: PROTOCOL_HOOK_SCOPES.iter().position(|s| *s == row.scope).unwrap_or(0),
+                    matcher: row.matcher.clone(),
+                    text: row.text.clone(),
+                    field: 4,
+                });
+            }
+        }
+        (ProtocolsMode::List, Key::Char('d')) => {
+            if let Some(row) = p.rows.get(p.cursor) {
+                if row.attached {
+                    p.mode = ProtocolsMode::Deleting;
+                } else {
+                    p.status = format!("{} is not attached as a hook.", row.name);
+                }
+            }
+        }
+        (ProtocolsMode::List, Key::Char(' ') | Key::Enter) => {
+            if let Some(row) = p.rows.get_mut(p.cursor) {
+                row.enabled = !row.enabled;
+                let attached = row.attached;
+                row.attached = true;
+                outbox.push(Outgoing::ProtocolHookToggle {
+                    name: row.name.clone(),
+                    scope: row.scope.clone(),
+                    event: row.event.clone(),
+                    enabled: row.enabled,
+                    attached,
+                    protocol: row.protocol.clone(),
+                    text: row.text.clone(),
+                });
+            }
+        }
         _ => {}
     }
 }
@@ -1903,6 +2153,8 @@ fn settings(f: &mut Frame, area: Rect, s: &SettingsView, t: &Theme, out: &mut Dr
         games_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == BEHAVIOUR_SECTION {
         behaviour_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
+    } else if name == PROTOCOLS_SECTION {
+        protocols_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg, out);
     } else if name == JOURNAL_SECTION {
         journal_page(f, Rect::new(px, body_y + 1, pw, footer_y.saturating_sub(body_y + 2)), s, t, bg);
     } else if name == PROFILES_SECTION {
@@ -2753,6 +3005,14 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                 open_provider_if_asked(s);
             }
         }
+        // The Protocols tab (CON-242 amended): Esc leaves Editing/Deleting before closing Settings.
+        Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == PROTOCOLS_SECTION) && s.focus == SettingsPane::Page && (!matches!(k, Key::Esc) || s.protocols.mode != ProtocolsMode::List) => {
+            if matches!(k, Key::Tab | Key::Left) && s.protocols.mode == ProtocolsMode::List && s.protocols.button.is_none() {
+                s.focus = SettingsPane::Sections;
+            } else {
+                protocols_key(&mut s.protocols, k, &mut w.outbox);
+            }
+        }
         // The Chats tab: Esc leaves loading before it closes the window (CON-171).
         Overlay::Settings(s) if s.sections.get(s.section).is_some_and(|n| n == CHATS_SECTION) && s.focus == SettingsPane::Page && (!matches!(k, Key::Esc) || s.chats.loading) => {
             if matches!(k, Key::Tab | Key::Left) && !s.chats.loading {
@@ -3376,6 +3636,16 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
             p.mode = ProfilesMode::List;
             profiles_key(p, [Key::Char('a'), Key::Char('e'), Key::Char('d'), Key::Char('u')][i.min(3)], &mut w.outbox);
             open_provider_if_asked(s);
+        }
+        (Some(Overlay::Settings(s)), Target::ProtocolRow(i)) => {
+            s.focus = SettingsPane::Page;
+            s.protocols.cursor = i;
+        }
+        (Some(Overlay::Settings(s)), Target::ProtocolButton(i)) => {
+            s.focus = SettingsPane::Page;
+            let p = &mut s.protocols;
+            p.mode = ProtocolsMode::List;
+            protocols_key(p, [Key::Char('a'), Key::Char('e'), Key::Char('d'), Key::Char(' ')][i.min(3)], &mut w.outbox);
         }
         (Some(Overlay::Settings(s)), Target::VoiceChoice(at)) => {
             s.voice.menu = Some(at);
@@ -5347,5 +5617,84 @@ mod tests {
         // Click first hook again -> re-enables `docs-mirror`, leaving only `mode-guide` off.
         click(&mut w, Target::HookToggle(0));
         assert_eq!(page(&w).hooks_off, vec!["mode-guide".to_string()]);
+    }
+
+    #[test]
+    fn protocols_tab_renders_toggles_adds_edits_and_deletes_hooks() {
+        let mut w = on_provider_page();
+        w.live = true;
+        w.overlay = None;
+        w.protocols_page = Some(ProtocolsPage {
+            rows: vec![crate::model::ProtocolRow {
+                name: "facts-first".into(),
+                event: "on-start".into(),
+                scope: "session".into(),
+                enabled: true,
+                protocol: None,
+                text: "Verify every claim.".into(),
+                matcher: String::new(),
+                attached: true,
+            }],
+            ..Default::default()
+        });
+        let mut s = settings_for(&w);
+        s.section = s.sections.iter().position(|n| n == PROTOCOLS_SECTION).expect("Protocols section");
+        s.focus = SettingsPane::Page;
+        w.overlay = Some(Overlay::Settings(s));
+
+        let backend = ratatui::backend::TestBackend::new(110, 26);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::builtin("dark").unwrap();
+        let mut drawn = Drawn::default();
+        let s_draw = page(&w).clone();
+        terminal.draw(|f| protocols_page(f, f.area(), &s_draw, &theme, Color::Reset, &mut drawn)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..26).map(|y| (0..110).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("[x] facts-first") && screen.contains("on-start") && screen.contains("[ Add"), "{screen}");
+        assert!(drawn.hits.iter().any(|h| h.target == Target::ProtocolRow(0)));
+        assert_eq!(drawn.hits.iter().filter(|h| matches!(h.target, Target::ProtocolButton(_))).count(), 4);
+
+        // Toggle row 0 off with Space.
+        let _ = key(&mut w, Key::Char(' '));
+        assert!(!page(&w).protocols.rows[0].enabled);
+        assert!(matches!(w.outbox.last(), Some(Outgoing::ProtocolHookToggle { name, enabled: false, .. }) if name == "facts-first"));
+
+        // Add new hook via button 0 (`Add`).
+        click(&mut w, Target::ProtocolButton(0));
+        assert!(matches!(page(&w).protocols.mode, ProtocolsMode::Editing(_)));
+        for c in "guard".chars() {
+            let _ = key(&mut w, Key::Char(c));
+        }
+        let _ = key(&mut w, Key::Down); // event -> on-compact
+        let _ = key(&mut w, Key::Right);
+        let _ = key(&mut w, Key::Down); // scope -> project
+        let _ = key(&mut w, Key::Right);
+        let _ = key(&mut w, Key::Down); // matcher
+        let _ = key(&mut w, Key::Down); // text
+        for c in "check facts".chars() {
+            let _ = key(&mut w, Key::Char(c));
+        }
+        let _ = key(&mut w, Key::Ctrl('s'));
+        assert!(matches!(
+            w.outbox.last(),
+            Some(Outgoing::ProtocolHookSave { name, event, scope, text, .. })
+                if name == "guard" && event == "on-compact" && scope == "project" && text == "check facts"
+        ));
+
+        // Edit existing row 0 via `e` -> Ctrl+S emits ProtocolHookSave with original_name.
+        let _ = key(&mut w, Key::Char('e'));
+        let _ = key(&mut w, Key::Char('!'));
+        let _ = key(&mut w, Key::Ctrl('s'));
+        assert!(matches!(
+            w.outbox.last(),
+            Some(Outgoing::ProtocolHookSave { original_name: Some(orig), text, .. })
+                if orig == "facts-first" && text == "Verify every claim.!"
+        ));
+
+        // Delete row 0 via `d` then `y`.
+        let _ = key(&mut w, Key::Char('d'));
+        assert_eq!(page(&w).protocols.mode, ProtocolsMode::Deleting);
+        let _ = key(&mut w, Key::Char('y'));
+        assert!(matches!(w.outbox.last(), Some(Outgoing::ProtocolHookDelete { name, scope }) if name == "facts-first" && scope == "session"));
     }
 }

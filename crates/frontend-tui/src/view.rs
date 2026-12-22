@@ -70,6 +70,10 @@ pub enum Target {
     ProfileRow(usize),
     /// A button of the Profiles tab: 0 Add, 1 Edit, 2 Delete, 3 Use; in Edit 10 sign Claude Code in, 11 out.
     ProfileButton(usize),
+    /// A line of the Protocols tab (CON-242 amended).
+    ProtocolRow(usize),
+    /// A button of the Protocols tab: 0 Add, 1 Edit, 2 Delete, 3 Toggle.
+    ProtocolButton(usize),
     /// The exit dialog (CON-181): a way to leave, and its 'remember' box.
     LeaveChoice(usize),
     LeaveRemember,

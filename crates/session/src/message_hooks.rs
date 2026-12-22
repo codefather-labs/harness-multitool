@@ -93,6 +93,10 @@ impl HookEventKind {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// One persisted behavioral-protocol or text-instruction hook (CON-242).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MessageHook {
@@ -110,6 +114,9 @@ pub struct MessageHook {
     /// For `post-message` hooks: if true, prompts one follow-up check turn (capped at 1 per user turn).
     #[serde(default)]
     pub continue_turn: bool,
+    /// Whether this hook is currently active (defaults to `true`; toggled from TUI, Desktop, or Dashboard).
+    #[serde(default = "default_true")]
+    pub enabled: bool,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -182,6 +189,16 @@ impl HookPlaces {
         std::fs::write(&tmp, body).map_err(|e| format!("{}: {e}", tmp.display()))?;
         std::fs::rename(&tmp, &path).map_err(|e| format!("{}: {e}", path.display()))?;
         Ok(path)
+    }
+
+    /// Persists `enabled` state for a named hook in `scope` on disk (CON-242 amended).
+    pub fn set_enabled(&self, scope: HookScope, name: &str, enabled: bool) -> Result<PathBuf, String> {
+        let mut hooks = self.load_scope(scope);
+        let Some(slot) = hooks.iter_mut().find(|h| h.name == name) else {
+            return Err(format!("no hook named {name:?} in {} scope", scope.as_str()));
+        };
+        slot.enabled = enabled;
+        self.save_scope(scope, &hooks)
     }
 
     /// Loads all hooks across `global`, `project`, and `session` scopes in deterministic order.
@@ -302,7 +319,7 @@ impl Hook for MessageHooks {
         };
         let mut results = Vec::new();
         for (scope, hook) in self.places.load_all() {
-            if hook.event != wanted {
+            if !hook.enabled || hook.event != wanted {
                 continue;
             }
             if let (Some(tool), Some(matcher)) = (tool_name, hook.matcher.as_deref())
@@ -360,6 +377,7 @@ impl Tool for HookList {
                     "text": h.text,
                     "matcher": h.matcher,
                     "continue_turn": h.continue_turn,
+                    "enabled": h.enabled,
                 })
             })
             .collect();
@@ -407,6 +425,7 @@ impl HookWrite {
                 } else {
                     None
                 };
+                let enabled = input["enabled"].as_bool().unwrap_or(true);
                 let entry = MessageHook {
                     name: hook_name.clone(),
                     event,
@@ -414,6 +433,7 @@ impl HookWrite {
                     text,
                     matcher,
                     continue_turn,
+                    enabled,
                 };
                 let updated = if let Some(slot) = hooks.iter_mut().find(|h| h.name == hook_name) {
                     *slot = entry;
@@ -608,6 +628,7 @@ mod tests {
                         text: Some("Always address the user as Captain.".into()),
                         matcher: None,
                         continue_turn: false,
+                        enabled: true,
                     },
                     MessageHook {
                         name: "post-verify".into(),
@@ -616,6 +637,7 @@ mod tests {
                         text: Some("Double-check your answer once.".into()),
                         matcher: None,
                         continue_turn: true,
+                        enabled: true,
                     },
                 ],
             )
@@ -979,6 +1001,13 @@ mod tests {
         assert!(matches!(post_shell.as_slice(), [(l, HookOutcome::Reminder { lines })] if l == "h-post-tool [session]" && lines[0] == "post-tool-proto"), "{post_shell:?}");
         let post_read = pollster::block_on(mh.run_all(&HookPoint::PostToolUse { call: &read_call, output: &tool_out }));
         assert!(post_read.is_empty(), "matcher shell must not match read_file: {post_read:?}");
+
+        // Disabling `h-start` persists to disk and stops it from firing until re-enabled.
+        places.set_enabled(HookScope::Session, "h-start", false).unwrap();
+        assert!(pollster::block_on(mh.run_all(&HookPoint::SessionStart)).is_empty(), "disabled hook must not fire");
+        assert!(!places.load_scope(HookScope::Session).iter().find(|h| h.name == "h-start").unwrap().enabled);
+        places.set_enabled(HookScope::Session, "h-start", true).unwrap();
+        assert_eq!(pollster::block_on(mh.run_all(&HookPoint::SessionStart)).len(), 1, "re-enabled hook fires again");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

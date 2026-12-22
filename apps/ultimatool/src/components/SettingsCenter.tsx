@@ -58,6 +58,7 @@ export const SETTINGS_SECTIONS = [
   "Profiles",
   "Theme",
   "Behaviour",
+  "Protocols",
   "Journal",
   "Chats",
   "Games",
@@ -70,7 +71,7 @@ export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 const SETTINGS_GROUPS: Array<{ label: string; items: SettingsSection[] }> = [
   { label: "CORE", items: ["Provider", "Tools", "Policy", "Memory", "Router"] },
   { label: "INTERFACE", items: ["Frontend", "Callbacks", "Telegram", "Voice"] },
-  { label: "WORKSPACE", items: ["Profiles", "Theme", "Behaviour", "Journal", "Chats", "Games", "Pipelines", "Team"] },
+  { label: "WORKSPACE", items: ["Profiles", "Theme", "Behaviour", "Protocols", "Journal", "Chats", "Games", "Pipelines", "Team"] },
 ];
 
 const SECTION_ICONS: Record<SettingsSection, typeof Cpu> = {
@@ -86,6 +87,7 @@ const SECTION_ICONS: Record<SettingsSection, typeof Cpu> = {
   Profiles: Users,
   Theme: Palette,
   Behaviour: Sliders,
+  Protocols: BookOpen,
   Journal: BookOpen,
   Chats: MessageSquare,
   Games: Gamepad2,
@@ -1503,8 +1505,12 @@ export function SettingsCenter({
                         ariaLabel="Hook event"
                         value={event}
                         options={[
+                          { value: "on-start", label: "on-start" },
+                          { value: "on-compact", label: "on-compact" },
                           { value: "pre-message", label: "pre-message" },
                           { value: "post-message", label: "post-message" },
+                          { value: "pre-tool-call", label: "pre-tool-call" },
+                          { value: "post-tool-call", label: "post-tool-call" },
                         ]}
                         onChange={setEvent}
                         minWidth={150}
@@ -1621,6 +1627,155 @@ export function SettingsCenter({
                   ))
                 )}
               </div>
+            </>
+          )}
+
+          {section === "Protocols" && (
+            <>
+              <SectionHeading
+                title="Protocols & Hooks"
+                subtitle="Toggle, create, edit, and detach persistent behavioral protocols across on-start, on-compact, pre/post-message, and pre/post-tool-call hooks."
+              />
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
+                <strong style={{ fontSize: 13.5 }}>Protocol Hooks ({hooks.length})</strong>
+                {hooks.length === 0 ? (
+                  <div style={{ color: "var(--text-muted)", fontSize: 12.75 }}>
+                    No protocol hooks attached yet. Create one below or attach an existing protocol.
+                  </div>
+                ) : (
+                  hooks.map((h) => {
+                    const key = `proto-${h.scope}-${h.name}`;
+                    const checked = h.enabled !== undefined ? h.enabled : !disabledHooks[`${h.scope}-${h.name}`];
+                    return (
+                      <div
+                        key={key}
+                        style={{
+                          display: "flex",
+                          justifyContent: "space-between",
+                          alignItems: "center",
+                          gap: 12,
+                          padding: "10px 0",
+                          borderTop: "1px solid var(--border-subtle)",
+                        }}
+                      >
+                        <div style={{ minWidth: 0 }}>
+                          <div style={{ display: "flex", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                            <strong style={{ fontSize: 13 }}>{h.name}</strong>
+                            <span className="pill mono">{h.event}</span>
+                            <span className="pill">{h.scope}</span>
+                          </div>
+                          {h.text && (
+                            <div style={{ fontSize: 12.25, color: "var(--text-secondary)", marginTop: 4 }}>
+                              {h.text}
+                            </div>
+                          )}
+                        </div>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setName(h.name);
+                              setEvent(h.event);
+                              setScope(h.scope);
+                              setText(h.text || "");
+                            }}
+                            style={{ padding: "3px 8px", fontSize: 11.5 }}
+                          >
+                            Edit
+                          </button>
+                          <button
+                            type="button"
+                            role="switch"
+                            aria-checked={checked}
+                            aria-label={`Toggle protocol hook ${h.name}`}
+                            className="v2-switch"
+                            onClick={() => {
+                              setDisabledHooks((prev) => ({ ...prev, [`${h.scope}-${h.name}`]: checked }));
+                              onToggleHook?.(h.name, h.scope, !checked);
+                            }}
+                          >
+                            <span className="v2-switch-thumb" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`Delete protocol hook ${h.name}`}
+                            onClick={() => onDeleteHook(h.name, h.scope)}
+                            style={{ border: "none", background: "transparent", padding: 5, color: "var(--text-muted)" }}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+
+              <form
+                className="card"
+                onSubmit={handleAddHook}
+                style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
+              >
+                <strong style={{ fontSize: 13.5 }}>Create / Edit Protocol Hook</strong>
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                    <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>Name</span>
+                    <input
+                      aria-label="Protocol hook name"
+                      placeholder="e.g. facts-first"
+                      value={name}
+                      onChange={(e) => setName(e.target.value)}
+                    />
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                    <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>Instructions</span>
+                    <input
+                      aria-label="Protocol hook instructions"
+                      placeholder="e.g. Verify every claim against files or commands."
+                      value={text}
+                      onChange={(e) => setText(e.target.value)}
+                    />
+                  </label>
+                </div>
+                <div style={{ display: "flex", alignItems: "flex-end", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
+                  <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>Scope</span>
+                      <SelectMenu
+                        ariaLabel="Protocol hook scope"
+                        value={scope}
+                        options={[
+                          { value: "session", label: "session" },
+                          { value: "project", label: "project" },
+                          { value: "global", label: "global" },
+                        ]}
+                        onChange={setScope}
+                        minWidth={128}
+                      />
+                    </div>
+                    <div style={{ display: "flex", flexDirection: "column", gap: 5 }}>
+                      <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>Event</span>
+                      <SelectMenu
+                        ariaLabel="Protocol hook event"
+                        value={event}
+                        options={[
+                          { value: "on-start", label: "on-start" },
+                          { value: "on-compact", label: "on-compact" },
+                          { value: "pre-message", label: "pre-message" },
+                          { value: "post-message", label: "post-message" },
+                          { value: "pre-tool-call", label: "pre-tool-call" },
+                          { value: "post-tool-call", label: "post-tool-call" },
+                        ]}
+                        onChange={setEvent}
+                        minWidth={150}
+                      />
+                    </div>
+                  </div>
+                  <button type="submit" className="primary">
+                    <Plus size={13} /> Save Protocol Hook
+                  </button>
+                </div>
+              </form>
             </>
           )}
 

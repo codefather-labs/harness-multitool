@@ -1864,6 +1864,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
             w.auth = Some(self.auth_page(w.auth.clone()));
             self.fetch_models();
@@ -1971,6 +1972,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
         self.fetch_models();
         state
@@ -2289,6 +2291,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
             if w.auth.is_none() {
                 w.auth = Some(self.auth_page(None));
@@ -2493,6 +2496,56 @@ impl Live {
             let result = harness_speech::transcribe_samples(&data, model, &samples);
             *heard.lock().expect("heard") = Some(result);
         });
+    }
+
+    fn hook_places(&self, session_id: Option<String>) -> harness_session::message_hooks::HookPlaces {
+        let data_dir = config::data_dir().unwrap_or_else(|_| std::env::temp_dir().join("harness-multitool"));
+        let sid = session_id;
+        harness_session::message_hooks::HookPlaces::from_env(
+            &|name| std::env::var(name).ok(),
+            &self.root,
+            data_dir,
+            None,
+            std::sync::Arc::new(move || sid.clone()),
+        )
+    }
+
+    /// The Protocols tab (CON-242 amended): persisted hooks across session/project/global +
+    /// unattached library protocols available to toggle on.
+    fn protocols_page(&self, session_id: Option<String>, status: String) -> frontend_tui::model::ProtocolsPage {
+        let places = self.hook_places(session_id);
+        let mut rows: Vec<frontend_tui::model::ProtocolRow> = places
+            .load_all()
+            .into_iter()
+            .map(|(scope, h)| frontend_tui::model::ProtocolRow {
+                name: h.name,
+                event: h.event.as_str().to_string(),
+                scope: scope.as_str().to_string(),
+                enabled: h.enabled,
+                protocol: h.protocol,
+                text: h.text.unwrap_or_default(),
+                matcher: h.matcher.unwrap_or_default(),
+                attached: true,
+            })
+            .collect();
+        let users = harness_session::protocols::users_dir(&|name| std::env::var(name).ok());
+        for found in harness_session::protocols::library(&self.root, users.as_deref()) {
+            let pname = found.protocol.name.clone();
+            if rows.iter().any(|r| r.name == pname || r.protocol.as_deref() == Some(pname.as_str())) {
+                continue;
+            }
+            rows.push(frontend_tui::model::ProtocolRow {
+                name: pname.clone(),
+                event: "on-start".to_string(),
+                scope: "session".to_string(),
+                enabled: false,
+                protocol: Some(pname),
+                text: found.protocol.title,
+                matcher: String::new(),
+                attached: false,
+            });
+        }
+        frontend_tui::model::ProtocolsPage { rows, status, ..Default::default() }
     }
 
     /// The Profiles tab as the profiles stand now (CON-125), with a line to say.
@@ -4227,6 +4280,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::SaveMapLimit { limit } => {
@@ -4246,6 +4300,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::SaveMcpServer { name, on } => {
@@ -4340,6 +4395,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::DownloadVoiceModel { model } => {
@@ -4391,6 +4447,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                 }
                 Outgoing::StartVoiceTest { model, device } => {
@@ -4424,6 +4481,7 @@ impl Live {
             w.chats = Some(chats_page(&self.root, String::new()));
             w.skills = Some(harness_session::skills::skills(&self.root, harness_session::skills::users_skills_dir().as_deref()).into_iter().map(|s| (s.name, s.description, s.from.to_string())).collect());
             w.protocols = Some(protocol_list(&self.root));
+            w.protocols_page = Some(self.protocols_page(w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id)), String::new()));
             w.profiles = Some(self.profiles_page(String::new()));
                     w.view_mut().transcript.push(frontend_tui::model::Item::Tips { label: "CALLBACKS".into(), lines: vec![note] });
                 }
@@ -4459,6 +4517,114 @@ impl Live {
                         Err(e) => format!("Could not save the settings: {e}"),
                     };
                     w.view_mut().transcript.push(frontend_tui::model::Item::Tips { label: "SETTINGS".into(), lines: vec![note] });
+                }
+                Outgoing::ProtocolHookToggle { name, scope, event, enabled, attached, protocol, text } => {
+                    let sid = w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id));
+                    let places = self.hook_places(sid.clone());
+                    let status = match harness_session::message_hooks::HookScope::parse(&scope) {
+                        Ok(sc) => {
+                            let res = if attached {
+                                places.set_enabled(sc, &name, enabled).map(|_| ())
+                            } else {
+                                let ev = harness_session::message_hooks::HookEventKind::parse(&event)
+                                    .unwrap_or(harness_session::message_hooks::HookEventKind::OnStart);
+                                let mut hooks = places.load_scope(sc);
+                                hooks.push(harness_session::message_hooks::MessageHook {
+                                    name: name.clone(),
+                                    event: ev,
+                                    protocol,
+                                    text: if text.trim().is_empty() { None } else { Some(text) },
+                                    matcher: None,
+                                    continue_turn: ev == harness_session::message_hooks::HookEventKind::PostMessage,
+                                    enabled,
+                                });
+                                places.save_scope(sc, &hooks).map(|_| ())
+                            };
+                            match res {
+                                Ok(()) => format!("{} {} ({}).", if enabled { "Enabled" } else { "Disabled" }, name, scope),
+                                Err(e) => format!("Could not update {name}: {e}"),
+                            }
+                        }
+                        Err(e) => format!("Invalid scope: {e}"),
+                    };
+                    w.protocols_page = Some(self.protocols_page(sid, status));
+                    show_protocols(w);
+                }
+                Outgoing::ProtocolHookSave { original_name, original_scope, name, event, scope, matcher, text } => {
+                    let sid = w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id));
+                    let places = self.hook_places(sid.clone());
+                    let res = (|| -> std::result::Result<String, String> {
+                        let clean_name = harness_session::message_hooks::validate_name(&name)?;
+                        let ev = harness_session::message_hooks::HookEventKind::parse(&event)?;
+                        let sc = harness_session::message_hooks::HookScope::parse(&scope)?;
+                        let clean_text = text.trim().to_string();
+                        if clean_text.is_empty() {
+                            return Err("instructions cannot be empty".into());
+                        }
+                        if let (Some(orig_n), Some(orig_s)) = (original_name.as_deref(), original_scope.as_deref())
+                            && (orig_n != clean_name || orig_s != sc.as_str())
+                            && let Ok(old_sc) = harness_session::message_hooks::HookScope::parse(orig_s)
+                        {
+                            let mut old_hooks = places.load_scope(old_sc);
+                            let before = old_hooks.len();
+                            old_hooks.retain(|h| h.name != orig_n);
+                            if old_hooks.len() != before {
+                                let _ = places.save_scope(old_sc, &old_hooks);
+                            }
+                        }
+                        let mut hooks = places.load_scope(sc);
+                        let matcher_opt = if matches!(ev, harness_session::message_hooks::HookEventKind::PreToolCall | harness_session::message_hooks::HookEventKind::PostToolCall) {
+                            let m = matcher.trim();
+                            (!m.is_empty()).then(|| m.to_string())
+                        } else {
+                            None
+                        };
+                        let existing_enabled = hooks.iter().find(|h| h.name == clean_name).map(|h| h.enabled).unwrap_or(true);
+                        let entry = harness_session::message_hooks::MessageHook {
+                            name: clean_name.clone(),
+                            event: ev,
+                            protocol: None,
+                            text: Some(clean_text),
+                            matcher: matcher_opt,
+                            continue_turn: ev == harness_session::message_hooks::HookEventKind::PostMessage,
+                            enabled: existing_enabled,
+                        };
+                        if let Some(slot) = hooks.iter_mut().find(|h| h.name == clean_name) {
+                            *slot = entry;
+                        } else {
+                            hooks.push(entry);
+                        }
+                        places.save_scope(sc, &hooks)?;
+                        Ok(format!("Saved {} ({} · {}).", clean_name, ev.as_str(), sc.as_str()))
+                    })();
+                    let status = match res {
+                        Ok(msg) => msg,
+                        Err(e) => format!("Not saved: {e}"),
+                    };
+                    w.protocols_page = Some(self.protocols_page(sid, status));
+                    show_protocols(w);
+                }
+                Outgoing::ProtocolHookDelete { name, scope } => {
+                    let sid = w.tabs.get(w.active).and_then(|t| self.sessions.session_of(t.id));
+                    let places = self.hook_places(sid.clone());
+                    let status = match harness_session::message_hooks::HookScope::parse(&scope) {
+                        Ok(sc) => {
+                            let mut hooks = places.load_scope(sc);
+                            let before = hooks.len();
+                            hooks.retain(|h| h.name != name);
+                            if hooks.len() == before {
+                                format!("No hook named {name} in {scope} scope.")
+                            } else {
+                                match places.save_scope(sc, &hooks) {
+                                    Ok(_) => format!("Removed {name} ({scope})."),
+                                    Err(e) => format!("Could not remove {name}: {e}"),
+                                }
+                            }
+                        }
+                        Err(e) => format!("Invalid scope: {e}"),
+                    };
+                    w.protocols_page = Some(self.protocols_page(sid, status));
+                    show_protocols(w);
                 }
             }
         }
@@ -4756,6 +4922,15 @@ fn show_profiles(w: &mut frontend_tui::model::Workspace) {
     if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
         let cursor = s.profiles.cursor.min(page.rows.len().saturating_sub(1));
         s.profiles = frontend_tui::model::ProfilesPage { cursor, ..page };
+    }
+}
+
+/// The open settings show the Protocols tab as it now stands, keeping cursor in range (CON-242 amended).
+fn show_protocols(w: &mut frontend_tui::model::Workspace) {
+    let Some(page) = w.protocols_page.clone() else { return };
+    if let Some(frontend_tui::model::Overlay::Settings(s)) = &mut w.overlay {
+        let cursor = s.protocols.cursor.min(page.rows.len().saturating_sub(1));
+        s.protocols = frontend_tui::model::ProtocolsPage { cursor, ..page };
     }
 }
 

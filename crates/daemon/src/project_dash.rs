@@ -1060,6 +1060,184 @@ pub fn reset_prompt(project: &Project, input: &Value) -> Result<Value, String> {
     }))
 }
 
+/// Valid hook lifecycle event names for `CON-242` amended.
+const VALID_HOOK_EVENTS: [&str; 6] = [
+    "on-start",
+    "on-compact",
+    "pre-message",
+    "post-message",
+    "pre-tool-call",
+    "post-tool-call",
+];
+
+fn normalize_hook_event(raw: &str) -> Result<&'static str, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "on-start" | "on_start" | "session-start" | "sessionstart" => Ok("on-start"),
+        "on-compact" | "on_compact" | "post-compact" | "postcompact" => Ok("on-compact"),
+        "pre-message" | "pre_message" | "userpromptsubmit" => Ok("pre-message"),
+        "post-message" | "post_message" | "stop" => Ok("post-message"),
+        "pre-tool-call" | "pre_tool_call" | "pre-tool-use" | "pretooluse" => Ok("pre-tool-call"),
+        "post-tool-call" | "post_tool_call" | "post-tool-use" | "posttooluse" => Ok("post-tool-call"),
+        other => Err(format!("unknown hook event {other:?}: use one of {}", VALID_HOOK_EVENTS.join(", "))),
+    }
+}
+
+fn validate_hook_name(raw: &str) -> Result<String, String> {
+    let name = raw.trim();
+    if name.is_empty() || name.len() > 64 || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_')) {
+        return Err(format!("invalid hook name {name:?}: use 1..=64 lowercase letters, digits, hyphens, or underscores"));
+    }
+    Ok(name.to_string())
+}
+
+fn hook_file_path(project: &Project, scope: &str, session_id: Option<&str>) -> Result<PathBuf, String> {
+    match scope.trim().to_ascii_lowercase().as_str() {
+        "global" | "user" => {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .map_err(|_| "cannot resolve home directory".to_string())?;
+            Ok(PathBuf::from(home).join(".harness").join("message_hooks.json"))
+        }
+        "project" => Ok(PathBuf::from(&project.root).join(".harness").join("message_hooks.json")),
+        "session" => {
+            let sid = session_id.map(str::trim).filter(|s| !s.is_empty()).ok_or("session_id is required for session scope")?;
+            if sid.contains('/') || sid.contains('\\') || sid.contains("..") {
+                return Err(format!("invalid session_id {sid:?}"));
+            }
+            Ok(project.data_dir.join("session_hooks").join(format!("{sid}.json")))
+        }
+        other => Err(format!("unknown scope {other:?}: use session, project, or global")),
+    }
+}
+
+fn read_hook_entries(path: &Path) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+        .and_then(|v| v["hooks"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn write_hook_entries(path: &Path, hooks: &[Value]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let body = serde_json::to_string_pretty(&json!({ "hooks": hooks })).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("rename {}: {e}", path.display()))
+}
+
+/// Lists all behavioral-protocol & text-instruction hooks across global, project, and session scopes
+/// for the Web Dashboard (CON-242 amended).
+pub fn list_hooks(project: &Project) -> Value {
+    let mut items = Vec::new();
+    for scope in ["global", "project"] {
+        if let Ok(path) = hook_file_path(project, scope, None) {
+            for mut h in read_hook_entries(&path) {
+                if let Some(obj) = h.as_object_mut() {
+                    obj.insert("scope".into(), json!(scope));
+                    obj.entry("enabled").or_insert(json!(true));
+                }
+                items.push(h);
+            }
+        }
+    }
+    let sess_dir = project.data_dir.join("session_hooks");
+    if let Ok(rd) = std::fs::read_dir(&sess_dir) {
+        let mut files: Vec<_> = rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "json")).collect();
+        files.sort();
+        for path in files {
+            let sid = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_string();
+            for mut h in read_hook_entries(&path) {
+                if let Some(obj) = h.as_object_mut() {
+                    obj.insert("scope".into(), json!("session"));
+                    obj.insert("session_id".into(), json!(sid));
+                    obj.entry("enabled").or_insert(json!(true));
+                }
+                items.push(h);
+            }
+        }
+    }
+    json!({ "hooks": items, "events": VALID_HOOK_EVENTS })
+}
+
+/// Creates or updates a hook from the Web Dashboard (CON-242 amended).
+pub fn save_hook(project: &Project, input: &Value) -> Result<Value, String> {
+    let name = validate_hook_name(input["name"].as_str().unwrap_or_default())?;
+    let event = normalize_hook_event(input["event"].as_str().unwrap_or_default())?;
+    let scope = input["scope"].as_str().unwrap_or("project");
+    let session_id = input["session_id"].as_str();
+    let path = hook_file_path(project, scope, session_id)?;
+    let protocol = input["protocol"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    let text = input["text"].as_str().map(str::trim).filter(|s| !s.is_empty());
+    if protocol.is_none() && text.is_none() {
+        return Err("provide protocol or text".to_string());
+    }
+    let matcher = if matches!(event, "pre-tool-call" | "post-tool-call") {
+        input["matcher"].as_str().map(str::trim).filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let enabled = input["enabled"].as_bool().unwrap_or(true);
+    let continue_turn = input["continue_turn"].as_bool().unwrap_or(event == "post-message") && event == "post-message";
+    let mut entry = json!({
+        "name": name,
+        "event": event,
+        "continue_turn": continue_turn,
+        "enabled": enabled,
+    });
+    if let Some(p) = protocol {
+        entry["protocol"] = json!(p);
+    }
+    if let Some(t) = text {
+        entry["text"] = json!(t);
+    }
+    if let Some(m) = matcher {
+        entry["matcher"] = json!(m);
+    }
+    let mut hooks = read_hook_entries(&path);
+    if let Some(slot) = hooks.iter_mut().find(|h| h["name"].as_str() == Some(&name)) {
+        *slot = entry;
+    } else {
+        hooks.push(entry);
+    }
+    write_hook_entries(&path, &hooks)?;
+    Ok(json!({ "ok": true, "hooks": list_hooks(project)["hooks"] }))
+}
+
+/// Toggles `enabled` on a hook from the Web Dashboard (CON-242 amended).
+pub fn toggle_hook(project: &Project, input: &Value) -> Result<Value, String> {
+    let name = validate_hook_name(input["name"].as_str().unwrap_or_default())?;
+    let scope = input["scope"].as_str().unwrap_or("project");
+    let session_id = input["session_id"].as_str();
+    let enabled = input["enabled"].as_bool().ok_or("enabled boolean is required")?;
+    let path = hook_file_path(project, scope, session_id)?;
+    let mut hooks = read_hook_entries(&path);
+    let Some(slot) = hooks.iter_mut().find(|h| h["name"].as_str() == Some(&name)) else {
+        return Err(format!("no hook named {name:?} in {scope} scope"));
+    };
+    slot["enabled"] = json!(enabled);
+    write_hook_entries(&path, &hooks)?;
+    Ok(json!({ "ok": true, "hooks": list_hooks(project)["hooks"] }))
+}
+
+/// Deletes/detaches a hook from the Web Dashboard (CON-242 amended).
+pub fn delete_hook(project: &Project, input: &Value) -> Result<Value, String> {
+    let name = validate_hook_name(input["name"].as_str().unwrap_or_default())?;
+    let scope = input["scope"].as_str().unwrap_or("project");
+    let session_id = input["session_id"].as_str();
+    let path = hook_file_path(project, scope, session_id)?;
+    let mut hooks = read_hook_entries(&path);
+    let before = hooks.len();
+    hooks.retain(|h| h["name"].as_str() != Some(&name));
+    if hooks.len() == before {
+        return Err(format!("no hook named {name:?} in {scope} scope"));
+    }
+    write_hook_entries(&path, &hooks)?;
+    Ok(json!({ "ok": true, "hooks": list_hooks(project)["hooks"] }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1818,5 +1996,28 @@ mod parts {
         assert_eq!(conv.len(), 1);
         assert_eq!(conv[0]["k"], "turn_prompt");
         assert_eq!(conv[0]["system"], "sys prompt");
+
+        // Dashboard Protocols & Hooks CRUD + toggle (CON-242 amended).
+        let saved = save_hook(&proj, &json!({
+            "name": "dash-start",
+            "event": "on-start",
+            "scope": "session",
+            "session_id": "s-1",
+            "text": "Verify facts first."
+        })).unwrap();
+        assert_eq!(saved["ok"], true);
+        let toggled = toggle_hook(&proj, &json!({
+            "name": "dash-start",
+            "scope": "session",
+            "session_id": "s-1",
+            "enabled": false
+        })).unwrap();
+        assert!(toggled["hooks"].as_array().unwrap().iter().any(|h| h["name"] == "dash-start" && h["enabled"] == false));
+        let deleted = delete_hook(&proj, &json!({
+            "name": "dash-start",
+            "scope": "session",
+            "session_id": "s-1"
+        })).unwrap();
+        assert!(!deleted["hooks"].as_array().unwrap().iter().any(|h| h["name"] == "dash-start"));
     }
 }
