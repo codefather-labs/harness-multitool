@@ -2910,6 +2910,7 @@ impl Live {
         page.delegate_row = session.providers.get("claude-code").map_or((true, false), |row| (row["environment"] == "user", row["permissions"] == "skip"));
         page.contexts = session.providers.iter().filter(|(_, row)| row["context_chosen"] == true).filter_map(|(id, row)| Some((id.clone(), row["context_window"].as_u64()?))).collect();
         page.prompt_load = session.prompt_load;
+        page.hooks_off = session.hooks_off.clone();
         page.ollama_url = provider_base_url(&session, "ollama");
         page.own_loop_skip = session
             .providers
@@ -3232,15 +3233,28 @@ impl Live {
     }
 
     fn save_settings(&mut self, provider: &str, model: &str, context: Option<u64>, chosen: Option<u64>) -> Result<()> {
-        self.save_settings_with(provider, model, context, chosen, None, None)
+        self.save_settings_with(provider, model, context, chosen, None, None, None)
     }
 
-    fn save_settings_with(&mut self, provider: &str, model: &str, context: Option<u64>, chosen: Option<u64>, delegate: Option<(bool, bool)>, prompt_load: Option<harness_api::PromptLoad>) -> Result<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn save_settings_with(
+        &mut self,
+        provider: &str,
+        model: &str,
+        context: Option<u64>,
+        chosen: Option<u64>,
+        delegate: Option<(bool, bool)>,
+        prompt_load: Option<harness_api::PromptLoad>,
+        hooks_off: Option<Vec<String>>,
+    ) -> Result<()> {
         let mut c = config::load()?;
         c.session.provider = provider.to_string();
         c.session.model = model.to_string();
         if let Some(tier) = prompt_load {
             c.session.prompt_load = tier;
+        }
+        if let Some(off) = hooks_off {
+            c.session.hooks_off = off;
         }
         if provider == "claude-code" {
             c.session.providers.entry("claude-code".to_string()).or_insert_with(|| serde_json::json!({"kind": "claude-code", "context_window": 200_000}));
@@ -4421,7 +4435,7 @@ impl Live {
                     let note = self.reload_daemon();
                     w.view_mut().transcript.push(frontend_tui::model::Item::Tips { label: "CALLBACKS".into(), lines: vec![note] });
                 }
-                Outgoing::SaveSettings { provider, model, context: chosen, delegate, prompt_load } => {
+                Outgoing::SaveSettings { provider, model, context: chosen, delegate, prompt_load, hooks_off } => {
                     let provider = provider_id(&provider);
                     // CON-144: a conversation being moved is not moved again until it is done.
                     if let Some(m) = w.moving.iter().find(|m| m.tab == w.tabs[w.active].id) {
@@ -4433,7 +4447,7 @@ impl Live {
                     let tab = w.tabs[w.active].id;
                     let now = self.sessions.choice_of(tab).map_or_else(|| (self.provider.clone(), self.model.clone()), |c| (c.provider, c.model));
                     let previous = Some(now).filter(|(p, m)| (p, m) != (&provider, &model));
-                    let note = match self.save_settings_with(&provider, &model, context, chosen, Some(delegate), Some(prompt_load)) {
+                    let note = match self.save_settings_with(&provider, &model, context, chosen, Some(delegate), Some(prompt_load), Some(hooks_off)) {
                         Ok(()) => {
                             self.previous_adapter = previous;
                             self.apply_to_tab(w, tab, &provider, &model);

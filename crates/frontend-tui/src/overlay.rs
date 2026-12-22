@@ -193,6 +193,8 @@ pub fn settings_for(w: &Workspace) -> SettingsView {
     s.saved_delegate = delegate_flags;
     s.prompt_load = s.auth.prompt_load;
     s.saved_prompt_load = s.prompt_load;
+    s.hooks_off = s.auth.hooks_off.clone();
+    s.saved_hooks_off = s.hooks_off.clone();
     s
 }
 
@@ -265,6 +267,8 @@ pub fn sample_settings() -> SettingsView {
         prompt_load: harness_api::PromptLoad::default(),
         prompt_load_menu: None,
         saved_prompt_load: harness_api::PromptLoad::default(),
+        hooks_off: Vec::new(),
+        saved_hooks_off: Vec::new(),
     }
 }
 
@@ -2254,6 +2258,29 @@ fn choose_provider(w: &mut Workspace, i: usize) {
     save_now(w);
 }
 
+/// Cursor index of the first harness hook toggle on the Provider page (CON-234 amended).
+fn hooks_cursor_base(s: &SettingsView) -> usize {
+    s.providers.len()
+        + if on_delegate(s) || on_agy(s) || on_opencode(s) {
+            8
+        } else if on_own_loop(s) {
+            7
+        } else {
+            6
+        }
+}
+
+/// Toggles hook `idx` (`harness_api::HARNESS_HOOKS`) in `s.hooks_off`.
+fn toggle_hook(s: &mut SettingsView, idx: usize) {
+    let Some((id, _)) = harness_api::HARNESS_HOOKS.get(idx) else { return };
+    if let Some(pos) = s.hooks_off.iter().position(|h| h == id) {
+        s.hooks_off.remove(pos);
+    } else {
+        s.hooks_off.push((*id).to_string());
+    }
+    s.auth.hooks_off = s.hooks_off.clone();
+}
+
 /// What is chosen on the Provider page is saved to the window's profile at once, the settings
 /// staying open (journal#806). A model still to be typed waits for its name.
 fn save_now(w: &mut Workspace) {
@@ -2265,7 +2292,15 @@ fn save_now(w: &mut Workspace) {
     s.saved_context = s.context;
     s.saved_delegate = (s.delegate_own, s.delegate_skip);
     s.saved_prompt_load = s.prompt_load;
-    w.outbox.push(Outgoing::SaveSettings { provider: s.providers[s.provider].name.clone(), model: s.model.clone(), context: s.context, delegate: (s.delegate_own, s.delegate_skip), prompt_load: s.prompt_load });
+    s.saved_hooks_off = s.hooks_off.clone();
+    w.outbox.push(Outgoing::SaveSettings {
+        provider: s.providers[s.provider].name.clone(),
+        model: s.model.clone(),
+        context: s.context,
+        delegate: (s.delegate_own, s.delegate_skip),
+        prompt_load: s.prompt_load,
+        hooks_off: s.hooks_off.clone(),
+    });
 }
 
 fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color, out: &mut Drawn) {
@@ -2404,6 +2439,46 @@ fn provider_page(f: &mut Frame, r: Rect, s: &SettingsView, t: &Theme, bg: Color,
     }
     if on_opencode(s) && y < r.y + r.height {
         text(f, r.x, y, r.width, vec![Span::styled(OPENCODE_PRIVACY_NOTE, Style::default().fg(t.text_muted))], bg);
+        y += 1;
+    }
+    // Selective harness hook toggles (CON-234 amended): compact 2x3 grid alongside Prompt load.
+    let hooks_base = hooks_cursor_base(s);
+    let label_w: u16 = 22;
+    let avail_w = r.width.saturating_sub(label_w);
+    let col_w = (avail_w / 2).max(18);
+    let mut focused_hook_desc: Option<&str> = None;
+    for (row_i, chunk) in harness_api::HARNESS_HOOKS.chunks(2).enumerate() {
+        if y >= r.y + r.height {
+            break;
+        }
+        let label = if row_i == 0 { "Harness hooks" } else { "" };
+        text(f, r.x, y, label_w.min(r.width), vec![Span::styled(format!("{label:<22}"), Style::default().fg(t.text))], bg);
+        for (col_i, (id, desc)) in chunk.iter().enumerate() {
+            let idx = row_i * 2 + col_i;
+            let on = !s.hooks_off.iter().any(|h| h == id);
+            let under = page_focus && s.cursor == hooks_base + idx;
+            if under {
+                focused_hook_desc = Some(desc);
+            }
+            let cell_x = r.x + label_w + (col_i as u16) * col_w;
+            if cell_x >= r.x + r.width {
+                continue;
+            }
+            let w_here = col_w.min((r.x + r.width).saturating_sub(cell_x));
+            let cell_bg = if under { t.surface_raised } else { bg };
+            let spans = vec![
+                Span::styled(if on { "[x]" } else { "[ ]" }, Style::default().fg(if on { t.success } else { t.text_muted })),
+                Span::styled(format!(" {id}"), Style::default().fg(if on { t.text } else { t.text_muted })),
+            ];
+            text(f, cell_x, y, w_here, spans, cell_bg);
+            out.hits.push(Hit { rect: Rect::new(cell_x, y, w_here, 1), target: Target::HookToggle(idx) });
+        }
+        y += 1;
+    }
+    if let Some(desc) = focused_hook_desc
+        && y < r.y + r.height
+    {
+        text(f, r.x, y, r.width, vec![Span::styled(format!("  {desc}"), Style::default().fg(t.text_muted))], bg);
         y += 1;
     }
     sign_in_message(f, r, y + 1, s, t, bg);
@@ -3064,7 +3139,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
         Overlay::Settings(s) => match k {
             Key::Esc => {
                 // Closing is not saving, and the choice should not go quietly.
-                let lost = (s.provider, s.model.clone()) != s.saved || s.context != s.saved_context || (s.delegate_own, s.delegate_skip) != s.saved_delegate || s.prompt_load != s.saved_prompt_load;
+                let lost = (s.provider, s.model.clone()) != s.saved || s.context != s.saved_context || (s.delegate_own, s.delegate_skip) != s.saved_delegate || s.prompt_load != s.saved_prompt_load || s.hooks_off != s.saved_hooks_off;
                 w.overlay = None;
                 if lost {
                     w.toast = Some(system_toast("Not saved: Ctrl+S saves the provider and model."));
@@ -3086,8 +3161,9 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
                     let context = s.context;
                     let delegate = (s.delegate_own, s.delegate_skip);
                     let prompt_load = s.prompt_load;
+                    let hooks_off = s.hooks_off.clone();
                     w.overlay = None;
-                    w.outbox.push(Outgoing::SaveSettings { provider, model, context, delegate, prompt_load });
+                    w.outbox.push(Outgoing::SaveSettings { provider, model, context, delegate, prompt_load, hooks_off });
                     return Some(Outcome::Stay);
                 }
                 w.overlay = None;
@@ -3114,16 +3190,7 @@ pub fn key(w: &mut Workspace, k: Key) -> Option<Outcome> {
             },
             Key::Down => match s.focus {
                 SettingsPane::Sections => s.section = (s.section + 1).min(s.sections.len() - 1),
-                SettingsPane::Page => s.cursor = (s.cursor + 1).min(
-                    s.providers.len()
-                        + if on_delegate(s) || on_agy(s) || on_opencode(s) {
-                            7
-                        } else if on_own_loop(s) {
-                            6
-                        } else {
-                            5
-                        },
-                ),
+                SettingsPane::Page => s.cursor = (s.cursor + 1).min(hooks_cursor_base(s) + harness_api::HARNESS_HOOKS.len().saturating_sub(1)),
             },
             // Enter types a model's name; the list only knows a few.
             Key::Enter if s.focus == SettingsPane::Page && s.section == 0 && s.cursor == s.providers.len() + 1 && !on_plan(s) && models_for(s).is_empty() => s.editing_model = true,
@@ -3194,6 +3261,11 @@ fn activate(w: &mut Workspace) {
             }
             save_now(w);
         }
+        i if i >= hooks_cursor_base(s) && i < hooks_cursor_base(s) + harness_api::HARNESS_HOOKS.len() => {
+            let idx = i - hooks_cursor_base(s);
+            toggle_hook(s, idx);
+            save_now(w);
+        }
         _ => {}
     }
 }
@@ -3259,7 +3331,7 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
             s.focus = SettingsPane::Page;
             choose_provider(w, i);
         }
-        (Some(Overlay::Settings(s)), Target::ModelRow | Target::ModelChoice(_) | Target::PromptLoadRow | Target::PromptLoadChoice(_) | Target::AuthButton | Target::ContextRow | Target::ContextChoice(_) | Target::DelegateOwn | Target::DelegateSkip) if s.run_on => w.toast = Some(system_toast(RUN_ON)),
+        (Some(Overlay::Settings(s)), Target::ModelRow | Target::ModelChoice(_) | Target::PromptLoadRow | Target::PromptLoadChoice(_) | Target::AuthButton | Target::ContextRow | Target::ContextChoice(_) | Target::DelegateOwn | Target::DelegateSkip | Target::HookToggle(_)) if s.run_on => w.toast = Some(system_toast(RUN_ON)),
         (Some(Overlay::Settings(s)), Target::VoiceRow(row)) if s.voice.menu.is_none() && !matches!(s.voice.test, crate::model::VoiceTest::Listening { .. }) => {
             s.voice.cursor = row;
             s.focus = SettingsPane::Page;
@@ -3318,6 +3390,12 @@ pub fn click(w: &mut Workspace, target: Target) -> Outcome {
             if on_own_loop(s) {
                 s.auth.own_loop_skip = s.delegate_skip;
             }
+            save_now(w);
+        }
+        (Some(Overlay::Settings(s)), Target::HookToggle(i)) => {
+            s.cursor = hooks_cursor_base(s) + i;
+            s.focus = SettingsPane::Page;
+            toggle_hook(s, i);
             save_now(w);
         }
         (Some(Overlay::Settings(s)), Target::ToolsUpdate) => {
@@ -5218,5 +5296,56 @@ mod tests {
             "toggling No permission prompts on Ollama must emit SaveSettings with skip=true: {:?}",
             w.outbox
         );
+    }
+
+    #[test]
+    fn provider_page_renders_and_toggles_harness_hooks_by_click_and_keyboard() {
+        let mut w = on_provider_page();
+        w.live = true;
+        w.overlay = None;
+        w.auth = Some(AuthPage {
+            profile: "default".into(),
+            hooks_off: vec![],
+            ..Default::default()
+        });
+        let s = settings_for(&w);
+        w.overlay = Some(Overlay::Settings(s));
+
+        let backend = ratatui::backend::TestBackend::new(110, 32);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let theme = Theme::builtin("dark").unwrap();
+        let mut drawn = Drawn::default();
+        let s_draw = page(&w).clone();
+        terminal.draw(|f| provider_page(f, f.area(), &s_draw, &theme, Color::Reset, &mut drawn)).unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let screen = (0..32).map(|y| (0..110).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n");
+        assert!(screen.contains("Harness hooks"), "Harness hooks section rendered:\n{screen}");
+        for (id, _) in harness_api::HARNESS_HOOKS {
+            assert!(screen.contains(id), "hook {id} rendered:\n{screen}");
+        }
+        assert_eq!(drawn.hits.iter().filter(|h| matches!(h.target, Target::HookToggle(_))).count(), harness_api::HARNESS_HOOKS.len());
+
+        // Click first hook (`docs-mirror`) -> disables it and emits SaveSettings.
+        click(&mut w, Target::HookToggle(0));
+        assert_eq!(page(&w).hooks_off, vec!["docs-mirror".to_string()]);
+        assert!(
+            matches!(w.outbox.last(), Some(Outgoing::SaveSettings { hooks_off, .. }) if hooks_off.as_slice() == ["docs-mirror"]),
+            "clicking HookToggle(0) must emit SaveSettings with docs-mirror off: {:?}",
+            w.outbox
+        );
+
+        // Move Down to second hook (`mode-guide`) and toggle via Space -> both disabled.
+        let _ = key(&mut w, Key::Down);
+        let _ = key(&mut w, Key::Char(' '));
+        assert_eq!(page(&w).hooks_off, vec!["docs-mirror".to_string(), "mode-guide".to_string()]);
+        assert!(
+            matches!(w.outbox.last(), Some(Outgoing::SaveSettings { hooks_off, .. }) if hooks_off.as_slice() == ["docs-mirror", "mode-guide"]),
+            "keyboard Space on hook 1 must emit SaveSettings with both off: {:?}",
+            w.outbox
+        );
+
+        // Click first hook again -> re-enables `docs-mirror`, leaving only `mode-guide` off.
+        click(&mut w, Target::HookToggle(0));
+        assert_eq!(page(&w).hooks_off, vec!["mode-guide".to_string()]);
     }
 }

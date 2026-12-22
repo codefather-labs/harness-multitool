@@ -345,6 +345,8 @@ pub struct Engine {
     resumed: Cell<bool>,
     /// How many `state.hook_context` lines have already been delivered to a live delegate process.
     sent_hook_context: Cell<usize>,
+    /// Whether the built-in `repeat-guard` warns (2x) and stops (3x) identical tool failures (CON-234 amended).
+    repeat_guard: bool,
     started_ms: u64,
     stop: StopFlag,
 }
@@ -352,6 +354,7 @@ pub struct Engine {
 impl Engine {
     pub fn new(parts: Parts, frontend: Rc<dyn Frontend>, session: impl Into<String>, root: impl Into<String>) -> Self {
         let started_ms = parts.platform.clock.now_ms();
+        let repeat_guard = parts.repeat_guard;
         Engine {
             asked: std::cell::Cell::new(false),
             told_later: RefCell::default(),
@@ -369,9 +372,16 @@ impl Engine {
             started: Cell::new(false),
             resumed: Cell::new(false),
             sent_hook_context: Cell::new(0),
+            repeat_guard,
             started_ms,
             stop: StopFlag::default(),
         }
+    }
+
+    /// Enables or disables the built-in `repeat-guard` failure detector (default `true`, CON-234 amended).
+    pub fn with_repeat_guard(mut self, on: bool) -> Self {
+        self.repeat_guard = on;
+        self
     }
 
     /// The log of a session in the store, to resume from.
@@ -482,6 +492,9 @@ impl Engine {
     /// Counts the failures of these calls. True when one has come back so often that going on
     /// only spends the budget: the run ends and the user sees why.
     fn stuck(&self, calls: &[ToolCall]) -> bool {
+        if !self.repeat_guard {
+            return false;
+        }
         let results: Vec<(String, String)> = match self.state.borrow().messages.last() {
             Some(last) => last.content.iter().filter_map(|c| match c {
                 Content::ToolResult { id, output, is_error: true } => Some((id.clone(), output.clone())),

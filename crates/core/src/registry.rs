@@ -89,6 +89,8 @@ pub struct Parts {
     pub tools: BTreeMap<String, Rc<dyn Tool>>,
     pub policy: Rc<dyn Policy>,
     pub hooks: Vec<Rc<dyn Hook>>,
+    /// Whether the built-in `repeat-guard` failure detector is enabled (CON-234 amended).
+    pub repeat_guard: bool,
     pub memory: Rc<dyn Memory>,
     pub context: Rc<dyn ContextStrategy>,
     pub store: Rc<dyn SessionStore>,
@@ -195,6 +197,7 @@ impl Registry {
             tools,
             policy: self.policies.build(&selection.policy, &cx("policy", &selection.policy))?,
             hooks,
+            repeat_guard: true,
             memory,
             context: self.contexts.build(&selection.context, &cx("context", &selection.context))?,
             store: self.stores.build(&selection.store, &cx("store", &selection.store))?,

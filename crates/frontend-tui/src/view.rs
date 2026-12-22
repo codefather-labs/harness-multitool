@@ -59,6 +59,8 @@ pub enum Target {
     ContextRow,
     DelegateOwn,
     DelegateSkip,
+    /// Toggle a harness hook in Settings → Provider (`harness_api::HARNESS_HOOKS` index, CON-234 amended).
+    HookToggle(usize),
     ContextChoice(usize),
     /// A row of the settings' Speech to text page.
     VoiceRow(usize),

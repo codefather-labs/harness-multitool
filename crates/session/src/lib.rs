@@ -153,6 +153,9 @@ pub struct Settings {
     pub mcp_servers: BTreeMap<String, Value>,
     /// The MCP servers found that this profile leaves off: neither started nor sent (CON-201).
     pub mcp_off: Vec<String>,
+    /// Harness hooks explicitly disabled by the user in Settings → Provider (CON-234 amended).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hooks_off: Vec<String>,
     /// Harness prompt load tier (`strong` / `medium` / `weak`, CON-234).
     pub prompt_load: PromptLoad,
     /// Session-wide skip-permissions flag (CON-190 amended, journal#3054).
@@ -178,6 +181,7 @@ impl Default for Settings {
             auth: BTreeMap::new(),
             mcp_servers: BTreeMap::new(),
             mcp_off: Vec::new(),
+            hooks_off: Vec::new(),
             prompt_load: PromptLoad::default(),
             delegate_skip: false,
         }
@@ -248,7 +252,21 @@ impl Settings {
         self.providers.get(&self.provider).is_some_and(|p| p["kind"] == "openai-responses" || p["kind"] == "ollama") || self.auth.get(&self.provider).is_some_and(|a| a["oauth"] == "chatgpt")
     }
 
+    /// Whether the named harness hook (`harness_api::HARNESS_HOOKS`) is enabled for this profile.
+    pub fn hook_enabled(&self, id: &str) -> bool {
+        !self.hooks_off.iter().any(|h| h == id)
+    }
+
     fn selection(&self) -> Selection {
+        let mut hooks: Vec<String> = Vec::new();
+        if self.hook_enabled("shell-hooks") {
+            hooks.extend((0..self.hooks.len()).map(|i| format!("shell-{i}")));
+        }
+        for name in ["docs-mirror", "mode-guide", "workflow-spec"] {
+            if self.hook_enabled(name) {
+                hooks.push(name.to_string());
+            }
+        }
         Selection {
             auth: "api-key".into(),
             // A delegate is no provider: the engine hands its turns over (IF-17).
@@ -257,7 +275,7 @@ impl Settings {
             // A plan's model takes the whole set of the journal's tools; a small local one need not.
             tools: self.tools.iter().map(String::as_str).chain(if self.on_large_model() { harness_tools_memory::MORE.as_slice() } else { &[] }.iter().copied()).map(String::from).collect(),
             policy: "default".into(),
-            hooks: (0..self.hooks.len()).map(|i| format!("shell-{i}")).chain(["docs-mirror".to_string(), "mode-guide".to_string(), "workflow-spec".to_string()]).collect(),
+            hooks,
             memory: "journal".into(),
             context: "journal-aware".into(),
             store: "files".into(),
@@ -1047,7 +1065,7 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         let is_slave = host.choices.lock().ok().and_then(|c| c.get(&tab).map(|ch| ch.slave)).unwrap_or(false)
             || settings.providers.get(&settings.provider).is_some_and(|r| r["slave"] == true);
         let (discover_any, include_claude) = should_discover_hooks(is_slave, user_scope, active_kind);
-        if discover_any {
+        if discover_any && settings.hook_enabled("shell-hooks") {
             let home_dir = read("HOME").or_else(|| read("USERPROFILE")).filter(|s| !s.is_empty()).map(PathBuf::from);
             let claude_dir = places.as_ref().and_then(|p| p.claude_dir.clone());
             let discovered = discover_hooks(&root, home_dir.as_deref(), claude_dir.as_deref(), include_claude);
@@ -1210,10 +1228,12 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
             ));
             let mh_places = hook_places.clone();
             let mh_protos = protocol_places.clone();
-            selection.hooks.push("message-hooks".to_string());
-            registry.hook("message-hooks", move |_| {
-                Ok(Rc::new(message_hooks::MessageHooks::new(mh_places.clone(), mh_protos.clone())))
-            });
+            if settings.hook_enabled("message-hooks") {
+                selection.hooks.push("message-hooks".to_string());
+                registry.hook("message-hooks", move |_| {
+                    Ok(Rc::new(message_hooks::MessageHooks::new(mh_places.clone(), mh_protos.clone())))
+                });
+            }
             for name in message_hooks::READ_TOOLS.into_iter().chain(message_hooks::WRITE_TOOLS) {
                 selection.tools.push(name.to_string());
                 let hp = hook_places.clone();
@@ -1229,6 +1249,7 @@ pub fn with_host(settings: Settings, root: String, data_dir: PathBuf, host: Host
         let shell_background = background.clone();
         registry.tool("shell", move |_| Ok(Rc::new(harness_tools_builtin::Shell { background: shell_background.clone() })));
         let mut parts = registry.resolve(&selection, platform).map_err(|e| e.to_string())?;
+        parts.repeat_guard = settings.hook_enabled("repeat-guard");
         parts.background = background.map(|b| b as Rc<dyn harness_api::BackgroundWatch>);
         if settings.runs_delegate() {
             // The harness's own tools go with it, whichever way the row runs.
@@ -2646,5 +2667,39 @@ command = "echo project-hook-context"
         assert_eq!(should_discover_hooks(false, true, Some("claude-code")), (true, false));
         assert_eq!(should_discover_hooks(false, false, Some("agy")), (true, false));
         assert_eq!(should_discover_hooks(true, true, Some("agy")), (false, false));
+    }
+
+    #[test]
+    fn hooks_off_filters_builtin_and_shell_hooks_and_round_trips_in_toml() {
+        let mut s = Settings::default();
+        s.hooks.push(HookSetting { name: Some("custom".into()), event: None, command: "echo hi".into(), matcher: None });
+        // All hooks enabled by default.
+        for (id, _) in harness_api::HARNESS_HOOKS {
+            assert!(s.hook_enabled(id), "expected {id} enabled by default");
+        }
+        let sel_all = s.selection();
+        assert!(sel_all.hooks.iter().any(|h| h == "docs-mirror"));
+        assert!(sel_all.hooks.iter().any(|h| h == "mode-guide"));
+        assert!(sel_all.hooks.iter().any(|h| h == "workflow-spec"));
+        assert!(sel_all.hooks.iter().any(|h| h == "shell-0"));
+
+        // Disable docs-mirror and shell-hooks.
+        s.hooks_off = vec!["docs-mirror".into(), "shell-hooks".into(), "repeat-guard".into()];
+        assert!(!s.hook_enabled("docs-mirror"));
+        assert!(!s.hook_enabled("shell-hooks"));
+        assert!(!s.hook_enabled("repeat-guard"));
+        assert!(s.hook_enabled("mode-guide"));
+        assert!(s.hook_enabled("workflow-spec"));
+        let sel = s.selection();
+        assert!(!sel.hooks.iter().any(|h| h == "docs-mirror"));
+        assert!(!sel.hooks.iter().any(|h| h == "shell-0"));
+        assert!(sel.hooks.iter().any(|h| h == "mode-guide"));
+        assert!(sel.hooks.iter().any(|h| h == "workflow-spec"));
+
+        // TOML round-trip.
+        let encoded = toml::to_string(&s).unwrap();
+        assert!(encoded.contains("hooks_off"), "{encoded}");
+        let decoded: Settings = toml::from_str(&encoded).unwrap();
+        assert_eq!(decoded.hooks_off, s.hooks_off);
     }
 }

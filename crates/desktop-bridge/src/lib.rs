@@ -2358,6 +2358,8 @@ pub struct SettingsDefaultsPatch {
     pub search_max_linked: Option<u64>,
     #[serde(default)]
     pub mcp_toggle: Option<(String, bool)>,
+    #[serde(default)]
+    pub hooks_off: Option<Vec<String>>,
 }
 
 /// Lists every prompt file & dynamic augmentation for the active project (CON-234 / journal#3035).
@@ -2420,6 +2422,16 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     }
     if let Some(pl) = patch.prompt_load.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         target.insert("prompt_load".to_string(), toml::Value::String(pl.to_string()));
+    }
+    if let Some(off) = &patch.hooks_off {
+        if off.is_empty() {
+            target.remove("hooks_off");
+        } else {
+            target.insert(
+                "hooks_off".to_string(),
+                toml::Value::Array(off.iter().map(|s| toml::Value::String(s.clone())).collect()),
+            );
+        }
     }
     if let Some(pf) = patch.plan_first.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         target.insert("plan_first".to_string(), toml::Value::String(pf.to_string()));
@@ -4031,6 +4043,11 @@ pub fn settings_snapshot(ctx: &BridgeContext) -> Value {
             "context_window": effective_context_window,
             "delegate_own": src.get("delegate_own").and_then(Value::as_bool).unwrap_or(false),
             "delegate_skip": delegate_skip,
+            "hooks_off": settings.hooks_off,
+            "available_hooks": harness_api::HARNESS_HOOKS
+                .iter()
+                .map(|(id, description)| json!({"id": id, "description": description}))
+                .collect::<Vec<_>>(),
             "ollama_queue": ollama_queue,
             "ollama_tuning": ollama_tuning,
         },

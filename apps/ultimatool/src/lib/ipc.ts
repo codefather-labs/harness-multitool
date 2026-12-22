@@ -573,6 +573,8 @@ export interface SettingsSnapshot {
     context_window?: number | null;
     delegate_own?: boolean;
     delegate_skip?: boolean;
+    hooks_off?: string[];
+    available_hooks?: Array<{ id: string; description: string }>;
   };
   tools?: {
     enabled?: string[];
@@ -656,6 +658,7 @@ export interface SettingsDefaultsPatch {
   map_max_nodes?: number;
   search_max_linked?: number;
   mcp_toggle?: [string, boolean];
+  hooks_off?: string[];
 }
 
 export interface ProjectCallbackInfo {

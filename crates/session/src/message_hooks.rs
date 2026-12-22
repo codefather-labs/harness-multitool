@@ -626,6 +626,7 @@ mod tests {
                 verifier: Rc::new(harness_verifier_protocol::ProtocolRunner::new(platform.process.clone(), &root_str)),
                 router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
                 hooks: vec![Rc::new(MessageHooks::new(places.clone(), proto_places.clone()))],
+                repeat_guard: true,
                 memory: Rc::new(harness_context_default::NoMemory),
                 platform,
             }
@@ -763,6 +764,7 @@ mod tests {
             verifier: Rc::new(harness_verifier_protocol::ProtocolRunner::new(platform.process.clone(), &root_str)),
             router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
             hooks: vec![docs_hook],
+            repeat_guard: true,
             memory,
             platform,
         };
@@ -848,6 +850,7 @@ mod tests {
             verifier: Rc::new(harness_verifier_protocol::ProtocolRunner::new(platform.process.clone(), &root_str)),
             router: Rc::new(harness_router_default::OneModel::new(&router_cfg).unwrap()),
             hooks: vec![Rc::new(ContextAndPostToolHook(post_tool_seen.clone()))],
+            repeat_guard: true,
             memory: Rc::new(harness_context_default::NoMemory),
             platform,
         };

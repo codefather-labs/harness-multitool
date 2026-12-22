@@ -85,6 +85,18 @@ pub type PluginResult<T> = Result<T, PluginError>;
 /// can compact earlier history and retry automatically.
 pub const PROMPT_TOO_LONG_PREFIX: &str = "prompt_too_long:";
 
+/// Canonical list of toggleable harness hooks (`(id, short description)`), shown in Settings →
+/// Provider alongside `Prompt load` (CON-234 amended, journal#3115). All hooks are enabled by
+/// default; disabling a hook adds its `id` to `[session].hooks_off`.
+pub const HARNESS_HOOKS: &[(&str, &str)] = &[
+    ("docs-mirror", "Checks journal/docs agreement on tool use & stop"),
+    ("mode-guide", "Reminds to enter plan mode before non-trivial edits"),
+    ("workflow-spec", "Injects agent-workflow.md on session start & compaction"),
+    ("repeat-guard", "Warns (2x) and stops (3x) repeated identical tool failures"),
+    ("message-hooks", "Runs pre-message & post-message behavioral hooks (CON-242)"),
+    ("shell-hooks", "Runs custom shell & Claude Code settings.json hooks (CON-201)"),
+];
+
 /// Whether an error message indicates the request payload byte size exceeded a transport or API limit
 /// (e.g. `FAILED_PRECONDITION (code 400): The message size (32390511 bytes) exceeds 31.457MB limit.`).
 pub fn is_message_size_exceeded(message: &str) -> bool {

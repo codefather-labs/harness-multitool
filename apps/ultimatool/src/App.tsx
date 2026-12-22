@@ -343,6 +343,7 @@ function MainApp() {
             ...(patch.provider ? { provider: patch.provider } : {}),
             ...(patch.model ? { model: patch.model } : {}),
             ...(patch.prompt_load ? { prompt_load: patch.prompt_load } : {}),
+            ...(patch.hooks_off ? { hooks_off: patch.hooks_off } : {}),
           },
           policy: {
             ...prev?.policy,
@@ -362,6 +363,7 @@ function MainApp() {
             ...(patch.provider ? { provider: patch.provider } : {}),
             ...(patch.model ? { model: patch.model } : {}),
             ...(patch.prompt_load ? { prompt_load: patch.prompt_load } : {}),
+            ...(patch.hooks_off ? { hooks_off: patch.hooks_off } : {}),
           },
           policy: {
             ...prev?.policy,

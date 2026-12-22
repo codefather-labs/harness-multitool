@@ -481,6 +481,70 @@ export function SettingsCenter({
                     <span className="v2-switch-thumb" />
                   </button>
                 </div>
+                {(() => {
+                  const defaultHooks = [
+                    { id: "docs-mirror", description: "Checks journal/docs agreement on tool use & stop" },
+                    { id: "mode-guide", description: "Reminds to enter plan mode before non-trivial edits" },
+                    { id: "workflow-spec", description: "Injects agent-workflow.md on session start & compaction" },
+                    { id: "repeat-guard", description: "Warns (2x) and stops (3x) repeated identical tool failures" },
+                    { id: "message-hooks", description: "Runs pre-message & post-message behavioral hooks (CON-242)" },
+                    { id: "shell-hooks", description: "Runs custom shell & Claude Code settings.json hooks (CON-201)" },
+                  ];
+                  const hooksList = settings?.provider?.available_hooks?.length
+                    ? settings.provider.available_hooks
+                    : defaultHooks;
+                  const hooksOff = settings?.provider?.hooks_off ?? [];
+                  return (
+                    <div style={{ padding: "10px 0", borderBottom: "1px solid var(--border-subtle)", display: "flex", flexDirection: "column", gap: 6 }}>
+                      <div style={{ color: "var(--text-secondary)", fontSize: 13, fontWeight: 500 }}>
+                        Harness Hooks
+                      </div>
+                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                        {hooksList.map((hook) => {
+                          const enabled = !hooksOff.includes(hook.id);
+                          return (
+                            <div
+                              key={hook.id}
+                              style={{
+                                display: "flex",
+                                justifyContent: "space-between",
+                                alignItems: "center",
+                                gap: 8,
+                                padding: "6px 10px",
+                                borderRadius: 6,
+                                border: "1px solid var(--border-subtle)",
+                                background: "var(--bg-canvas)",
+                              }}
+                              title={hook.description}
+                            >
+                              <div style={{ minWidth: 0 }}>
+                                <div style={{ fontSize: 12, fontWeight: 500, color: "var(--text-primary)" }}>{hook.id}</div>
+                                <div style={{ fontSize: 10.5, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  {hook.description}
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                role="switch"
+                                aria-checked={enabled}
+                                aria-label={`Toggle hook ${hook.id}`}
+                                className="v2-switch"
+                                onClick={() => {
+                                  const nextOff = enabled
+                                    ? [...hooksOff, hook.id]
+                                    : hooksOff.filter((h) => h !== hook.id);
+                                  onSaveDefaults?.({ hooks_off: nextOff });
+                                }}
+                              >
+                                <span className="v2-switch-thumb" />
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 10 }}>
                   <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Ollama Server URL</span>
                   <div style={{ display: "flex", gap: 6, alignItems: "center" }}>
