@@ -13,6 +13,12 @@ on:
     types: [completed]
     branches: [main]
   workflow_dispatch:
+    inputs:
+      skip_macos:
+        description: 'Skip macOS builds and install-check (Linux + Windows only)'
+        required: false
+        type: boolean
+        default: false
 concurrency:
   group: release
   cancel-in-progress: false
@@ -34,6 +40,10 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       sha: ${{ steps.v.outputs.sha }}
       released: ${{ steps.v.outputs.released }}
+      cli_matrix: ${{ steps.v.outputs.cli_matrix }}
+      desktop_matrix: ${{ steps.v.outputs.desktop_matrix }}
+      install_matrix: ${{ steps.v.outputs.install_matrix }}
+      expected_bundles: ${{ steps.v.outputs.expected_bundles }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,6 +52,7 @@ jobs:
       - id: v
         env:
           GH_TOKEN: ${{ github.token }}
+          SKIP_MACOS: ${{ inputs.skip_macos == true }}
         run: |
           out="$(bash scripts/next-version.sh)"
           printf '%s\n' "$out"
@@ -52,37 +63,34 @@ jobs:
             echo "v$v is released already: nothing to do"
             released=true
           fi
+          if [ "$SKIP_MACOS" = "true" ]; then
+            cli_matrix='[{"target":"x86_64-unknown-linux-gnu","runner":"ubuntu-24.04","container":"rust:1-bullseye","exe":""},{"target":"aarch64-unknown-linux-gnu","runner":"ubuntu-24.04-arm","container":"rust:1-bullseye","exe":""},{"target":"x86_64-pc-windows-msvc","runner":"windows-latest","container":"","exe":".exe"}]'
+            desktop_matrix='[{"platform":"windows-latest","target_id":"windows-x64","args":""},{"platform":"ubuntu-24.04","target_id":"linux-x64","args":""}]'
+            install_matrix='["ubuntu-24.04","windows-latest"]'
+            expected_bundles=3
+          else
+            cli_matrix='[{"target":"x86_64-unknown-linux-gnu","runner":"ubuntu-24.04","container":"rust:1-bullseye","exe":""},{"target":"aarch64-unknown-linux-gnu","runner":"ubuntu-24.04-arm","container":"rust:1-bullseye","exe":""},{"target":"aarch64-apple-darwin","runner":"macos-15","container":"","exe":""},{"target":"x86_64-pc-windows-msvc","runner":"windows-latest","container":"","exe":".exe"}]'
+            desktop_matrix='[{"platform":"macos-15","target_id":"macos-arm64","args":"--target aarch64-apple-darwin"},{"platform":"windows-latest","target_id":"windows-x64","args":""},{"platform":"ubuntu-24.04","target_id":"linux-x64","args":""}]'
+            install_matrix='["ubuntu-24.04","macos-15","windows-latest"]'
+            expected_bundles=4
+          fi
           {
             echo "version=$v"
             echo "sha=$sha"
             echo "released=$released"
+            echo "cli_matrix=$cli_matrix"
+            echo "desktop_matrix=$desktop_matrix"
+            echo "install_matrix=$install_matrix"
+            echo "expected_bundles=$expected_bundles"
           } >> "$GITHUB_OUTPUT"
   build:
     needs: version
     if: needs.version.outputs.released != 'true'
     strategy:
-      # Every target is built to the end, so one run says all that fails; the release needs all four.
+      # Every target is built to the end, so one run says all that fails.
       fail-fast: false
       matrix:
-        include:
-          # Linux in rust:1-bullseye: glibc 2.31, so the binary runs on every glibc the install
-          # line accepts (CON-186); package-bundle.sh refuses a newer one.
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-            container: rust:1-bullseye
-            exe: ''
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-            container: rust:1-bullseye
-            exe: ''
-          - target: aarch64-apple-darwin
-            runner: macos-15
-            container: ''
-            exe: ''
-          - target: x86_64-pc-windows-msvc
-            runner: windows-latest
-            container: ''
-            exe: .exe
+        include: ${{ fromJSON(needs.version.outputs.cli_matrix) }}
     runs-on: ${{ matrix.runner }}
     container: ${{ matrix.container || null }}
     defaults:
@@ -146,16 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: macos-15
-            target_id: macos-arm64
-            args: '--target aarch64-apple-darwin'
-          - platform: windows-latest
-            target_id: windows-x64
-            args: ''
-          - platform: ubuntu-24.04
-            target_id: linux-x64
-            args: ''
+        include: ${{ fromJSON(needs.version.outputs.desktop_matrix) }}
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -246,9 +245,11 @@ jobs:
           path: desktop-bundles
           merge-multiple: true
       - name: Check the bundles
+        env:
+          EXPECTED_BUNDLES: ${{ needs.version.outputs.expected_bundles }}
         run: |
           ls -la bundles
-          test "$(find bundles -name 'multitool-*' ! -name '*.sha256' | wc -l)" = 4
+          test "$(find bundles -name 'multitool-*' ! -name '*.sha256' | wc -l)" = "$EXPECTED_BUNDLES"
           (cd bundles && sha256sum -c ./*.sha256)
       - name: Checksum desktop installers
         run: |
@@ -339,7 +340,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-latest]
+        os: ${{ fromJSON(needs.version.outputs.install_matrix) }}
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
