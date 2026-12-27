@@ -73,76 +73,149 @@ export async function mountTerminalApp(container: HTMLElement): Promise<Unkernel
   let autoFollow = true;
 
   const trimUrlTrailing = (raw: string): string => raw.replace(/[.,;:!?)'"\]]+$/, "");
+  const URL_RE = /https?:\/\/[^\s<>"'`\x1b]+/g;
+  const URL_CONT_RE = /^[A-Za-z0-9\-._~:/?#[\]@!$&'()*+,;=%]+$/;
 
-  // Collect full logical lines from xterm buffer (joining soft-wrapped rows) for link clicking.
-  const getLogicalLine = (rowIndex: number): { startRow: number; endRow: number; text: string } | null => {
+  // Reconstruct a full URL spanning either soft-wrapped rows (isWrapped) or TUI hard-wrapped
+  // continuation rows (e.g. `agy login --no-browser` printing long OAuth URLs across lines).
+  const findUrlsForRow = (
+    rowIndex: number
+  ): Array<{
+    url: string;
+    startRow: number;
+    startCol: number;
+    endRow: number;
+    endCol: number;
+  }> => {
     const buf = term.buffer.active;
-    if (rowIndex < 0 || rowIndex >= buf.length) return null;
+    if (rowIndex < 0 || rowIndex >= buf.length) return [];
+
+    // Walk up while current row is soft-wrapped OR looks like a pure URL continuation of the line above.
     let startRow = rowIndex;
-    while (startRow > 0 && buf.getLine(startRow)?.isWrapped) {
-      startRow--;
+    while (startRow > 0) {
+      const curLine = buf.getLine(startRow);
+      if (!curLine) break;
+      if (curLine.isWrapped) {
+        startRow--;
+        continue;
+      }
+      const curTrimmed = curLine.translateToString(true).trim();
+      const prevText = buf.getLine(startRow - 1)?.translateToString(true) ?? "";
+      if (
+        curTrimmed.length > 0 &&
+        URL_CONT_RE.test(curTrimmed) &&
+        !curTrimmed.startsWith("http://") &&
+        !curTrimmed.startsWith("https://") &&
+        (prevText.includes("http://") || prevText.includes("https://") || URL_CONT_RE.test(prevText.trim()))
+      ) {
+        startRow--;
+        continue;
+      }
+      break;
     }
+
+    // Walk down while next row is soft-wrapped OR is a pure URL continuation of our URL.
     let endRow = rowIndex;
-    while (endRow + 1 < buf.length && buf.getLine(endRow + 1)?.isWrapped) {
-      endRow++;
+    while (endRow + 1 < buf.length) {
+      const nextLine = buf.getLine(endRow + 1);
+      if (!nextLine) break;
+      if (nextLine.isWrapped) {
+        endRow++;
+        continue;
+      }
+      const nextTrimmed = nextLine.translateToString(true).trim();
+      const curText = buf.getLine(endRow)?.translateToString(true) ?? "";
+      if (
+        nextTrimmed.length > 0 &&
+        URL_CONT_RE.test(nextTrimmed) &&
+        !nextTrimmed.startsWith("http://") &&
+        !nextTrimmed.startsWith("https://") &&
+        (curText.includes("http://") || curText.includes("https://") || URL_CONT_RE.test(curText.trim()))
+      ) {
+        endRow++;
+        continue;
+      }
+      break;
     }
-    let text = "";
+
+    // Build concatenated text and track exact (row, col) for each character.
+    let combined = "";
+    const charCoords: Array<{ row: number; col: number }> = [];
     for (let r = startRow; r <= endRow; r++) {
-      text += buf.getLine(r)?.translateToString(r === endRow) ?? "";
+      const line = buf.getLine(r);
+      if (!line) continue;
+      const raw = line.translateToString(r === endRow || !buf.getLine(r + 1)?.isWrapped);
+      const isHardContinuation = r > startRow && !line.isWrapped;
+      const sliceStart = isHardContinuation ? raw.search(/\S/) : 0;
+      const startIdx = sliceStart < 0 ? raw.length : sliceStart;
+      for (let i = startIdx; i < raw.length; i++) {
+        combined += raw[i];
+        charCoords.push({ row: r, col: i });
+      }
     }
-    return { startRow, endRow, text };
+
+    const found: Array<{
+      url: string;
+      startRow: number;
+      startCol: number;
+      endRow: number;
+      endCol: number;
+    }> = [];
+    URL_RE.lastIndex = 0;
+    let m: RegExpExecArray | null;
+    while ((m = URL_RE.exec(combined)) !== null) {
+      const cleaned = trimUrlTrailing(m[0]);
+      if (cleaned.length < 10) continue;
+      const startCoord = charCoords[m.index];
+      const endCoord = charCoords[m.index + cleaned.length - 1];
+      if (!startCoord || !endCoord) continue;
+      found.push({
+        url: cleaned,
+        startRow: startCoord.row,
+        startCol: startCoord.col,
+        endRow: endCoord.row,
+        endCol: endCoord.col
+      });
+    }
+    return found;
   };
 
-  // Register interactive link provider: URLs are underlined in the terminal, and tapping one
-  // shows the "Open in Browser / Copy" action bar for that exact link (no automatic interception).
-  const URL_RE = /https?:\/\/[^\s<>"'`\x1b]+/g;
+  // Register interactive link provider: URLs are underlined by xterm without mutating PTY bytes,
+  // and tapping one shows the "Copy / Open in Chrome" action bar for that exact full URL.
   term.registerLinkProvider({
     provideLinks(bufferLineNumber, callback) {
-      const logical = getLogicalLine(bufferLineNumber - 1);
-      if (!logical) {
+      const found = findUrlsForRow(bufferLineNumber - 1);
+      if (found.length === 0) {
         callback(undefined);
         return;
       }
-      const cols = Math.max(1, term.cols);
-      const links: Array<{
-        range: { start: { x: number; y: number }; end: { x: number; y: number } };
-        text: string;
-        decorations: { pointerCursor: boolean; underline: boolean };
-        activate: (event: MouseEvent, text: string) => void;
-      }> = [];
-      URL_RE.lastIndex = 0;
-      let m: RegExpExecArray | null;
-      while ((m = URL_RE.exec(logical.text)) !== null) {
-        const cleaned = trimUrlTrailing(m[0]);
-        if (cleaned.length < 10) continue;
-        const startOffset = m.index;
-        const endOffset = startOffset + cleaned.length - 1;
-        const startY = logical.startRow + Math.floor(startOffset / cols) + 1;
-        const startX = (startOffset % cols) + 1;
-        const endY = logical.startRow + Math.floor(endOffset / cols) + 1;
-        const endX = (endOffset % cols) + 1;
-        links.push({
-          range: {
-            start: { x: startX, y: startY },
-            end: { x: endX, y: endY }
-          },
-          text: cleaned,
-          decorations: { pointerCursor: true, underline: true },
-          activate: (_ev, uri) => {
-            host?.onTerminalUrl?.(uri);
-          }
-        });
-      }
-      callback(links.length > 0 ? links : undefined);
+      const links = found.map((item) => ({
+        range: {
+          start: { x: item.startCol + 1, y: item.startRow + 1 },
+          end: { x: item.endCol + 1, y: item.endRow + 1 }
+        },
+        text: item.url,
+        decorations: { pointerCursor: true, underline: true },
+        activate: (_ev: MouseEvent, uri: string) => {
+          host?.onTerminalUrl?.(uri);
+        }
+      }));
+      callback(links);
     }
   });
 
-  const underlineUrlsForDisplay = (chunk: string): string =>
-    chunk.replace(URL_RE, (match) => {
-      const cleaned = trimUrlTrailing(match);
-      const suffix = match.slice(cleaned.length);
-      return `\x1b[4m${cleaned}\x1b[24m${suffix}`;
-    });
+  // Touch-friendly single-tap URL detection on mobile WebView (where xterm hover+click can miss).
+  container.addEventListener("click", (ev) => {
+    const rect = container.getBoundingClientRect();
+    if (rect.height <= 0 || term.rows <= 0) return;
+    const relY = ev.clientY - rect.top;
+    const viewportRow = Math.floor((relY / rect.height) * term.rows);
+    const bufferRow = term.buffer.active.viewportY + Math.max(0, Math.min(term.rows - 1, viewportRow));
+    const found = findUrlsForRow(bufferRow);
+    if (found.length > 0) {
+      host?.onTerminalUrl?.(found[0].url);
+    }
+  });
 
   const isNearBottom = (): boolean => {
     const buf = term.buffer.active;
@@ -181,7 +254,7 @@ export async function mountTerminalApp(container: HTMLElement): Promise<Unkernel
     onOutput(bytes) {
       const text = decoder.decode(bytes, { stream: true });
       const shouldScroll = autoFollow || isNearBottom();
-      term.write(underlineUrlsForDisplay(text), () => {
+      term.write(text, () => {
         if (shouldScroll) {
           term.scrollToBottom();
         }

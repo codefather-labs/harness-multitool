@@ -118,7 +118,8 @@ class SettingsStore(
                 profileName = obj.optString("profileName", "default"),
                 distroId = obj.optString("distroId", "debian"),
                 promptLoad = obj.optString("promptLoad", "medium").ifBlank { "medium" },
-                pipelineMode = HarnessPipelineMode.fromId(obj.optString("pipelineMode", "normal")),
+                // Pipelines are per-task, never a stale global persisted default mode
+                pipelineMode = HarnessPipelineMode.NORMAL,
                 activeProtocol = obj.optString("activeProtocol", "none"),
                 disabledHooks = jsonToSet(obj.optJSONArray("disabledHooks")) ?: emptySet(),
                 journalAutoMirror = obj.optBoolean("journalAutoMirror", true),

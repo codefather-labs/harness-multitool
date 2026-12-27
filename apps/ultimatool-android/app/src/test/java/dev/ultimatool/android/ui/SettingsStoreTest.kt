@@ -66,7 +66,7 @@ class SettingsStoreTest {
         assertEquals("work", reloaded.profileName)
         assertEquals("debian", reloaded.distroId)
         assertEquals("high", reloaded.promptLoad)
-        assertEquals(HarnessPipelineMode.PLAN, reloaded.pipelineMode)
+        assertEquals(HarnessPipelineMode.NORMAL, reloaded.pipelineMode)
         assertFalse(reloaded.isHookEnabled("docs-mirror"))
         assertTrue(reloaded.isHookEnabled("workspace-sync"))
         assertFalse(reloaded.journalAutoMirror)

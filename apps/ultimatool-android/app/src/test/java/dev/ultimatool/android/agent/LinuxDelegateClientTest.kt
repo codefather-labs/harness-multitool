@@ -4,6 +4,7 @@ import dev.ultimatool.android.linux.LinuxCommandExecutor
 import dev.ultimatool.android.linux.LinuxExecResult
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -14,7 +15,11 @@ class LinuxDelegateClientTest {
             ProviderConfig(ProviderKind.AGY, model = "gemini-4-neon-medium"),
             "check kernel"
         )
-        assertTrue(agyCmd.contains("agy -p 'check kernel' --output-format json --model 'gemini-4-neon-medium'"))
+        assertTrue(
+            agyCmd.contains(
+                "agy -p 'check kernel' --output-format json --no-server --dangerously-skip-permissions --model 'gemini-4-neon-medium'"
+            )
+        )
 
         val claudeCmd = LinuxDelegateClient.buildDelegateCommand(
             ProviderConfig(ProviderKind.CLAUDE_CODE, apiKey = "sk-ant", model = "claude-sonnet-4-5"),
@@ -39,6 +44,31 @@ class LinuxDelegateClientTest {
             "status"
         )
         assertTrue(openCodeCmd.contains("opencode run 'status'"))
+    }
+
+    @Test
+    fun parsesAgyJsonResponseAndLoginStatus() {
+        val parsed = LinuxDelegateClient.parseDelegateOutput(
+            ProviderKind.AGY,
+            """{"conversation_id":"abc","status":"SUCCESS","response":"Hi! How can I help you today?\n"}"""
+        )
+        assertEquals("Hi! How can I help you today?", parsed.content)
+
+        val auth = LinuxDelegateClient.parseAgyLoginStatus(
+            ok = true,
+            rawOutput = "Signed in as v.benkovskyi.dev@gmail.com (Google OAuth).\n"
+        )
+        assertTrue(auth.installed)
+        assertTrue(auth.signedIn)
+        assertEquals("v.benkovskyi.dev@gmail.com (Google OAuth)", auth.accountSummary)
+
+        val signedOut = LinuxDelegateClient.parseAgyLoginStatus(ok = false, rawOutput = "Not signed in.")
+        assertFalse(signedOut.signedIn)
+
+        val quota = LinuxDelegateClient.parseAgyUsageSummary(
+            "Quota:\nGemini Models Weekly Limit Remaining 88%\nGemini Models Five Hour Limit Remaining 92%"
+        )
+        assertTrue(quota?.contains("88%") == true)
     }
 
     @Test

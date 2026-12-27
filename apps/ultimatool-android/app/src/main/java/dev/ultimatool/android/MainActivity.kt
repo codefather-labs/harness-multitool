@@ -41,6 +41,7 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -52,6 +53,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewAssetLoader
+import dev.ultimatool.android.agent.AdapterAuthStatus
 import dev.ultimatool.android.agent.HttpProviderClient
 import dev.ultimatool.android.agent.HybridLlmClient
 import dev.ultimatool.android.agent.LinuxAgentForegroundService
@@ -112,6 +114,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var distroServer: DistroLocalHttpServer
     private lateinit var downloadManager: DistroDownloadManager
     private lateinit var linuxBridge: LinuxKernelBridgeCore
+    private lateinit var delegateClient: LinuxDelegateClient
     private lateinit var localEngine: LocalDaemonEngine
     private lateinit var workspaceSync: WorkspaceSyncManager
     private lateinit var daemonHub: DaemonHubRepository
@@ -129,6 +132,7 @@ class MainActivity : ComponentActivity() {
     private val remoteSessionOpenFlow = MutableStateFlow(true)
     private val remoteMessagesFlow = MutableStateFlow<List<UiChatMessage>>(emptyList())
     private val localSessionsFlow = MutableStateFlow<List<LocalSessionSummary>>(emptyList())
+    private val adapterAuthFlow = MutableStateFlow<AdapterAuthStatus?>(null)
     private val chatDraftFlow = MutableStateFlow("")
     private val mobileClientId = "android-${Build.MODEL.replace(" ", "_")}"
     private val daemonEventSeqs = ConcurrentHashMap<String, Long>()
@@ -183,6 +187,7 @@ class MainActivity : ComponentActivity() {
             }
         }
         startRemotePollingLoop()
+        startAutoWorkspaceSaveLoop()
 
         linuxBridge = LinuxKernelBridgeCore(
             dispatcher = object : JsDispatcher {
@@ -198,6 +203,7 @@ class MainActivity : ComponentActivity() {
                     lifecycleScope.launch(Dispatchers.IO) {
                         workspaceSync.restoreWorkspace()
                         provisionBasePackages(updated.distroId)
+                        refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                     }
                 } else if (updated.status == "booting") {
                     lastProvisionedDistro = null
@@ -206,10 +212,11 @@ class MainActivity : ComponentActivity() {
             onOpenUrlRequested = { url -> openExternalUrl(url) }
         )
         workspaceSync = WorkspaceSyncManager(linuxBridge, File(filesDir, "workspace.tar.gz"))
+        delegateClient = LinuxDelegateClient(linuxBridge)
         localEngine = LocalDaemonEngine(
             llmClient = HybridLlmClient(
                 httpClient = HttpProviderClient(),
-                delegateClient = LinuxDelegateClient(linuxBridge)
+                delegateClient = delegateClient
             ),
             toolExecutor = LinuxToolExecutor(linuxBridge),
             storageDir = File(filesDir, "sessions")
@@ -319,6 +326,7 @@ class MainActivity : ComponentActivity() {
             val downloadNotice by downloadNoticeFlow.collectAsState()
             val localState by localEngine.state.collectAsState()
             val localSessions by localSessionsFlow.collectAsState()
+            val adapterAuth by adapterAuthFlow.collectAsState()
             val daemons by daemonHub.daemons.collectAsState()
             val activeDaemonId by daemonHub.activeDaemonId.collectAsState()
             val voiceState by voiceController.state.collectAsState()
@@ -433,13 +441,7 @@ class MainActivity : ComponentActivity() {
                                             )
                                         },
                                         onBootDebian = { bootDebianWithDownload() },
-                                        onInstallDevTools = { linuxBridge.installDevTools("auto") },
-                                        onSaveWorkspace = {
-                                            lifecycleScope.launch(Dispatchers.IO) {
-                                                val ok = workspaceSync.saveWorkspace()
-                                                downloadNoticeFlow.value = if (ok) "Saved /workspace" else "Save failed"
-                                            }
-                                        }
+                                        onInstallDevTools = { linuxBridge.installDevTools("auto") }
                                     )
                                     linuxState.lastDetectedUrl?.let { detectedUrl ->
                                         TerminalDetectedLinkBar(
@@ -469,7 +471,7 @@ class MainActivity : ComponentActivity() {
                                 if (activeTab == AppTab.TERMINAL) {
                                     TerminalExtraKeysBar(
                                         onSendSequence = { seq -> linuxBridge.sendTerminalInput(seq) },
-                                        onPaste = { pasteClipboardToTerminal() }
+                                        readClipboard = { readClipboardText() }
                                     )
                                 }
                             }
@@ -546,9 +548,18 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 AppTab.SETTINGS -> {
+                                    LaunchedEffect(settings.providerKind, linuxState.status) {
+                                        if (settings.providerKind.isLinuxDelegate && linuxState.status == "running") {
+                                            refreshAdapterAuthStatus(settings.providerKind)
+                                        }
+                                    }
                                     SettingsScreen(
                                         settings = settings,
                                         daemons = daemons,
+                                        adapterAuth = adapterAuth,
+                                        onRefreshAdapterAuth = {
+                                            refreshAdapterAuthStatus(settings.providerKind)
+                                        },
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
                                         onOpenDaemonsHub = { activeTab = AppTab.DAEMONS },
                                         onScanQr = { startQrScan() },
@@ -612,14 +623,28 @@ class MainActivity : ComponentActivity() {
 
     private fun openExternalUrl(url: String) {
         runOnUiThread {
+            val uri = Uri.parse(url)
             try {
-                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                // Prefer Google Chrome explicitly so OAuth redirects & cookies work reliably
+                val chromeIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    setPackage("com.android.chrome")
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                startActivity(intent)
-            } catch (t: Throwable) {
-                copyToClipboard(url)
-                Toast.makeText(this, "Copied URL to clipboard (${t.message ?: "no browser"})", Toast.LENGTH_LONG).show()
+                startActivity(chromeIntent)
+            } catch (_: Throwable) {
+                try {
+                    val fallbackIntent = Intent(Intent.ACTION_VIEW, uri).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(fallbackIntent)
+                } catch (t: Throwable) {
+                    copyToClipboard(url)
+                    Toast.makeText(
+                        this,
+                        "Copied URL to clipboard (${t.message ?: "no browser"})",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }
@@ -635,18 +660,11 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun pasteClipboardToTerminal() {
-        try {
-            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-            if (clip.isNotEmpty()) {
-                linuxBridge.sendTerminalInput(clip)
-            } else {
-                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
-            }
-        } catch (t: Throwable) {
-            Toast.makeText(this, "Paste failed: ${t.message}", Toast.LENGTH_SHORT).show()
-        }
+    private fun readClipboardText(): String = try {
+        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+    } catch (_: Throwable) {
+        ""
     }
 
     private fun startQrScan() {
@@ -939,6 +957,39 @@ class MainActivity : ComponentActivity() {
         runCatching {
             assets.open("distros/alpine.erofs").use { input ->
                 outFile.outputStream().use { output -> input.copyTo(output) }
+            }
+        }
+    }
+
+    private fun refreshAdapterAuthStatus(kind: dev.ultimatool.android.agent.ProviderKind) {
+        if (!kind.isLinuxDelegate) {
+            adapterAuthFlow.value = null
+            return
+        }
+        adapterAuthFlow.value = AdapterAuthStatus(providerId = kind.id, checking = true)
+        lifecycleScope.launch(Dispatchers.IO) {
+            val probed = runCatching { delegateClient.probeAdapterAuth(kind) }
+                .getOrElse { AdapterAuthStatus(providerId = kind.id, installed = false, signedIn = false) }
+            adapterAuthFlow.value = probed
+        }
+    }
+
+    private fun startAutoWorkspaceSaveLoop() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                delay(45_000)
+                if (linuxStateFlow.value.status == "running" && settingsStore.settings.value.autoSyncWorkspace) {
+                    runCatching { workspaceSync.saveWorkspace() }
+                }
+            }
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (linuxStateFlow.value.status == "running" && settingsStore.settings.value.autoSyncWorkspace) {
+            lifecycleScope.launch(Dispatchers.IO) {
+                runCatching { workspaceSync.saveWorkspace() }
             }
         }
     }

@@ -39,6 +39,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ultimatool.android.agent.AdapterAuthStatus
 import dev.ultimatool.android.agent.LinuxToolExecutor
 import dev.ultimatool.android.agent.ProviderKind
 import dev.ultimatool.android.agent.ToolApprovalPolicy
@@ -93,6 +94,8 @@ private enum class SettingsTab(
 fun SettingsScreen(
     settings: AppSettings,
     daemons: List<DaemonTarget>,
+    adapterAuth: AdapterAuthStatus?,
+    onRefreshAdapterAuth: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenDaemonsHub: () -> Unit,
     onScanQr: () -> Unit,
@@ -191,7 +194,13 @@ fun SettingsScreen(
         ) {
             when (activeTab) {
                 // CORE (5)
-                SettingsTab.PROVIDER -> ProviderTab(settings, onRunInTerminal, onUpdate)
+                SettingsTab.PROVIDER -> ProviderTab(
+                    settings = settings,
+                    adapterAuth = adapterAuth,
+                    onRefreshAdapterAuth = onRefreshAdapterAuth,
+                    onRunInTerminal = onRunInTerminal,
+                    onUpdate = onUpdate
+                )
                 SettingsTab.TOOLS -> ToolsTab(settings, onUpdate)
                 SettingsTab.POLICY -> PolicyTab(settings, onUpdate)
                 SettingsTab.MEMORY -> MemoryTab(settings, onUpdate)
@@ -223,6 +232,8 @@ fun SettingsScreen(
 @Composable
 private fun ProviderTab(
     settings: AppSettings,
+    adapterAuth: AdapterAuthStatus?,
+    onRefreshAdapterAuth: () -> Unit,
     onRunInTerminal: (String) -> Unit,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
@@ -284,21 +295,93 @@ private fun ProviderTab(
                 singleLine = true
             )
         } else {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                settings.providerKind.installCommand?.let { cmd ->
-                    OutlinedButton(
-                        onClick = { onRunInTerminal(cmd) },
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text("Install in Terminal", fontSize = 12.sp)
+            val auth = adapterAuth?.takeIf { it.providerId == settings.providerKind.id }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = settings.providerKind.label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    val pillText = when {
+                        auth == null || auth.checking -> "Checking…"
+                        auth.signedIn -> "Signed in"
+                        auth.installed -> "Installed"
+                        else -> "Not installed"
+                    }
+                    val pillColor = when {
+                        auth?.signedIn == true -> UltimatoolColors.EmeraldOk
+                        auth?.installed == true -> UltimatoolColors.IndigoSoft
+                        else -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    StatusPill(text = pillText, dotColor = pillColor)
+                }
+                if (auth?.signedIn == true) {
+                    auth.accountSummary?.let { acct ->
+                        Text(
+                            text = acct,
+                            fontSize = 12.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                    auth.quotaSummary?.let { quota ->
+                        Text(
+                            text = quota,
+                            fontSize = 11.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
-                settings.providerKind.loginCommand?.let { cmd ->
-                    Button(
-                        onClick = { onRunInTerminal(cmd) },
+                Row(
+                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (auth?.installed != true) {
+                        settings.providerKind.installCommand?.let { cmd ->
+                            OutlinedButton(
+                                onClick = { onRunInTerminal(cmd) },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Install in Terminal", fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    if (auth?.signedIn != true) {
+                        settings.providerKind.loginCommand?.let { cmd ->
+                            Button(
+                                onClick = { onRunInTerminal(cmd) },
+                                shape = RoundedCornerShape(8.dp)
+                            ) {
+                                Text("Login in Terminal", fontSize = 12.sp)
+                            }
+                        }
+                    } else if (settings.providerKind == ProviderKind.AGY) {
+                        OutlinedButton(
+                            onClick = { onRunInTerminal("export PATH=\"\$HOME/.local/bin:\$PATH\" && agy logout") },
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Logout", fontSize = 12.sp)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = onRefreshAdapterAuth,
                         shape = RoundedCornerShape(8.dp)
                     ) {
-                        Text("Login in Terminal", fontSize = 12.sp)
+                        Text("Refresh", fontSize = 12.sp)
                     }
                 }
             }

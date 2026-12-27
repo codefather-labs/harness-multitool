@@ -17,12 +17,16 @@ import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.Link
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.OpenInBrowser
-import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -47,8 +51,7 @@ fun TerminalTopBar(
     onOpenDrawer: () -> Unit,
     onBootAlpine: () -> Unit,
     onBootDebian: () -> Unit,
-    onInstallDevTools: () -> Unit,
-    onSaveWorkspace: () -> Unit
+    onInstallDevTools: () -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -96,11 +99,6 @@ fun TerminalTopBar(
                 selected = false,
                 onClick = onInstallDevTools,
                 label = { Text("+Base Pkgs", fontSize = 11.5.sp) }
-            )
-            FilterChip(
-                selected = false,
-                onClick = onSaveWorkspace,
-                label = { Text("Save", fontSize = 11.5.sp) }
             )
         }
     }
@@ -157,7 +155,7 @@ fun TerminalDetectedLinkBar(
                 .padding(horizontal = 8.dp, vertical = 5.dp)
         )
         Text(
-            text = "Open in Browser",
+            text = "Open in Chrome",
             fontSize = 11.5.sp,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onPrimary,
@@ -178,60 +176,167 @@ fun TerminalDetectedLinkBar(
 @Composable
 fun TerminalExtraKeysBar(
     onSendSequence: (String) -> Unit,
-    onPaste: () -> Unit = {}
+    readClipboard: () -> String = { "" }
 ) {
     var ctrlActive by remember { mutableStateOf(false) }
     var altActive by remember { mutableStateOf(false) }
+    var showInputDialog by remember { mutableStateOf(false) }
+    var inputDraft by remember { mutableStateOf("") }
 
-    Row(
+    if (showInputDialog) {
+        AlertDialog(
+            onDismissRequest = { showInputDialog = false },
+            title = { Text("Paste / Send to Terminal", fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = inputDraft,
+                        onValueChange = { inputDraft = it },
+                        label = { Text("Code, URL or command") },
+                        placeholder = { Text("Paste OAuth code or type command…") },
+                        modifier = Modifier.fillMaxWidth(),
+                        minLines = 2,
+                        maxLines = 5
+                    )
+                    OutlinedButton(
+                        onClick = {
+                            val clip = readClipboard()
+                            if (clip.isNotEmpty()) inputDraft = clip
+                        },
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text("Load from Clipboard", fontSize = 12.sp)
+                    }
+                }
+            },
+            dismissButton = {
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    TextButton(onClick = { showInputDialog = false }) {
+                        Text("Cancel")
+                    }
+                    TextButton(
+                        onClick = {
+                            if (inputDraft.isNotEmpty()) {
+                                onSendSequence(inputDraft)
+                                inputDraft = ""
+                            }
+                            showInputDialog = false
+                        }
+                    ) {
+                        Text("Send")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        if (inputDraft.isNotEmpty()) {
+                            onSendSequence(inputDraft.trimEnd('\r', '\n') + "\r")
+                            inputDraft = ""
+                        }
+                        showInputDialog = false
+                    },
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("Send + Enter")
+                }
+            }
+        )
+    }
+
+    val handleKeyClick: (ExtraKey) -> Unit = { key ->
+        when (key) {
+            ExtraKey.CTRL -> ctrlActive = !ctrlActive
+            ExtraKey.ALT -> altActive = !altActive
+            else -> {
+                val seq = ExtraKeysEncoder.encodeKey(key, ctrlActive, altActive)
+                if (seq.isNotEmpty()) onSendSequence(seq)
+                ctrlActive = false
+                altActive = false
+            }
+        }
+    }
+
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
             .border(0.5.dp, MaterialTheme.colorScheme.outline)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 6.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        Text(
-            text = "PASTE",
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
-            color = MaterialTheme.colorScheme.onPrimary,
+        // Row 1: INPUT/PASTE dialog trigger + Enter, Backspace, Space, ^C, ^D, ESC, TAB
+        Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(MaterialTheme.colorScheme.primary)
-                .clickable(onClick = onPaste)
-                .padding(horizontal = 10.dp, vertical = 6.dp)
-        )
-        ExtraKey.entries.forEach { key ->
-            val highlighted = (key == ExtraKey.CTRL && ctrlActive) || (key == ExtraKey.ALT && altActive)
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
             Text(
-                text = key.label,
-                fontSize = 12.sp,
+                text = "PASTE / INPUT",
+                fontSize = 11.5.sp,
                 fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Medium,
-                color = if (highlighted) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
-                    .background(
-                        if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
-                    )
-                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+                    .background(MaterialTheme.colorScheme.primary)
                     .clickable {
-                        when (key) {
-                            ExtraKey.CTRL -> ctrlActive = !ctrlActive
-                            ExtraKey.ALT -> altActive = !altActive
-                            else -> {
-                                val seq = ExtraKeysEncoder.encodeKey(key, ctrlActive, altActive)
-                                if (seq.isNotEmpty()) onSendSequence(seq)
-                                ctrlActive = false
-                                altActive = false
-                            }
-                        }
+                        inputDraft = readClipboard()
+                        showInputDialog = true
                     }
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             )
+            ExtraKeysEncoder.PRIMARY_ROW.forEach { key ->
+                ExtraKeyChip(
+                    key = key,
+                    highlighted = false,
+                    onClick = { handleKeyClick(key) }
+                )
+            }
+        }
+
+        // Row 2: Arrows, Home/End, CTRL/ALT, and shell symbols
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 6.dp),
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            ExtraKeysEncoder.SECONDARY_ROW.forEach { key ->
+                val highlighted = (key == ExtraKey.CTRL && ctrlActive) || (key == ExtraKey.ALT && altActive)
+                ExtraKeyChip(
+                    key = key,
+                    highlighted = highlighted,
+                    onClick = { handleKeyClick(key) }
+                )
+            }
         }
     }
+}
+
+@Composable
+private fun ExtraKeyChip(
+    key: ExtraKey,
+    highlighted: Boolean,
+    onClick: () -> Unit
+) {
+    Text(
+        text = key.label,
+        fontSize = 12.sp,
+        fontFamily = FontFamily.Monospace,
+        fontWeight = FontWeight.Medium,
+        color = if (highlighted) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(
+                if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
+            )
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp)
+    )
 }
