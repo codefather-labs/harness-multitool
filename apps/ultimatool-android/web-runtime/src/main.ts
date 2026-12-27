@@ -72,6 +72,78 @@ export async function mountTerminalApp(container: HTMLElement): Promise<Unkernel
   let guiNotified = false;
   let autoFollow = true;
 
+  const trimUrlTrailing = (raw: string): string => raw.replace(/[.,;:!?)'"\]]+$/, "");
+
+  // Collect full logical lines from xterm buffer (joining soft-wrapped rows) for link clicking.
+  const getLogicalLine = (rowIndex: number): { startRow: number; endRow: number; text: string } | null => {
+    const buf = term.buffer.active;
+    if (rowIndex < 0 || rowIndex >= buf.length) return null;
+    let startRow = rowIndex;
+    while (startRow > 0 && buf.getLine(startRow)?.isWrapped) {
+      startRow--;
+    }
+    let endRow = rowIndex;
+    while (endRow + 1 < buf.length && buf.getLine(endRow + 1)?.isWrapped) {
+      endRow++;
+    }
+    let text = "";
+    for (let r = startRow; r <= endRow; r++) {
+      text += buf.getLine(r)?.translateToString(r === endRow) ?? "";
+    }
+    return { startRow, endRow, text };
+  };
+
+  // Register interactive link provider: URLs are underlined in the terminal, and tapping one
+  // shows the "Open in Browser / Copy" action bar for that exact link (no automatic interception).
+  const URL_RE = /https?:\/\/[^\s<>"'`\x1b]+/g;
+  term.registerLinkProvider({
+    provideLinks(bufferLineNumber, callback) {
+      const logical = getLogicalLine(bufferLineNumber - 1);
+      if (!logical) {
+        callback(undefined);
+        return;
+      }
+      const cols = Math.max(1, term.cols);
+      const links: Array<{
+        range: { start: { x: number; y: number }; end: { x: number; y: number } };
+        text: string;
+        decorations: { pointerCursor: boolean; underline: boolean };
+        activate: (event: MouseEvent, text: string) => void;
+      }> = [];
+      URL_RE.lastIndex = 0;
+      let m: RegExpExecArray | null;
+      while ((m = URL_RE.exec(logical.text)) !== null) {
+        const cleaned = trimUrlTrailing(m[0]);
+        if (cleaned.length < 10) continue;
+        const startOffset = m.index;
+        const endOffset = startOffset + cleaned.length - 1;
+        const startY = logical.startRow + Math.floor(startOffset / cols) + 1;
+        const startX = (startOffset % cols) + 1;
+        const endY = logical.startRow + Math.floor(endOffset / cols) + 1;
+        const endX = (endOffset % cols) + 1;
+        links.push({
+          range: {
+            start: { x: startX, y: startY },
+            end: { x: endX, y: endY }
+          },
+          text: cleaned,
+          decorations: { pointerCursor: true, underline: true },
+          activate: (_ev, uri) => {
+            host?.onTerminalUrl?.(uri);
+          }
+        });
+      }
+      callback(links.length > 0 ? links : undefined);
+    }
+  });
+
+  const underlineUrlsForDisplay = (chunk: string): string =>
+    chunk.replace(URL_RE, (match) => {
+      const cleaned = trimUrlTrailing(match);
+      const suffix = match.slice(cleaned.length);
+      return `\x1b[4m${cleaned}\x1b[24m${suffix}`;
+    });
+
   const isNearBottom = (): boolean => {
     const buf = term.buffer.active;
     return buf.baseY - buf.viewportY <= 2;
@@ -109,12 +181,12 @@ export async function mountTerminalApp(container: HTMLElement): Promise<Unkernel
     onOutput(bytes) {
       const text = decoder.decode(bytes, { stream: true });
       const shouldScroll = autoFollow || isNearBottom();
-      term.write(text, () => {
+      term.write(underlineUrlsForDisplay(text), () => {
         if (shouldScroll) {
           term.scrollToBottom();
         }
       });
-      recentOutput = (recentOutput + text).slice(-2048);
+      recentOutput = (recentOutput + text).slice(-4096);
       if (!toolkitNotified && recentOutput.includes(`\n${TOOLKIT_DONE_MARKER}`)) {
         toolkitNotified = true;
         host?.onToolkitInstalled?.("Dev Toolkit installed and verified (python3, curl, wget, git)");

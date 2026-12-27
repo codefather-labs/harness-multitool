@@ -326,18 +326,6 @@ fun DaemonSidebarDrawerContent(
                     Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, modifier = Modifier.size(16.dp))
                     Text("Journal, Pipelines & Modes", fontSize = 13.sp)
                 }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .clickable(onClick = onOpenDaemonsHub)
-                        .padding(vertical = 8.dp, horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    Icon(Icons.Default.Hub, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("Manage Daemons Hub", fontSize = 13.sp)
-                }
             }
         }
 

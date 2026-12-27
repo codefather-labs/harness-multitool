@@ -18,7 +18,8 @@ data class LinuxRuntimeState(
     val lastImportedGuestPath: String? = null,
     val telemetryJson: String? = null,
     val directoryJson: String? = null,
-    val filePreviewJson: String? = null
+    val filePreviewJson: String? = null,
+    val lastDetectedUrl: String? = null
 )
 
 data class LinuxExecResult(
@@ -42,6 +43,7 @@ interface LinuxCommandExecutor {
 class LinuxKernelBridgeCore(
     private val dispatcher: JsDispatcher,
     private val onStateUpdated: (LinuxRuntimeState) -> Unit = {},
+    private val onOpenUrlRequested: (String) -> Unit = {},
     private val callbackEmitter: (String, String) -> Unit = { label, text ->
         DebugCallbackClient.emitAsync(label, text)
     }
@@ -108,6 +110,28 @@ class LinuxKernelBridgeCore(
         val updated = state.copy(filePreviewJson = payloadJson)
         state = updated
         onStateUpdated(updated)
+    }
+
+    fun onTerminalUrl(url: String) {
+        val cleaned = url.trim()
+        if (!cleaned.startsWith("http://") && !cleaned.startsWith("https://")) return
+        val updated = state.copy(lastDetectedUrl = cleaned)
+        state = updated
+        onStateUpdated(updated)
+    }
+
+    fun dismissDetectedUrl() {
+        if (state.lastDetectedUrl == null) return
+        val updated = state.copy(lastDetectedUrl = null)
+        state = updated
+        onStateUpdated(updated)
+    }
+
+    fun onOpenUrl(url: String) {
+        val cleaned = url.trim()
+        if (!cleaned.startsWith("http://") && !cleaned.startsWith("https://")) return
+        onTerminalUrl(cleaned)
+        onOpenUrlRequested(cleaned)
     }
 
     /**
@@ -268,4 +292,10 @@ class LinuxJavascriptInterface(
 
     @JavascriptInterface
     fun onCompilersVerified(summary: String) = core.onRuntimeLog("Compilers verified: $summary")
+
+    @JavascriptInterface
+    fun onTerminalUrl(url: String) = core.onTerminalUrl(url)
+
+    @JavascriptInterface
+    fun onOpenUrl(url: String) = core.onOpenUrl(url)
 }

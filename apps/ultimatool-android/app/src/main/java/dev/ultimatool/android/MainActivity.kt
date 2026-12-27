@@ -2,6 +2,10 @@ package dev.ultimatool.android
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -81,11 +85,13 @@ import dev.ultimatool.android.ui.DaemonsScreen
 import dev.ultimatool.android.ui.HarnessWorkspaceScreen
 import dev.ultimatool.android.ui.SettingsScreen
 import dev.ultimatool.android.ui.SettingsStore
+import dev.ultimatool.android.ui.TerminalDetectedLinkBar
 import dev.ultimatool.android.ui.TerminalExtraKeysBar
 import dev.ultimatool.android.ui.TerminalTopBar
 import dev.ultimatool.android.ui.UltimatoolTheme
 import dev.ultimatool.android.voice.VoiceInputController
-import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -139,6 +145,18 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.RequestPermission()
     ) { }
 
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        val parsed = DaemonQrParser.parse(raw)
+        if (parsed != null) {
+            val added = daemonHub.addRemoteDaemon(parsed.name, parsed.baseUrl, parsed.bearerToken)
+            refreshRemoteDaemon(added)
+            Toast.makeText(this, "Paired ${parsed.name}", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(this, "Not a valid Ultimatool pairing QR code", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -179,7 +197,8 @@ class MainActivity : ComponentActivity() {
                         workspaceSync.restoreWorkspace()
                     }
                 }
-            }
+            },
+            onOpenUrlRequested = { url -> openExternalUrl(url) }
         )
         workspaceSync = WorkspaceSyncManager(linuxBridge, File(filesDir, "workspace.tar.gz"))
         localEngine = LocalDaemonEngine(
@@ -404,6 +423,14 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     )
+                                    linuxState.lastDetectedUrl?.let { detectedUrl ->
+                                        TerminalDetectedLinkBar(
+                                            url = detectedUrl,
+                                            onOpen = { openExternalUrl(detectedUrl) },
+                                            onCopy = { copyToClipboard(detectedUrl) },
+                                            onDismiss = { linuxBridge.dismissDetectedUrl() }
+                                        )
+                                    }
                                 }
                                 AndroidView(
                                     factory = { permanentWebView },
@@ -423,7 +450,8 @@ class MainActivity : ComponentActivity() {
                                 )
                                 if (activeTab == AppTab.TERMINAL) {
                                     TerminalExtraKeysBar(
-                                        onSendSequence = { seq -> linuxBridge.sendTerminalInput(seq) }
+                                        onSendSequence = { seq -> linuxBridge.sendTerminalInput(seq) },
+                                        onPaste = { pasteClipboardToTerminal() }
                                     )
                                 }
                             }
@@ -542,27 +570,61 @@ class MainActivity : ComponentActivity() {
         voiceController.startHoldToSpeak(settingsStore.settings.value.sttLanguage)
     }
 
-    private fun startQrScan() {
-        val scanner = GmsBarcodeScanning.getClient(this)
-        scanner.startScan()
-            .addOnSuccessListener { barcode ->
-                val raw = barcode.rawValue.orEmpty()
-                val parsed = DaemonQrParser.parse(raw)
-                if (parsed != null) {
-                    val added = daemonHub.addRemoteDaemon(parsed.name, parsed.baseUrl, parsed.bearerToken)
-                    refreshRemoteDaemon(added)
-                    Toast.makeText(this, "Paired ${parsed.name}", Toast.LENGTH_SHORT).show()
-                } else {
-                    Toast.makeText(this, "Not a valid Ultimatool pairing QR code", Toast.LENGTH_SHORT).show()
+    private fun openExternalUrl(url: String) {
+        runOnUiThread {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
+                startActivity(intent)
+            } catch (t: Throwable) {
+                copyToClipboard(url)
+                Toast.makeText(this, "Copied URL to clipboard (${t.message ?: "no browser"})", Toast.LENGTH_LONG).show()
             }
-            .addOnFailureListener { err ->
-                Toast.makeText(
-                    this,
-                    "QR scanner unavailable (${err.message ?: "use Add PC -> Paste URI"})",
-                    Toast.LENGTH_LONG
-                ).show()
+        }
+    }
+
+    private fun copyToClipboard(text: String) {
+        runOnUiThread {
+            try {
+                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Ultimatool URL", text))
+                Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
+            } catch (_: Throwable) {
             }
+        }
+    }
+
+    private fun pasteClipboardToTerminal() {
+        try {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clip = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+            if (clip.isNotEmpty()) {
+                linuxBridge.sendTerminalInput(clip)
+            } else {
+                Toast.makeText(this, "Clipboard is empty", Toast.LENGTH_SHORT).show()
+            }
+        } catch (t: Throwable) {
+            Toast.makeText(this, "Paste failed: ${t.message}", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun startQrScan() {
+        try {
+            val options = ScanOptions().apply {
+                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                setPrompt("Scan Ultimatool / Multitool Daemon QR")
+                setBeepEnabled(false)
+                setOrientationLocked(false)
+            }
+            qrScanLauncher.launch(options)
+        } catch (t: Throwable) {
+            Toast.makeText(
+                this,
+                "QR scanner unavailable (${t.message ?: "use Add PC -> Paste URI"})",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     private fun openRemoteChatView(target: DaemonTarget, agent: RemoteAgentSession) {

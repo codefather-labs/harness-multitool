@@ -33,6 +33,8 @@ export interface AndroidBridgeHost {
   onGuiSessionStarted?(env: string): void;
   onDisplayActive?(active: boolean, width: number, height: number): void;
   onExecResult?(resultJson: string): void;
+  onTerminalUrl?(url: string): void;
+  onOpenUrl?(url: string): void;
 }
 
 export interface LinuxBoxWindowApi {
