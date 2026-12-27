@@ -61,8 +61,19 @@ import dev.ultimatool.android.agent.LinuxDelegateClient
 import dev.ultimatool.android.agent.LinuxToolExecutor
 import dev.ultimatool.android.agent.LocalDaemonEngine
 import dev.ultimatool.android.agent.LocalSessionSummary
+import dev.ultimatool.android.agent.PendingToolApproval
+import dev.ultimatool.android.agent.ProviderKind
+import dev.ultimatool.android.agent.RustAuthorizedAdapter
+import dev.ultimatool.android.agent.RustBridgeClient
+import dev.ultimatool.android.agent.RustBridgeStatus
+import dev.ultimatool.android.agent.RustGraphSummary
+import dev.ultimatool.android.agent.RustHookItem
+import dev.ultimatool.android.agent.ToolCallRequest
 import dev.ultimatool.android.agent.UiChatMessage
+import kotlinx.coroutines.CompletableDeferred
 import dev.ultimatool.android.agent.WorkspaceSyncManager
+import dev.ultimatool.android.harness.LocalJournalEntry
+import org.json.JSONObject
 import dev.ultimatool.android.daemon.DaemonHubRepository
 import dev.ultimatool.android.daemon.DaemonQrParser
 import dev.ultimatool.android.daemon.DaemonTarget
@@ -115,6 +126,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var downloadManager: DistroDownloadManager
     private lateinit var linuxBridge: LinuxKernelBridgeCore
     private lateinit var delegateClient: LinuxDelegateClient
+    private lateinit var rustBridge: RustBridgeClient
     private lateinit var localEngine: LocalDaemonEngine
     private lateinit var workspaceSync: WorkspaceSyncManager
     private lateinit var daemonHub: DaemonHubRepository
@@ -133,6 +145,18 @@ class MainActivity : ComponentActivity() {
     private val remoteMessagesFlow = MutableStateFlow<List<UiChatMessage>>(emptyList())
     private val localSessionsFlow = MutableStateFlow<List<LocalSessionSummary>>(emptyList())
     private val adapterAuthFlow = MutableStateFlow<AdapterAuthStatus?>(null)
+    private val rustBridgeStatusFlow = MutableStateFlow(RustBridgeStatus())
+    private val rustMessagesFlow = MutableStateFlow<List<UiChatMessage>>(emptyList())
+    private val rustRunningFlow = MutableStateFlow(false)
+    private val rustStatusTextFlow = MutableStateFlow("")
+    private val rustPendingApprovalFlow = MutableStateFlow<PendingToolApproval?>(null)
+    private val rustSessionIdFlow = MutableStateFlow<String?>(null)
+    private val rustAuthorizedAdaptersFlow = MutableStateFlow<List<RustAuthorizedAdapter>>(emptyList())
+    private val rustHooksFlow = MutableStateFlow<List<RustHookItem>>(emptyList())
+    private val rustProtocolsFlow = MutableStateFlow<List<String>>(emptyList())
+    private val rustJournalFlow = MutableStateFlow<List<LocalJournalEntry>>(emptyList())
+    private val rustGraphFlow = MutableStateFlow(RustGraphSummary(emptyList(), emptyList()))
+    private var rustEventSeq = 0L
     private val chatDraftFlow = MutableStateFlow("")
     private val mobileClientId = "android-${Build.MODEL.replace(" ", "_")}"
     private val daemonEventSeqs = ConcurrentHashMap<String, Long>()
@@ -203,6 +227,9 @@ class MainActivity : ComponentActivity() {
                     lifecycleScope.launch(Dispatchers.IO) {
                         workspaceSync.restoreWorkspace()
                         provisionBasePackages(updated.distroId)
+                        if (updated.distroId == "debian") {
+                            bootRustBackendInDebian()
+                        }
                         refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                     }
                 } else if (updated.status == "booting") {
@@ -213,6 +240,7 @@ class MainActivity : ComponentActivity() {
         )
         workspaceSync = WorkspaceSyncManager(linuxBridge, File(filesDir, "workspace.tar.gz"))
         delegateClient = LinuxDelegateClient(linuxBridge)
+        rustBridge = RustBridgeClient(linuxBridge)
         localEngine = LocalDaemonEngine(
             llmClient = HybridLlmClient(
                 httpClient = HttpProviderClient(),
@@ -327,6 +355,17 @@ class MainActivity : ComponentActivity() {
             val localState by localEngine.state.collectAsState()
             val localSessions by localSessionsFlow.collectAsState()
             val adapterAuth by adapterAuthFlow.collectAsState()
+            val rustStatus by rustBridgeStatusFlow.collectAsState()
+            val rustMessages by rustMessagesFlow.collectAsState()
+            val rustRunning by rustRunningFlow.collectAsState()
+            val rustStatusText by rustStatusTextFlow.collectAsState()
+            val rustPendingApproval by rustPendingApprovalFlow.collectAsState()
+            val rustSessionId by rustSessionIdFlow.collectAsState()
+            val rustAuthorizedAdapters by rustAuthorizedAdaptersFlow.collectAsState()
+            val rustHooks by rustHooksFlow.collectAsState()
+            val rustProtocols by rustProtocolsFlow.collectAsState()
+            val rustJournal by rustJournalFlow.collectAsState()
+            val rustGraph by rustGraphFlow.collectAsState()
             val daemons by daemonHub.daemons.collectAsState()
             val activeDaemonId by daemonHub.activeDaemonId.collectAsState()
             val voiceState by voiceController.state.collectAsState()
@@ -355,6 +394,8 @@ class MainActivity : ComponentActivity() {
                             darkTheme = settings.darkTheme,
                             onNewLocalChat = {
                                 remoteSessionFlow.value = null
+                                rustSessionIdFlow.value = null
+                                rustMessagesFlow.value = emptyList()
                                 localEngine.newSession()
                                 localSessionsFlow.value = localEngine.listSessions()
                                 activeTab = AppTab.CHATS
@@ -362,7 +403,17 @@ class MainActivity : ComponentActivity() {
                             },
                             onSelectLocalSession = { sessionId ->
                                 remoteSessionFlow.value = null
-                                localEngine.loadSession(sessionId)
+                                if (rustStatus.isReady) {
+                                    rustSessionIdFlow.value = sessionId
+                                    lifecycleScope.launch(Dispatchers.IO) {
+                                        rustBridge.chatAttach(1L, sessionId)
+                                        rustBridge.projectSessionMessages(sessionId).onSuccess { msgs ->
+                                            rustMessagesFlow.value = msgs
+                                        }
+                                    }
+                                } else {
+                                    localEngine.loadSession(sessionId)
+                                }
                                 activeTab = AppTab.CHATS
                                 uiScope.launch { drawerState.close() }
                             },
@@ -479,8 +530,11 @@ class MainActivity : ComponentActivity() {
                             when (activeTab) {
                                 AppTab.CHATS -> {
                                     val remotePair = activeRemote
+                                    val useRustLocal = remotePair == null && rustStatus.isReady
                                     val targetLabel = if (remotePair != null) {
                                         "${remotePair.first.name} · ${remotePair.second.nick ?: remotePair.second.title}"
+                                    } else if (rustStatus.isReady) {
+                                        "Rust Daemon · Debian 13"
                                     } else {
                                         "Local Linux · ${if (linuxState.distroId == "debian") "Debian 13" else "Alpine 7.3"}"
                                     }
@@ -498,24 +552,45 @@ class MainActivity : ComponentActivity() {
                                         pipelineMode = settings.pipelineMode,
                                         darkTheme = settings.darkTheme,
                                         showDotGrid = settings.showDotGrid,
-                                        messages = if (remotePair != null) remoteMessages else localState.messages,
+                                        messages = when {
+                                            remotePair != null -> remoteMessages
+                                            useRustLocal -> rustMessages
+                                            else -> localState.messages
+                                        },
                                         draftText = draftText,
-                                        running = if (remotePair != null) false else localState.running,
-                                        statusText = localState.statusText,
+                                        running = when {
+                                            remotePair != null -> false
+                                            useRustLocal -> rustRunning
+                                            else -> localState.running
+                                        },
+                                        statusText = if (useRustLocal) rustStatusText else localState.statusText,
                                         remoteClosedHostName = if (remotePair != null && !remoteSessionOpen) remotePair.first.name else null,
                                         onOpenRemoteSession = if (remotePair != null && !remoteSessionOpen) {
                                             { triggerOpenRemote(remotePair.first, remotePair.second) }
                                         } else {
                                             null
                                         },
-                                        pendingApproval = if (remotePair != null) null else localState.pendingApproval,
+                                        pendingApproval = when {
+                                            remotePair != null -> null
+                                            useRustLocal -> rustPendingApproval
+                                            else -> localState.pendingApproval
+                                        },
                                         voiceState = voiceState,
                                         onDraftChange = { chatDraftFlow.value = it },
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
                                         onToggleTheme = { settingsStore.update { it.copy(darkTheme = !it.darkTheme) } },
                                         onOpenSettings = { activeTab = AppTab.SETTINGS },
                                         onSendText = { text -> handleSendMessage(text) },
-                                        onResolveApproval = { allow -> localEngine.resolveApproval(allow) },
+                                        onResolveApproval = { allow ->
+                                            if (useRustLocal) {
+                                                rustPendingApprovalFlow.value = null
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.chatAnswer(1L, if (allow) "once" else "deny")
+                                                }
+                                            } else {
+                                                localEngine.resolveApproval(allow)
+                                            }
+                                        },
                                         onVoiceHoldStart = { startVoiceHold() },
                                         onVoiceHoldRelease = { voiceController.releaseHoldToSpeak() }
                                     )
@@ -548,7 +623,10 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 AppTab.SETTINGS -> {
-                                    LaunchedEffect(settings.providerKind, linuxState.status) {
+                                    LaunchedEffect(settings.providerKind, linuxState.status, rustStatus.state) {
+                                        if (rustStatus.isReady) {
+                                            lifecycleScope.launch(Dispatchers.IO) { refreshRustBackendState() }
+                                        }
                                         if (settings.providerKind.isLinuxDelegate && linuxState.status == "running") {
                                             refreshAdapterAuthStatus(settings.providerKind)
                                         }
@@ -557,7 +635,20 @@ class MainActivity : ComponentActivity() {
                                         settings = settings,
                                         daemons = daemons,
                                         adapterAuth = adapterAuth,
+                                        rustBridgeStatus = rustStatus,
+                                        rustAuthorizedAdapters = rustAuthorizedAdapters,
+                                        rustHooks = rustHooks,
+                                        rustProtocols = rustProtocols,
+                                        onToggleRustHook = { name, scope, enabled ->
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                rustBridge.hooksToggle(name, scope, enabled)
+                                                rustBridge.hooksList().onSuccess { rustHooksFlow.value = it }
+                                            }
+                                        },
                                         onRefreshAdapterAuth = {
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                if (rustStatus.isReady) refreshRustBackendState()
+                                            }
                                             refreshAdapterAuthStatus(settings.providerKind)
                                         },
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
@@ -567,29 +658,48 @@ class MainActivity : ComponentActivity() {
                                             activeTab = AppTab.TERMINAL
                                             runCommandInTerminalEnsuringDistro(cmd)
                                         },
-                                        onUpdate = { transform -> settingsStore.update(transform) }
+                                        onUpdate = { transform ->
+                                            settingsStore.update(transform)
+                                            syncSettingsToRustBackend(settingsStore.settings.value)
+                                        }
                                     )
                                 }
                                 AppTab.WORKSPACE -> {
+                                    val useRustWorkspace = activeRemote == null && rustStatus.isReady
                                     val scopeId = activeRemote?.let { "${it.first.id}:${it.second.id}" }
+                                        ?: rustSessionId?.let { "rust:$it" }
                                         ?: "local:${localState.sessionId}"
                                     val scopeLabel = activeRemote?.let {
                                         "${it.first.name} · ${it.second.nick ?: it.second.title}"
-                                    } ?: run {
+                                    } ?: if (useRustWorkspace) {
+                                        "Rust Daemon · /workspace"
+                                    } else {
                                         val title = localSessions.firstOrNull { it.id == localState.sessionId }?.title
                                             ?: localState.sessionId
                                         "Local Linux · $title"
                                     }
+                                    LaunchedEffect(useRustWorkspace) {
+                                        if (useRustWorkspace) {
+                                            lifecycleScope.launch(Dispatchers.IO) { refreshRustBackendState() }
+                                        }
+                                    }
                                     HarnessWorkspaceScreen(
                                         scopeLabel = scopeLabel,
-                                        entries = journalEntries.filter { it.scopeId == scopeId },
-                                        knowledgeNodes = knowledgeNodes.filter { it.scopeId == scopeId },
-                                        flowchartSteps = flowchartSteps.filter { it.scopeId == scopeId },
+                                        entries = if (useRustWorkspace) rustJournal else journalEntries.filter { it.scopeId == scopeId },
+                                        knowledgeNodes = if (useRustWorkspace) rustGraph.knowledgeNodes else knowledgeNodes.filter { it.scopeId == scopeId },
+                                        flowchartSteps = if (useRustWorkspace) rustGraph.flowchartSteps else flowchartSteps.filter { it.scopeId == scopeId },
                                         darkTheme = settings.darkTheme,
                                         showDotGrid = settings.showDotGrid,
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
                                         onAddJournalEntry = { cat, body, flags ->
-                                            journalStore.add(cat, body, flags, scopeId = scopeId)
+                                            if (useRustWorkspace) {
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.journalAddTodo(body, listOf(cat))
+                                                    rustBridge.journalBrowse().onSuccess { rustJournalFlow.value = it }
+                                                }
+                                            } else {
+                                                journalStore.add(cat, body, flags, scopeId = scopeId)
+                                            }
                                         },
                                         onCloseEntry = { id -> journalStore.close(id, "Closed on Android") },
                                         onAddKnowledgeNode = { kind, title, detail ->
@@ -809,6 +919,10 @@ class MainActivity : ComponentActivity() {
         }
 
         val currentSettings = settingsStore.settings.value
+        if (rustBridgeStatusFlow.value.isReady) {
+            handleSendViaRustBridge(text, currentSettings)
+            return
+        }
         lifecycleScope.launch(Dispatchers.IO) {
             runCatching { LinuxAgentForegroundService.start(this@MainActivity, "Ultimatool Linux agent active") }
             try {
@@ -958,6 +1072,175 @@ class MainActivity : ComponentActivity() {
             assets.open("distros/alpine.erofs").use { input ->
                 outFile.outputStream().use { output -> input.copyTo(output) }
             }
+        }
+    }
+
+    private suspend fun bootRustBackendInDebian() {
+        val status = rustBridge.ensureBridgeRunning { st ->
+            rustBridgeStatusFlow.value = st
+            downloadNoticeFlow.value = if (st.isReady) null else st.detail.ifBlank { null }
+        }
+        if (status.isReady) {
+            refreshRustBackendState()
+        }
+    }
+
+    private suspend fun refreshRustBackendState() {
+        rustBridge.projectSessions().onSuccess { sessions ->
+            if (sessions.isNotEmpty()) localSessionsFlow.value = sessions
+        }
+        rustBridge.authorizedModels().onSuccess { rustAuthorizedAdaptersFlow.value = it }
+        rustBridge.hooksList().onSuccess { rustHooksFlow.value = it }
+        rustBridge.protocolsList().onSuccess { rustProtocolsFlow.value = it }
+        rustBridge.journalBrowse().onSuccess { rustJournalFlow.value = it }
+        rustBridge.graphSnapshot().onSuccess { rustGraphFlow.value = it }
+    }
+
+    private fun syncSettingsToRustBackend(s: dev.ultimatool.android.ui.AppSettings) {
+        if (!rustBridgeStatusFlow.value.isReady) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val patch = JSONObject()
+                .put("provider", mapProviderToRustAdapter(s.providerKind))
+                .put("model", s.model)
+                .put("prompt_load", s.promptLoad)
+                .put("zero_trust_mode", s.zeroTrustMode.id)
+                .put("zero_trust_on_danger", s.zeroTrustOnDanger.id)
+            rustBridge.saveSettingsDefaults(patch)
+            if (s.apiKey.isNotBlank() && !s.providerKind.isLinuxDelegate) {
+                rustBridge.saveProviderApiKey(mapProviderToRustAdapter(s.providerKind), s.apiKey)
+            }
+        }
+    }
+
+    private fun mapProviderToRustAdapter(kind: ProviderKind): String = when (kind) {
+        ProviderKind.AGY -> "agy"
+        ProviderKind.CLAUDE_CODE -> "claude-code"
+        ProviderKind.CODEX -> "codex"
+        ProviderKind.OPENCODE -> "opencode"
+        ProviderKind.OLLAMA -> "ollama"
+        ProviderKind.ANTHROPIC -> "anthropic"
+        ProviderKind.OPENAI -> "openai"
+        ProviderKind.GEMINI, ProviderKind.GEMINI_CLI -> "gemini"
+        ProviderKind.OPENROUTER -> "openrouter"
+        ProviderKind.DEEPSEEK -> "deepseek"
+        ProviderKind.CUSTOM_OPENAI -> "openai"
+    }
+
+    private fun handleSendViaRustBridge(text: String, settings: dev.ultimatool.android.ui.AppSettings) {
+        rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(role = "user", content = text)
+        rustRunningFlow.value = true
+        rustStatusTextFlow.value = "Rust daemon (${settings.providerKind.id})…"
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { LinuxAgentForegroundService.start(this@MainActivity, "Ultimatool Rust daemon active") }
+            try {
+                val sendRes = rustBridge.chatSend(
+                    tabId = 1L,
+                    text = text,
+                    sessionId = rustSessionIdFlow.value,
+                    adapter = mapProviderToRustAdapter(settings.providerKind),
+                    model = settings.model
+                )
+                if (sendRes.isFailure) {
+                    val err = sendRes.exceptionOrNull()?.message ?: "Rust bridge error"
+                    rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(
+                        role = "assistant",
+                        content = "Rust backend error: $err",
+                        isError = true
+                    )
+                    rustRunningFlow.value = false
+                    rustStatusTextFlow.value = ""
+                    return@launch
+                }
+                sendRes.getOrNull()?.optString("session_id", "")?.takeIf { it.isNotBlank() }?.let {
+                    rustSessionIdFlow.value = it
+                }
+                val streamText = StringBuilder()
+                val streamThinking = StringBuilder()
+                var finished = false
+                repeat(240) {
+                    if (finished) return@repeat
+                    delay(500)
+                    val poll = rustBridge.chatPollEvents(rustEventSeq).getOrNull() ?: return@repeat
+                    rustEventSeq = poll.latestSeq
+                    for (ev in poll.events) {
+                        val kind = ev.optString("kind", ev.optString("type", ""))
+                        when (kind) {
+                            "text_delta", "assistant_delta", "assistant" -> {
+                                val chunk = ev.optString("text", ev.optString("content", ""))
+                                if (chunk.isNotEmpty()) {
+                                    streamText.append(chunk)
+                                    upsertStreamingRustAssistant(streamText.toString(), streamThinking.toString())
+                                }
+                            }
+                            "thinking_delta", "thinking" -> {
+                                val chunk = ev.optString("text", ev.optString("content", ""))
+                                if (chunk.isNotEmpty()) {
+                                    streamThinking.append(chunk)
+                                    rustStatusTextFlow.value = "Thinking…"
+                                    upsertStreamingRustAssistant(streamText.toString(), streamThinking.toString())
+                                }
+                            }
+                            "tool_call", "tool_start", "tool" -> {
+                                val tName = ev.optString("tool_name", ev.optString("name", ev.optString("label", "tool")))
+                                val tDetail = ev.optString("output", ev.optString("input", ""))
+                                rustStatusTextFlow.value = "Running $tName…"
+                                rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(
+                                    role = "tool",
+                                    content = tDetail.ifBlank { "Executing $tName…" },
+                                    toolName = tName
+                                )
+                            }
+                            "ask", "permission" -> {
+                                val toolName = ev.optString("tool", ev.optString("label", "tool"))
+                                val preview = ev.optString("detail", ev.optString("text", ""))
+                                rustPendingApprovalFlow.value = PendingToolApproval(
+                                    call = ToolCallRequest(
+                                        id = "rust-ask-${System.currentTimeMillis()}",
+                                        name = toolName,
+                                        arguments = JSONObject().put("detail", preview)
+                                    ),
+                                    deferred = CompletableDeferred()
+                                )
+                            }
+                            "error" -> {
+                                val msg = ev.optString("text", ev.optString("error", "Unknown error"))
+                                rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(
+                                    role = "assistant",
+                                    content = msg,
+                                    isError = true
+                                )
+                                finished = true
+                            }
+                            "done", "turn_finished", "idle" -> {
+                                finished = true
+                            }
+                        }
+                    }
+                }
+                rustSessionIdFlow.value?.let { sid ->
+                    rustBridge.projectSessionMessages(sid).onSuccess { msgs ->
+                        if (msgs.isNotEmpty()) rustMessagesFlow.value = msgs
+                    }
+                }
+                refreshRustBackendState()
+                if (settings.autoSyncWorkspace) {
+                    workspaceSync.saveWorkspace()
+                }
+            } finally {
+                rustRunningFlow.value = false
+                rustStatusTextFlow.value = ""
+                runCatching { LinuxAgentForegroundService.stop(this@MainActivity) }
+            }
+        }
+    }
+
+    private fun upsertStreamingRustAssistant(text: String, thinking: String) {
+        val current = rustMessagesFlow.value
+        val last = current.lastOrNull()
+        rustMessagesFlow.value = if (last != null && last.role == "assistant" && !last.isError) {
+            current.dropLast(1) + last.copy(content = text, thinking = thinking)
+        } else {
+            current + UiChatMessage(role = "assistant", content = text, thinking = thinking)
         }
     }
 

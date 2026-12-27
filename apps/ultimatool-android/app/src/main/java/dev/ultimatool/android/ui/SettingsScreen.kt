@@ -42,6 +42,9 @@ import androidx.compose.ui.unit.sp
 import dev.ultimatool.android.agent.AdapterAuthStatus
 import dev.ultimatool.android.agent.LinuxToolExecutor
 import dev.ultimatool.android.agent.ProviderKind
+import dev.ultimatool.android.agent.RustAuthorizedAdapter
+import dev.ultimatool.android.agent.RustBridgeStatus
+import dev.ultimatool.android.agent.RustHookItem
 import dev.ultimatool.android.agent.ToolApprovalPolicy
 import dev.ultimatool.android.daemon.DaemonTarget
 import dev.ultimatool.android.harness.ZeroTrustMode
@@ -95,6 +98,11 @@ fun SettingsScreen(
     settings: AppSettings,
     daemons: List<DaemonTarget>,
     adapterAuth: AdapterAuthStatus?,
+    rustBridgeStatus: RustBridgeStatus = RustBridgeStatus(),
+    rustAuthorizedAdapters: List<RustAuthorizedAdapter> = emptyList(),
+    rustHooks: List<RustHookItem> = emptyList(),
+    rustProtocols: List<String> = emptyList(),
+    onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit = { _, _, _ -> },
     onRefreshAdapterAuth: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenDaemonsHub: () -> Unit,
@@ -134,6 +142,17 @@ fun SettingsScreen(
                     .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
                     .padding(horizontal = 7.dp, vertical = 2.dp)
             )
+            if (rustBridgeStatus.isReady) {
+                StatusPill(
+                    text = "Rust ${rustBridgeStatus.version ?: "live"}",
+                    dotColor = UltimatoolColors.EmeraldOk
+                )
+            } else if (rustBridgeStatus.state == "installing" || rustBridgeStatus.state == "starting") {
+                StatusPill(
+                    text = rustBridgeStatus.state,
+                    dotColor = UltimatoolColors.IndigoSoft
+                )
+            }
         }
 
         // Row 1: Group selector (CORE | INTERFACE | WORKSPACE)
@@ -197,6 +216,7 @@ fun SettingsScreen(
                 SettingsTab.PROVIDER -> ProviderTab(
                     settings = settings,
                     adapterAuth = adapterAuth,
+                    rustAuthorizedAdapters = rustAuthorizedAdapters,
                     onRefreshAdapterAuth = onRefreshAdapterAuth,
                     onRunInTerminal = onRunInTerminal,
                     onUpdate = onUpdate
@@ -214,8 +234,8 @@ fun SettingsScreen(
                 // WORKSPACE (9)
                 SettingsTab.PROFILES -> ProfilesTab(settings, onUpdate)
                 SettingsTab.THEME -> ThemeTab(settings, onUpdate)
-                SettingsTab.BEHAVIOUR -> BehaviourTab(settings, onUpdate)
-                SettingsTab.PROTOCOLS -> ProtocolsTab(settings, onUpdate)
+                SettingsTab.BEHAVIOUR -> BehaviourTab(settings, rustHooks, onToggleRustHook, onUpdate)
+                SettingsTab.PROTOCOLS -> ProtocolsTab(settings, rustProtocols, onUpdate)
                 SettingsTab.JOURNAL -> JournalSettingsTab(settings, onUpdate)
                 SettingsTab.CHATS -> ChatsSettingsTab(settings, onUpdate)
                 SettingsTab.GAMES -> GamesTab(settings, onUpdate)
@@ -233,6 +253,7 @@ fun SettingsScreen(
 private fun ProviderTab(
     settings: AppSettings,
     adapterAuth: AdapterAuthStatus?,
+    rustAuthorizedAdapters: List<RustAuthorizedAdapter>,
     onRefreshAdapterAuth: () -> Unit,
     onRunInTerminal: (String) -> Unit,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
@@ -295,7 +316,19 @@ private fun ProviderTab(
                 singleLine = true
             )
         } else {
+            val rustMatch = rustAuthorizedAdapters.firstOrNull {
+                it.id.equals(settings.providerKind.id, ignoreCase = true) ||
+                    (settings.providerKind == ProviderKind.CLAUDE_CODE && it.id.contains("claude", ignoreCase = true))
+            }
             val auth = adapterAuth?.takeIf { it.providerId == settings.providerKind.id }
+                ?: rustMatch?.let {
+                    AdapterAuthStatus(
+                        providerId = settings.providerKind.id,
+                        installed = true,
+                        signedIn = it.signedIn,
+                        accountSummary = it.accountSummary
+                    )
+                }
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -387,6 +420,23 @@ private fun ProviderTab(
             }
         }
 
+        val rustModels = rustAuthorizedAdapters.firstOrNull {
+            it.id.equals(settings.providerKind.id, ignoreCase = true)
+        }?.models.orEmpty()
+        if (rustModels.isNotEmpty()) {
+            Row(
+                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                rustModels.take(10).forEach { m ->
+                    FilterChip(
+                        selected = settings.model == m,
+                        onClick = { onUpdate { it.copy(model = m) } },
+                        label = { Text(m, fontSize = 11.sp) }
+                    )
+                }
+            }
+        }
         OutlinedTextField(
             value = settings.model,
             onValueChange = { v -> onUpdate { it.copy(model = v) } },
@@ -709,6 +759,8 @@ private fun ThemeTab(
 @Composable
 private fun BehaviourTab(
     settings: AppSettings,
+    rustHooks: List<RustHookItem>,
+    onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
     SettingsCard(title = "PROMPT LOAD LEVEL (CON-234)") {
@@ -718,6 +770,18 @@ private fun BehaviourTab(
                     selected = settings.promptLoad == tier,
                     onClick = { onUpdate { it.copy(promptLoad = tier) } },
                     label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+    }
+    if (rustHooks.isNotEmpty()) {
+        SettingsCard(title = "PROJECT & GLOBAL HOOKS (RUST BACKEND)") {
+            rustHooks.forEach { hook ->
+                ToggleRow(
+                    title = "${hook.name} (${hook.event})",
+                    subtitle = "${hook.scope} · ${hook.protocol ?: hook.text?.take(56) ?: "active"}",
+                    checked = hook.enabled,
+                    onCheckedChange = { on -> onToggleRustHook(hook.name, hook.scope, on) }
                 )
             }
         }
@@ -742,15 +806,17 @@ private fun BehaviourTab(
 @Composable
 private fun ProtocolsTab(
     settings: AppSettings,
+    rustProtocols: List<String>,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
     SettingsCard(title = "BEHAVIORAL PROTOCOLS & HOOKS (CON-242)") {
         Text("Active Behavioral Protocol", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        val available = (listOf("none") + rustProtocols + listOf("plan-pipeline", "reverse-engineering", "strict-tdd")).distinct()
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            listOf("none", "plan-pipeline", "reverse-engineering", "strict-tdd").forEach { proto ->
+            available.forEach { proto ->
                 FilterChip(
                     selected = settings.activeProtocol == proto,
                     onClick = { onUpdate { it.copy(activeProtocol = proto) } },

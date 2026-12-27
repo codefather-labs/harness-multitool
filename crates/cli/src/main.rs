@@ -8,6 +8,7 @@ use clap::{Parser, Subcommand};
 use frontend_tui::{Theme, fixtures};
 use tui_snapshot::{Raster, side_by_side};
 
+mod bridge;
 mod callback_cmd;
 mod chrome;
 mod clipboard;
@@ -252,6 +253,30 @@ enum RemoteAction {
     Login { url: String },
     /// Forget the token for that address.
     Logout { url: String },
+}
+
+#[derive(Subcommand)]
+enum BridgeAction {
+    /// Serve `harness-desktop-bridge` over local HTTP (`/health`, `POST /rpc`) for Android/mobile frontends.
+    Serve {
+        /// Address to bind (default `127.0.0.1:40730`).
+        #[arg(long, default_value = bridge::DEFAULT_BRIDGE_BIND)]
+        bind: String,
+        /// Default project workspace directory (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
+    /// Invoke a single `harness-desktop-bridge` operation and print JSON to stdout.
+    Call {
+        /// Operation name (e.g. `authorized_models`, `settings_snapshot`, `journal_browse`).
+        op: String,
+        /// Optional JSON object payload for the operation.
+        #[arg(long)]
+        json: Option<String>,
+        /// Project workspace directory (default: current directory).
+        #[arg(long)]
+        project: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -733,6 +758,11 @@ enum Command {
         #[command(subcommand)]
         action: SearchAction,
     },
+    /// Local JSON-over-HTTP / CLI RPC bridge exposing `harness-desktop-bridge` for Android & external frontends (CON-255).
+    Bridge {
+        #[command(subcommand)]
+        action: BridgeAction,
+    },
     /// The address of this folder's project dashboard (CON-212, CON-213): its journal, maps, flowcharts,
     /// agents, updates and games; it keeps working across daemon restarts.
     Dashboard {
@@ -978,6 +1008,16 @@ fn main() -> Result<()> {
             Ok(())
         }
         Command::Search { action: SearchAction::Bench { queries, also, graph, mode, out, query_weight, mentions } } => search_bench(&queries, also.as_deref(), &graph, &mode, out.as_deref(), query_weight, mentions),
+        Command::Bridge { action: BridgeAction::Serve { bind, project } } => {
+            let data = config::data_dir()?;
+            let proj = project.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            bridge::serve_http(&bind, data, proj)
+        }
+        Command::Bridge { action: BridgeAction::Call { op, json, project } } => {
+            let data = config::data_dir()?;
+            let proj = project.unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+            bridge::call_once(&op, json.as_deref(), data, proj)
+        }
         Command::Graph { action: GraphAction::Export { enable } } => {
             let data = config::data_dir()?;
             let here = std::env::current_dir()?;
