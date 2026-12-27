@@ -1,0 +1,9 @@
+.gradle/
+build/
+app/build/
+local.properties
+*.iml
+.idea/
+web-runtime/node_modules/
+web-runtime/dist/
+app/src/main/assets/web-runtime/

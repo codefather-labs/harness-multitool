@@ -548,6 +548,16 @@ fn write_private(path: &Path, text: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Resolves the HTTP bind address for `multitool-daemon` (CON-253): defaults strictly to
+/// `"127.0.0.1"` unless `MULTITOOL_DAEMON_BIND` is explicitly set (e.g. `"0.0.0.0"` for LAN).
+fn daemon_bind_host_from(env_val: Option<&str>) -> String {
+    env_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("127.0.0.1")
+        .to_string()
+}
+
 impl Daemon {
     /// Binds a localhost port (`0` picks one), publishes the address, and serves on a background
     /// thread pool until the process ends.
@@ -559,7 +569,8 @@ impl Daemon {
     pub fn start_with(data_dir: &Path, port: u16, handlers: Vec<SharedHandler>) -> Result<Arc<Daemon>, String> {
         let dir = data_dir.join("daemon");
         std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
-        let server = Arc::new(tiny_http::Server::http(("127.0.0.1", port)).map_err(|e| format!("binding a port: {e}"))?);
+        let bind_host = daemon_bind_host_from(std::env::var("MULTITOOL_DAEMON_BIND").ok().as_deref());
+        let server = Arc::new(tiny_http::Server::http((bind_host.as_str(), port)).map_err(|e| format!("binding a port: {e}"))?);
         let port = server.server_addr().to_ip().map(|a| a.port()).ok_or("the server has no port")?;
         // The public listener a tunnel reaches (CON-215), on the port it had, so a tunnel set up
         // before a restart still points at it; any free one when that is taken.
@@ -3344,5 +3355,13 @@ mod computer_tests {
         let resumed = client.computer_resume().unwrap();
         assert_eq!(resumed["stopped"], false);
         assert_eq!(client.computer_call("act", &json!({"action": "click", "ref": "u1"})).unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn daemon_bind_host_defaults_to_loopback_and_respects_override() {
+        assert_eq!(daemon_bind_host_from(None), "127.0.0.1");
+        assert_eq!(daemon_bind_host_from(Some("   ")), "127.0.0.1");
+        assert_eq!(daemon_bind_host_from(Some("0.0.0.0")), "0.0.0.0");
+        assert_eq!(daemon_bind_host_from(Some(" 192.168.0.102 ")), "192.168.0.102");
     }
 }

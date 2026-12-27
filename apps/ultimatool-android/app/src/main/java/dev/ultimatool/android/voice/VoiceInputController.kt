@@ -1,0 +1,141 @@
+package dev.ultimatool.android.voice
+
+import android.content.Context
+import android.content.Intent
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.Locale
+
+data class VoiceInputState(
+    val listening: Boolean = false,
+    val partialText: String = "",
+    val error: String? = null
+)
+
+/**
+ * Pure-Kotlin state machine for Hold-to-Speak Speech-to-Text so transition logic is
+ * 100% unit-testable on JVM without an Android device.
+ */
+class VoiceStateMachine(
+    private val onCommitText: (String) -> Unit
+) {
+    private val _state = MutableStateFlow(VoiceInputState())
+    val state: StateFlow<VoiceInputState> = _state.asStateFlow()
+
+    fun onStartListening() {
+        _state.value = VoiceInputState(listening = true, partialText = "", error = null)
+    }
+
+    fun onPartialResult(text: String) {
+        if (text.isNotBlank()) {
+            _state.value = _state.value.copy(partialText = text.trim(), error = null)
+        }
+    }
+
+    fun onFinalResult(text: String) {
+        val committed = text.trim().ifEmpty { _state.value.partialText.trim() }
+        _state.value = VoiceInputState(listening = false, partialText = "", error = null)
+        if (committed.isNotEmpty()) {
+            onCommitText(committed)
+        }
+    }
+
+    fun onReleasedWithoutFinal() {
+        val fallback = _state.value.partialText.trim()
+        _state.value = _state.value.copy(listening = false)
+        if (fallback.isNotEmpty()) {
+            _state.value = VoiceInputState(listening = false, partialText = "", error = null)
+            onCommitText(fallback)
+        }
+    }
+
+    fun onError(message: String) {
+        val fallback = _state.value.partialText.trim()
+        _state.value = VoiceInputState(listening = false, partialText = "", error = if (fallback.isEmpty()) message else null)
+        if (fallback.isNotEmpty()) {
+            onCommitText(fallback)
+        }
+    }
+}
+
+/**
+ * Wraps native Android [SpeechRecognizer] (Google STT / on-device STT) for Telegram-style
+ * Hold-to-Speak voice input that transcribes directly into text and sends to the agent.
+ */
+class VoiceInputController(
+    private val context: Context,
+    onCommitText: (String) -> Unit
+) {
+    val machine = VoiceStateMachine(onCommitText)
+    val state: StateFlow<VoiceInputState> = machine.state
+
+    private var recognizer: SpeechRecognizer? = null
+
+    fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
+
+    fun startHoldToSpeak(languageTag: String = "auto") {
+        if (!isAvailable()) {
+            machine.onError("Speech recognition service unavailable on this device")
+            return
+        }
+        destroyRecognizer()
+        val sr = SpeechRecognizer.createSpeechRecognizer(context)
+        sr.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {
+                val msg = when (error) {
+                    SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected"
+                    SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
+                    SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "STT network error"
+                    SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
+                    else -> "Speech recognition error ($error)"
+                }
+                machine.onError(msg)
+            }
+
+            override fun onResults(results: Bundle?) {
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                machine.onFinalResult(matches?.firstOrNull().orEmpty())
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val matches = partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                machine.onPartialResult(matches?.firstOrNull().orEmpty())
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        recognizer = sr
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+            putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1)
+            val lang = if (languageTag == "auto" || languageTag.isBlank()) {
+                Locale.getDefault().toLanguageTag()
+            } else {
+                languageTag
+            }
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, lang)
+        }
+        machine.onStartListening()
+        sr.startListening(intent)
+    }
+
+    fun releaseHoldToSpeak() {
+        runCatching { recognizer?.stopListening() }
+    }
+
+    fun destroyRecognizer() {
+        runCatching { recognizer?.destroy() }
+        recognizer = null
+    }
+}
