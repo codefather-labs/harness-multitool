@@ -1,5 +1,13 @@
 package dev.ultimatool.android.ui
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -16,7 +24,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -24,12 +31,17 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
-import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -38,6 +50,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -50,31 +63,41 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ultimatool.android.agent.PendingToolApproval
 import dev.ultimatool.android.agent.UiChatMessage
+import dev.ultimatool.android.harness.HarnessPipelineMode
 import dev.ultimatool.android.voice.VoiceInputState
 
 @Composable
 fun ChatScreen(
     activeTargetLabel: String,
-    activeSubtitle: String,
+    activeModelLabel: String,
+    connected: Boolean,
+    pipelineMode: HarnessPipelineMode,
+    darkTheme: Boolean,
+    showDotGrid: Boolean,
     messages: List<UiChatMessage>,
+    draftText: String,
     running: Boolean,
     statusText: String,
     pendingApproval: PendingToolApproval?,
     voiceState: VoiceInputState,
-    onNewChat: () -> Unit,
-    onSwitchDaemon: () -> Unit,
+    onDraftChange: (String) -> Unit,
+    onOpenDrawer: () -> Unit,
+    onToggleTheme: () -> Unit,
+    onOpenSettings: () -> Unit,
     onSendText: (String) -> Unit,
     onResolveApproval: (Boolean) -> Unit,
     onVoiceHoldStart: () -> Unit,
     onVoiceHoldRelease: () -> Unit
 ) {
-    var draft by remember { mutableStateOf("") }
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size) {
@@ -87,56 +110,96 @@ fun ChatScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
+            .engineeringDotGrid(darkTheme = darkTheme, enabled = showDotGrid)
     ) {
-        // Telegram-style top header with daemon switcher pill
+        // Slim Ultimatool v2 top bar (matching docs/design/mobile-v1/01 & 03)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .border(0.5.dp, MaterialTheme.colorScheme.outline)
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .clickable(onClick = onSwitchDaemon)
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f)
             ) {
-                Text(activeTargetLabel, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    if (running) statusText else activeSubtitle,
-                    fontSize = 11.5.sp,
-                    color = if (running) UltimatoolColors.EmeraldOk else MaterialTheme.colorScheme.onSurfaceVariant
-                )
+                IconButton(onClick = onOpenDrawer, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Menu, contentDescription = "Open Sidebar")
+                }
+                UltimatoolLogoMark(size = 26.dp)
+                Column(modifier = Modifier.clickable(onClick = onOpenDrawer)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("Ultimatool", fontSize = 14.5.sp, fontWeight = FontWeight.SemiBold)
+                        if (pipelineMode != HarnessPipelineMode.NORMAL) {
+                            Text(
+                                text = pipelineMode.label,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = UltimatoolColors.IndigoSoft,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(UltimatoolColors.IndigoAccent.copy(alpha = 0.18f))
+                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                            )
+                        }
+                    }
+                    StatusPill(
+                        text = if (running) statusText else activeTargetLabel,
+                        dotColor = if (connected) UltimatoolColors.EmeraldOk else UltimatoolColors.IndigoSoft
+                    )
+                }
             }
-            IconButton(onClick = onNewChat) {
-                Icon(Icons.Default.Add, contentDescription = "New Chat")
+            IconButton(onClick = onToggleTheme, modifier = Modifier.size(36.dp)) {
+                Icon(
+                    if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                    contentDescription = "Toggle Theme",
+                    modifier = Modifier.size(19.dp)
+                )
             }
         }
 
-        // Chat transcript
+        // Engineering Chat Stream
         LazyColumn(
             state = listState,
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth(),
-            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
+            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (messages.isEmpty()) {
                 item {
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(top = 48.dp, start = 16.dp, end = 16.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
+                            .padding(top = 36.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.9f))
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+                            .padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Text("Harness Ultimatool Android", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
-                        Spacer(Modifier.height(6.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            UltimatoolLogoMark(size = 32.dp)
+                            Column {
+                                Text("Harness Ultimatool", fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                Text(
+                                    activeModelLabel,
+                                    fontSize = 11.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                         Text(
-                            "Hold the microphone button to speak (native Android STT) or type a message. " +
-                                "Agent tools run directly inside the embedded Linux 7.3+ kernel or on any connected remote daemon.",
+                            "Swipe from the left or tap ☰ to switch between Local Linux and any remote PC daemon. " +
+                                "Hold the microphone button to dictate directly into the input box via Android STT.",
                             fontSize = 13.sp,
+                            lineHeight = 19.sp,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
@@ -144,45 +207,66 @@ fun ChatScreen(
             }
             items(messages, key = { it.id }) { msg ->
                 when (msg.role) {
-                    "user" -> UserBubble(msg)
-                    "tool" -> ToolCallCard(msg)
-                    else -> AssistantBubble(msg)
+                    "user" -> UserPromptCard(msg)
+                    "tool" -> ToolCallCardV2(msg)
+                    "system" -> StripedEventRow(msg)
+                    else -> AssistantStreamItem(msg)
                 }
             }
         }
 
-        // Zero Trust Tool Approval card
+        // Zero Trust Tool Approval Card (matching mobile_v1_03)
         if (pendingApproval != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .border(1.dp, UltimatoolColors.IndigoAccent)
-                    .padding(12.dp)
+                    .border(1.5.dp, UltimatoolColors.IndigoAccent, RoundedCornerShape(12.dp))
+                    .padding(14.dp)
             ) {
-                Text(
-                    "Tool Approval Required: ${pendingApproval.call.name}",
-                    fontWeight = FontWeight.SemiBold,
-                    fontSize = 13.sp,
-                    color = UltimatoolColors.IndigoSoft
-                )
-                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Icon(
+                        Icons.Default.Security,
+                        contentDescription = null,
+                        tint = UltimatoolColors.IndigoSoft,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        "Tool Approval Required · ${pendingApproval.call.name}",
+                        fontWeight = FontWeight.SemiBold,
+                        fontSize = 13.sp
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
                 Text(
                     pendingApproval.call.arguments.toString(),
                     fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurface
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.background)
+                        .padding(8.dp)
                 )
-                Spacer(Modifier.height(8.dp))
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Spacer(Modifier.height(10.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
                     Button(
                         onClick = { onResolveApproval(true) },
-                        colors = ButtonDefaults.buttonColors(containerColor = UltimatoolColors.EmeraldOk)
+                        colors = ButtonDefaults.buttonColors(containerColor = UltimatoolColors.EmeraldOk),
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.weight(1f)
                     ) {
                         Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp))
                         Text(" Allow")
                     }
-                    OutlinedButton(onClick = { onResolveApproval(false) }) {
+                    OutlinedButton(
+                        onClick = { onResolveApproval(false) },
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
                         Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(16.dp))
                         Text(" Deny")
                     }
@@ -190,198 +274,431 @@ fun ChatScreen(
             }
         }
 
-        // Live Speech-to-Text preview bar while holding mic
-        if (voiceState.listening || voiceState.partialText.isNotBlank() || voiceState.error != null) {
+        // Compact Voice STT Status Banner (shows while holding mic or on STT error)
+        if (voiceState.listening || voiceState.error != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(10.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant)
-                    .padding(horizontal = 14.dp, vertical = 8.dp),
+                    .border(
+                        1.dp,
+                        if (voiceState.error != null) MaterialTheme.colorScheme.error else UltimatoolColors.IndigoAccent,
+                        RoundedCornerShape(10.dp)
+                    )
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = when {
-                        voiceState.error != null -> "STT: ${voiceState.error}"
-                        voiceState.partialText.isNotBlank() -> "🎙 ${voiceState.partialText}"
-                        else -> "🎙 Listening… release to send"
-                    },
-                    fontSize = 12.5.sp,
-                    color = if (voiceState.error != null) MaterialTheme.colorScheme.error else UltimatoolColors.IndigoSoft
+                    text = voiceState.error ?: "🎙 Listening… live transcribing into input",
+                    fontSize = 12.sp,
+                    color = if (voiceState.error != null) MaterialTheme.colorScheme.error else UltimatoolColors.IndigoSoft,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-            }
-        }
-
-        // Telegram-style bottom composer with Keyboard input + Hold-to-Speak Mic button
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 10.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            OutlinedTextField(
-                value = draft,
-                onValueChange = { draft = it },
-                placeholder = { Text("Message or hold mic…", fontSize = 13.5.sp) },
-                modifier = Modifier.weight(1f),
-                maxLines = 4
-            )
-            if (draft.isNotBlank()) {
-                Box(
-                    modifier = Modifier
-                        .size(46.dp)
-                        .clip(CircleShape)
-                        .background(MaterialTheme.colorScheme.primary)
-                        .clickable(enabled = !running) {
-                            val toSend = draft.trim()
-                            if (toSend.isNotEmpty()) {
-                                draft = ""
-                                onSendText(toSend)
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send", tint = Color.White)
-                }
-            } else {
-                // Hold-to-Speak Microphone Button (Telegram-style)
-                Box(
-                    modifier = Modifier
-                        .size(if (voiceState.listening) 54.dp else 46.dp)
-                        .clip(CircleShape)
-                        .background(
-                            if (voiceState.listening) UltimatoolColors.RoseError else MaterialTheme.colorScheme.primary
-                        )
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onPress = {
-                                    onVoiceHoldStart()
-                                    tryAwaitRelease()
-                                    onVoiceHoldRelease()
-                                }
-                            )
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.Mic, contentDescription = "Hold to Speak", tint = Color.White)
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun UserBubble(msg: UiChatMessage) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 300.dp)
-                .clip(RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp))
-                .background(MaterialTheme.colorScheme.primary)
-                .padding(horizontal = 13.dp, vertical = 9.dp)
-        ) {
-            Text(msg.content, color = Color.White, fontSize = 14.sp)
-        }
-    }
-}
-
-@Composable
-private fun AssistantBubble(msg: UiChatMessage) {
-    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.Start) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 320.dp)
-                .clip(RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp, 16.dp, 16.dp, 4.dp))
-                .padding(horizontal = 13.dp, vertical = 9.dp)
-        ) {
-            if (msg.thinking.isNotBlank()) {
-                var showThinking by remember { mutableStateOf(false) }
-                Text(
-                    if (showThinking) "▾ Thought process" else "▸ Thought process",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.clickable { showThinking = !showThinking }
-                )
-                if (showThinking) {
+                if (voiceState.listening) {
                     Text(
-                        msg.thinking,
-                        fontSize = 11.5.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(top = 4.dp, bottom = 6.dp)
+                        "Release to finish",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
             }
-            Text(
-                msg.content,
-                color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
-                fontSize = 14.sp
+        }
+
+        // Floating Desktop-Inherited Composer Card (matching mobile_v1_01 & 03)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 8.dp)
+                .clip(RoundedCornerShape(16.dp))
+                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
+                .padding(horizontal = 10.dp, vertical = 8.dp)
+        ) {
+            OutlinedTextField(
+                value = draftText,
+                onValueChange = onDraftChange,
+                placeholder = { Text("Ask Ultimatool or hold mic…", fontSize = 13.5.sp) },
+                modifier = Modifier.fillMaxWidth(),
+                maxLines = 4,
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = Color.Transparent,
+                    unfocusedBorderColor = Color.Transparent,
+                    focusedContainerColor = Color.Transparent,
+                    unfocusedContainerColor = Color.Transparent
+                )
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 4.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        Icons.Default.AttachFile,
+                        contentDescription = "Attach",
+                        modifier = Modifier.size(18.dp),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = activeModelLabel,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(MaterialTheme.colorScheme.surface)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                            .clickable(onClick = onOpenSettings)
+                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                    )
+                }
+
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (draftText.isNotBlank() && !voiceState.listening) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(MaterialTheme.colorScheme.primary)
+                                .clickable(enabled = !running) {
+                                    val toSend = draftText.trim()
+                                    if (toSend.isNotEmpty()) {
+                                        onDraftChange("")
+                                        onSendText(toSend)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.AutoMirrored.Filled.Send,
+                                contentDescription = "Send",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    // Telegram-style Hold-to-Speak Microphone Button with live RMS concentric ripples (journal#3173)
+                    TelegramVoiceMicButton(
+                        listening = voiceState.listening,
+                        rmsLevel = voiceState.rmsLevel,
+                        onHoldStart = onVoiceHoldStart,
+                        onHoldRelease = onVoiceHoldRelease
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TelegramVoiceMicButton(
+    listening: Boolean,
+    rmsLevel: Float,
+    onHoldStart: () -> Unit,
+    onHoldRelease: () -> Unit
+) {
+    val infinite = rememberInfiniteTransition(label = "micPulse")
+    val pulsePhase by infinite.animateFloat(
+        initialValue = 0f,
+        targetValue = 1f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 1000, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "pulsePhase"
+    )
+    val smoothRms by animateFloatAsState(
+        targetValue = if (listening) rmsLevel.coerceIn(0.15f, 1f) else 0f,
+        animationSpec = tween(durationMillis = 90),
+        label = "rms"
+    )
+
+    Box(
+        modifier = Modifier
+            .size(if (listening) 64.dp else 44.dp)
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onPress = {
+                        onHoldStart()
+                        tryAwaitRelease()
+                        onHoldRelease()
+                    }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        if (listening) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val baseR = size.minDimension * 0.30f
+                val maxExtra = size.minDimension * 0.22f
+                // Outer animated ring driven by live RMS + continuous Telegram-style wave
+                val outerR = baseR + maxExtra * (0.4f + 0.6f * smoothRms) * (0.65f + 0.35f * pulsePhase)
+                drawCircle(
+                    color = UltimatoolColors.IndigoAccent.copy(alpha = 0.28f * (1f - pulsePhase * 0.5f)),
+                    radius = outerR
+                )
+                // Inner voice-reactive halo
+                val innerR = baseR + maxExtra * 0.55f * smoothRms
+                drawCircle(
+                    color = UltimatoolColors.RoseError.copy(alpha = 0.35f),
+                    radius = innerR
+                )
+            }
+        }
+        Box(
+            modifier = Modifier
+                .size(if (listening) 44.dp else 38.dp)
+                .clip(CircleShape)
+                .background(if (listening) UltimatoolColors.RoseError else MaterialTheme.colorScheme.primary),
+            contentAlignment = Alignment.Center
+        ) {
+            Icon(
+                Icons.Default.Mic,
+                contentDescription = "Hold to Speak",
+                tint = Color.White,
+                modifier = Modifier.size(if (listening) 22.dp else 19.dp)
             )
         }
     }
 }
 
 @Composable
-private fun ToolCallCard(msg: UiChatMessage) {
-    var expanded by remember { mutableStateOf(false) }
+private fun UserPromptCard(msg: UiChatMessage) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(MaterialTheme.colorScheme.surface)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+            .padding(horizontal = 14.dp, vertical = 11.dp)
+    ) {
+        Text(
+            text = msg.content,
+            fontSize = 14.sp,
+            lineHeight = 20.sp,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+    }
+}
+
+@Composable
+private fun AssistantStreamItem(msg: UiChatMessage) {
+    val clipboard = LocalClipboardManager.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 2.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (msg.thinking.isNotBlank()) {
+            var showThinking by remember { mutableStateOf(false) }
+            Text(
+                text = if (showThinking) "▾ Thought process" else "▸ Thought process",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.clickable { showThinking = !showThinking }
+            )
+            if (showThinking) {
+                Text(
+                    text = msg.thinking,
+                    fontSize = 12.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(10.dp)
+                )
+            }
+        }
+
+        if (msg.content.contains("```")) {
+            val parts = msg.content.split("```")
+            parts.forEachIndexed { idx, part ->
+                val trimmed = part.trim()
+                if (trimmed.isEmpty()) return@forEachIndexed
+                if (idx % 2 == 1) {
+                    val firstNl = trimmed.indexOf('\n')
+                    val lang = if (firstNl > 0) trimmed.substring(0, firstNl).trim() else "code"
+                    val code = if (firstNl > 0) trimmed.substring(firstNl + 1) else trimmed
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surface)
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(lang, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                modifier = Modifier.clickable { clipboard.setText(AnnotatedString(code)) }
+                            ) {
+                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(13.dp))
+                                Text("Copy", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
+                        Text(
+                            text = code,
+                            fontSize = 12.sp,
+                            fontFamily = FontFamily.Monospace,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                } else {
+                    Text(
+                        text = trimmed,
+                        fontSize = 14.sp,
+                        lineHeight = 20.sp,
+                        color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+        } else {
+            Text(
+                text = msg.content,
+                fontSize = 14.sp,
+                lineHeight = 20.sp,
+                color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+            )
+        }
+    }
+}
+
+@Composable
+private fun ToolCallCardV2(msg: UiChatMessage) {
+    var expanded by remember { mutableStateOf(true) }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
             .border(
                 1.dp,
                 if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.outline,
-                RoundedCornerShape(10.dp)
+                RoundedCornerShape(12.dp)
             )
             .clickable { expanded = !expanded }
-            .padding(10.dp)
+            .padding(12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 Icon(
                     Icons.Default.Terminal,
                     contentDescription = null,
                     modifier = Modifier.size(15.dp),
-                    tint = if (msg.isError) MaterialTheme.colorScheme.error else UltimatoolColors.EmeraldOk
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(Modifier.width(6.dp))
                 Text(
-                    "Linux · ${msg.toolName ?: "tool"}",
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
-                    fontFamily = FontFamily.Monospace
+                    text = msg.toolName ?: "shell",
+                    fontSize = 12.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Medium
                 )
             }
-            Icon(
-                if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                contentDescription = null,
-                modifier = Modifier.size(16.dp)
-            )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = if (msg.isError) "Error" else "Done",
+                    fontSize = 10.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    color = if (msg.isError) MaterialTheme.colorScheme.error else UltimatoolColors.EmeraldOk,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(
+                            (if (msg.isError) MaterialTheme.colorScheme.error else UltimatoolColors.EmeraldOk).copy(alpha = 0.14f)
+                        )
+                        .padding(horizontal = 8.dp, vertical = 2.dp)
+                )
+                Icon(
+                    if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                    contentDescription = null,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
         if (expanded) {
-            msg.toolInput?.let { inp ->
-                Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(8.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.background)
+                    .padding(10.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                msg.toolInput?.takeIf { it.isNotBlank() }?.let { inp ->
+                    Text(
+                        text = inp,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Text(
-                    "IN: $inp",
-                    fontSize = 11.sp,
+                    text = msg.content.take(1800),
+                    fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    color = MaterialTheme.colorScheme.onSurface
                 )
             }
-            Spacer(Modifier.height(4.dp))
-            Text(
-                msg.content.take(2000),
-                fontSize = 11.5.sp,
-                fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onSurface
-            )
         }
+    }
+}
+
+@Composable
+private fun StripedEventRow(msg: UiChatMessage) {
+    val stripeColor = if (msg.isError) MaterialTheme.colorScheme.error else UltimatoolColors.IndigoAccent
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp)),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Box(
+            modifier = Modifier
+                .width(4.dp)
+                .height(36.dp)
+                .background(stripeColor)
+        )
+        Text(
+            text = msg.content,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)
+        )
     }
 }

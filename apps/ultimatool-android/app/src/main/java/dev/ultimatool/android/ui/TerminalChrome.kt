@@ -1,15 +1,21 @@
 package dev.ultimatool.android.ui
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -32,53 +38,71 @@ fun TerminalTopBar(
     status: String,
     distroId: String,
     downloadNotice: String?,
+    onOpenDrawer: () -> Unit,
     onBootAlpine: () -> Unit,
     onBootDebian: () -> Unit,
     onInstallDevTools: () -> Unit,
     onInstallMultitool: () -> Unit,
     onSaveWorkspace: () -> Unit
 ) {
-    Row(
+    Column(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
-        verticalAlignment = Alignment.CenterVertically
+            .border(0.5.dp, MaterialTheme.colorScheme.outline)
     ) {
-        Text(
-            text = downloadNotice ?: "● $status",
-            fontSize = 11.5.sp,
-            fontFamily = FontFamily.Monospace,
-            color = if (status == "running") UltimatoolColors.EmeraldOk else UltimatoolColors.IndigoSoft,
-            modifier = Modifier.padding(end = 6.dp)
-        )
-        FilterChip(
-            selected = distroId == "alpine",
-            onClick = onBootAlpine,
-            label = { Text("Alpine", fontSize = 11.5.sp) }
-        )
-        FilterChip(
-            selected = distroId == "debian",
-            onClick = onBootDebian,
-            label = { Text("Debian 13", fontSize = 11.5.sp) }
-        )
-        FilterChip(
-            selected = false,
-            onClick = onInstallDevTools,
-            label = { Text("+DevTools", fontSize = 11.5.sp) }
-        )
-        FilterChip(
-            selected = false,
-            onClick = onInstallMultitool,
-            label = { Text("+Multitool", fontSize = 11.5.sp) }
-        )
-        FilterChip(
-            selected = false,
-            onClick = onSaveWorkspace,
-            label = { Text("Save /workspace", fontSize = 11.5.sp) }
-        )
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 8.dp, vertical = 6.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                IconButton(onClick = onOpenDrawer) {
+                    Icon(Icons.Default.Menu, contentDescription = "Open Sidebar")
+                }
+                Text("Embedded Linux", fontSize = 15.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+            StatusPill(
+                text = downloadNotice ?: "Linux 7.3 $status",
+                dotColor = if (status == "running") UltimatoolColors.EmeraldOk else UltimatoolColors.IndigoSoft
+            )
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            FilterChip(
+                selected = distroId == "alpine",
+                onClick = onBootAlpine,
+                label = { Text("Alpine 3.24", fontSize = 11.5.sp) }
+            )
+            FilterChip(
+                selected = distroId == "debian",
+                onClick = onBootDebian,
+                label = { Text("Debian 13", fontSize = 11.5.sp) }
+            )
+            FilterChip(
+                selected = false,
+                onClick = onInstallDevTools,
+                label = { Text("+DevTools", fontSize = 11.5.sp) }
+            )
+            FilterChip(
+                selected = false,
+                onClick = onInstallMultitool,
+                label = { Text("+Multitool", fontSize = 11.5.sp) }
+            )
+            FilterChip(
+                selected = false,
+                onClick = onSaveWorkspace,
+                label = { Text("Save /workspace", fontSize = 11.5.sp) }
+            )
+        }
     }
 }
 
@@ -93,6 +117,7 @@ fun TerminalExtraKeysBar(
         modifier = Modifier
             .fillMaxWidth()
             .background(MaterialTheme.colorScheme.surface)
+            .border(0.5.dp, MaterialTheme.colorScheme.outline)
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 6.dp, vertical = 6.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -110,6 +135,7 @@ fun TerminalExtraKeysBar(
                     .background(
                         if (highlighted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant
                     )
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
                     .clickable {
                         when (key) {
                             ExtraKey.CTRL -> ctrlActive = !ctrlActive

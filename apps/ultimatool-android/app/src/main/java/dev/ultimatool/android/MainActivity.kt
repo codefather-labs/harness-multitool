@@ -25,15 +25,19 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Hub
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.Icon
+import androidx.compose.material3.ModalNavigationDrawer
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
@@ -41,9 +45,12 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.webkit.WebViewAssetLoader
 import dev.ultimatool.android.agent.HttpProviderClient
+import dev.ultimatool.android.agent.HybridLlmClient
 import dev.ultimatool.android.agent.LinuxAgentForegroundService
+import dev.ultimatool.android.agent.LinuxDelegateClient
 import dev.ultimatool.android.agent.LinuxToolExecutor
 import dev.ultimatool.android.agent.LocalDaemonEngine
+import dev.ultimatool.android.agent.LocalSessionSummary
 import dev.ultimatool.android.agent.UiChatMessage
 import dev.ultimatool.android.agent.WorkspaceSyncManager
 import dev.ultimatool.android.daemon.DaemonHubRepository
@@ -53,6 +60,7 @@ import dev.ultimatool.android.daemon.RemoteDaemonClient
 import dev.ultimatool.android.debug.DebugCallbackClient
 import dev.ultimatool.android.debug.DebugRouter
 import dev.ultimatool.android.debug.DebugStatusSnapshot
+import dev.ultimatool.android.harness.LocalJournalStore
 import dev.ultimatool.android.linux.DistroCatalog
 import dev.ultimatool.android.linux.DistroDownloadManager
 import dev.ultimatool.android.linux.DistroLocalHttpServer
@@ -61,7 +69,9 @@ import dev.ultimatool.android.linux.LinuxJavascriptInterface
 import dev.ultimatool.android.linux.LinuxKernelBridgeCore
 import dev.ultimatool.android.linux.LinuxRuntimeState
 import dev.ultimatool.android.ui.ChatScreen
+import dev.ultimatool.android.ui.DaemonSidebarDrawerContent
 import dev.ultimatool.android.ui.DaemonsScreen
+import dev.ultimatool.android.ui.HarnessWorkspaceScreen
 import dev.ultimatool.android.ui.SettingsScreen
 import dev.ultimatool.android.ui.SettingsStore
 import dev.ultimatool.android.ui.TerminalExtraKeysBar
@@ -75,9 +85,10 @@ import java.io.File
 
 private enum class AppTab(val label: String) {
     CHATS("Chats"),
-    TERMINAL("Terminal"),
     DAEMONS("Daemons"),
-    SETTINGS("Settings")
+    TERMINAL("Terminal"),
+    SETTINGS("Settings"),
+    WORKSPACE("Workspace")
 }
 
 class MainActivity : ComponentActivity() {
@@ -89,6 +100,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var daemonHub: DaemonHubRepository
     private lateinit var remoteClient: RemoteDaemonClient
     private lateinit var settingsStore: SettingsStore
+    private lateinit var journalStore: LocalJournalStore
     private lateinit var voiceController: VoiceInputController
     private var debugRouter: DebugRouter? = null
     private var webViewRef: WebView? = null
@@ -97,6 +109,8 @@ class MainActivity : ComponentActivity() {
     private val downloadNoticeFlow = MutableStateFlow<String?>(null)
     private val remoteSessionFlow = MutableStateFlow<Pair<DaemonTarget, RemoteAgentSession>?>(null)
     private val remoteMessagesFlow = MutableStateFlow<List<UiChatMessage>>(emptyList())
+    private val localSessionsFlow = MutableStateFlow<List<LocalSessionSummary>>(emptyList())
+    private val chatDraftFlow = MutableStateFlow("")
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -117,6 +131,7 @@ class MainActivity : ComponentActivity() {
         downloadManager = DistroDownloadManager(distrosDir)
 
         settingsStore = SettingsStore(File(filesDir, "settings.json"))
+        journalStore = LocalJournalStore(File(filesDir, "journal.json"))
         daemonHub = DaemonHubRepository(File(filesDir, "daemons.json"))
         remoteClient = RemoteDaemonClient()
 
@@ -139,13 +154,30 @@ class MainActivity : ComponentActivity() {
         )
         workspaceSync = WorkspaceSyncManager(linuxBridge, File(filesDir, "workspace.tar.gz"))
         localEngine = LocalDaemonEngine(
-            llmClient = HttpProviderClient(),
+            llmClient = HybridLlmClient(
+                httpClient = HttpProviderClient(),
+                delegateClient = LinuxDelegateClient(linuxBridge)
+            ),
             toolExecutor = LinuxToolExecutor(linuxBridge),
             storageDir = File(filesDir, "sessions")
         )
-        voiceController = VoiceInputController(this) { transcribedText ->
-            handleSendMessage(transcribedText)
-        }
+        localSessionsFlow.value = localEngine.listSessions()
+
+        // Live-in-input STT (journal#3173): streams directly into chatDraftFlow as user speaks
+        voiceController = VoiceInputController(
+            context = this,
+            onLiveText = { live ->
+                chatDraftFlow.value = live
+            },
+            onCommitText = { finalText ->
+                if (settingsStore.settings.value.voiceAutoSendOnRelease) {
+                    chatDraftFlow.value = ""
+                    handleSendMessage(finalText)
+                } else {
+                    chatDraftFlow.value = finalText
+                }
+            }
+        )
 
         if (BuildConfig.DEBUG) {
             debugRouter = DebugRouter(
@@ -153,7 +185,7 @@ class MainActivity : ComponentActivity() {
                 bearerToken = "ultimatool-debug",
                 statusProvider = {
                     DebugStatusSnapshot(
-                        activeMode = "ultimatool-android",
+                        activeMode = "ultimatool-android-v2",
                         terminalStatus = linuxStateFlow.value.status,
                         vmProfileCount = daemonHub.daemons.value.size,
                         stepDebugEnabled = false,
@@ -163,7 +195,7 @@ class MainActivity : ComponentActivity() {
             ).also {
                 runCatching { it.start() }
             }
-            DebugCallbackClient.emitAsync("android:ultimatool-started", "Ultimatool Android MainActivity started")
+            DebugCallbackClient.emitAsync("android:ultimatool-started", "Ultimatool Android v2 MainActivity started")
         }
 
         val assetLoader = WebViewAssetLoader.Builder()
@@ -215,156 +247,242 @@ class MainActivity : ComponentActivity() {
             val linuxState by linuxStateFlow.collectAsState()
             val downloadNotice by downloadNoticeFlow.collectAsState()
             val localState by localEngine.state.collectAsState()
+            val localSessions by localSessionsFlow.collectAsState()
             val daemons by daemonHub.daemons.collectAsState()
             val activeDaemonId by daemonHub.activeDaemonId.collectAsState()
             val voiceState by voiceController.state.collectAsState()
             val activeRemote by remoteSessionFlow.collectAsState()
             val remoteMessages by remoteMessagesFlow.collectAsState()
+            val journalEntries by journalStore.entries.collectAsState()
+            val draftText by chatDraftFlow.collectAsState()
             var activeTab by remember { mutableStateOf(AppTab.CHATS) }
+            val drawerState = rememberDrawerState(DrawerValue.Closed)
+            val uiScope = rememberCoroutineScope()
 
             UltimatoolTheme(darkTheme = settings.darkTheme) {
-                Scaffold(
-                    bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = activeTab == AppTab.CHATS,
-                                onClick = { activeTab = AppTab.CHATS },
-                                icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null) },
-                                label = { Text(AppTab.CHATS.label) }
-                            )
-                            NavigationBarItem(
-                                selected = activeTab == AppTab.TERMINAL,
-                                onClick = { activeTab = AppTab.TERMINAL },
-                                icon = { Icon(Icons.Default.Terminal, contentDescription = null) },
-                                label = { Text(AppTab.TERMINAL.label) }
-                            )
-                            NavigationBarItem(
-                                selected = activeTab == AppTab.DAEMONS,
-                                onClick = { activeTab = AppTab.DAEMONS },
-                                icon = { Icon(Icons.Default.Hub, contentDescription = null) },
-                                label = { Text(AppTab.DAEMONS.label) }
-                            )
-                            NavigationBarItem(
-                                selected = activeTab == AppTab.SETTINGS,
-                                onClick = { activeTab = AppTab.SETTINGS },
-                                icon = { Icon(Icons.Default.Settings, contentDescription = null) },
-                                label = { Text(AppTab.SETTINGS.label) }
-                            )
-                        }
+                ModalNavigationDrawer(
+                    drawerState = drawerState,
+                    drawerContent = {
+                        DaemonSidebarDrawerContent(
+                            linuxDistroLabel = if (linuxState.distroId == "debian") "Debian 13" else "Alpine 7.3",
+                            linuxStatus = linuxState.status,
+                            localSessions = localSessions,
+                            activeLocalSessionId = localState.sessionId,
+                            daemons = daemons,
+                            activeRemoteKey = activeRemote?.let { "${it.first.id}:${it.second.id}" },
+                            darkTheme = settings.darkTheme,
+                            onNewLocalChat = {
+                                remoteSessionFlow.value = null
+                                localEngine.newSession()
+                                localSessionsFlow.value = localEngine.listSessions()
+                                activeTab = AppTab.CHATS
+                                uiScope.launch { drawerState.close() }
+                            },
+                            onSelectLocalSession = { sessionId ->
+                                remoteSessionFlow.value = null
+                                localEngine.loadSession(sessionId)
+                                activeTab = AppTab.CHATS
+                                uiScope.launch { drawerState.close() }
+                            },
+                            onSelectRemoteAgent = { target, agent ->
+                                daemonHub.selectDaemon(target.id)
+                                remoteSessionFlow.value = target to agent
+                                remoteMessagesFlow.value = listOf(
+                                    UiChatMessage(
+                                        role = "system",
+                                        content = "DAEMON · Connected to ${agent.nick ?: agent.id} on ${target.name} (${target.baseUrl})"
+                                    )
+                                )
+                                activeTab = AppTab.CHATS
+                                uiScope.launch { drawerState.close() }
+                            },
+                            onRefreshRemote = { target -> refreshRemoteDaemon(target) },
+                            onOpenHarnessWorkspace = {
+                                activeTab = AppTab.WORKSPACE
+                                uiScope.launch { drawerState.close() }
+                            },
+                            onOpenDaemonsHub = {
+                                activeTab = AppTab.DAEMONS
+                                uiScope.launch { drawerState.close() }
+                            },
+                            onOpenSettings = {
+                                activeTab = AppTab.SETTINGS
+                                uiScope.launch { drawerState.close() }
+                            },
+                            onToggleTheme = {
+                                settingsStore.update { it.copy(darkTheme = !it.darkTheme) }
+                            }
+                        )
                     }
-                ) { padding ->
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .padding(padding)
-                    ) {
-                        // Permanent root Linux WebView: NEVER unmounted across tab switches!
-                        Column(modifier = Modifier.fillMaxSize()) {
-                            if (activeTab == AppTab.TERMINAL) {
-                                TerminalTopBar(
-                                    status = linuxState.status,
-                                    distroId = linuxState.distroId,
-                                    downloadNotice = downloadNotice,
-                                    onBootAlpine = {
-                                        linuxBridge.bootDistro(
-                                            "alpine",
-                                            distroServer.distroUrl("alpine.erofs"),
-                                            "Alpine 3.24"
-                                        )
-                                    },
-                                    onBootDebian = { bootDebianWithDownload() },
-                                    onInstallDevTools = { linuxBridge.installDevTools("auto") },
-                                    onInstallMultitool = { linuxBridge.installMultitool() },
-                                    onSaveWorkspace = {
-                                        lifecycleScope.launch(Dispatchers.IO) {
-                                            val ok = workspaceSync.saveWorkspace()
-                                            downloadNoticeFlow.value = if (ok) "Saved /workspace" else "Save failed"
-                                        }
-                                    }
+                ) {
+                    Scaffold(
+                        bottomBar = {
+                            NavigationBar {
+                                NavigationBarItem(
+                                    selected = activeTab == AppTab.CHATS || activeTab == AppTab.WORKSPACE,
+                                    onClick = { activeTab = AppTab.CHATS },
+                                    icon = { Icon(Icons.AutoMirrored.Filled.Chat, contentDescription = null) },
+                                    label = { Text(AppTab.CHATS.label) }
                                 )
-                            }
-                            AndroidView(
-                                factory = { permanentWebView },
-                                update = { wv ->
-                                    wv.visibility = if (activeTab == AppTab.TERMINAL) View.VISIBLE else View.INVISIBLE
-                                },
-                                modifier = Modifier.weight(1f)
-                            )
-                            if (activeTab == AppTab.TERMINAL) {
-                                TerminalExtraKeysBar(
-                                    onSendSequence = { seq -> linuxBridge.sendTerminalInput(seq) }
+                                NavigationBarItem(
+                                    selected = activeTab == AppTab.DAEMONS,
+                                    onClick = { activeTab = AppTab.DAEMONS },
+                                    icon = { Icon(Icons.Default.Hub, contentDescription = null) },
+                                    label = { Text(AppTab.DAEMONS.label) }
+                                )
+                                NavigationBarItem(
+                                    selected = activeTab == AppTab.TERMINAL,
+                                    onClick = { activeTab = AppTab.TERMINAL },
+                                    icon = { Icon(Icons.Default.Terminal, contentDescription = null) },
+                                    label = { Text(AppTab.TERMINAL.label) }
+                                )
+                                NavigationBarItem(
+                                    selected = activeTab == AppTab.SETTINGS,
+                                    onClick = { activeTab = AppTab.SETTINGS },
+                                    icon = { Icon(Icons.Default.Settings, contentDescription = null) },
+                                    label = { Text(AppTab.SETTINGS.label) }
                                 )
                             }
                         }
-
-                        // Foreground tabs rendered over the invisible Linux WebView
-                        when (activeTab) {
-                            AppTab.CHATS -> {
-                                val remotePair = activeRemote
-                                val title = if (remotePair != null) {
-                                    "💻 ${remotePair.first.name} · ${remotePair.second.nick ?: remotePair.second.title}"
-                                } else {
-                                    "📱 Local Linux (${linuxState.distroId})"
-                                }
-                                val subtitle = if (remotePair != null) {
-                                    remotePair.first.baseUrl
-                                } else {
-                                    "${settings.providerKind.id} · ${settings.model} · Linux ${linuxState.status}"
-                                }
-                                ChatScreen(
-                                    activeTargetLabel = title,
-                                    activeSubtitle = subtitle,
-                                    messages = if (remotePair != null) remoteMessages else localState.messages,
-                                    running = if (remotePair != null) false else localState.running,
-                                    statusText = localState.statusText,
-                                    pendingApproval = if (remotePair != null) null else localState.pendingApproval,
-                                    voiceState = voiceState,
-                                    onNewChat = {
-                                        remoteSessionFlow.value = null
-                                        localEngine.newSession()
-                                    },
-                                    onSwitchDaemon = { activeTab = AppTab.DAEMONS },
-                                    onSendText = { text -> handleSendMessage(text) },
-                                    onResolveApproval = { allow -> localEngine.resolveApproval(allow) },
-                                    onVoiceHoldStart = { startVoiceHold() },
-                                    onVoiceHoldRelease = { voiceController.releaseHoldToSpeak() }
-                                )
-                            }
-                            AppTab.TERMINAL -> Unit
-                            AppTab.DAEMONS -> {
-                                DaemonsScreen(
-                                    daemons = daemons,
-                                    activeDaemonId = activeDaemonId,
-                                    linuxStatus = linuxState.status,
-                                    onAddRemote = { name, url, token ->
-                                        val added = daemonHub.addRemoteDaemon(name, url, token)
-                                        refreshRemoteDaemon(added)
-                                    },
-                                    onRefreshRemote = { target -> refreshRemoteDaemon(target) },
-                                    onRemoveRemote = { id -> daemonHub.removeRemoteDaemon(id) },
-                                    onSelectLocal = {
-                                        daemonHub.selectDaemon(DaemonHubRepository.LOCAL_DAEMON_ID)
-                                        remoteSessionFlow.value = null
-                                        activeTab = AppTab.CHATS
-                                    },
-                                    onSelectRemoteAgent = { target, agent ->
-                                        daemonHub.selectDaemon(target.id)
-                                        remoteSessionFlow.value = target to agent
-                                        remoteMessagesFlow.value = listOf(
-                                            UiChatMessage(
-                                                role = "system",
-                                                content = "Connected to remote agent ${agent.nick ?: agent.id} on ${target.name} (${target.baseUrl}). Messages sent here are delivered live."
+                    ) { padding ->
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(padding)
+                        ) {
+                            // Permanent root Linux WebView: NEVER unmounted across tab switches!
+                            Column(modifier = Modifier.fillMaxSize()) {
+                                if (activeTab == AppTab.TERMINAL) {
+                                    TerminalTopBar(
+                                        status = linuxState.status,
+                                        distroId = linuxState.distroId,
+                                        downloadNotice = downloadNotice,
+                                        onOpenDrawer = { uiScope.launch { drawerState.open() } },
+                                        onBootAlpine = {
+                                            linuxBridge.bootDistro(
+                                                "alpine",
+                                                distroServer.distroUrl("alpine.erofs"),
+                                                "Alpine 3.24"
                                             )
-                                        )
-                                        activeTab = AppTab.CHATS
-                                    }
+                                        },
+                                        onBootDebian = { bootDebianWithDownload() },
+                                        onInstallDevTools = { linuxBridge.installDevTools("auto") },
+                                        onInstallMultitool = { linuxBridge.installMultitool() },
+                                        onSaveWorkspace = {
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                val ok = workspaceSync.saveWorkspace()
+                                                downloadNoticeFlow.value = if (ok) "Saved /workspace" else "Save failed"
+                                            }
+                                        }
+                                    )
+                                }
+                                AndroidView(
+                                    factory = { permanentWebView },
+                                    update = { wv ->
+                                        wv.visibility = if (activeTab == AppTab.TERMINAL) View.VISIBLE else View.INVISIBLE
+                                    },
+                                    modifier = Modifier.weight(1f)
                                 )
+                                if (activeTab == AppTab.TERMINAL) {
+                                    TerminalExtraKeysBar(
+                                        onSendSequence = { seq -> linuxBridge.sendTerminalInput(seq) }
+                                    )
+                                }
                             }
-                            AppTab.SETTINGS -> {
-                                SettingsScreen(
-                                    settings = settings,
-                                    onUpdate = { transform -> settingsStore.update(transform) }
-                                )
+
+                            when (activeTab) {
+                                AppTab.CHATS -> {
+                                    val remotePair = activeRemote
+                                    val targetLabel = if (remotePair != null) {
+                                        "${remotePair.first.name} · ${remotePair.second.nick ?: remotePair.second.title}"
+                                    } else {
+                                        "Local Linux · ${if (linuxState.distroId == "debian") "Debian 13" else "Alpine 7.3"}"
+                                    }
+                                    val modelLabel = if (remotePair != null) {
+                                        listOfNotNull(remotePair.second.adapter, remotePair.second.model)
+                                            .joinToString(" · ")
+                                            .ifBlank { remotePair.first.baseUrl }
+                                    } else {
+                                        "${settings.providerKind.id} · ${settings.model}"
+                                    }
+                                    ChatScreen(
+                                        activeTargetLabel = targetLabel,
+                                        activeModelLabel = modelLabel,
+                                        connected = if (remotePair != null) remotePair.first.connected else linuxState.status == "running",
+                                        pipelineMode = settings.pipelineMode,
+                                        darkTheme = settings.darkTheme,
+                                        showDotGrid = settings.showDotGrid,
+                                        messages = if (remotePair != null) remoteMessages else localState.messages,
+                                        draftText = draftText,
+                                        running = if (remotePair != null) false else localState.running,
+                                        statusText = localState.statusText,
+                                        pendingApproval = if (remotePair != null) null else localState.pendingApproval,
+                                        voiceState = voiceState,
+                                        onDraftChange = { chatDraftFlow.value = it },
+                                        onOpenDrawer = { uiScope.launch { drawerState.open() } },
+                                        onToggleTheme = { settingsStore.update { it.copy(darkTheme = !it.darkTheme) } },
+                                        onOpenSettings = { activeTab = AppTab.SETTINGS },
+                                        onSendText = { text -> handleSendMessage(text) },
+                                        onResolveApproval = { allow -> localEngine.resolveApproval(allow) },
+                                        onVoiceHoldStart = { startVoiceHold() },
+                                        onVoiceHoldRelease = { voiceController.releaseHoldToSpeak() }
+                                    )
+                                }
+                                AppTab.TERMINAL -> Unit
+                                AppTab.DAEMONS -> {
+                                    DaemonsScreen(
+                                        daemons = daemons,
+                                        activeDaemonId = activeDaemonId,
+                                        linuxStatus = linuxState.status,
+                                        onAddRemote = { name, url, token ->
+                                            val added = daemonHub.addRemoteDaemon(name, url, token)
+                                            refreshRemoteDaemon(added)
+                                        },
+                                        onRefreshRemote = { target -> refreshRemoteDaemon(target) },
+                                        onRemoveRemote = { id -> daemonHub.removeRemoteDaemon(id) },
+                                        onSelectLocal = {
+                                            daemonHub.selectDaemon(DaemonHubRepository.LOCAL_DAEMON_ID)
+                                            remoteSessionFlow.value = null
+                                            activeTab = AppTab.CHATS
+                                        },
+                                        onSelectRemoteAgent = { target, agent ->
+                                            daemonHub.selectDaemon(target.id)
+                                            remoteSessionFlow.value = target to agent
+                                            remoteMessagesFlow.value = listOf(
+                                                UiChatMessage(
+                                                    role = "system",
+                                                    content = "DAEMON · Connected to ${agent.nick ?: agent.id} on ${target.name} (${target.baseUrl})"
+                                                )
+                                            )
+                                            activeTab = AppTab.CHATS
+                                        }
+                                    )
+                                }
+                                AppTab.SETTINGS -> {
+                                    SettingsScreen(
+                                        settings = settings,
+                                        daemons = daemons,
+                                        onOpenDrawer = { uiScope.launch { drawerState.open() } },
+                                        onOpenDaemonsHub = { activeTab = AppTab.DAEMONS },
+                                        onRunInTerminal = { cmd ->
+                                            activeTab = AppTab.TERMINAL
+                                            linuxBridge.sendTerminalInput("$cmd\n")
+                                        },
+                                        onUpdate = { transform -> settingsStore.update(transform) }
+                                    )
+                                }
+                                AppTab.WORKSPACE -> {
+                                    HarnessWorkspaceScreen(
+                                        pipelineMode = settings.pipelineMode,
+                                        entries = journalEntries,
+                                        darkTheme = settings.darkTheme,
+                                        showDotGrid = settings.showDotGrid,
+                                        onOpenDrawer = { uiScope.launch { drawerState.open() } },
+                                        onSelectMode = { mode -> settingsStore.update { it.copy(pipelineMode = mode) } },
+                                        onAddJournalEntry = { cat, body, flags -> journalStore.add(cat, body, flags) },
+                                        onCloseEntry = { id -> journalStore.close(id, "Closed on Android") }
+                                    )
+                                }
                             }
                         }
                     }
@@ -391,9 +509,9 @@ class MainActivity : ComponentActivity() {
             lifecycleScope.launch(Dispatchers.IO) {
                 val res = remoteClient.deliverUserMessage(target, agent.id, text)
                 val notice = if (res.ok) {
-                    "✓ Delivered to ${agent.nick ?: agent.id} on ${target.name}"
+                    "DAEMON · Delivered to ${agent.nick ?: agent.id} on ${target.name}"
                 } else {
-                    "Failed to deliver: ${res.error}"
+                    "DAEMON · Failed to deliver: ${res.error}"
                 }
                 remoteMessagesFlow.value = remoteMessagesFlow.value + UiChatMessage(
                     role = "system",
@@ -411,9 +529,14 @@ class MainActivity : ComponentActivity() {
                 localEngine.sendUserMessage(
                     text = text,
                     config = currentSettings.toProviderConfig(),
-                    approvalPolicy = currentSettings.approvalPolicy
+                    approvalPolicy = currentSettings.effectiveApprovalPolicy(),
+                    pipelineMode = currentSettings.pipelineMode,
+                    enabledTools = currentSettings.enabledTools
                 )
-                workspaceSync.saveWorkspace()
+                localSessionsFlow.value = localEngine.listSessions()
+                if (currentSettings.autoSyncWorkspace && currentSettings.isHookEnabled("workspace-sync")) {
+                    workspaceSync.saveWorkspace()
+                }
             } finally {
                 runCatching { LinuxAgentForegroundService.stop(this@MainActivity) }
             }

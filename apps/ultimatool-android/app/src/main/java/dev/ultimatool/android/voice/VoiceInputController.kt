@@ -14,64 +14,85 @@ import java.util.Locale
 data class VoiceInputState(
     val listening: Boolean = false,
     val partialText: String = "",
+    val rmsLevel: Float = 0f, // normalized 0f..1f for Telegram-style mic ripple animation
     val error: String? = null
 )
 
 /**
- * Pure-Kotlin state machine for Hold-to-Speak Speech-to-Text so transition logic is
- * 100% unit-testable on JVM without an Android device.
+ * Pure-Kotlin state machine for Hold-to-Speak Speech-to-Text (`journal#3173`):
+ * streams partial transcripts live into the composer input field, tracks normalized
+ * RMS amplitude for Telegram-style button ripples, and commits final text on release.
  */
 class VoiceStateMachine(
+    private val onLiveText: (String) -> Unit = {},
     private val onCommitText: (String) -> Unit
 ) {
     private val _state = MutableStateFlow(VoiceInputState())
     val state: StateFlow<VoiceInputState> = _state.asStateFlow()
 
     fun onStartListening() {
-        _state.value = VoiceInputState(listening = true, partialText = "", error = null)
+        _state.value = VoiceInputState(listening = true, partialText = "", rmsLevel = 0.25f, error = null)
+    }
+
+    fun onRmsChanged(rmsdB: Float) {
+        if (!_state.value.listening) return
+        // Android SpeechRecognizer rmsdB typically ranges from -2f (silence) to 10f (loud speech)
+        val normalized = ((rmsdB + 2f) / 12f).coerceIn(0.1f, 1f)
+        _state.value = _state.value.copy(rmsLevel = normalized)
     }
 
     fun onPartialResult(text: String) {
-        if (text.isNotBlank()) {
-            _state.value = _state.value.copy(partialText = text.trim(), error = null)
+        val trimmed = text.trim()
+        if (trimmed.isNotEmpty()) {
+            _state.value = _state.value.copy(partialText = trimmed, error = null)
+            onLiveText(trimmed)
         }
     }
 
     fun onFinalResult(text: String) {
         val committed = text.trim().ifEmpty { _state.value.partialText.trim() }
-        _state.value = VoiceInputState(listening = false, partialText = "", error = null)
+        _state.value = VoiceInputState(listening = false, partialText = "", rmsLevel = 0f, error = null)
         if (committed.isNotEmpty()) {
+            onLiveText(committed)
             onCommitText(committed)
         }
     }
 
     fun onReleasedWithoutFinal() {
         val fallback = _state.value.partialText.trim()
-        _state.value = _state.value.copy(listening = false)
+        _state.value = _state.value.copy(listening = false, rmsLevel = 0f)
         if (fallback.isNotEmpty()) {
-            _state.value = VoiceInputState(listening = false, partialText = "", error = null)
+            _state.value = VoiceInputState(listening = false, partialText = "", rmsLevel = 0f, error = null)
+            onLiveText(fallback)
             onCommitText(fallback)
         }
     }
 
     fun onError(message: String) {
         val fallback = _state.value.partialText.trim()
-        _state.value = VoiceInputState(listening = false, partialText = "", error = if (fallback.isEmpty()) message else null)
+        _state.value = VoiceInputState(
+            listening = false,
+            partialText = "",
+            rmsLevel = 0f,
+            error = if (fallback.isEmpty()) message else null
+        )
         if (fallback.isNotEmpty()) {
+            onLiveText(fallback)
             onCommitText(fallback)
         }
     }
 }
 
 /**
- * Wraps native Android [SpeechRecognizer] (Google STT / on-device STT) for Telegram-style
- * Hold-to-Speak voice input that transcribes directly into text and sends to the agent.
+ * Wraps native Android [SpeechRecognizer] (Google / on-device STT) for Telegram-style
+ * Hold-to-Speak voice input with live amplitude animation and live-in-input transcription.
  */
 class VoiceInputController(
     private val context: Context,
+    onLiveText: (String) -> Unit = {},
     onCommitText: (String) -> Unit
 ) {
-    val machine = VoiceStateMachine(onCommitText)
+    val machine = VoiceStateMachine(onLiveText = onLiveText, onCommitText = onCommitText)
     val state: StateFlow<VoiceInputState> = machine.state
 
     private var recognizer: SpeechRecognizer? = null
@@ -88,7 +109,9 @@ class VoiceInputController(
         sr.setRecognitionListener(object : RecognitionListener {
             override fun onReadyForSpeech(params: Bundle?) {}
             override fun onBeginningOfSpeech() {}
-            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onRmsChanged(rmsdB: Float) {
+                machine.onRmsChanged(rmsdB)
+            }
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
             override fun onError(error: Int) {

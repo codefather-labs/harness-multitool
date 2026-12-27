@@ -1,5 +1,6 @@
 package dev.ultimatool.android.agent
 
+import dev.ultimatool.android.harness.HarnessPipelineMode
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -139,7 +140,9 @@ class LocalDaemonEngine(
     suspend fun sendUserMessage(
         text: String,
         config: ProviderConfig,
-        approvalPolicy: ToolApprovalPolicy = ToolApprovalPolicy.ASK_EVERY_CALL
+        approvalPolicy: ToolApprovalPolicy = ToolApprovalPolicy.ASK_EVERY_CALL,
+        pipelineMode: HarnessPipelineMode = HarnessPipelineMode.NORMAL,
+        enabledTools: Set<String> = LinuxToolExecutor.defaultToolSpecs().map { it.name }.toSet()
     ) {
         val trimmed = text.trim()
         if (trimmed.isEmpty() || _state.value.running) return
@@ -149,12 +152,23 @@ class LocalDaemonEngine(
         _state.value = _state.value.copy(running = true, statusText = "Thinking…")
         persistCurrentSession()
 
-        val tools = LinuxToolExecutor.defaultToolSpecs()
+        val tools = LinuxToolExecutor.defaultToolSpecs().filter { spec ->
+            spec.name in enabledTools && (!pipelineMode.readOnlyToolsOnly || spec.name in setOf("read_file", "list_dir", "search_files"))
+        }
+        val effectiveSystemPrompt = buildString {
+            append(DEFAULT_SYSTEM_PROMPT)
+            if (pipelineMode != HarnessPipelineMode.NORMAL) {
+                append("\nActive Harness Mode: ").append(pipelineMode.label).append(".")
+                if (pipelineMode.readOnlyToolsOnly) {
+                    append(" Planning Pipeline is active: read-only analysis only; do not modify workspace files.")
+                }
+            }
+        }
         try {
             var step = 0
             while (step < maxToolSteps) {
                 step++
-                val response = llmClient.complete(config, DEFAULT_SYSTEM_PROMPT, history.toList(), tools)
+                val response = llmClient.complete(config, effectiveSystemPrompt, history.toList(), tools)
                 if (response.content.isNotBlank() || response.thinking.isNotBlank()) {
                     appendUiMessage(
                         UiChatMessage(

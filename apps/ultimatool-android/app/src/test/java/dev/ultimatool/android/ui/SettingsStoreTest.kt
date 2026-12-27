@@ -2,8 +2,12 @@ package dev.ultimatool.android.ui
 
 import dev.ultimatool.android.agent.ProviderKind
 import dev.ultimatool.android.agent.ToolApprovalPolicy
+import dev.ultimatool.android.harness.HarnessPipelineMode
+import dev.ultimatool.android.harness.ZeroTrustMode
+import dev.ultimatool.android.harness.ZeroTrustOnDanger
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
 import java.nio.file.Files
@@ -17,22 +21,33 @@ class SettingsStoreTest {
         val store = SettingsStore(file)
         store.update {
             it.copy(
-                providerKind = ProviderKind.ANTHROPIC,
-                baseUrl = "https://api.anthropic.com",
-                model = "claude-sonnet-4-5",
-                apiKey = "sk-ant-test",
+                providerKind = ProviderKind.AGY,
+                baseUrl = ProviderKind.AGY.defaultBaseUrl,
+                model = "gemini-4-neon-medium",
+                apiKey = "sk-test",
                 approvalPolicy = ToolApprovalPolicy.ALLOW_ALL,
+                zeroTrustMode = ZeroTrustMode.REVIEWER,
+                zeroTrustOnDanger = ZeroTrustOnDanger.DENY,
+                pipelineMode = HarnessPipelineMode.PLAN,
+                disabledHooks = setOf("docs-mirror"),
                 sttLanguage = "ru-RU",
+                voiceAutoSendOnRelease = true,
                 darkTheme = false
             )
         }
 
         val reloaded = SettingsStore(file).settings.value
-        assertEquals(ProviderKind.ANTHROPIC, reloaded.providerKind)
-        assertEquals("claude-sonnet-4-5", reloaded.model)
-        assertEquals("sk-ant-test", reloaded.apiKey)
-        assertEquals(ToolApprovalPolicy.ALLOW_ALL, reloaded.approvalPolicy)
+        assertEquals(ProviderKind.AGY, reloaded.providerKind)
+        assertTrue(reloaded.providerKind.isLinuxDelegate)
+        assertEquals("gemini-4-neon-medium", reloaded.model)
+        assertEquals(ZeroTrustMode.REVIEWER, reloaded.zeroTrustMode)
+        assertEquals(ZeroTrustOnDanger.DENY, reloaded.zeroTrustOnDanger)
+        assertEquals(ToolApprovalPolicy.ASK_EVERY_CALL, reloaded.effectiveApprovalPolicy())
+        assertEquals(HarnessPipelineMode.PLAN, reloaded.pipelineMode)
+        assertFalse(reloaded.isHookEnabled("docs-mirror"))
+        assertTrue(reloaded.isHookEnabled("workspace-sync"))
         assertEquals("ru-RU", reloaded.sttLanguage)
+        assertTrue(reloaded.voiceAutoSendOnRelease)
         assertFalse(reloaded.darkTheme)
     }
 }

@@ -10,13 +10,91 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.UUID
 
-enum class ProviderKind(val id: String, val label: String, val defaultBaseUrl: String, val defaultModel: String) {
-    OLLAMA("ollama", "Ollama (Remote / Local)", "http://192.168.0.102:11434", "qwen2.5-coder:14b"),
-    OPENAI("openai", "OpenAI / Compatible", "https://api.openai.com/v1", "gpt-4o-mini"),
-    ANTHROPIC("anthropic", "Anthropic Claude", "https://api.anthropic.com", "claude-sonnet-4-5"),
-    GEMINI("gemini", "Google Gemini API", "https://generativelanguage.googleapis.com", "gemini-2.5-flash");
+enum class ProviderKind(
+    val id: String,
+    val label: String,
+    val defaultBaseUrl: String,
+    val defaultModel: String,
+    val isLinuxDelegate: Boolean = false,
+    val cliBinary: String? = null,
+    val installCommand: String? = null,
+    val loginCommand: String? = null
+) {
+    // Direct HTTP APIs
+    OLLAMA("ollama", "Ollama", "http://192.168.0.102:11434", "qwen2.5-coder:14b"),
+    ANTHROPIC("anthropic", "Anthropic", "https://api.anthropic.com", "claude-sonnet-4-5"),
+    OPENAI("openai", "OpenAI", "https://api.openai.com/v1", "gpt-4o-mini"),
+    GEMINI("gemini", "Gemini API", "https://generativelanguage.googleapis.com", "gemini-2.5-flash"),
+    OPENROUTER("openrouter", "OpenRouter", "https://openrouter.ai/api/v1", "anthropic/claude-sonnet-4.5"),
+    DEEPSEEK("deepseek", "DeepSeek", "https://api.deepseek.com/v1", "deepseek-chat"),
+    CUSTOM_OPENAI("custom-openai", "Custom OpenAI", "http://127.0.0.1:8080/v1", "default"),
+
+    // Embedded Linux CLI Delegate Adapters (run inside embedded Linux 7.3+ kernel)
+    AGY(
+        id = "agy",
+        label = "Antigravity (agy)",
+        defaultBaseUrl = "linux://agy",
+        defaultModel = "gemini-4-neon-medium",
+        isLinuxDelegate = true,
+        cliBinary = "agy",
+        installCommand = "npm i -g @google/antigravity-cli || echo 'Install agy CLI in Linux'",
+        loginCommand = "agy auth login"
+    ),
+    CLAUDE_CODE(
+        id = "claude-code",
+        label = "Claude Code",
+        defaultBaseUrl = "linux://claude",
+        defaultModel = "claude-sonnet-4-5",
+        isLinuxDelegate = true,
+        cliBinary = "claude",
+        installCommand = "npm i -g @anthropic-ai/claude-code",
+        loginCommand = "claude login"
+    ),
+    CODEX(
+        id = "codex",
+        label = "Codex CLI",
+        defaultBaseUrl = "linux://codex",
+        defaultModel = "o4-mini",
+        isLinuxDelegate = true,
+        cliBinary = "codex",
+        installCommand = "npm i -g @openai/codex",
+        loginCommand = "codex login"
+    ),
+    OPENCODE(
+        id = "opencode",
+        label = "OpenCode",
+        defaultBaseUrl = "linux://opencode",
+        defaultModel = "default",
+        isLinuxDelegate = true,
+        cliBinary = "opencode",
+        installCommand = "npm i -g opencode-ai",
+        loginCommand = "opencode auth login"
+    ),
+    GEMINI_CLI(
+        id = "gemini-cli",
+        label = "Gemini CLI",
+        defaultBaseUrl = "linux://gemini",
+        defaultModel = "gemini-2.5-pro",
+        isLinuxDelegate = true,
+        cliBinary = "gemini",
+        installCommand = "npm i -g @google/gemini-cli",
+        loginCommand = "gemini"
+    ),
+    MULTITOOL(
+        id = "multitool",
+        label = "Multitool CLI",
+        defaultBaseUrl = "linux://multitool",
+        defaultModel = "default",
+        isLinuxDelegate = true,
+        cliBinary = "multitool",
+        installCommand = "curl -fsSL https://harness-multitool.dev/install.sh | sh",
+        loginCommand = "multitool settings"
+    );
 
     companion object {
+        val DIRECT_APIS: List<ProviderKind> = entries.filter { !it.isLinuxDelegate }
+        val LINUX_DELEGATES: List<ProviderKind> = entries.filter { it.isLinuxDelegate }
+
         fun fromId(id: String): ProviderKind =
             entries.firstOrNull { it.id.equals(id, ignoreCase = true) } ?: OLLAMA
     }
@@ -52,6 +130,22 @@ interface LlmClient {
     ): LlmResponse
 }
 
+class HybridLlmClient(
+    private val httpClient: LlmClient = HttpProviderClient(),
+    private val delegateClient: LlmClient
+) : LlmClient {
+    override suspend fun complete(
+        config: ProviderConfig,
+        systemPrompt: String,
+        messages: List<LlmMessage>,
+        tools: List<ToolSpec>
+    ): LlmResponse = if (config.kind.isLinuxDelegate) {
+        delegateClient.complete(config, systemPrompt, messages, tools)
+    } else {
+        httpClient.complete(config, systemPrompt, messages, tools)
+    }
+}
+
 class HttpProviderClient : LlmClient {
     override suspend fun complete(
         config: ProviderConfig,
@@ -61,9 +155,13 @@ class HttpProviderClient : LlmClient {
     ): LlmResponse = withContext(Dispatchers.IO) {
         when (config.kind) {
             ProviderKind.OLLAMA -> callOllama(config, systemPrompt, messages, tools)
-            ProviderKind.OPENAI -> callOpenAi(config, systemPrompt, messages, tools)
+            ProviderKind.OPENAI,
+            ProviderKind.OPENROUTER,
+            ProviderKind.DEEPSEEK,
+            ProviderKind.CUSTOM_OPENAI -> callOpenAi(config, systemPrompt, messages, tools)
             ProviderKind.ANTHROPIC -> callAnthropic(config, systemPrompt, messages, tools)
             ProviderKind.GEMINI -> callGemini(config, systemPrompt, messages, tools)
+            else -> throw IllegalStateException("${config.kind.label} is an embedded Linux CLI adapter; use HybridLlmClient.")
         }
     }
 
@@ -95,6 +193,10 @@ class HttpProviderClient : LlmClient {
         val headers = mutableMapOf("Content-Type" to "application/json")
         if (config.apiKey.isNotBlank()) {
             headers["Authorization"] = "Bearer ${config.apiKey.trim()}"
+        }
+        if (config.kind == ProviderKind.OPENROUTER) {
+            headers["HTTP-Referer"] = "https://ultimatool.dev"
+            headers["X-Title"] = "Harness Ultimatool Android"
         }
         val raw = postJson(url, headers, body.toString())
         return parseOpenAiResponse(raw)
