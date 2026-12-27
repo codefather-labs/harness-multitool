@@ -671,10 +671,11 @@ async fn spawn_slave_window(
 
 #[tauri::command]
 async fn daemon_pair_info(data_dir: Option<String>) -> Result<Value, String> {
-    let dir = resolve_data_dir(data_dir);
-    tokio::task::spawn_blocking(move || harness_desktop_bridge::daemon_pair_info(&dir))
-        .await
-        .map_err(|e| format!("join error: {e}"))?
+    let dir = data_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(harness_desktop_bridge::default_data_dir);
+    blocking(move || harness_desktop_bridge::daemon_pair_info(&dir)).await?
 }
 
 #[tauri::command]
@@ -683,12 +684,11 @@ async fn daemon_ngrok_op(
     op: String,
     authtoken: Option<String>,
 ) -> Result<Value, String> {
-    let dir = resolve_data_dir(data_dir);
-    tokio::task::spawn_blocking(move || {
-        harness_desktop_bridge::daemon_ngrok_op(&dir, &op, authtoken.as_deref())
-    })
-    .await
-    .map_err(|e| format!("join error: {e}"))?
+    let dir = data_dir
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(harness_desktop_bridge::default_data_dir);
+    blocking(move || harness_desktop_bridge::daemon_ngrok_op(&dir, &op, authtoken.as_deref())).await?
 }
 
 #[tauri::command]

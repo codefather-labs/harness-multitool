@@ -2066,6 +2066,7 @@ dependencies = [
  "harness-backend-opencode",
  "harness-core",
  "harness-daemon",
+ "harness-desktop-bridge",
  "harness-docs-mirror",
  "harness-memory-journal",
  "harness-platform-native",
