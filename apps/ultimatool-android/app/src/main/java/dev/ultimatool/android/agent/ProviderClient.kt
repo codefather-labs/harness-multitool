@@ -37,7 +37,7 @@ enum class ProviderKind(
         defaultModel = "gemini-4-neon-medium",
         isLinuxDelegate = true,
         cliBinary = "agy",
-        installCommand = "curl -fsSL https://antigravity.google/cli/install.sh | bash && export PATH=\"\$HOME/.local/bin:\$PATH\" && agy --version",
+        installCommand = "curl -fsSL --retry 3 --retry-delay 2 https://antigravity.google/cli/install.sh | bash && export PATH=\"\$HOME/.local/bin:\$PATH\" && agy --version",
         loginCommand = "export PATH=\"\$HOME/.local/bin:\$PATH\" && agy login --no-browser"
     ),
     CLAUDE_CODE(

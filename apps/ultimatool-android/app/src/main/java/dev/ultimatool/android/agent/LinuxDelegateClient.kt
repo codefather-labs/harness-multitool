@@ -111,7 +111,7 @@ class LinuxDelegateClient(
         val prompt = buildLatestPrompt(messages)
         val cmd = buildDelegateCommand(config, prompt)
         val res = linux.exec(
-            "export PATH=\"\$HOME/.local/bin:\$PATH\"; mkdir -p /workspace && cd /workspace && $cmd",
+            "export PATH=\"\$HOME/.local/bin:\$PATH\"; mkdir -p \"\$HOME/workspace\" && cd \"\$HOME/workspace\" && $cmd",
             timeoutMs = 120_000L
         )
         if (!res.isSuccess) {

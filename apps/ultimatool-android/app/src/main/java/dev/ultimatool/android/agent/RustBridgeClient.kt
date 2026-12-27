@@ -97,18 +97,19 @@ class RustBridgeClient(
             onStatus(RustBridgeStatus(state = "installing", detail = "Downloading Rust backend (aarch64)…"))
             val installCmd = """
                 set -e
-                mkdir -p "${'$'}HOME/.local/bin" /workspace
-                ARCH_URL="${'$'}(curl -fsSL https://api.github.com/repos/codefather-labs/harness-multitool/releases/latest | python3 -c 'import sys,json; assets=json.load(sys.stdin).get("assets",[]); print(next((a["browser_download_url"] for a in assets if "aarch64-unknown-linux-gnu.tar.gz" in a.get("name","") and not a.get("name","").endswith(".sha256")), ""))')"
+                mkdir -p "${'$'}HOME/.local/bin" "${'$'}HOME/workspace"
+                ARCH_URL="${'$'}(curl -fsSL --retry 3 --retry-delay 2 https://api.github.com/repos/codefather-labs/harness-multitool/releases/latest | grep -o 'https://[^"]*aarch64-unknown-linux-gnu\.tar\.gz' | grep -v '\.sha256' | head -n 1)"
                 if [ -z "${'$'}ARCH_URL" ]; then exit 2; fi
                 TMP_DIR="${'$'}(mktemp -d)"
-                curl -fsSL "${'$'}ARCH_URL" -o "${'$'}TMP_DIR/mt.tar.gz"
+                curl -fsSL --retry 3 --retry-delay 2 "${'$'}ARCH_URL" -o "${'$'}TMP_DIR/mt.tar.gz"
                 tar -xzf "${'$'}TMP_DIR/mt.tar.gz" -C "${'$'}TMP_DIR"
-                BIN="${'$'}(find "${'$'}TMP_DIR" -maxdepth 3 -type f -name multitool | head -n 1)"
+                BIN="${'$'}(find "${'$'}TMP_DIR" -maxdepth 4 -type f -name multitool | head -n 1)"
                 if [ -z "${'$'}BIN" ]; then rm -rf "${'$'}TMP_DIR"; exit 3; fi
-                install -m 0755 "${'$'}BIN" "${'$'}HOME/.local/bin/multitool"
+                cp "${'$'}BIN" "${'$'}HOME/.local/bin/multitool"
+                chmod +x "${'$'}HOME/.local/bin/multitool"
                 rm -rf "${'$'}TMP_DIR"
             """.trimIndent()
-            val instRes = linux.exec(installCmd, timeoutMs = 120_000L)
+            val instRes = linux.exec(installCmd, timeoutMs = 180_000L)
             if (!instRes.isSuccess) {
                 val err = RustBridgeStatus(
                     state = "offline",
@@ -121,12 +122,12 @@ class RustBridgeClient(
 
         onStatus(RustBridgeStatus(state = "starting", detail = "Starting Rust Ultimatool daemon…"))
         val startCmd =
-            "export PATH=\"\$HOME/.local/bin:\$PATH\"; mkdir -p ${LinuxToolExecutor.shellQuote(defaultProject)}; " +
-                "nohup multitool bridge serve --bind 127.0.0.1:40730 --project ${LinuxToolExecutor.shellQuote(defaultProject)} " +
+            "export PATH=\"\$HOME/.local/bin:\$PATH\"; mkdir -p \"\$HOME/workspace\"; " +
+                "nohup \"\$HOME/.local/bin/multitool\" bridge serve --bind 127.0.0.1:40730 --project \"\$HOME/workspace\" " +
                 ">/tmp/multitool-bridge.log 2>&1 </dev/null &"
         linux.exec(startCmd, timeoutMs = 8_000L)
 
-        repeat(12) {
+        repeat(20) {
             delay(500)
             val st = checkHealth()
             if (st.isReady) {
@@ -224,10 +225,10 @@ class RustBridgeClient(
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
-                    val id = o.optString("id", o.optString("provider", "")).trim()
+                    val id = o.optString("adapter", o.optString("id", o.optString("provider", ""))).trim()
                     if (id.isEmpty()) continue
                     val label = o.optString("label", o.optString("name", id))
-                    val signedIn = o.optBoolean("authorized", o.optBoolean("signed_in", false))
+                    val signedIn = o.optBoolean("authorized", o.optBoolean("signed_in", true))
                     val account = o.optString("account", o.optString("detail", "")).ifBlank { null }
                     val modelsArr = o.optJSONArray("models") ?: JSONArray()
                     val models = buildList {
@@ -402,6 +403,6 @@ class RustBridgeClient(
 
     companion object {
         const val DEFAULT_BRIDGE_URL = "http://127.0.0.1:40730"
-        const val DEFAULT_PROJECT = "/workspace"
+        const val DEFAULT_PROJECT = "/home/user/workspace"
     }
 }

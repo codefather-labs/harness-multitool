@@ -226,10 +226,10 @@ class MainActivity : ComponentActivity() {
                 if (updated.status == "running") {
                     lifecycleScope.launch(Dispatchers.IO) {
                         workspaceSync.restoreWorkspace()
-                        provisionBasePackages(updated.distroId)
                         if (updated.distroId == "debian") {
                             bootRustBackendInDebian()
                         }
+                        provisionBasePackages(updated.distroId)
                         refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                     }
                 } else if (updated.status == "booting") {
@@ -996,18 +996,17 @@ class MainActivity : ComponentActivity() {
             downloadNoticeFlow.value = "Installing base packages…"
             val installCmd = if (distroId == "debian") {
                 "export DEBIAN_FRONTEND=noninteractive; " +
-                    "apt-get update -qq && " +
-                    "apt-get install -y -qq --no-install-recommends " +
+                    "sudo apt-get update -qq && " +
+                    "sudo apt-get install -y -qq --no-install-recommends " +
                     "bash curl wget git ca-certificates python3 nodejs npm jq unzip >/dev/null 2>&1 || true"
             } else {
                 "apk add --no-cache bash curl wget git ca-certificates python3 jq unzip >/dev/null 2>&1 || true"
             }
             linuxBridge.exec(installCmd, timeoutMs = 180_000L)
         }
-        // Ensure ~/.local/bin (agy, user CLIs) is always in PATH
+        // Ensure ~/.local/bin (agy, multitool, user CLIs) and ~/workspace exist and are in PATH
         linuxBridge.exec(
-            "mkdir -p /etc/profile.d \"\$HOME/.local/bin\" && " +
-                "printf '%s\\n' 'export PATH=\"\$HOME/.local/bin:\$PATH\"' > /etc/profile.d/ultimatool.sh && " +
+            "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/workspace\" && " +
                 "grep -q '\\.local/bin' \"\$HOME/.bashrc\" 2>/dev/null || " +
                 "printf '%s\\n' 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> \"\$HOME/.bashrc\"",
             timeoutMs = 10_000L

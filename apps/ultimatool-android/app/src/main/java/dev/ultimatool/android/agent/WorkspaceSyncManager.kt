@@ -25,7 +25,7 @@ class WorkspaceSyncManager(
         val authOk = saveAuthConfigs()
         val wsOk = saveViaHttpOrBase64(
             archiveName = "workspace.tar.gz",
-            tarCommand = "mkdir -p /workspace && tar -czf - -C /workspace . 2>/dev/null",
+            tarCommand = "mkdir -p \"\$HOME/workspace\" && tar -czf - -C \"\$HOME/workspace\" . 2>/dev/null",
             fallbackFile = hostArchiveFile,
             timeoutMs = 30_000L
         )
@@ -38,7 +38,7 @@ class WorkspaceSyncManager(
         val binOk = restoreHomeBinaries()
         val wsOk = restoreViaHttpOrBase64(
             archiveName = "workspace.tar.gz",
-            extractCommand = "mkdir -p /workspace && tar -xzf - -C /workspace 2>/dev/null || true",
+            extractCommand = "mkdir -p \"\$HOME/workspace\" && tar -xzf - -C \"\$HOME/workspace\" 2>/dev/null || true",
             fallbackFile = hostArchiveFile,
             timeoutMs = 30_000L
         )
@@ -150,7 +150,7 @@ class WorkspaceSyncManager(
         }
         if (!fallbackFile.isFile || fallbackFile.length() == 0L) {
             if (archiveName == "workspace.tar.gz") {
-                linux.exec("mkdir -p /workspace", timeoutMs = 10_000L)
+                linux.exec("mkdir -p \"\$HOME/workspace\"", timeoutMs = 10_000L)
             }
             return false
         }
