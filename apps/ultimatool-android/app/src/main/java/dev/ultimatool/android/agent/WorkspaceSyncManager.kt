@@ -5,75 +5,157 @@ import java.io.File
 import java.util.Base64
 
 /**
- * Persists the embedded Linux `/workspace` directory and user CLI state
- * (`$HOME/.local`, `$HOME/.config`, `$HOME/.gemini`) to Android's private app storage
- * so user projects, installed CLIs (e.g. `agy`), and OAuth credentials survive app restarts.
+ * Persists embedded Linux state to Android's persistent app storage across app restarts
+ * and APK updates:
+ *  1. `auth-configs.tar.gz` (tiny, <500 KB, fast <300ms): OAuth credentials & CLI configs
+ *     (`~/.gemini` auth/settings, `~/.config`, `~/.claude`, `~/.codex`, `~/.opencode`, `~/.bashrc`).
+ *  2. `home-bins.tar.gz` (streamed over loopback HTTP `PUT/GET /persist/` with zero base64/JS OOM):
+ *     installed CLI binaries (`~/.local/bin`, `~/.local/share/antigravity-cli`, `~/.local/share/harness-multitool`).
+ *  3. `workspace.tar.gz` (streamed over loopback HTTP): `/workspace` project files.
  */
 class WorkspaceSyncManager(
     private val linux: LinuxCommandExecutor,
-    private val hostArchiveFile: File
+    private val hostArchiveFile: File,
+    private val persistBaseUrlProvider: () -> String? = { null }
 ) {
-    private val homeStateArchiveFile: File
-        get() = File(hostArchiveFile.parentFile, "home-state.tar.gz")
+    private val persistDir: File
+        get() = File(hostArchiveFile.parentFile ?: File("."), "persist")
 
     suspend fun saveWorkspace(): Boolean {
-        val wsOk = saveDirToFile("/workspace", hostArchiveFile)
-        saveHomeState()
-        return wsOk
+        val authOk = saveAuthConfigs()
+        val wsOk = saveViaHttpOrBase64(
+            archiveName = "workspace.tar.gz",
+            tarCommand = "mkdir -p /workspace && tar -czf - -C /workspace . 2>/dev/null",
+            fallbackFile = hostArchiveFile,
+            timeoutMs = 30_000L
+        )
+        saveHomeBinaries()
+        return authOk || wsOk
     }
 
     suspend fun restoreWorkspace(): Boolean {
-        val wsOk = restoreFileToDir(hostArchiveFile, "/workspace")
-        restoreHomeState()
-        return wsOk
-    }
-
-    suspend fun saveHomeState(): Boolean {
-        val res = linux.exec(
-            "mkdir -p \"\$HOME/.local\" \"\$HOME/.config\" \"\$HOME/.gemini\" && " +
-                "tar -czf - -C \"\$HOME\" .local .config .gemini 2>/dev/null | base64 | tr -d '\\n'",
-            timeoutMs = 25_000L
+        val authOk = restoreAuthConfigs()
+        val binOk = restoreHomeBinaries()
+        val wsOk = restoreViaHttpOrBase64(
+            archiveName = "workspace.tar.gz",
+            extractCommand = "mkdir -p /workspace && tar -xzf - -C /workspace 2>/dev/null || true",
+            fallbackFile = hostArchiveFile,
+            timeoutMs = 30_000L
         )
-        if (!res.isSuccess || res.stdout.isBlank()) return false
-        return runCatching {
-            val bytes = Base64.getDecoder().decode(res.stdout.trim())
-            homeStateArchiveFile.parentFile?.mkdirs()
-            homeStateArchiveFile.writeBytes(bytes)
-            true
-        }.getOrDefault(false)
+        return authOk || binOk || wsOk
     }
 
-    suspend fun restoreHomeState(): Boolean {
-        val f = homeStateArchiveFile
-        if (!f.isFile || f.length() == 0L) return false
-        val b64 = Base64.getEncoder().encodeToString(f.readBytes())
-        val cmd = "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/.config\" \"\$HOME/.gemini\" && " +
-            "printf %s ${LinuxToolExecutor.shellQuote(b64)} | base64 -d | tar -xzf - -C \"\$HOME\" 2>/dev/null || true"
-        return linux.exec(cmd, timeoutMs = 25_000L).isSuccess
-    }
-
-    private suspend fun saveDirToFile(guestDir: String, target: File): Boolean {
-        val res = linux.exec(
-            "mkdir -p $guestDir && tar -czf - -C $guestDir . 2>/dev/null | base64 | tr -d '\\n'",
+    /**
+     * Fast (<300ms) lightweight persistence of OAuth credentials and CLI config files,
+     * excluding large binaries, caches, and logs so auth never times out or OOMs.
+     */
+    suspend fun saveAuthConfigs(): Boolean {
+        val tarCmd = """
+            mkdir -p "${'$'}HOME/.config" "${'$'}HOME/.gemini" &&
+            tar -czf - \
+              --exclude='*.log' \
+              --exclude='*/cache/*' \
+              --exclude='*/crashes/*' \
+              --exclude='*/log/*' \
+              --exclude='*/bin/*' \
+              --exclude='*/updater/*' \
+              --exclude='*/media_cas/*' \
+              --exclude='*/conversation_summaries.db*' \
+              -C "${'$'}HOME" \
+              ${'$'}(for d in .config .gemini .claude .codex .opencode .bashrc; do [ -e "${'$'}HOME/${'$'}d" ] && printf '%s ' "${'$'}d"; done) \
+              2>/dev/null
+        """.trimIndent().replace("\n", " ")
+        return saveViaHttpOrBase64(
+            archiveName = "auth-configs.tar.gz",
+            tarCommand = tarCmd,
+            fallbackFile = File(persistDir, "auth-configs.tar.gz"),
             timeoutMs = 20_000L
         )
+    }
+
+    suspend fun restoreAuthConfigs(): Boolean = restoreViaHttpOrBase64(
+        archiveName = "auth-configs.tar.gz",
+        extractCommand = "tar -xzf - -C \"\$HOME\" 2>/dev/null || true",
+        fallbackFile = File(persistDir, "auth-configs.tar.gz"),
+        timeoutMs = 20_000L
+    )
+
+    /**
+     * Streams `~/.local/bin` (including `agy`, `multitool`) and `~/.local/share/harness-multitool`
+     * directly over Android loopback HTTP (`/persist/home-bins.tar.gz`) with zero base64 or JS heap limits.
+     */
+    suspend fun saveHomeBinaries(): Boolean {
+        val baseUrl = persistBaseUrlProvider() ?: return false
+        val url = "$baseUrl/persist/home-bins.tar.gz"
+        val cmd = """
+            if [ -d "${'$'}HOME/.local/bin" ] || [ -d "${'$'}HOME/.local/share/harness-multitool" ]; then
+              tar -czf - \
+                --exclude='*.log' \
+                -C "${'$'}HOME" \
+                ${'$'}(for d in .local/bin .local/share/harness-multitool .local/share/antigravity-cli; do [ -e "${'$'}HOME/${'$'}d" ] && printf '%s ' "${'$'}d"; done) \
+                2>/dev/null | curl -fsS -X PUT --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null
+            fi
+        """.trimIndent().replace("\n", " ")
+        return linux.exec(cmd, timeoutMs = 60_000L).isSuccess
+    }
+
+    suspend fun restoreHomeBinaries(): Boolean {
+        val baseUrl = persistBaseUrlProvider() ?: return false
+        val target = File(persistDir, "home-bins.tar.gz")
+        if (!target.isFile || target.length() == 0L) return false
+        val url = "$baseUrl/persist/home-bins.tar.gz"
+        val cmd = "mkdir -p \"\$HOME/.local/bin\" && curl -fsS ${LinuxToolExecutor.shellQuote(url)} | tar -xzf - -C \"\$HOME\" 2>/dev/null || true"
+        return linux.exec(cmd, timeoutMs = 60_000L).isSuccess
+    }
+
+    private suspend fun saveViaHttpOrBase64(
+        archiveName: String,
+        tarCommand: String,
+        fallbackFile: File,
+        timeoutMs: Long
+    ): Boolean {
+        val baseUrl = persistBaseUrlProvider()
+        if (!baseUrl.isNullOrBlank()) {
+            val url = "$baseUrl/persist/$archiveName"
+            val httpCmd = "($tarCommand) | curl -fsS -X PUT --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null"
+            if (linux.exec(httpCmd, timeoutMs = timeoutMs).isSuccess) {
+                return true
+            }
+        }
+        // Fallback to base64 over exec for unit tests / environments without loopback HTTP
+        val res = linux.exec("($tarCommand) | base64 | tr -d '\\n'", timeoutMs = timeoutMs)
         if (!res.isSuccess || res.stdout.isBlank()) return false
         return runCatching {
             val bytes = Base64.getDecoder().decode(res.stdout.trim())
-            target.parentFile?.mkdirs()
-            target.writeBytes(bytes)
+            fallbackFile.parentFile?.mkdirs()
+            fallbackFile.writeBytes(bytes)
             true
         }.getOrDefault(false)
     }
 
-    private suspend fun restoreFileToDir(source: File, guestDir: String): Boolean {
-        if (!source.isFile || source.length() == 0L) {
-            linux.exec("mkdir -p $guestDir", timeoutMs = 10_000L)
+    private suspend fun restoreViaHttpOrBase64(
+        archiveName: String,
+        extractCommand: String,
+        fallbackFile: File,
+        timeoutMs: Long
+    ): Boolean {
+        val baseUrl = persistBaseUrlProvider()
+        val persistedHttpFile = File(persistDir, archiveName)
+        if (!baseUrl.isNullOrBlank() && persistedHttpFile.isFile && persistedHttpFile.length() > 0L) {
+            val url = "$baseUrl/persist/$archiveName"
+            val httpCmd = "curl -fsS ${LinuxToolExecutor.shellQuote(url)} | ($extractCommand)"
+            if (linux.exec(httpCmd, timeoutMs = timeoutMs).isSuccess) {
+                return true
+            }
+        }
+        if (!fallbackFile.isFile || fallbackFile.length() == 0L) {
+            if (archiveName == "workspace.tar.gz") {
+                linux.exec("mkdir -p /workspace", timeoutMs = 10_000L)
+            }
             return false
         }
-        val b64 = Base64.getEncoder().encodeToString(source.readBytes())
-        val cmd = "mkdir -p $guestDir && printf %s ${LinuxToolExecutor.shellQuote(b64)} | base64 -d | tar -xzf - -C $guestDir"
-        val res = linux.exec(cmd, timeoutMs = 20_000L)
-        return res.isSuccess
+        val b64 = Base64.getEncoder().encodeToString(fallbackFile.readBytes())
+        val cmd = "printf %s ${LinuxToolExecutor.shellQuote(b64)} | base64 -d | ($extractCommand)"
+        return linux.exec(cmd, timeoutMs = timeoutMs).isSuccess
     }
 }

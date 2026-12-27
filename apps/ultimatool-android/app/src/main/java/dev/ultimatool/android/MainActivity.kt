@@ -238,7 +238,11 @@ class MainActivity : ComponentActivity() {
             },
             onOpenUrlRequested = { url -> openExternalUrl(url) }
         )
-        workspaceSync = WorkspaceSyncManager(linuxBridge, File(filesDir, "workspace.tar.gz"))
+        workspaceSync = WorkspaceSyncManager(
+            linux = linuxBridge,
+            hostArchiveFile = File(filesDir, "workspace.tar.gz"),
+            persistBaseUrlProvider = { distroServer.baseUrl() }
+        )
         delegateClient = LinuxDelegateClient(linuxBridge)
         rustBridge = RustBridgeClient(linuxBridge)
         localEngine = LocalDaemonEngine(

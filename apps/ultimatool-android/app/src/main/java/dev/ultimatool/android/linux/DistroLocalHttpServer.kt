@@ -20,6 +20,7 @@ import kotlin.concurrent.thread
 
 class DistroLocalHttpServer(
     distrosDir: File,
+    private val persistDir: File = File(distrosDir.parentFile ?: distrosDir, "persist"),
     private val callbackEmitter: (String, String) -> Unit = { label, text ->
         DebugCallbackClient.emitAsync(label, text)
     }
@@ -40,6 +41,18 @@ class DistroLocalHttpServer(
     fun baseUrl(): String = "http://127.0.0.1:$port"
 
     fun distroUrl(fileName: String): String = "${baseUrl()}/distros/$fileName"
+
+    fun persistUrl(name: String): String = "${baseUrl()}/persist/$name"
+
+    fun persistFile(name: String): File = File(persistDir, sanitizePersistName(name))
+
+    private fun sanitizePersistName(raw: String): String {
+        val leaf = raw.replace('\\', '/').substringAfterLast('/').trim()
+        require(leaf.isNotEmpty() && leaf.all { it.isLetterOrDigit() || it in "._-" }) {
+            "Invalid persist name: $raw"
+        }
+        return leaf
+    }
 
     fun start(): Int {
         if (running.get() && serverSocket != null) return port
@@ -128,6 +141,12 @@ class DistroLocalHttpServer(
                 return
             }
 
+            if (path.startsWith("/persist/")) {
+                handlePersist(method, path.removePrefix("/persist/"), headers, rawIn, out)
+                socket.close()
+                return
+            }
+
             val fileName = if (path.startsWith("/distros/")) path.removePrefix("/distros/") else ""
             val slice = handler.handle(fileName, method, headers["range"])
             if (slice == null) {
@@ -163,6 +182,112 @@ class DistroLocalHttpServer(
             try {
                 socket.close()
             } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun handlePersist(
+        method: String,
+        rawName: String,
+        headers: Map<String, String>,
+        rawIn: BufferedInputStream,
+        out: BufferedOutputStream
+    ) {
+        val safeName = runCatching { sanitizePersistName(rawName) }.getOrNull()
+        if (safeName == null) {
+            val resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            out.write(resp.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+            return
+        }
+        persistDir.mkdirs()
+        val target = File(persistDir, safeName)
+        when (method.uppercase()) {
+            "PUT", "POST" -> {
+                val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
+                val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
+                val tmp = File(persistDir, "$safeName.tmp")
+                try {
+                    tmp.outputStream().use { fos ->
+                        if (isChunked) {
+                            while (true) {
+                                val sizeLine = readHttpLine(rawIn)?.trim()?.substringBefore(';') ?: break
+                                val chunkSize = sizeLine.toIntOrNull(16) ?: break
+                                if (chunkSize <= 0) {
+                                    readHttpLine(rawIn) // trailing CRLF
+                                    break
+                                }
+                                var remaining = chunkSize
+                                val buf = ByteArray(32 * 1024)
+                                while (remaining > 0) {
+                                    val n = rawIn.read(buf, 0, minOf(buf.size, remaining))
+                                    if (n <= 0) break
+                                    fos.write(buf, 0, n)
+                                    remaining -= n
+                                }
+                                readHttpLine(rawIn) // chunk CRLF
+                            }
+                        } else if (contentLength >= 0L) {
+                            var remaining = contentLength
+                            val buf = ByteArray(32 * 1024)
+                            while (remaining > 0L) {
+                                val n = rawIn.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
+                                if (n <= 0) break
+                                fos.write(buf, 0, n)
+                                remaining -= n
+                            }
+                        } else {
+                            val buf = ByteArray(32 * 1024)
+                            while (true) {
+                                val n = rawIn.read(buf)
+                                if (n <= 0) break
+                                fos.write(buf, 0, n)
+                            }
+                        }
+                    }
+                    if (tmp.length() > 0L) {
+                        if (target.exists()) target.delete()
+                        tmp.renameTo(target)
+                    } else {
+                        tmp.delete()
+                    }
+                    val body = """{"ok":true,"bytes":${target.length()}}""".toByteArray(Charsets.UTF_8)
+                    val header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
+                    out.write(header.toByteArray(Charsets.ISO_8859_1))
+                    out.write(body)
+                    out.flush()
+                } catch (_: Throwable) {
+                    tmp.delete()
+                    val resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                    out.flush()
+                }
+            }
+            "GET", "HEAD" -> {
+                if (!target.isFile || target.length() == 0L) {
+                    val resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                    out.flush()
+                    return
+                }
+                val header = "HTTP/1.1 200 OK\r\nContent-Type: application/gzip\r\nContent-Length: ${target.length()}\r\nConnection: close\r\n\r\n"
+                out.write(header.toByteArray(Charsets.ISO_8859_1))
+                if (method.equals("GET", ignoreCase = true)) {
+                    target.inputStream().use { fis ->
+                        val buf = ByteArray(32 * 1024)
+                        while (true) {
+                            val n = fis.read(buf)
+                            if (n <= 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
+                }
+                out.flush()
+            }
+            else -> {
+                val resp = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                out.flush()
             }
         }
     }
