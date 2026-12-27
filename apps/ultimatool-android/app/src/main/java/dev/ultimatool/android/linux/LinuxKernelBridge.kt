@@ -186,6 +186,12 @@ class LinuxKernelBridgeCore(
         dispatcher.evaluateJs("window.ultimatoolLinux && window.ultimatoolLinux.sendInput($escaped);")
     }
 
+    fun setDistroId(distroId: String) {
+        val updated = state.copy(distroId = distroId)
+        state = updated
+        onStateUpdated(updated)
+    }
+
     fun bootDistro(distroId: String, distroUrl: String?, distroName: String) {
         val updated = state.copy(distroId = distroId)
         state = updated

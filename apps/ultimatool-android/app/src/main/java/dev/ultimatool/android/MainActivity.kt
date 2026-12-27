@@ -132,6 +132,8 @@ class MainActivity : ComponentActivity() {
     private val chatDraftFlow = MutableStateFlow("")
     private val mobileClientId = "android-${Build.MODEL.replace(" ", "_")}"
     private val daemonEventSeqs = ConcurrentHashMap<String, Long>()
+    private var lastProvisionedDistro: String? = null
+    private var initialDebianAutoTriggered = false
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -195,7 +197,10 @@ class MainActivity : ComponentActivity() {
                 if (updated.status == "running") {
                     lifecycleScope.launch(Dispatchers.IO) {
                         workspaceSync.restoreWorkspace()
+                        provisionBasePackages(updated.distroId)
                     }
+                } else if (updated.status == "booting") {
+                    lastProvisionedDistro = null
                 }
             },
             onOpenUrlRequested = { url -> openExternalUrl(url) }
@@ -288,12 +293,23 @@ class MainActivity : ComponentActivity() {
                     url?.let { linuxBridge.onWebViewReady(it) }
                 }
             }
-            val alpineUrl = Uri.encode(distroServer.distroUrl("alpine.erofs"))
+            val debianFile = File(distrosDir, DistroCatalog.DEBIAN.fileName ?: "debian.erofs")
+            val bootDebianDirectly = settingsStore.settings.value.distroId == "debian" &&
+                debianFile.isFile && debianFile.length() > 1_000_000L
+            val initialDistroId = if (bootDebianDirectly) "debian" else "alpine"
+            val initialDistroFile = if (bootDebianDirectly) debianFile.name else "alpine.erofs"
+            val initialDistroName = if (bootDebianDirectly) "Debian 13 (glibc)" else "Alpine 3.24"
+            linuxBridge.setDistroId(initialDistroId)
+            val distroUrl = Uri.encode(distroServer.distroUrl(initialDistroFile))
             val netBase = Uri.encode(distroServer.baseUrl())
             loadUrl(
                 "https://appassets.androidplatform.net/assets/web-runtime/index.html" +
-                    "?distro=$alpineUrl&distroName=Alpine%203.24&netBase=$netBase"
+                    "?distro=$distroUrl&distroName=${Uri.encode(initialDistroName)}&netBase=$netBase"
             )
+            if (settingsStore.settings.value.distroId == "debian" && !bootDebianDirectly && !initialDebianAutoTriggered) {
+                initialDebianAutoTriggered = true
+                bootDebianWithDownload()
+            }
         }
         webViewRef = permanentWebView
 
@@ -538,7 +554,7 @@ class MainActivity : ComponentActivity() {
                                         onScanQr = { startQrScan() },
                                         onRunInTerminal = { cmd ->
                                             activeTab = AppTab.TERMINAL
-                                            linuxBridge.sendTerminalInput("$cmd\r")
+                                            runCommandInTerminalEnsuringDistro(cmd)
                                         },
                                         onUpdate = { transform -> settingsStore.update(transform) }
                                     )
@@ -824,6 +840,66 @@ class MainActivity : ComponentActivity() {
                     build = health.build,
                     error = sessionsRes.exceptionOrNull()?.message
                 )
+            }
+        }
+    }
+
+    private suspend fun provisionBasePackages(distroId: String) {
+        if (lastProvisionedDistro == distroId) return
+        lastProvisionedDistro = distroId
+        val checkCmd = if (distroId == "debian") {
+            "command -v bash >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && " +
+                "command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && " +
+                "command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1"
+        } else {
+            "command -v bash >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && " +
+                "command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1"
+        }
+        val alreadyReady = linuxBridge.exec(checkCmd, timeoutMs = 8_000L).isSuccess
+        if (!alreadyReady) {
+            downloadNoticeFlow.value = "Installing base packages…"
+            val installCmd = if (distroId == "debian") {
+                "export DEBIAN_FRONTEND=noninteractive; " +
+                    "apt-get update -qq && " +
+                    "apt-get install -y -qq --no-install-recommends " +
+                    "bash curl wget git ca-certificates python3 nodejs npm jq unzip >/dev/null 2>&1 || true"
+            } else {
+                "apk add --no-cache bash curl wget git ca-certificates python3 jq unzip >/dev/null 2>&1 || true"
+            }
+            linuxBridge.exec(installCmd, timeoutMs = 180_000L)
+        }
+        // Ensure ~/.local/bin (agy, user CLIs) is always in PATH
+        linuxBridge.exec(
+            "mkdir -p /etc/profile.d \"\$HOME/.local/bin\" && " +
+                "printf '%s\\n' 'export PATH=\"\$HOME/.local/bin:\$PATH\"' > /etc/profile.d/ultimatool.sh && " +
+                "grep -q '\\.local/bin' \"\$HOME/.bashrc\" 2>/dev/null || " +
+                "printf '%s\\n' 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> \"\$HOME/.bashrc\"",
+            timeoutMs = 10_000L
+        )
+        downloadNoticeFlow.value = null
+    }
+
+    private fun runCommandInTerminalEnsuringDistro(cmd: String) {
+        val needsGlibc = cmd.contains("antigravity.google") ||
+            cmd.contains("agy ") ||
+            cmd.contains("npm ") ||
+            cmd.contains("claude") ||
+            cmd.contains("codex")
+        if (!needsGlibc || linuxStateFlow.value.distroId == "debian") {
+            linuxBridge.sendTerminalInput("$cmd\r")
+            return
+        }
+        // Automatically switch to Debian 13 (glibc) before running glibc-only CLIs like agy
+        lifecycleScope.launch(Dispatchers.IO) {
+            bootDebianWithDownload()
+            repeat(90) {
+                delay(1_000)
+                val st = linuxStateFlow.value
+                if (st.distroId == "debian" && st.status == "running") {
+                    provisionBasePackages("debian")
+                    linuxBridge.sendTerminalInput("$cmd\r")
+                    return@launch
+                }
             }
         }
     }

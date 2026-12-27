@@ -43,7 +43,7 @@ data class AppSettings(
     val voiceAutoSendOnRelease: Boolean = false,
     // WORKSPACE: Profiles, Theme, Behaviour, Protocols, Journal, Chats, Games, Pipelines, Team
     val profileName: String = "default",
-    val distroId: String = "alpine",
+    val distroId: String = "debian",
     val promptLoad: String = "medium",
     val pipelineMode: HarnessPipelineMode = HarnessPipelineMode.NORMAL,
     val activeProtocol: String = "none",
@@ -116,7 +116,7 @@ class SettingsStore(
                 sttLanguage = obj.optString("sttLanguage", "auto"),
                 voiceAutoSendOnRelease = obj.optBoolean("voiceAutoSendOnRelease", false),
                 profileName = obj.optString("profileName", "default"),
-                distroId = obj.optString("distroId", "alpine"),
+                distroId = obj.optString("distroId", "debian"),
                 promptLoad = obj.optString("promptLoad", "medium").ifBlank { "medium" },
                 pipelineMode = HarnessPipelineMode.fromId(obj.optString("pipelineMode", "normal")),
                 activeProtocol = obj.optString("activeProtocol", "none"),

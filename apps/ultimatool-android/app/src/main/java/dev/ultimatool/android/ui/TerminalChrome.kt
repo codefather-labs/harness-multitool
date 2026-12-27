@@ -83,24 +83,24 @@ fun TerminalTopBar(
             verticalAlignment = Alignment.CenterVertically
         ) {
             FilterChip(
-                selected = distroId == "alpine",
-                onClick = onBootAlpine,
-                label = { Text("Alpine 3.24", fontSize = 11.5.sp) }
-            )
-            FilterChip(
                 selected = distroId == "debian",
                 onClick = onBootDebian,
                 label = { Text("Debian 13", fontSize = 11.5.sp) }
             )
             FilterChip(
+                selected = distroId == "alpine",
+                onClick = onBootAlpine,
+                label = { Text("Alpine 3.24", fontSize = 11.5.sp) }
+            )
+            FilterChip(
                 selected = false,
                 onClick = onInstallDevTools,
-                label = { Text("+git/py/curl", fontSize = 11.5.sp) }
+                label = { Text("+Base Pkgs", fontSize = 11.5.sp) }
             )
             FilterChip(
                 selected = false,
                 onClick = onSaveWorkspace,
-                label = { Text("Save /workspace", fontSize = 11.5.sp) }
+                label = { Text("Save", fontSize = 11.5.sp) }
             )
         }
     }
