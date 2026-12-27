@@ -5,12 +5,15 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -18,6 +21,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
@@ -38,6 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ultimatool.android.daemon.DaemonTarget
@@ -48,6 +53,9 @@ fun DaemonsScreen(
     daemons: List<DaemonTarget>,
     activeDaemonId: String,
     linuxStatus: String,
+    darkTheme: Boolean,
+    showDotGrid: Boolean,
+    onOpenDrawer: () -> Unit,
     onAddRemote: (name: String, url: String, token: String) -> Unit,
     onRefreshRemote: (DaemonTarget) -> Unit,
     onRemoveRemote: (String) -> Unit,
@@ -60,30 +68,60 @@ fun DaemonsScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .padding(16.dp)
+            .engineeringDotGrid(darkTheme = darkTheme, enabled = showDotGrid)
     ) {
+        // Slim Ultimatool v2 top bar with hamburger + single-line "+ Add PC" button
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+                .border(0.5.dp, MaterialTheme.colorScheme.outline)
+                .padding(horizontal = 8.dp, vertical = 8.dp),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text("Multi-Daemon Hub", fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
-                Text(
-                    "Local embedded Linux + unlimited remote PCs",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                IconButton(onClick = onOpenDrawer, modifier = Modifier.size(36.dp)) {
+                    Icon(Icons.Default.Menu, contentDescription = "Open Sidebar")
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        "Multi-Daemon Hub",
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        "Local Linux + remote PCs",
+                        fontSize = 11.sp,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
             }
-            Button(onClick = { showAddDialog = true }) {
-                Icon(Icons.Default.Add, contentDescription = null)
-                Text(" Add PC", fontSize = 13.sp)
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { showAddDialog = true },
+                shape = RoundedCornerShape(10.dp),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
+            ) {
+                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("Add PC", fontSize = 12.5.sp, maxLines = 1, softWrap = false)
             }
         }
 
-        Spacer(Modifier.height(12.dp))
-
-        LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
             items(daemons, key = { it.id }) { daemon ->
                 val isSelected = daemon.id == activeDaemonId
                 Column(
@@ -105,7 +143,7 @@ fun DaemonsScreen(
                     ) {
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
                             modifier = Modifier
                                 .weight(1f)
                                 .clickable { if (daemon.isLocal) onSelectLocal() else onRefreshRemote(daemon) }
@@ -115,13 +153,21 @@ fun DaemonsScreen(
                                 contentDescription = null,
                                 tint = if (daemon.connected) UltimatoolColors.EmeraldOk else MaterialTheme.colorScheme.onSurfaceVariant
                             )
-                            Column {
-                                Text(daemon.name, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    daemon.name,
+                                    fontWeight = FontWeight.SemiBold,
+                                    fontSize = 14.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
                                 Text(
                                     if (daemon.isLocal) "Embedded Linux 7.3+ ($linuxStatus)" else daemon.baseUrl,
                                     fontSize = 11.5.sp,
                                     fontFamily = FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                         }
@@ -135,8 +181,11 @@ fun DaemonsScreen(
                                 }
                             }
                         } else {
-                            TextButton(onClick = onSelectLocal) {
-                                Text("Open Chat")
+                            TextButton(
+                                onClick = onSelectLocal,
+                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                            ) {
+                                Text("Open Chat", maxLines = 1, softWrap = false)
                             }
                         }
                     }
@@ -168,18 +217,24 @@ fun DaemonsScreen(
                                     Text(
                                         agent.nick ?: agent.title,
                                         fontSize = 13.sp,
-                                        fontWeight = FontWeight.Medium
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Text(
                                         listOfNotNull(agent.adapter, agent.model).joinToString(" · "),
                                         fontSize = 11.sp,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 }
                                 Text(
                                     if (agent.running) "● running" else "idle",
                                     fontSize = 11.sp,
-                                    color = if (agent.running) UltimatoolColors.EmeraldOk else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (agent.running) UltimatoolColors.EmeraldOk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false
                                 )
                             }
                         }
@@ -227,7 +282,7 @@ fun DaemonsScreen(
                             showAddDialog = false
                         }
                     }
-                ) { Text("Save & Connect") }
+                ) { Text("Save & Connect", maxLines = 1, softWrap = false) }
             },
             dismissButton = {
                 TextButton(onClick = { showAddDialog = false }) { Text("Cancel") }

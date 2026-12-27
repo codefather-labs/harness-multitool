@@ -96,6 +96,8 @@ class VoiceInputController(
     val state: StateFlow<VoiceInputState> = machine.state
 
     private var recognizer: SpeechRecognizer? = null
+    private var readyForSpeech: Boolean = false
+    private var pressStartMs: Long = 0L
 
     fun isAvailable(): Boolean = SpeechRecognizer.isRecognitionAvailable(context)
 
@@ -105,9 +107,13 @@ class VoiceInputController(
             return
         }
         destroyRecognizer()
+        readyForSpeech = false
+        pressStartMs = System.currentTimeMillis()
         val sr = SpeechRecognizer.createSpeechRecognizer(context)
         sr.setRecognitionListener(object : RecognitionListener {
-            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onReadyForSpeech(params: Bundle?) {
+                readyForSpeech = true
+            }
             override fun onBeginningOfSpeech() {}
             override fun onRmsChanged(rmsdB: Float) {
                 machine.onRmsChanged(rmsdB)
@@ -115,8 +121,10 @@ class VoiceInputController(
             override fun onBufferReceived(buffer: ByteArray?) {}
             override fun onEndOfSpeech() {}
             override fun onError(error: Int) {
+                val heldMs = System.currentTimeMillis() - pressStartMs
                 val msg = when (error) {
-                    SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected"
+                    SpeechRecognizer.ERROR_NO_MATCH -> "No speech detected — hold mic while speaking"
+                    SpeechRecognizer.ERROR_CLIENT -> if (heldMs < 400L) "Hold mic button while speaking" else "Speech recognizer cancelled"
                     SpeechRecognizer.ERROR_AUDIO -> "Audio recording error"
                     SpeechRecognizer.ERROR_NETWORK, SpeechRecognizer.ERROR_NETWORK_TIMEOUT -> "STT network error"
                     SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS -> "Microphone permission required"
@@ -154,6 +162,12 @@ class VoiceInputController(
     }
 
     fun releaseHoldToSpeak() {
+        val heldMs = System.currentTimeMillis() - pressStartMs
+        if (!readyForSpeech && heldMs < 350L) {
+            runCatching { recognizer?.cancel() }
+            machine.onError("Hold mic button while speaking")
+            return
+        }
         runCatching { recognizer?.stopListening() }
     }
 

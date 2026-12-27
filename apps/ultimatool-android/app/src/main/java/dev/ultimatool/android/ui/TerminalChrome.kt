@@ -42,7 +42,6 @@ fun TerminalTopBar(
     onBootAlpine: () -> Unit,
     onBootDebian: () -> Unit,
     onInstallDevTools: () -> Unit,
-    onInstallMultitool: () -> Unit,
     onSaveWorkspace: () -> Unit
 ) {
     Column(
@@ -90,12 +89,7 @@ fun TerminalTopBar(
             FilterChip(
                 selected = false,
                 onClick = onInstallDevTools,
-                label = { Text("+DevTools", fontSize = 11.5.sp) }
-            )
-            FilterChip(
-                selected = false,
-                onClick = onInstallMultitool,
-                label = { Text("+Multitool", fontSize = 11.5.sp) }
+                label = { Text("+git/py/curl", fontSize = 11.5.sp) }
             )
             FilterChip(
                 selected = false,

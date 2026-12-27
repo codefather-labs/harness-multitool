@@ -14,7 +14,7 @@ class LinuxDelegateClientTest {
             ProviderConfig(ProviderKind.AGY, model = "gemini-4-neon-medium"),
             "check kernel"
         )
-        assertTrue(agyCmd.contains("agy -p 'check kernel' --model 'gemini-4-neon-medium'"))
+        assertTrue(agyCmd.contains("agy -p 'check kernel' --output-format json --model 'gemini-4-neon-medium'"))
 
         val claudeCmd = LinuxDelegateClient.buildDelegateCommand(
             ProviderConfig(ProviderKind.CLAUDE_CODE, apiKey = "sk-ant", model = "claude-sonnet-4-5"),
@@ -39,12 +39,6 @@ class LinuxDelegateClientTest {
             "status"
         )
         assertTrue(openCodeCmd.contains("opencode run 'status'"))
-
-        val multitoolCmd = LinuxDelegateClient.buildDelegateCommand(
-            ProviderConfig(ProviderKind.MULTITOOL),
-            "hello"
-        )
-        assertTrue(multitoolCmd.contains("multitool run 'hello'"))
     }
 
     @Test
@@ -64,6 +58,9 @@ class LinuxDelegateClientTest {
         }
         val fakeLinux = object : LinuxCommandExecutor {
             override suspend fun exec(command: String, timeoutMs: Long): LinuxExecResult {
+                if (command.contains("command -v ")) {
+                    return LinuxExecResult("0", "/usr/local/bin/claude\n", "", 0)
+                }
                 linuxCalls++
                 return LinuxExecResult("1", """{"result":"delegate-ok","thinking":"planned"}""", "", 0)
             }

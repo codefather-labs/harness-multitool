@@ -13,7 +13,7 @@ class LinuxDelegateClient(
 ) : LlmClient {
     suspend fun isAdapterInstalled(kind: ProviderKind): Boolean {
         val bin = kind.cliBinary ?: return false
-        val res = linux.exec("command -v ${LinuxToolExecutor.shellQuote(bin)}", timeoutMs = 5_000L)
+        val res = linux.exec("export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v ${LinuxToolExecutor.shellQuote(bin)}", timeoutMs = 5_000L)
         return res.isSuccess && res.stdout.isNotBlank()
     }
 
@@ -23,9 +23,17 @@ class LinuxDelegateClient(
         messages: List<LlmMessage>,
         tools: List<ToolSpec>
     ): LlmResponse {
+        val bin = config.kind.cliBinary
+        if (bin != null && !isAdapterInstalled(config.kind)) {
+            val installHint = config.kind.installCommand?.let { "Run in Terminal: `$it`" } ?: ""
+            throw IllegalStateException(
+                "${config.kind.label} CLI (`$bin`) is not installed in embedded Linux yet. $installHint " +
+                    "(Or select a Direct HTTP API like Gemini API / Ollama / OpenAI / Anthropic in Settings → CORE.)"
+            )
+        }
         val prompt = buildLatestPrompt(messages)
         val cmd = buildDelegateCommand(config, prompt)
-        val res = linux.exec("mkdir -p /workspace && cd /workspace && $cmd", timeoutMs = 120_000L)
+        val res = linux.exec("export PATH=\"\$HOME/.local/bin:\$PATH\"; mkdir -p /workspace && cd /workspace && $cmd", timeoutMs = 120_000L)
         if (!res.isSuccess) {
             val detail = res.stderr.ifBlank { res.error ?: res.stdout.ifBlank { "exit ${res.exitCode}" } }
             val hint = config.kind.installCommand?.let { "\nInstall in Terminal tab: `$it`" }.orEmpty()
@@ -57,7 +65,7 @@ class LinuxDelegateClient(
             }
             return when (config.kind) {
                 ProviderKind.AGY ->
-                    "${envPrefix}agy -p $qPrompt" + if (model.isNotEmpty() && model != "default") " --model $qModel" else ""
+                    "${envPrefix}agy -p $qPrompt --output-format json" + if (model.isNotEmpty() && model != "default") " --model $qModel" else ""
                 ProviderKind.CLAUDE_CODE ->
                     "${envPrefix}claude -p $qPrompt --output-format json" + if (model.isNotEmpty() && model != "default") " --model $qModel" else ""
                 ProviderKind.CODEX ->
@@ -66,8 +74,6 @@ class LinuxDelegateClient(
                     "${envPrefix}opencode run $qPrompt" + if (model.isNotEmpty() && model != "default") " -m $qModel" else ""
                 ProviderKind.GEMINI_CLI ->
                     "${envPrefix}gemini -p $qPrompt" + if (model.isNotEmpty() && model != "default") " -m $qModel" else ""
-                ProviderKind.MULTITOOL ->
-                    "${envPrefix}multitool run $qPrompt"
                 else -> throw IllegalArgumentException("Not a Linux delegate adapter: ${config.kind}")
             }
         }

@@ -37,8 +37,8 @@ enum class ProviderKind(
         defaultModel = "gemini-4-neon-medium",
         isLinuxDelegate = true,
         cliBinary = "agy",
-        installCommand = "npm i -g @google/antigravity-cli || echo 'Install agy CLI in Linux'",
-        loginCommand = "agy auth login"
+        installCommand = "curl -fsSL https://antigravity.google/cli/install.sh | bash && export PATH=\"\$HOME/.local/bin:\$PATH\" && agy --version",
+        loginCommand = "export PATH=\"\$HOME/.local/bin:\$PATH\" && agy login --no-browser"
     ),
     CLAUDE_CODE(
         id = "claude-code",
@@ -79,16 +79,6 @@ enum class ProviderKind(
         cliBinary = "gemini",
         installCommand = "npm i -g @google/gemini-cli",
         loginCommand = "gemini"
-    ),
-    MULTITOOL(
-        id = "multitool",
-        label = "Multitool CLI",
-        defaultBaseUrl = "linux://multitool",
-        defaultModel = "default",
-        isLinuxDelegate = true,
-        cliBinary = "multitool",
-        installCommand = "curl -fsSL https://harness-multitool.dev/install.sh | sh",
-        loginCommand = "multitool settings"
     );
 
     companion object {

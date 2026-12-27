@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
+import android.view.ViewGroup
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -19,6 +20,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
@@ -203,6 +205,13 @@ class MainActivity : ComponentActivity() {
             .build()
 
         val permanentWebView = WebView(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isFocusable = true
+            isFocusableInTouchMode = true
+            setBackgroundColor(android.graphics.Color.parseColor("#0B0D12"))
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.allowFileAccess = false
@@ -367,7 +376,6 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onBootDebian = { bootDebianWithDownload() },
                                         onInstallDevTools = { linuxBridge.installDevTools("auto") },
-                                        onInstallMultitool = { linuxBridge.installMultitool() },
                                         onSaveWorkspace = {
                                             lifecycleScope.launch(Dispatchers.IO) {
                                                 val ok = workspaceSync.saveWorkspace()
@@ -379,9 +387,18 @@ class MainActivity : ComponentActivity() {
                                 AndroidView(
                                     factory = { permanentWebView },
                                     update = { wv ->
-                                        wv.visibility = if (activeTab == AppTab.TERMINAL) View.VISIBLE else View.INVISIBLE
+                                        val isTerm = activeTab == AppTab.TERMINAL
+                                        wv.visibility = if (isTerm) View.VISIBLE else View.INVISIBLE
+                                        if (isTerm) {
+                                            wv.requestLayout()
+                                            wv.post {
+                                                wv.evaluateJavascript("window.dispatchEvent(new Event('resize'));", null)
+                                            }
+                                        }
                                     },
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .weight(1f)
                                 )
                                 if (activeTab == AppTab.TERMINAL) {
                                     TerminalExtraKeysBar(
@@ -434,6 +451,9 @@ class MainActivity : ComponentActivity() {
                                         daemons = daemons,
                                         activeDaemonId = activeDaemonId,
                                         linuxStatus = linuxState.status,
+                                        darkTheme = settings.darkTheme,
+                                        showDotGrid = settings.showDotGrid,
+                                        onOpenDrawer = { uiScope.launch { drawerState.open() } },
                                         onAddRemote = { name, url, token ->
                                             val added = daemonHub.addRemoteDaemon(name, url, token)
                                             refreshRemoteDaemon(added)
@@ -466,7 +486,7 @@ class MainActivity : ComponentActivity() {
                                         onOpenDaemonsHub = { activeTab = AppTab.DAEMONS },
                                         onRunInTerminal = { cmd ->
                                             activeTab = AppTab.TERMINAL
-                                            linuxBridge.sendTerminalInput("$cmd\n")
+                                            linuxBridge.sendTerminalInput("$cmd\r")
                                         },
                                         onUpdate = { transform -> settingsStore.update(transform) }
                                     )
@@ -578,17 +598,23 @@ class MainActivity : ComponentActivity() {
             return
         }
         lifecycleScope.launch(Dispatchers.IO) {
-            downloadNoticeFlow.value = "Downloading Debian 13…"
+            downloadNoticeFlow.value = "Downloading Debian 13 (78 MB)…"
             val res = runCatching {
                 downloadManager.download(debian) { p ->
-                    downloadNoticeFlow.value = "Debian ${p.percent}%"
+                    downloadNoticeFlow.value = when (p.stage.name) {
+                        "VERIFYING" -> "Verifying Debian SHA-256…"
+                        "FINALIZING" -> "Finalizing Debian 13…"
+                        else -> "Debian ${p.percent}%"
+                    }
                 }
             }
             if (res.isSuccess) {
-                downloadNoticeFlow.value = null
+                downloadNoticeFlow.value = "Booting Debian 13…"
                 linuxBridge.bootDistro("debian", distroServer.distroUrl(targetFile.name), debian.displayName)
+                downloadNoticeFlow.value = null
             } else {
-                downloadNoticeFlow.value = "Debian download failed"
+                val errMsg = res.exceptionOrNull()?.message?.take(40) ?: "network error"
+                downloadNoticeFlow.value = "Debian failed: $errMsg"
             }
         }
     }
