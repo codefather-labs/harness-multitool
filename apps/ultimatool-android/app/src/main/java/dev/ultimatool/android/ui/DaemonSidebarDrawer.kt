@@ -324,7 +324,7 @@ fun DaemonSidebarDrawerContent(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Icon(Icons.AutoMirrored.Filled.Article, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Text("Journal, Pipelines & Modes", fontSize = 13.sp)
+                    Text("Journal, Graph & Flowcharts", fontSize = 13.sp)
                 }
             }
         }

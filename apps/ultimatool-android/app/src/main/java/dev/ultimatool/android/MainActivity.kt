@@ -310,6 +310,8 @@ class MainActivity : ComponentActivity() {
             val remoteSessionOpen by remoteSessionOpenFlow.collectAsState()
             val remoteMessages by remoteMessagesFlow.collectAsState()
             val journalEntries by journalStore.entries.collectAsState()
+            val knowledgeNodes by journalStore.knowledgeNodes.collectAsState()
+            val flowchartSteps by journalStore.flowchartSteps.collectAsState()
             val draftText by chatDraftFlow.collectAsState()
             var activeTab by remember { mutableStateOf(AppTab.CHATS) }
             val drawerState = rememberDrawerState(DrawerValue.Closed)
@@ -533,6 +535,7 @@ class MainActivity : ComponentActivity() {
                                         daemons = daemons,
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
                                         onOpenDaemonsHub = { activeTab = AppTab.DAEMONS },
+                                        onScanQr = { startQrScan() },
                                         onRunInTerminal = { cmd ->
                                             activeTab = AppTab.TERMINAL
                                             linuxBridge.sendTerminalInput("$cmd\r")
@@ -541,15 +544,36 @@ class MainActivity : ComponentActivity() {
                                     )
                                 }
                                 AppTab.WORKSPACE -> {
+                                    val scopeId = activeRemote?.let { "${it.first.id}:${it.second.id}" }
+                                        ?: "local:${localState.sessionId}"
+                                    val scopeLabel = activeRemote?.let {
+                                        "${it.first.name} · ${it.second.nick ?: it.second.title}"
+                                    } ?: run {
+                                        val title = localSessions.firstOrNull { it.id == localState.sessionId }?.title
+                                            ?: localState.sessionId
+                                        "Local Linux · $title"
+                                    }
                                     HarnessWorkspaceScreen(
-                                        pipelineMode = settings.pipelineMode,
-                                        entries = journalEntries,
+                                        scopeLabel = scopeLabel,
+                                        entries = journalEntries.filter { it.scopeId == scopeId },
+                                        knowledgeNodes = knowledgeNodes.filter { it.scopeId == scopeId },
+                                        flowchartSteps = flowchartSteps.filter { it.scopeId == scopeId },
                                         darkTheme = settings.darkTheme,
                                         showDotGrid = settings.showDotGrid,
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
-                                        onSelectMode = { mode -> settingsStore.update { it.copy(pipelineMode = mode) } },
-                                        onAddJournalEntry = { cat, body, flags -> journalStore.add(cat, body, flags) },
-                                        onCloseEntry = { id -> journalStore.close(id, "Closed on Android") }
+                                        onAddJournalEntry = { cat, body, flags ->
+                                            journalStore.add(cat, body, flags, scopeId = scopeId)
+                                        },
+                                        onCloseEntry = { id -> journalStore.close(id, "Closed on Android") },
+                                        onAddKnowledgeNode = { kind, title, detail ->
+                                            journalStore.addKnowledgeNode(scopeId, kind, title, detail)
+                                        },
+                                        onAddFlowchartStep = { title ->
+                                            journalStore.addFlowchartStep(scopeId, title)
+                                        },
+                                        onCycleFlowchartStepStatus = { id, nextStatus ->
+                                            journalStore.setFlowchartStepStatus(id, nextStatus)
+                                        }
                                     )
                                 }
                             }

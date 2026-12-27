@@ -43,14 +43,50 @@ import dev.ultimatool.android.agent.LinuxToolExecutor
 import dev.ultimatool.android.agent.ProviderKind
 import dev.ultimatool.android.agent.ToolApprovalPolicy
 import dev.ultimatool.android.daemon.DaemonTarget
-import dev.ultimatool.android.harness.HarnessPipelineMode
 import dev.ultimatool.android.harness.ZeroTrustMode
 import dev.ultimatool.android.harness.ZeroTrustOnDanger
 
-private enum class SettingsFloor(val label: String) {
+private enum class SettingsGroup(val label: String) {
     CORE("CORE"),
     INTERFACE("INTERFACE"),
     WORKSPACE("WORKSPACE")
+}
+
+/**
+ * Exact 19-tab Multitool / Desktop Ultimatool Settings parity
+ * (mirrors apps/ultimatool/src/components/SettingsCenter.tsx).
+ */
+private enum class SettingsTab(
+    val group: SettingsGroup,
+    val label: String
+) {
+    // CORE (5)
+    PROVIDER(SettingsGroup.CORE, "Provider"),
+    TOOLS(SettingsGroup.CORE, "Tools"),
+    POLICY(SettingsGroup.CORE, "Policy"),
+    MEMORY(SettingsGroup.CORE, "Memory"),
+    ROUTER(SettingsGroup.CORE, "Router"),
+    // INTERFACE (5)
+    FRONTEND(SettingsGroup.INTERFACE, "Frontend"),
+    CALLBACKS(SettingsGroup.INTERFACE, "Callbacks"),
+    TELEGRAM(SettingsGroup.INTERFACE, "Telegram"),
+    VOICE(SettingsGroup.INTERFACE, "Voice"),
+    MOBILE_QR(SettingsGroup.INTERFACE, "Mobile QR"),
+    // WORKSPACE (9)
+    PROFILES(SettingsGroup.WORKSPACE, "Profiles"),
+    THEME(SettingsGroup.WORKSPACE, "Theme"),
+    BEHAVIOUR(SettingsGroup.WORKSPACE, "Behaviour"),
+    PROTOCOLS(SettingsGroup.WORKSPACE, "Protocols"),
+    JOURNAL(SettingsGroup.WORKSPACE, "Journal"),
+    CHATS(SettingsGroup.WORKSPACE, "Chats"),
+    GAMES(SettingsGroup.WORKSPACE, "Games"),
+    PIPELINES(SettingsGroup.WORKSPACE, "Pipelines"),
+    TEAM(SettingsGroup.WORKSPACE, "Team");
+
+    companion object {
+        fun forGroup(group: SettingsGroup): List<SettingsTab> =
+            entries.filter { it.group == group }
+    }
 }
 
 @Composable
@@ -59,17 +95,19 @@ fun SettingsScreen(
     daemons: List<DaemonTarget>,
     onOpenDrawer: () -> Unit,
     onOpenDaemonsHub: () -> Unit,
+    onScanQr: () -> Unit,
     onRunInTerminal: (String) -> Unit,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    var activeFloor by remember { mutableStateOf(SettingsFloor.CORE) }
+    var activeGroup by remember { mutableStateOf(SettingsGroup.CORE) }
+    var activeTab by remember { mutableStateOf(SettingsTab.PROVIDER) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
     ) {
-        // Top header matching mobile_v1_05
+        // Top header
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -84,34 +122,66 @@ fun SettingsScreen(
             }
             Text("Settings", fontSize = 17.sp, fontWeight = FontWeight.SemiBold)
             Text(
-                text = "v0.2",
-                fontSize = 11.sp,
+                text = activeTab.label,
+                fontSize = 11.5.sp,
                 fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.primary,
                 modifier = Modifier
                     .clip(RoundedCornerShape(6.dp))
                     .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
             )
         }
 
-        // Desktop-parity 3-Floor Selector (CORE | INTERFACE | WORKSPACE)
+        // Row 1: Group selector (CORE | INTERFACE | WORKSPACE)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .padding(horizontal = 14.dp, vertical = 6.dp),
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            SettingsFloor.entries.forEach { floor ->
+            SettingsGroup.entries.forEach { group ->
+                val count = SettingsTab.forGroup(group).size
                 FilterChip(
-                    selected = activeFloor == floor,
-                    onClick = { activeFloor = floor },
-                    label = { Text(floor.label, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+                    selected = activeGroup == group,
+                    onClick = {
+                        activeGroup = group
+                        if (activeTab.group != group) {
+                            activeTab = SettingsTab.forGroup(group).first()
+                        }
+                    },
+                    label = {
+                        Text(
+                            "${group.label} ($count)",
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 )
             }
         }
 
+        // Row 2: Horizontal scrollable sub-tab strip for the 19 individual Multitool tabs
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(MaterialTheme.colorScheme.surface)
+                .horizontalScroll(rememberScrollState())
+                .padding(start = 14.dp, end = 14.dp, bottom = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            SettingsTab.forGroup(activeGroup).forEach { tab ->
+                FilterChip(
+                    selected = activeTab == tab,
+                    onClick = { activeTab = tab },
+                    label = { Text(tab.label, fontSize = 12.sp) }
+                )
+            }
+        }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+
+        // Active Tab Body
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -119,37 +189,44 @@ fun SettingsScreen(
                 .padding(14.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            when (activeFloor) {
-                SettingsFloor.CORE -> CoreSettingsFloor(
-                    settings = settings,
-                    daemons = daemons,
-                    onOpenDaemonsHub = onOpenDaemonsHub,
-                    onRunInTerminal = onRunInTerminal,
-                    onUpdate = onUpdate
-                )
-                SettingsFloor.INTERFACE -> InterfaceSettingsFloor(
-                    settings = settings,
-                    onUpdate = onUpdate
-                )
-                SettingsFloor.WORKSPACE -> WorkspaceSettingsFloor(
-                    settings = settings,
-                    onUpdate = onUpdate
-                )
+            when (activeTab) {
+                // CORE (5)
+                SettingsTab.PROVIDER -> ProviderTab(settings, onRunInTerminal, onUpdate)
+                SettingsTab.TOOLS -> ToolsTab(settings, onUpdate)
+                SettingsTab.POLICY -> PolicyTab(settings, onUpdate)
+                SettingsTab.MEMORY -> MemoryTab(settings, onUpdate)
+                SettingsTab.ROUTER -> RouterTab(settings, onUpdate)
+                // INTERFACE (5)
+                SettingsTab.FRONTEND -> FrontendTab(settings, onUpdate)
+                SettingsTab.CALLBACKS -> CallbacksTab(settings, onUpdate)
+                SettingsTab.TELEGRAM -> TelegramTab(settings, onUpdate)
+                SettingsTab.VOICE -> VoiceTab(settings, onUpdate)
+                SettingsTab.MOBILE_QR -> MobileQrTab(daemons, onScanQr, onOpenDaemonsHub)
+                // WORKSPACE (9)
+                SettingsTab.PROFILES -> ProfilesTab(settings, onUpdate)
+                SettingsTab.THEME -> ThemeTab(settings, onUpdate)
+                SettingsTab.BEHAVIOUR -> BehaviourTab(settings, onUpdate)
+                SettingsTab.PROTOCOLS -> ProtocolsTab(settings, onUpdate)
+                SettingsTab.JOURNAL -> JournalSettingsTab(settings, onUpdate)
+                SettingsTab.CHATS -> ChatsSettingsTab(settings, onUpdate)
+                SettingsTab.GAMES -> GamesTab(settings, onUpdate)
+                SettingsTab.PIPELINES -> PipelinesTab(settings, onUpdate)
+                SettingsTab.TEAM -> TeamTab(daemons, onOpenDaemonsHub)
             }
             Spacer(Modifier.height(20.dp))
         }
     }
 }
 
+// ── CORE (5) ────────────────────────────────────────────────────────────────
+
 @Composable
-private fun CoreSettingsFloor(
+private fun ProviderTab(
     settings: AppSettings,
-    daemons: List<DaemonTarget>,
-    onOpenDaemonsHub: () -> Unit,
     onRunInTerminal: (String) -> Unit,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    SettingsCard(title = "PROVIDER · DIRECT HTTP APIS") {
+    SettingsCard(title = "DIRECT HTTP APIS") {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -170,9 +247,9 @@ private fun CoreSettingsFloor(
                 )
             }
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
         Text(
-            "EMBEDDED LINUX CLI ADAPTERS (RUN INSIDE LINUX 7.3+)",
+            "EMBEDDED LINUX CLI ADAPTERS (LINUX 7.3+)",
             fontSize = 10.5.sp,
             fontWeight = FontWeight.SemiBold,
             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -243,8 +320,46 @@ private fun CoreSettingsFloor(
             visualTransformation = PasswordVisualTransformation()
         )
     }
+}
 
-    SettingsCard(title = "SECURITY & ZERO TRUST POLICY (CON-252)") {
+@Composable
+private fun ToolsTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "BUILT-IN EMBEDDED LINUX TOOLS") {
+        LinuxToolExecutor.defaultToolSpecs().forEach { tool ->
+            val enabled = tool.name in settings.enabledTools
+            ToggleRow(
+                title = tool.name,
+                subtitle = tool.description.take(72),
+                checked = enabled,
+                onCheckedChange = { on ->
+                    onUpdate { s ->
+                        val next = if (on) s.enabledTools + tool.name else s.enabledTools - tool.name
+                        s.copy(enabledTools = next)
+                    }
+                }
+            )
+        }
+    }
+    SettingsCard(title = "MCP SERVERS (CON-237)") {
+        OutlinedTextField(
+            value = settings.mcpServersSummary,
+            onValueChange = { v -> onUpdate { it.copy(mcpServersSummary = v) } },
+            label = { Text("Extra MCP server endpoints (comma-separated)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+    }
+}
+
+@Composable
+private fun PolicyTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "ZERO TRUST TOOL APPROVAL (CON-252)") {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -286,30 +401,402 @@ private fun CoreSettingsFloor(
                 singleLine = true
             )
         }
+        Text(
+            text = "Effective policy: ${settings.effectiveApprovalPolicy().name}",
+            fontSize = 11.5.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
+}
 
-    SettingsCard(title = "TOOLS · EMBEDDED LINUX CAPABILITIES") {
-        LinuxToolExecutor.defaultToolSpecs().forEach { tool ->
-            val enabled = tool.name in settings.enabledTools
+@Composable
+private fun MemoryTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "CONTEXT COMPACTION & WORKSPACE SYNC") {
+        Text("Auto-compact token limit", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf(16_000 to "16k", 32_000 to "32k", 64_000 to "64k", 128_000 to "128k").forEach { (limit, label) ->
+                FilterChip(
+                    selected = settings.autoCompactTokenLimit == limit,
+                    onClick = { onUpdate { it.copy(autoCompactTokenLimit = limit) } },
+                    label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+        ToggleRow(
+            title = "Auto-sync /workspace",
+            subtitle = "Persist embedded Linux /workspace to Android storage after every turn",
+            checked = settings.autoSyncWorkspace,
+            onCheckedChange = { v -> onUpdate { it.copy(autoSyncWorkspace = v) } }
+        )
+    }
+}
+
+@Composable
+private fun RouterTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "MODEL ROUTER RULES") {
+        OutlinedTextField(
+            value = settings.routerRuleSummary,
+            onValueChange = { v -> onUpdate { it.copy(routerRuleSummary = v) } },
+            label = { Text("Active Routing Rule") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Text(
+            "Controls which provider/model handles turns when multiple adapters are configured.",
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+// ── INTERFACE (5) ───────────────────────────────────────────────────────────
+
+@Composable
+private fun FrontendTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "FRONTEND CANVAS & DENSITY") {
+        ToggleRow(
+            title = "Engineering Dot Grid",
+            subtitle = "Signature Ultimatool v2 blueprint canvas grid",
+            checked = settings.showDotGrid,
+            onCheckedChange = { v -> onUpdate { it.copy(showDotGrid = v) } }
+        )
+        ToggleRow(
+            title = "Compact Chat Density",
+            subtitle = "Tighter vertical spacing for high-volume tool traces",
+            checked = settings.compactChatDensity,
+            onCheckedChange = { v -> onUpdate { it.copy(compactChatDensity = v) } }
+        )
+    }
+}
+
+@Composable
+private fun CallbacksTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "SESSION CALLBACKS & ANDROID NOTIFICATIONS") {
+        OutlinedTextField(
+            value = settings.callbackUrl,
+            onValueChange = { v -> onUpdate { it.copy(callbackUrl = v) } },
+            label = { Text("Session Callback URL (optional)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        ToggleRow(
+            title = "Pipeline Push Notifications",
+            subtitle = "Notify on Android when Plan Mode, Debug Pipeline, or a turn completes",
+            checked = settings.pipelineNotificationsEnabled,
+            onCheckedChange = { v -> onUpdate { it.copy(pipelineNotificationsEnabled = v) } }
+        )
+    }
+}
+
+@Composable
+private fun TelegramTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "TELEGRAM BRIDGE") {
+        ToggleRow(
+            title = "Telegram Bridge Sync",
+            subtitle = "Mirror notifications and approvals with connected remote master daemon",
+            checked = settings.telegramBridgeEnabled,
+            onCheckedChange = { v -> onUpdate { it.copy(telegramBridgeEnabled = v) } }
+        )
+    }
+}
+
+@Composable
+private fun VoiceTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "NATIVE ANDROID SPEECH-TO-TEXT") {
+        Text("Hold-to-Speak Language", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("auto" to "Auto", "ru-RU" to "Русский", "en-US" to "English").forEach { (tag, label) ->
+                FilterChip(
+                    selected = settings.sttLanguage == tag,
+                    onClick = { onUpdate { it.copy(sttLanguage = tag) } },
+                    label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+        ToggleRow(
+            title = "Auto-send on mic release",
+            subtitle = "When off, live transcription stays in the input box for review before sending",
+            checked = settings.voiceAutoSendOnRelease,
+            onCheckedChange = { v -> onUpdate { it.copy(voiceAutoSendOnRelease = v) } }
+        )
+    }
+}
+
+@Composable
+private fun MobileQrTab(
+    daemons: List<DaemonTarget>,
+    onScanQr: () -> Unit,
+    onOpenDaemonsHub: () -> Unit
+) {
+    SettingsCard(title = "QR-CODE DAEMON PAIRING (CON-254)") {
+        Text(
+            "Scan the QR code from Desktop Ultimatool (Settings → Interface → Mobile QR) or Multitool TUI (/qr) to pair over LAN or ngrok.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Button(
+            onClick = onScanQr,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Scan Desktop QR Code")
+        }
+        val remotes = daemons.filter { !it.isLocal }
+        Text(
+            text = "Paired remote daemons: ${remotes.size} (${remotes.count { it.connected }} online)",
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        OutlinedButton(
+            onClick = onOpenDaemonsHub,
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Open Daemons Hub")
+        }
+    }
+}
+
+// ── WORKSPACE (9) ───────────────────────────────────────────────────────────
+
+@Composable
+private fun ProfilesTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "ACTIVE PROFILE & EMBEDDED LINUX") {
+        OutlinedTextField(
+            value = settings.profileName,
+            onValueChange = { v -> onUpdate { it.copy(profileName = v) } },
+            label = { Text("Profile Name") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Text("Default Embedded Linux Distro", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("alpine" to "Alpine", "debian" to "Debian").forEach { (id, label) ->
+                FilterChip(
+                    selected = settings.distroId == id,
+                    onClick = { onUpdate { it.copy(distroId = id) } },
+                    label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ThemeTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "THEME") {
+        ToggleRow(
+            title = "Obsidian Dark Theme",
+            subtitle = "Switch between Obsidian Dark and Daylight Alabaster Light",
+            checked = settings.darkTheme,
+            onCheckedChange = { v -> onUpdate { it.copy(darkTheme = v) } }
+        )
+    }
+}
+
+@Composable
+private fun BehaviourTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "PROMPT LOAD LEVEL (CON-234)") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("low" to "Low", "medium" to "Medium", "high" to "High").forEach { (tier, label) ->
+                FilterChip(
+                    selected = settings.promptLoad == tier,
+                    onClick = { onUpdate { it.copy(promptLoad = tier) } },
+                    label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+    }
+    SettingsCard(title = "SELECTIVE HARNESS HOOKS (CON-234)") {
+        SettingsStore.ALL_HOOKS.forEach { hook ->
             ToggleRow(
-                title = tool.name,
-                subtitle = tool.description.take(68),
-                checked = enabled,
+                title = hook.label,
+                subtitle = hook.description,
+                checked = settings.isHookEnabled(hook.id),
                 onCheckedChange = { on ->
                     onUpdate { s ->
-                        val next = if (on) s.enabledTools + tool.name else s.enabledTools - tool.name
-                        s.copy(enabledTools = next)
+                        val next = if (on) s.disabledHooks - hook.id else s.disabledHooks + hook.id
+                        s.copy(disabledHooks = next)
                     }
                 }
             )
         }
     }
+}
 
-    SettingsCard(title = "CONNECTED DAEMONS") {
+@Composable
+private fun ProtocolsTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "BEHAVIORAL PROTOCOLS & HOOKS (CON-242)") {
+        Text("Active Behavioral Protocol", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf("none", "plan-pipeline", "reverse-engineering", "strict-tdd").forEach { proto ->
+                FilterChip(
+                    selected = settings.activeProtocol == proto,
+                    onClick = { onUpdate { it.copy(activeProtocol = proto) } },
+                    label = { Text(proto, fontSize = 11.5.sp) }
+                )
+            }
+        }
+        Text(
+            "Protocol message hooks stay attached to a conversation until detached by the agent or user.",
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun JournalSettingsTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "JOURNAL STORAGE & DOCS MIRROR") {
+        ToggleRow(
+            title = "Auto-mirror docs & journal",
+            subtitle = "Keep project specifications, constraints and journal entries aligned",
+            checked = settings.journalAutoMirror,
+            onCheckedChange = { v -> onUpdate { it.copy(journalAutoMirror = v) } }
+        )
+        Text(
+            "Per-project & per-conversation entries are managed in Sidebar → Journal, Graph & Flowcharts.",
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+@Composable
+private fun ChatsSettingsTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "REMOTE CONVERSATION SYNC (CON-254)") {
+        Text("Remote sync interval", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(2 to "2s", 4 to "4s", 10 to "10s").forEach { (sec, label) ->
+                FilterChip(
+                    selected = settings.remoteSyncIntervalSec == sec,
+                    onClick = { onUpdate { it.copy(remoteSyncIntervalSec = sec) } },
+                    label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+        ToggleRow(
+            title = "Auto-open closed remote chats",
+            subtitle = "Send open_remote to the owning daemon when tapping a red/closed conversation",
+            checked = settings.autoOpenClosedRemoteChats,
+            onCheckedChange = { v -> onUpdate { it.copy(autoOpenClosedRemoteChats = v) } }
+        )
+    }
+}
+
+@Composable
+private fun GamesTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "HARNESS AGENT GAMES") {
+        ToggleRow(
+            title = "Enable Harness Games",
+            subtitle = "Allow agent table games on connected remote daemons",
+            checked = settings.gamesEnabled,
+            onCheckedChange = { v -> onUpdate { it.copy(gamesEnabled = v) } }
+        )
+    }
+}
+
+@Composable
+private fun PipelinesTab(
+    settings: AppSettings,
+    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+) {
+    SettingsCard(title = "TASK-SPECIFIC PIPELINES (CON-226)") {
+        Text(
+            "Each pipeline serves its own task independently — there is no global default pipeline mode.",
+            fontSize = 11.5.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+        ToggleRow(
+            title = "Planning Pipeline",
+            subtitle = "Read-only research, architecture maps and user approval gate before edits",
+            checked = settings.planPipelineEnabled,
+            onCheckedChange = { v -> onUpdate { it.copy(planPipelineEnabled = v) } }
+        )
+        ToggleRow(
+            title = "Debug Pipeline Step Approval",
+            subtitle = "Pause at /debug/approve breakpoints during callback verification",
+            checked = settings.debugPipelineStepApproval,
+            onCheckedChange = { v -> onUpdate { it.copy(debugPipelineStepApproval = v) } }
+        )
+        ToggleRow(
+            title = "Verifier-Subagent Gate (CON-244)",
+            subtitle = "Require independent verification proof before closing pipeline todos",
+            checked = settings.verifierGateEnabled,
+            onCheckedChange = { v -> onUpdate { it.copy(verifierGateEnabled = v) } }
+        )
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+        Text("Orchestration Max Parallel Agents", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf(2, 4, 8).forEach { count ->
+                FilterChip(
+                    selected = settings.orchestrationMaxAgents == count,
+                    onClick = { onUpdate { it.copy(orchestrationMaxAgents = count) } },
+                    label = { Text("$count agents", fontSize = 12.sp) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun TeamTab(
+    daemons: List<DaemonTarget>,
+    onOpenDaemonsHub: () -> Unit
+) {
+    SettingsCard(title = "CONNECTED DAEMONS MESH (CON-240)") {
         val remotes = daemons.filter { !it.isLocal }
         if (remotes.isEmpty()) {
             Text(
-                "No remote PCs configured yet. Add any LAN or HTTPS multitool-daemon.",
+                "No remote PCs paired yet. Pair any LAN or ngrok multitool-daemon via Mobile QR or Daemons Hub.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -333,156 +820,12 @@ private fun CoreSettingsFloor(
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("+ Add / Manage Remote Daemons")
+            Text("Manage Remote Daemons")
         }
-    }
-
-    SettingsCard(title = "MEMORY & ROUTER") {
-        ToggleRow(
-            title = "Auto-sync /workspace",
-            subtitle = "Persist embedded Linux /workspace to Android storage after every turn",
-            checked = settings.autoSyncWorkspace,
-            onCheckedChange = { v -> onUpdate { it.copy(autoSyncWorkspace = v) } }
-        )
-        OutlinedTextField(
-            value = settings.routerRuleSummary,
-            onValueChange = { v -> onUpdate { it.copy(routerRuleSummary = v) } },
-            label = { Text("Model Router Rule") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
     }
 }
 
-@Composable
-private fun InterfaceSettingsFloor(
-    settings: AppSettings,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
-) {
-    SettingsCard(title = "FRONTEND & APPEARANCE") {
-        ToggleRow(
-            title = "Obsidian Dark Theme",
-            subtitle = "Switch between Obsidian Dark and Daylight Alabaster Light",
-            checked = settings.darkTheme,
-            onCheckedChange = { v -> onUpdate { it.copy(darkTheme = v) } }
-        )
-        ToggleRow(
-            title = "Engineering Dot Grid",
-            subtitle = "Signature Ultimatool v2 blueprint canvas grid",
-            checked = settings.showDotGrid,
-            onCheckedChange = { v -> onUpdate { it.copy(showDotGrid = v) } }
-        )
-    }
-
-    SettingsCard(title = "VOICE · NATIVE ANDROID SPEECH-TO-TEXT") {
-        Text("Hold-to-Speak Language", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("auto" to "Auto", "ru-RU" to "Русский", "en-US" to "English").forEach { (tag, label) ->
-                FilterChip(
-                    selected = settings.sttLanguage == tag,
-                    onClick = { onUpdate { it.copy(sttLanguage = tag) } },
-                    label = { Text(label, fontSize = 12.sp) }
-                )
-            }
-        }
-        ToggleRow(
-            title = "Auto-send on mic release",
-            subtitle = "When off, live transcription stays in the input box for review before sending",
-            checked = settings.voiceAutoSendOnRelease,
-            onCheckedChange = { v -> onUpdate { it.copy(voiceAutoSendOnRelease = v) } }
-        )
-    }
-
-    SettingsCard(title = "CALLBACKS & TELEGRAM BRIDGE") {
-        OutlinedTextField(
-            value = settings.callbackUrl,
-            onValueChange = { v -> onUpdate { it.copy(callbackUrl = v) } },
-            label = { Text("Session Callback URL (optional)") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        ToggleRow(
-            title = "Telegram Bridge Sync",
-            subtitle = "Mirror notifications with connected remote master daemon",
-            checked = settings.telegramBridgeEnabled,
-            onCheckedChange = { v -> onUpdate { it.copy(telegramBridgeEnabled = v) } }
-        )
-    }
-}
-
-@Composable
-private fun WorkspaceSettingsFloor(
-    settings: AppSettings,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
-) {
-    SettingsCard(title = "PROFILES & PIPELINES") {
-        OutlinedTextField(
-            value = settings.profileName,
-            onValueChange = { v -> onUpdate { it.copy(profileName = v) } },
-            label = { Text("Active Profile") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        Text("Default Harness Pipeline Mode", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            HarnessPipelineMode.entries.forEach { mode ->
-                FilterChip(
-                    selected = settings.pipelineMode == mode,
-                    onClick = { onUpdate { it.copy(pipelineMode = mode) } },
-                    label = { Text(mode.label, fontSize = 11.5.sp) }
-                )
-            }
-        }
-        ToggleRow(
-            title = "Verifier-Subagent Gate (CON-244)",
-            subtitle = "Require verification proof before closing pipeline todos",
-            checked = settings.verifierGateEnabled,
-            onCheckedChange = { v -> onUpdate { it.copy(verifierGateEnabled = v) } }
-        )
-    }
-
-    SettingsCard(title = "BEHAVIOUR · HOOKS & PROTOCOLS") {
-        SettingsStore.ALL_HOOKS.forEach { hook ->
-            ToggleRow(
-                title = hook.label,
-                subtitle = hook.description,
-                checked = settings.isHookEnabled(hook.id),
-                onCheckedChange = { on ->
-                    onUpdate { s ->
-                        val next = if (on) s.disabledHooks - hook.id else s.disabledHooks + hook.id
-                        s.copy(disabledHooks = next)
-                    }
-                }
-            )
-        }
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-        Text("Active Behavioral Protocol", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf("none", "plan-pipeline", "reverse-engineering", "strict-tdd").forEach { proto ->
-                FilterChip(
-                    selected = settings.activeProtocol == proto,
-                    onClick = { onUpdate { it.copy(activeProtocol = proto) } },
-                    label = { Text(proto, fontSize = 11.5.sp) }
-                )
-            }
-        }
-    }
-
-    SettingsCard(title = "JOURNAL, CHATS & GAMES") {
-        ToggleRow(
-            title = "Enable Harness Games",
-            subtitle = "Allow agent table games on connected remote daemons",
-            checked = settings.gamesEnabled,
-            onCheckedChange = { v -> onUpdate { it.copy(gamesEnabled = v) } }
-        )
-    }
-}
+// ── Shared UI helpers ───────────────────────────────────────────────────────
 
 @Composable
 private fun SettingsCard(
