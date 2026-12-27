@@ -162,6 +162,7 @@ class MainActivity : ComponentActivity() {
     private val daemonEventSeqs = ConcurrentHashMap<String, Long>()
     private var lastProvisionedDistro: String? = null
     private var initialDebianAutoTriggered = false
+    private val linuxBootInitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -224,16 +225,20 @@ class MainActivity : ComponentActivity() {
             onStateUpdated = { updated ->
                 linuxStateFlow.value = updated
                 if (updated.status == "running") {
-                    lifecycleScope.launch(Dispatchers.IO) {
-                        workspaceSync.restoreWorkspace()
-                        if (updated.distroId == "debian") {
-                            bootRustBackendInDebian()
+                    if (linuxBootInitStarted.compareAndSet(false, true)) {
+                        lifecycleScope.launch(Dispatchers.IO) {
+                            workspaceSync.restoreWorkspace()
+                            if (updated.distroId == "debian") {
+                                bootRustBackendInDebian()
+                            }
+                            provisionBasePackages(updated.distroId)
+                            refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                         }
-                        provisionBasePackages(updated.distroId)
-                        refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                     }
                 } else if (updated.status == "booting") {
+                    linuxBootInitStarted.set(false)
                     lastProvisionedDistro = null
+                    rustBridgeStatusFlow.value = RustBridgeStatus()
                 }
             },
             onOpenUrlRequested = { url -> openExternalUrl(url) }
@@ -244,7 +249,11 @@ class MainActivity : ComponentActivity() {
             persistBaseUrlProvider = { distroServer.baseUrl() }
         )
         delegateClient = LinuxDelegateClient(linuxBridge)
-        rustBridge = RustBridgeClient(linuxBridge)
+        rustBridge = RustBridgeClient(
+            linux = linuxBridge,
+            persistDir = File(filesDir, "persist"),
+            persistBaseUrlProvider = { distroServer.baseUrl() }
+        )
         localEngine = LocalDaemonEngine(
             llmClient = HybridLlmClient(
                 httpClient = HttpProviderClient(),

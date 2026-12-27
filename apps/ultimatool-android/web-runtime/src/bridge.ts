@@ -203,12 +203,19 @@ export function attachWindowBridge(
           encoding: "utf8",
           timeout: timeoutMs
         });
+        const rawRes = res as { stdout?: string; stderr?: string; exitCode?: number; code?: number };
+        const exitCode =
+          typeof rawRes.exitCode === "number"
+            ? rawRes.exitCode
+            : typeof rawRes.code === "number"
+              ? rawRes.code
+              : 0;
         host?.onExecResult?.(
           serializeBridgePayload({
             reqId,
-            stdout: res.stdout ?? "",
-            stderr: res.stderr ?? "",
-            exitCode: typeof res.code === "number" ? res.code : 0,
+            stdout: rawRes.stdout ?? "",
+            stderr: rawRes.stderr ?? "",
+            exitCode,
             error: null
           })
         );

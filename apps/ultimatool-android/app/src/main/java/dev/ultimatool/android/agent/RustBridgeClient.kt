@@ -5,8 +5,13 @@ import dev.ultimatool.android.harness.KnowledgeNode
 import dev.ultimatool.android.harness.LocalJournalEntry
 import dev.ultimatool.android.linux.LinuxCommandExecutor
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.net.HttpURLConnection
+import java.net.URL
 import java.util.Base64
 
 data class RustBridgeStatus(
@@ -53,7 +58,9 @@ data class RustGraphSummary(
 class RustBridgeClient(
     private val linux: LinuxCommandExecutor,
     private val bridgeUrl: String = DEFAULT_BRIDGE_URL,
-    private val defaultProject: String = DEFAULT_PROJECT
+    private val defaultProject: String = DEFAULT_PROJECT,
+    private val persistDir: File? = null,
+    private val persistBaseUrlProvider: () -> String? = { null }
 ) {
     suspend fun checkHealth(): RustBridgeStatus {
         val res = linux.exec(
@@ -80,7 +87,14 @@ class RustBridgeClient(
         }
     }
 
-    suspend fun ensureBridgeRunning(onStatus: (RustBridgeStatus) -> Unit = {}): RustBridgeStatus {
+    private val ensureMutex = Mutex()
+
+    suspend fun ensureBridgeRunning(onStatus: (RustBridgeStatus) -> Unit = {}): RustBridgeStatus =
+        ensureMutex.withLock {
+            ensureBridgeRunningLocked(onStatus)
+        }
+
+    private suspend fun ensureBridgeRunningLocked(onStatus: (RustBridgeStatus) -> Unit = {}): RustBridgeStatus {
         val existing = checkHealth()
         if (existing.isReady) {
             onStatus(existing)
@@ -95,28 +109,31 @@ class RustBridgeClient(
 
         if (!hasBridge) {
             onStatus(RustBridgeStatus(state = "installing", detail = "Downloading Rust backend (aarch64)…"))
-            val installCmd = """
-                set -e
-                mkdir -p "${'$'}HOME/.local/bin" "${'$'}HOME/workspace"
-                ARCH_URL="${'$'}(curl -fsSL --retry 3 --retry-delay 2 https://api.github.com/repos/codefather-labs/harness-multitool/releases/latest | grep -o 'https://[^"]*aarch64-unknown-linux-gnu\.tar\.gz' | grep -v '\.sha256' | head -n 1)"
-                if [ -z "${'$'}ARCH_URL" ]; then exit 2; fi
-                TMP_DIR="${'$'}(mktemp -d)"
-                curl -fsSL --retry 3 --retry-delay 2 "${'$'}ARCH_URL" -o "${'$'}TMP_DIR/mt.tar.gz"
-                tar -xzf "${'$'}TMP_DIR/mt.tar.gz" -C "${'$'}TMP_DIR"
-                BIN="${'$'}(find "${'$'}TMP_DIR" -maxdepth 4 -type f -name multitool | head -n 1)"
-                if [ -z "${'$'}BIN" ]; then rm -rf "${'$'}TMP_DIR"; exit 3; fi
-                cp "${'$'}BIN" "${'$'}HOME/.local/bin/multitool"
-                chmod +x "${'$'}HOME/.local/bin/multitool"
-                rm -rf "${'$'}TMP_DIR"
-            """.trimIndent()
-            val instRes = linux.exec(installCmd, timeoutMs = 180_000L)
-            if (!instRes.isSuccess) {
-                val err = RustBridgeStatus(
-                    state = "offline",
-                    detail = "Rust backend install failed (${instRes.stderr.take(80).ifBlank { "exit ${instRes.exitCode}" }})"
-                )
-                onStatus(err)
-                return err
+            val installedFromHostCache = tryInstallViaAndroidHostCache(onStatus)
+            if (!installedFromHostCache) {
+                val installCmd = """
+                    set -e
+                    mkdir -p "${'$'}HOME/.local/bin" "${'$'}HOME/workspace"
+                    ARCH_URL="${'$'}(curl -fsSL --retry 3 --retry-delay 2 https://api.github.com/repos/codefather-labs/harness-multitool/releases/latest | grep -o 'https://[^"]*aarch64-unknown-linux-gnu\.tar\.gz' | grep -v '\.sha256' | head -n 1)"
+                    if [ -z "${'$'}ARCH_URL" ]; then exit 2; fi
+                    TMP_DIR="${'$'}(mktemp -d)"
+                    curl -fsSL --retry 3 --retry-delay 2 "${'$'}ARCH_URL" -o "${'$'}TMP_DIR/mt.tar.gz"
+                    tar -xzf "${'$'}TMP_DIR/mt.tar.gz" -C "${'$'}TMP_DIR"
+                    BIN="${'$'}(find "${'$'}TMP_DIR" -maxdepth 4 -type f -name multitool | head -n 1)"
+                    if [ -z "${'$'}BIN" ]; then rm -rf "${'$'}TMP_DIR"; exit 3; fi
+                    mv -f "${'$'}BIN" "${'$'}HOME/.local/bin/multitool"
+                    chmod +x "${'$'}HOME/.local/bin/multitool"
+                    rm -rf "${'$'}TMP_DIR"
+                """.trimIndent()
+                val instRes = linux.exec(installCmd, timeoutMs = 180_000L)
+                if (!instRes.isSuccess) {
+                    val err = RustBridgeStatus(
+                        state = "offline",
+                        detail = "Rust backend install failed (${instRes.stderr.take(80).ifBlank { "exit ${instRes.exitCode}" }})"
+                    )
+                    onStatus(err)
+                    return err
+                }
             }
         }
 
@@ -136,9 +153,117 @@ class RustBridgeClient(
             }
         }
 
-        val failed = RustBridgeStatus(state = "offline", detail = "Rust backend failed to start")
+        val failedLog = linux.exec("tail -n 2 /tmp/multitool-bridge.log 2>/dev/null || true", timeoutMs = 4_000L).stdout.trim()
+        val failed = RustBridgeStatus(
+            state = "offline",
+            detail = if (failedLog.isNotBlank()) "Rust failed: ${failedLog.take(70)}" else "Rust backend failed to start"
+        )
         onStatus(failed)
         return failed
+    }
+
+    /**
+     * Downloads `multitool-*-aarch64-unknown-linux-gnu.tar.gz` using native Android HTTP
+     * (fast, zero Wasm TLS issues, cached permanently in `filesDir/persist/multitool-aarch64.tar.gz`),
+     * then streams it into Debian 13 over loopback HTTP and extracts `multitool` into `~/.local/bin`.
+     */
+    private suspend fun tryInstallViaAndroidHostCache(onStatus: (RustBridgeStatus) -> Unit): Boolean {
+        val dir = persistDir ?: return false
+        val baseUrl = persistBaseUrlProvider()?.takeIf { it.isNotBlank() } ?: return false
+        val cachedTar = File(dir, "multitool-aarch64.tar.gz")
+        if (!cachedTar.isFile || cachedTar.length() < 1_000_000L) {
+            val ok = runCatching {
+                dir.mkdirs()
+                val releaseJson = fetchText("https://api.github.com/repos/codefather-labs/harness-multitool/releases/latest")
+                val assets = JSONObject(releaseJson).optJSONArray("assets") ?: JSONArray()
+                var dlUrl = ""
+                for (i in 0 until assets.length()) {
+                    val a = assets.optJSONObject(i) ?: continue
+                    val name = a.optString("name", "")
+                    if (name.contains("aarch64-unknown-linux-gnu.tar.gz") && !name.endsWith(".sha256")) {
+                        dlUrl = a.optString("browser_download_url", "")
+                        break
+                    }
+                }
+                if (dlUrl.isBlank()) return false
+                val tmp = File(dir, "multitool-aarch64.tar.gz.tmp")
+                downloadFile(dlUrl, tmp) { pct ->
+                    onStatus(RustBridgeStatus(state = "installing", detail = "Rust backend $pct%…"))
+                }
+                if (tmp.length() < 1_000_000L) {
+                    tmp.delete()
+                    return false
+                }
+                if (cachedTar.exists()) cachedTar.delete()
+                tmp.renameTo(cachedTar)
+            }.getOrDefault(false)
+            if (!ok) return false
+        }
+        onStatus(RustBridgeStatus(state = "installing", detail = "Unpacking Rust backend…"))
+        val localUrl = "$baseUrl/persist/multitool-aarch64.tar.gz"
+        val unpackCmd = """
+            set -e
+            mkdir -p "${'$'}HOME/.local/bin" "${'$'}HOME/workspace"
+            TMP_DIR="${'$'}(mktemp -d)"
+            curl -fsS ${LinuxToolExecutor.shellQuote(localUrl)} | tar -xzf - -C "${'$'}TMP_DIR"
+            BIN="${'$'}(find "${'$'}TMP_DIR" -maxdepth 4 -type f -name multitool | head -n 1)"
+            if [ -z "${'$'}BIN" ]; then rm -rf "${'$'}TMP_DIR"; exit 3; fi
+            mv -f "${'$'}BIN" "${'$'}HOME/.local/bin/multitool"
+            chmod +x "${'$'}HOME/.local/bin/multitool"
+            rm -rf "${'$'}TMP_DIR"
+            "${'$'}HOME/.local/bin/multitool" bridge --help >/dev/null
+        """.trimIndent()
+        return linux.exec(unpackCmd, timeoutMs = 60_000L).isSuccess
+    }
+
+    private fun fetchText(urlStr: String): String {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15_000
+            readTimeout = 20_000
+            setRequestProperty("User-Agent", "HarnessUltimatoolAndroid")
+        }
+        return try {
+            require(conn.responseCode in 200..299) { "HTTP ${conn.responseCode}" }
+            conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun downloadFile(urlStr: String, target: File, onPercent: (Int) -> Unit) {
+        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+            instanceFollowRedirects = true
+            connectTimeout = 15_000
+            readTimeout = 60_000
+            setRequestProperty("User-Agent", "HarnessUltimatoolAndroid")
+        }
+        try {
+            require(conn.responseCode in 200..299) { "HTTP ${conn.responseCode}" }
+            val total = conn.contentLengthLong
+            var read = 0L
+            var lastPct = -1
+            conn.inputStream.use { input ->
+                target.outputStream().use { output ->
+                    val buf = ByteArray(32 * 1024)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        output.write(buf, 0, n)
+                        read += n
+                        if (total > 0L) {
+                            val pct = ((read * 100L) / total).toInt().coerceIn(0, 100)
+                            if (pct >= lastPct + 10) {
+                                lastPct = pct
+                                onPercent(pct)
+                            }
+                        }
+                    }
+                }
+            }
+        } finally {
+            conn.disconnect()
+        }
     }
 
     suspend fun call(
