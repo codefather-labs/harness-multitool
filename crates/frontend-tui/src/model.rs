@@ -289,6 +289,8 @@ pub enum Outgoing {
     ProtocolHookDelete { name: String, scope: String },
     /// Settings > Policy / `/zerotrust` saved (CON-252).
     SavePolicy { zero_trust_mode: String, zero_trust_on_danger: String, reviewer_provider: String, reviewer_model: String, plan_first: String },
+    /// `/qr` or `/ngrok` mobile pairing & public tunnel command (CON-254).
+    MobileQr { tab: u64, action: Option<String>, arg: Option<String> },
 }
 
 /// A press on a map, until the release: where it started, what it started on.

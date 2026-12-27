@@ -293,7 +293,9 @@ fun DaemonSidebarDrawerContent(
                         SidebarChatRow(
                             title = agent.nick ?: agent.title,
                             selected = activeRemoteKey == key,
+                            isOpen = agent.open,
                             running = agent.running,
+                            showOpenIndicator = true,
                             onClick = { onSelectRemoteAgent(daemon, agent) }
                         )
                     }
@@ -394,7 +396,9 @@ fun DaemonSidebarDrawerContent(
 private fun SidebarChatRow(
     title: String,
     selected: Boolean,
-    running: Boolean,
+    isOpen: Boolean = true,
+    running: Boolean = false,
+    showOpenIndicator: Boolean = false,
     onClick: () -> Unit
 ) {
     val bg = if (selected) {
@@ -441,15 +445,21 @@ private fun SidebarChatRow(
                 color = MaterialTheme.colorScheme.onSurface
             )
         }
-        if (running) {
+        if (showOpenIndicator) {
+            val dotColor = if (isOpen) UltimatoolColors.EmeraldOk else UltimatoolColors.RoseError
+            val label = when {
+                running -> "running"
+                isOpen -> "open"
+                else -> "closed"
+            }
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                 Box(
                     modifier = Modifier
-                        .size(6.dp)
+                        .size(7.dp)
                         .clip(CircleShape)
-                        .background(UltimatoolColors.EmeraldOk)
+                        .background(dotColor)
                 )
-                Text("running", fontSize = 10.5.sp, color = UltimatoolColors.EmeraldOk)
+                Text(label, fontSize = 10.5.sp, color = dotColor)
             }
         }
     }

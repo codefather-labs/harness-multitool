@@ -675,6 +675,31 @@ fn command(w: &mut Workspace, cmd: &str) {
                 w.view_mut().transcript.push(Item::Tips { label: "MONITORS".into(), lines: vec!["Daemon-hosted monitors are listed in a live window.".to_string()] });
             }
         }
+        "qr" => {
+            if w.live {
+                let tab = w.tabs[w.active].id;
+                w.outbox.push(Outgoing::MobileQr { tab, action: None, arg: None });
+            } else {
+                w.view_mut().transcript.push(Item::Tips {
+                    label: "MOBILE QR".into(),
+                    lines: vec!["Mobile QR pairing requires a live daemon window.".to_string()],
+                });
+            }
+        }
+        "ngrok" => {
+            let mut parts = arg.split_whitespace();
+            let sub = parts.next().map(str::to_string);
+            let rest = parts.next().map(str::to_string);
+            if w.live {
+                let tab = w.tabs[w.active].id;
+                w.outbox.push(Outgoing::MobileQr { tab, action: sub.or(Some("status".into())), arg: rest });
+            } else {
+                w.view_mut().transcript.push(Item::Tips {
+                    label: "NGROK".into(),
+                    lines: vec!["Usage: /ngrok install | start [authtoken] | stop | status".to_string()],
+                });
+            }
+        }
         "zerotrust" | "zt" => {
             let mut parts = arg.split_whitespace();
             let first = parts.next();

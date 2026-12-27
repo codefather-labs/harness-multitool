@@ -9,6 +9,7 @@ repository.workspace = true
 harness-memory-journal = { version = "0.1.0-dev", path = "../memory-journal" }
 tempfile = "3"
 base64 = "0.22"
+qrcode = { version = "0.14", default-features = false }
 # The window's own clipboard, with no program to install (CON-188, journal#1754).
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 pollster = "0.4"

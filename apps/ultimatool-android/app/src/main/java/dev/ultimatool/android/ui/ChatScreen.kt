@@ -87,6 +87,8 @@ fun ChatScreen(
     draftText: String,
     running: Boolean,
     statusText: String,
+    remoteClosedHostName: String? = null,
+    onOpenRemoteSession: (() -> Unit)? = null,
     pendingApproval: PendingToolApproval?,
     voiceState: VoiceInputState,
     onDraftChange: (String) -> Unit,
@@ -211,6 +213,37 @@ fun ChatScreen(
                     "tool" -> ToolCallCardV2(msg)
                     "system" -> StripedEventRow(msg)
                     else -> AssistantStreamItem(msg)
+                }
+            }
+        }
+
+        // Closed remote conversation banner with green/red indicator & "Open on <PC>" button (CON-254)
+        if (remoteClosedHostName != null && onOpenRemoteSession != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 4.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .border(1.dp, UltimatoolColors.RoseError.copy(alpha = 0.7f), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "● Closed on $remoteClosedHostName — open to continue",
+                    fontSize = 12.sp,
+                    color = UltimatoolColors.RoseError,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                )
+                Button(
+                    onClick = onOpenRemoteSession,
+                    shape = RoundedCornerShape(8.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp)
+                ) {
+                    Text("Open", fontSize = 12.sp, maxLines = 1, softWrap = false)
                 }
             }
         }

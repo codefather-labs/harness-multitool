@@ -15,7 +15,9 @@ data class RemoteAgentSession(
     val adapter: String?,
     val model: String?,
     val folder: String?,
-    val running: Boolean
+    val running: Boolean,
+    val open: Boolean = true,
+    val project: String? = null
 )
 
 data class DaemonTarget(

@@ -3660,7 +3660,7 @@ impl Live {
         // at once and said so; a typed message goes back to the composer. Nothing waits for later.
         let down = self.sessions.client().is_some_and(|c| !c.current());
         for out in std::mem::take(&mut w.outbox) {
-            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Plan { .. } | Outgoing::Protocol { .. } | Outgoing::Monitors { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
+            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Plan { .. } | Outgoing::Protocol { .. } | Outgoing::Monitors { .. } | Outgoing::MobileQr { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
             // CON-144: only a conversation being moved is held; what is sent into it is refused.
             let into = match &out {
                 Outgoing::Prompt { tab, .. } | Outgoing::Task { tab, .. } | Outgoing::Answer { tab, .. } | Outgoing::Plan { tab, .. } => Some(*tab),
@@ -4133,6 +4133,57 @@ impl Live {
                     let said = self.sessions.protocol(tab, name.as_deref()).unwrap_or_else(|why| format!("No protocol: {why}"));
                     if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab) {
                         t.view.transcript.push(frontend_tui::model::Item::Tips { label: "PROTOCOL".into(), lines: vec![said] });
+                    }
+                }
+                Outgoing::MobileQr { tab, action, arg } => {
+                    let mut lines = Vec::new();
+                    if let Some(client) = self.sessions.client() {
+                        match action.as_deref() {
+                            Some("install") => match client.conversation_op(&serde_json::json!({"op": "ngrok_install"})) {
+                                Ok(v) => lines.push(format!("Installed ngrok: {}", v["binary"].as_str().unwrap_or("ok"))),
+                                Err(e) => lines.push(format!("ngrok install failed: {e}")),
+                            },
+                            Some("start") => {
+                                let mut payload = serde_json::json!({"op": "ngrok_start"});
+                                if let Some(tok) = arg.as_deref() {
+                                    payload["authtoken"] = serde_json::json!(tok);
+                                }
+                                match client.conversation_op(&payload) {
+                                    Ok(v) => lines.push(format!("ngrok tunnel started: {}", v["public_url"].as_str().unwrap_or("starting..."))),
+                                    Err(e) => lines.push(format!("ngrok start failed: {e}")),
+                                }
+                            }
+                            Some("stop") => {
+                                let _ = client.conversation_op(&serde_json::json!({"op": "ngrok_stop"}));
+                                lines.push("ngrok tunnel stopped.".to_string());
+                            }
+                            _ => {}
+                        }
+                        match client.conversation_op(&serde_json::json!({"op": "pair_info"})) {
+                            Ok(info) => {
+                                let uri = info["pair_uri"].as_str().unwrap_or_default();
+                                let preferred = info["preferred_url"].as_str().unwrap_or_default();
+                                let name = info["name"].as_str().unwrap_or("PC");
+                                lines.push(format!("Host: {name}  |  URL: {preferred}"));
+                                if let Ok(code) = qrcode::QrCode::new(uri.as_bytes()) {
+                                    let rendered = code
+                                        .render::<qrcode::render::unicode::Dense1x2>()
+                                        .dark_color(qrcode::render::unicode::Dense1x2::Light)
+                                        .light_color(qrcode::render::unicode::Dense1x2::Dark)
+                                        .quiet_zone(true)
+                                        .build();
+                                    lines.extend(rendered.lines().map(str::to_string));
+                                }
+                                lines.push(format!("URI: {uri}"));
+                                lines.push("Tip: /ngrok install | /ngrok start [authtoken] | /ngrok stop".to_string());
+                            }
+                            Err(e) => lines.push(format!("Could not fetch pairing QR: {e}")),
+                        }
+                    } else {
+                        lines.push("No daemon connected.".to_string());
+                    }
+                    if let Some(t) = w.tabs.iter_mut().find(|t| t.id == tab) {
+                        t.view.transcript.push(frontend_tui::model::Item::Tips { label: "MOBILE QR".into(), lines });
                     }
                 }
                 Outgoing::Monitors { tab, stop } => {

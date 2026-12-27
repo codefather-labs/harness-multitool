@@ -15,6 +15,7 @@ import {
   Mic,
   Palette,
   Plus,
+  QrCode,
   RefreshCw,
   Save,
   Send,
@@ -43,6 +44,7 @@ import {
   type SettingsSnapshot,
 } from "../lib/ipc";
 import type { ThemePreference } from "../lib/theme";
+import { MobileQrSettings } from "./MobileQrSettings";
 import { SelectMenu } from "./SelectMenu";
 
 export const SETTINGS_SECTIONS = [
@@ -55,6 +57,7 @@ export const SETTINGS_SECTIONS = [
   "Callbacks",
   "Telegram",
   "Voice",
+  "Mobile QR",
   "Profiles",
   "Theme",
   "Behaviour",
@@ -70,7 +73,7 @@ export type SettingsSection = (typeof SETTINGS_SECTIONS)[number];
 
 const SETTINGS_GROUPS: Array<{ label: string; items: SettingsSection[] }> = [
   { label: "CORE", items: ["Provider", "Tools", "Policy", "Memory", "Router"] },
-  { label: "INTERFACE", items: ["Frontend", "Callbacks", "Telegram", "Voice"] },
+  { label: "INTERFACE", items: ["Frontend", "Callbacks", "Telegram", "Voice", "Mobile QR"] },
   { label: "WORKSPACE", items: ["Profiles", "Theme", "Behaviour", "Protocols", "Journal", "Chats", "Games", "Pipelines", "Team"] },
 ];
 
@@ -84,6 +87,7 @@ const SECTION_ICONS: Record<SettingsSection, typeof Cpu> = {
   Callbacks: Bell,
   Telegram: Send,
   Voice: Mic,
+  "Mobile QR": QrCode,
   Profiles: Users,
   Theme: Palette,
   Behaviour: Sliders,
@@ -1412,6 +1416,16 @@ export function SettingsCenter({
                   </button>
                 </div>
               </div>
+            </>
+          )}
+
+          {section === "Mobile QR" && (
+            <>
+              <SectionHeading
+                title="Mobile QR & ngrok Tunnel"
+                subtitle="Scan from Android Ultimatool to pair with this daemon over LAN or public ngrok HTTPS (CON-254)."
+              />
+              <MobileQrSettings />
             </>
           )}
 

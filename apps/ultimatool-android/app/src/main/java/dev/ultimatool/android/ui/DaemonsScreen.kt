@@ -23,12 +23,14 @@ import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.PhoneAndroid
+import androidx.compose.material.icons.filled.QrCodeScanner
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -56,6 +58,7 @@ fun DaemonsScreen(
     darkTheme: Boolean,
     showDotGrid: Boolean,
     onOpenDrawer: () -> Unit,
+    onScanQr: () -> Unit,
     onAddRemote: (name: String, url: String, token: String) -> Unit,
     onRefreshRemote: (DaemonTarget) -> Unit,
     onRemoveRemote: (String) -> Unit,
@@ -105,15 +108,26 @@ fun DaemonsScreen(
                     )
                 }
             }
-            Spacer(Modifier.width(8.dp))
-            Button(
-                onClick = { showAddDialog = true },
-                shape = RoundedCornerShape(10.dp),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
-            ) {
-                Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
-                Spacer(Modifier.width(4.dp))
-                Text("Add PC", fontSize = 12.5.sp, maxLines = 1, softWrap = false)
+            Spacer(Modifier.width(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                OutlinedButton(
+                    onClick = onScanQr,
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Default.QrCodeScanner, contentDescription = "Scan QR", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("QR", fontSize = 12.5.sp, maxLines = 1, softWrap = false)
+                }
+                Button(
+                    onClick = { showAddDialog = true },
+                    shape = RoundedCornerShape(10.dp),
+                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp)
+                ) {
+                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Add PC", fontSize = 12.5.sp, maxLines = 1, softWrap = false)
+                }
             }
         }
 
@@ -229,10 +243,16 @@ fun DaemonsScreen(
                                         overflow = TextOverflow.Ellipsis
                                     )
                                 }
+                                val dotColor = if (agent.open) UltimatoolColors.EmeraldOk else UltimatoolColors.RoseError
+                                val statusLabel = when {
+                                    agent.running -> "● running"
+                                    agent.open -> "● open"
+                                    else -> "● closed"
+                                }
                                 Text(
-                                    if (agent.running) "● running" else "idle",
+                                    statusLabel,
                                     fontSize = 11.sp,
-                                    color = if (agent.running) UltimatoolColors.EmeraldOk else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    color = dotColor,
                                     maxLines = 1,
                                     softWrap = false
                                 )
@@ -245,6 +265,7 @@ fun DaemonsScreen(
     }
 
     if (showAddDialog) {
+        var pairUriDraft by remember { mutableStateOf("") }
         var name by remember { mutableStateOf("") }
         var url by remember { mutableStateOf("http://192.168.0.102:40725") }
         var token by remember { mutableStateOf("") }
@@ -254,6 +275,19 @@ fun DaemonsScreen(
             title = { Text("Add Remote Daemon") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(
+                        value = pairUriDraft,
+                        onValueChange = { raw ->
+                            pairUriDraft = raw
+                            dev.ultimatool.android.daemon.DaemonQrParser.parse(raw)?.let { p ->
+                                name = p.name
+                                url = p.baseUrl
+                                token = p.bearerToken
+                            }
+                        },
+                        label = { Text("Paste ultimatool://pair URI (optional)") },
+                        singleLine = true
+                    )
                     OutlinedTextField(
                         value = name,
                         onValueChange = { name = it },

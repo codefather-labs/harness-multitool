@@ -67,6 +67,22 @@ fn memory_call(client: &Client, root: &Path, call: Call) -> Result<Value, String
     client.memory(&req).map_err(|e| format!("{e:?}"))
 }
 
+/// Returns QR pairing info (`ultimatool://pair?...`, LAN URL, public ngrok URL, token) from the daemon (CON-254).
+pub fn daemon_pair_info(data_dir: &Path) -> Result<Value, String> {
+    let client = Client::find(data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    client.conversation_op(&json!({ "op": "pair_info" }))
+}
+
+/// Manages the daemon's built-in `ngrok` v3 installer and public HTTPS tunnel (CON-254).
+pub fn daemon_ngrok_op(data_dir: &Path, op: &str, authtoken: Option<&str>) -> Result<Value, String> {
+    let client = Client::find(data_dir).ok_or_else(|| "multitool-daemon is not running".to_string())?;
+    let mut payload = json!({ "op": op });
+    if let Some(tok) = authtoken.map(str::trim).filter(|s| !s.is_empty()) {
+        payload["authtoken"] = json!(tok);
+    }
+    client.conversation_op(&payload)
+}
+
 /// Live daemon status + Telegram/Failover Mesh topology (CON-241).
 pub fn daemon_status(data_dir: &Path) -> Value {
     let Some(client) = Client::find(data_dir) else {
@@ -6263,5 +6279,12 @@ mod tests {
         assert!(orchestra_spawn_slave(&ctx, 1, "worker-1", "agy", "gemini-4-neon-medium", 2988).is_err());
         assert!(orchestra_read_slave(&ctx, 1, "worker-1").is_err());
         assert!(orchestra_close_slave(&ctx, 1, "worker-1").is_err());
+    }
+
+    #[test]
+    fn daemon_pair_info_and_ngrok_op_handle_offline_gracefully() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(daemon_pair_info(&dir.path().join("offline")).is_err());
+        assert!(daemon_ngrok_op(&dir.path().join("offline"), "ngrok_status", None).is_err());
     }
 }

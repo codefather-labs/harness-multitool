@@ -850,6 +850,45 @@ export async function manageTeam(
   return { ok: Boolean(raw?.ok), settings: raw?.settings };
 }
 
+export interface DaemonNgrokStatus {
+  installed?: boolean;
+  binary?: string | null;
+  running?: boolean;
+  public_url?: string | null;
+  last_error?: string | null;
+}
+
+export interface DaemonPairInfo {
+  ok?: boolean;
+  name: string;
+  lan_ip?: string;
+  lan_url: string;
+  local_url?: string;
+  public_url?: string | null;
+  preferred_url?: string;
+  port: number;
+  token: string;
+  bind_lan?: boolean;
+  pair_uri: string;
+  ngrok?: DaemonNgrokStatus;
+  connected_mobiles?: number;
+}
+
+export async function daemonPairInfo(dataDir?: string): Promise<DaemonPairInfo | null> {
+  return invokeBridge<DaemonPairInfo>("daemon_pair_info", { dataDir: dataDir ?? null });
+}
+
+export async function daemonNgrokOp(
+  op: "ngrok_status" | "ngrok_install" | "ngrok_start" | "ngrok_stop",
+  opts?: { dataDir?: string; authtoken?: string }
+): Promise<DaemonNgrokStatus | null> {
+  return invokeBridge<DaemonNgrokStatus>("daemon_ngrok_op", {
+    dataDir: opts?.dataDir ?? null,
+    op,
+    authtoken: opts?.authtoken ?? null,
+  });
+}
+
 export async function setWindowFullscreen(fullscreen: boolean): Promise<void> {
   if (!isTauriRuntime()) return;
   try {

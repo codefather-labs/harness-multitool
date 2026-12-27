@@ -80,8 +80,8 @@ pub fn windows_command_line(configured: Option<&str>, root: &str, on_path: impl 
 
 /// Opens a terminal window running multitool with `args` in `root`. Answers which terminal.
 pub fn open(configured: Option<&str>, root: &str, args: &[&str]) -> Result<String, String> {
-    if !cfg!(target_os = "linux") && !cfg!(windows) {
-        return Err("opening a terminal from Telegram works on Linux and Windows only for now".to_string());
+    if !cfg!(target_os = "linux") && !cfg!(windows) && !cfg!(target_os = "macos") {
+        return Err("opening a terminal remotely works on Linux, Windows, and macOS".to_string());
     }
     if !std::path::Path::new(root).is_dir() {
         return Err(format!("{root} is not there any more"));
@@ -89,6 +89,19 @@ pub fn open(configured: Option<&str>, root: &str, args: &[&str]) -> Result<Strin
     let program = crate::own_program().map_err(|e| e.to_string())?;
     let mut command = vec![program.to_string_lossy().into_owned(), "--dir".to_string(), root.to_string()];
     command.extend(args.iter().map(|a| a.to_string()));
+    #[cfg(target_os = "macos")]
+    {
+        let _ = configured;
+        let quoted: Vec<String> = command.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
+        let script = format!("tell application \"Terminal\" to do script \"{}\"", quoted.join(" ").replace('\\', "\\\\").replace('"', "\\\""));
+        let mut spawn = std::process::Command::new("osascript");
+        spawn.args(["-e", &script]).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        let mut child = spawn.spawn().map_err(|e| format!("osascript: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        return Ok("Terminal.app".to_string());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -119,7 +132,7 @@ pub fn open(configured: Option<&str>, root: &str, args: &[&str]) -> Result<Strin
         });
         Ok(line[0].clone())
     }
-    #[cfg(not(windows))]
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let display = display_now();
         if !shows(&display) {

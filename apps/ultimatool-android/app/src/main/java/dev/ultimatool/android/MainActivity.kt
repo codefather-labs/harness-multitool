@@ -4,9 +4,11 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.view.View
 import android.view.ViewGroup
+import android.widget.Toast
 import android.webkit.ConsoleMessage
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -56,13 +58,16 @@ import dev.ultimatool.android.agent.LocalSessionSummary
 import dev.ultimatool.android.agent.UiChatMessage
 import dev.ultimatool.android.agent.WorkspaceSyncManager
 import dev.ultimatool.android.daemon.DaemonHubRepository
+import dev.ultimatool.android.daemon.DaemonQrParser
 import dev.ultimatool.android.daemon.DaemonTarget
 import dev.ultimatool.android.daemon.RemoteAgentSession
 import dev.ultimatool.android.daemon.RemoteDaemonClient
 import dev.ultimatool.android.debug.DebugCallbackClient
 import dev.ultimatool.android.debug.DebugRouter
 import dev.ultimatool.android.debug.DebugStatusSnapshot
+import dev.ultimatool.android.harness.HarnessPipelineMode
 import dev.ultimatool.android.harness.LocalJournalStore
+import dev.ultimatool.android.harness.PipelineNotificationHelper
 import dev.ultimatool.android.linux.DistroCatalog
 import dev.ultimatool.android.linux.DistroDownloadManager
 import dev.ultimatool.android.linux.DistroLocalHttpServer
@@ -80,10 +85,14 @@ import dev.ultimatool.android.ui.TerminalExtraKeysBar
 import dev.ultimatool.android.ui.TerminalTopBar
 import dev.ultimatool.android.ui.UltimatoolTheme
 import dev.ultimatool.android.voice.VoiceInputController
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
+import java.util.concurrent.ConcurrentHashMap
 
 private enum class AppTab(val label: String) {
     CHATS("Chats"),
@@ -103,6 +112,7 @@ class MainActivity : ComponentActivity() {
     private lateinit var remoteClient: RemoteDaemonClient
     private lateinit var settingsStore: SettingsStore
     private lateinit var journalStore: LocalJournalStore
+    private lateinit var notifier: PipelineNotificationHelper
     private lateinit var voiceController: VoiceInputController
     private var debugRouter: DebugRouter? = null
     private var webViewRef: WebView? = null
@@ -110,9 +120,12 @@ class MainActivity : ComponentActivity() {
     private val linuxStateFlow = MutableStateFlow(LinuxRuntimeState())
     private val downloadNoticeFlow = MutableStateFlow<String?>(null)
     private val remoteSessionFlow = MutableStateFlow<Pair<DaemonTarget, RemoteAgentSession>?>(null)
+    private val remoteSessionOpenFlow = MutableStateFlow(true)
     private val remoteMessagesFlow = MutableStateFlow<List<UiChatMessage>>(emptyList())
     private val localSessionsFlow = MutableStateFlow<List<LocalSessionSummary>>(emptyList())
     private val chatDraftFlow = MutableStateFlow("")
+    private val mobileClientId = "android-${Build.MODEL.replace(" ", "_")}"
+    private val daemonEventSeqs = ConcurrentHashMap<String, Long>()
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -121,6 +134,10 @@ class MainActivity : ComponentActivity() {
             voiceController.startHoldToSpeak(settingsStore.settings.value.sttLanguage)
         }
     }
+
+    private val requestNotifPermission = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { }
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -134,8 +151,18 @@ class MainActivity : ComponentActivity() {
 
         settingsStore = SettingsStore(File(filesDir, "settings.json"))
         journalStore = LocalJournalStore(File(filesDir, "journal.json"))
+        notifier = PipelineNotificationHelper(this)
         daemonHub = DaemonHubRepository(File(filesDir, "daemons.json"))
         remoteClient = RemoteDaemonClient()
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val hasNotif = ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) ==
+                PackageManager.PERMISSION_GRANTED
+            if (!hasNotif) {
+                requestNotifPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+        startRemotePollingLoop()
 
         linuxBridge = LinuxKernelBridgeCore(
             dispatcher = object : JsDispatcher {
@@ -261,6 +288,7 @@ class MainActivity : ComponentActivity() {
             val activeDaemonId by daemonHub.activeDaemonId.collectAsState()
             val voiceState by voiceController.state.collectAsState()
             val activeRemote by remoteSessionFlow.collectAsState()
+            val remoteSessionOpen by remoteSessionOpenFlow.collectAsState()
             val remoteMessages by remoteMessagesFlow.collectAsState()
             val journalEntries by journalStore.entries.collectAsState()
             val draftText by chatDraftFlow.collectAsState()
@@ -294,14 +322,7 @@ class MainActivity : ComponentActivity() {
                                 uiScope.launch { drawerState.close() }
                             },
                             onSelectRemoteAgent = { target, agent ->
-                                daemonHub.selectDaemon(target.id)
-                                remoteSessionFlow.value = target to agent
-                                remoteMessagesFlow.value = listOf(
-                                    UiChatMessage(
-                                        role = "system",
-                                        content = "DAEMON · Connected to ${agent.nick ?: agent.id} on ${target.name} (${target.baseUrl})"
-                                    )
-                                )
+                                openRemoteChatView(target, agent)
                                 activeTab = AppTab.CHATS
                                 uiScope.launch { drawerState.close() }
                             },
@@ -425,7 +446,7 @@ class MainActivity : ComponentActivity() {
                                     ChatScreen(
                                         activeTargetLabel = targetLabel,
                                         activeModelLabel = modelLabel,
-                                        connected = if (remotePair != null) remotePair.first.connected else linuxState.status == "running",
+                                        connected = if (remotePair != null) remoteSessionOpen else linuxState.status == "running",
                                         pipelineMode = settings.pipelineMode,
                                         darkTheme = settings.darkTheme,
                                         showDotGrid = settings.showDotGrid,
@@ -433,6 +454,12 @@ class MainActivity : ComponentActivity() {
                                         draftText = draftText,
                                         running = if (remotePair != null) false else localState.running,
                                         statusText = localState.statusText,
+                                        remoteClosedHostName = if (remotePair != null && !remoteSessionOpen) remotePair.first.name else null,
+                                        onOpenRemoteSession = if (remotePair != null && !remoteSessionOpen) {
+                                            { triggerOpenRemote(remotePair.first, remotePair.second) }
+                                        } else {
+                                            null
+                                        },
                                         pendingApproval = if (remotePair != null) null else localState.pendingApproval,
                                         voiceState = voiceState,
                                         onDraftChange = { chatDraftFlow.value = it },
@@ -454,6 +481,7 @@ class MainActivity : ComponentActivity() {
                                         darkTheme = settings.darkTheme,
                                         showDotGrid = settings.showDotGrid,
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
+                                        onScanQr = { startQrScan() },
                                         onAddRemote = { name, url, token ->
                                             val added = daemonHub.addRemoteDaemon(name, url, token)
                                             refreshRemoteDaemon(added)
@@ -466,14 +494,7 @@ class MainActivity : ComponentActivity() {
                                             activeTab = AppTab.CHATS
                                         },
                                         onSelectRemoteAgent = { target, agent ->
-                                            daemonHub.selectDaemon(target.id)
-                                            remoteSessionFlow.value = target to agent
-                                            remoteMessagesFlow.value = listOf(
-                                                UiChatMessage(
-                                                    role = "system",
-                                                    content = "DAEMON · Connected to ${agent.nick ?: agent.id} on ${target.name} (${target.baseUrl})"
-                                                )
-                                            )
+                                            openRemoteChatView(target, agent)
                                             activeTab = AppTab.CHATS
                                         }
                                     )
@@ -521,23 +542,148 @@ class MainActivity : ComponentActivity() {
         voiceController.startHoldToSpeak(settingsStore.settings.value.sttLanguage)
     }
 
+    private fun startQrScan() {
+        val scanner = GmsBarcodeScanning.getClient(this)
+        scanner.startScan()
+            .addOnSuccessListener { barcode ->
+                val raw = barcode.rawValue.orEmpty()
+                val parsed = DaemonQrParser.parse(raw)
+                if (parsed != null) {
+                    val added = daemonHub.addRemoteDaemon(parsed.name, parsed.baseUrl, parsed.bearerToken)
+                    refreshRemoteDaemon(added)
+                    Toast.makeText(this, "Paired ${parsed.name}", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this, "Not a valid Ultimatool pairing QR code", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .addOnFailureListener { err ->
+                Toast.makeText(
+                    this,
+                    "QR scanner unavailable (${err.message ?: "use Add PC -> Paste URI"})",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+    }
+
+    private fun openRemoteChatView(target: DaemonTarget, agent: RemoteAgentSession) {
+        daemonHub.selectDaemon(target.id)
+        remoteSessionFlow.value = target to agent
+        remoteSessionOpenFlow.value = agent.open
+        remoteMessagesFlow.value = listOf(
+            UiChatMessage(
+                role = "system",
+                content = "DAEMON · Loading ${agent.nick ?: agent.title} on ${target.name}…"
+            )
+        )
+        lifecycleScope.launch(Dispatchers.IO) {
+            val tx = remoteClient.fetchSessionTranscript(target, agent.id, agent.folder)
+            if (tx.ok) {
+                remoteSessionOpenFlow.value = tx.open
+                remoteMessagesFlow.value = tx.messages.ifEmpty {
+                    listOf(
+                        UiChatMessage(
+                            role = "system",
+                            content = if (tx.open) {
+                                "DAEMON · Connected to open session ${agent.nick ?: agent.title} on ${target.name}"
+                            } else {
+                                "DAEMON · Session ${agent.nick ?: agent.title} is closed on ${target.name}. Tap Open to launch it there."
+                            }
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    private fun triggerOpenRemote(target: DaemonTarget, agent: RemoteAgentSession) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            remoteMessagesFlow.value = remoteMessagesFlow.value + UiChatMessage(
+                role = "system",
+                content = "DAEMON · Opening ${agent.nick ?: agent.title} on ${target.name}…"
+            )
+            val res = remoteClient.openRemoteConversation(target, agent.id, agent.folder)
+            if (!res.ok) {
+                remoteMessagesFlow.value = remoteMessagesFlow.value + UiChatMessage(
+                    role = "system",
+                    content = "DAEMON · Could not open on ${target.name}: ${res.error}",
+                    isError = true
+                )
+                return@launch
+            }
+            // Wait up to 8s for the remote machine's window to register with its daemon
+            repeat(8) {
+                delay(1_000)
+                val tx = remoteClient.fetchSessionTranscript(target, agent.id, agent.folder)
+                if (tx.ok && tx.open) {
+                    remoteSessionOpenFlow.value = true
+                    if (tx.messages.isNotEmpty()) remoteMessagesFlow.value = tx.messages
+                    refreshRemoteDaemon(target)
+                    return@launch
+                }
+            }
+            refreshRemoteDaemon(target)
+        }
+    }
+
+    private fun startRemotePollingLoop() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            while (isActive) {
+                // 1. Poll live transcript of the active remote conversation (if any)
+                val active = remoteSessionFlow.value
+                if (active != null) {
+                    val (target, agent) = active
+                    val tx = remoteClient.fetchSessionTranscript(target, agent.id, agent.folder)
+                    if (tx.ok) {
+                        remoteSessionOpenFlow.value = tx.open
+                        if (tx.messages.isNotEmpty()) {
+                            remoteMessagesFlow.value = tx.messages
+                        }
+                    }
+                }
+                // 2. Poll daemon-to-Android pipeline/plan/debug callback notifications across connected PCs
+                for (d in daemonHub.daemons.value.filter { !it.isLocal && it.connected }) {
+                    val after = daemonEventSeqs[d.id] ?: 0L
+                    val polled = remoteClient.pollMobileEvents(d, mobileClientId, after)
+                    if (polled.ok) {
+                        daemonEventSeqs[d.id] = polled.latestSeq
+                        for (ev in polled.events) {
+                            notifier.notify("${d.name} · ${ev.title}", ev.body)
+                        }
+                    }
+                }
+                delay(4_000)
+            }
+        }
+    }
+
     private fun handleSendMessage(text: String) {
         val remotePair = remoteSessionFlow.value
         if (remotePair != null) {
             val (target, agent) = remotePair
             remoteMessagesFlow.value = remoteMessagesFlow.value + UiChatMessage(role = "user", content = text)
             lifecycleScope.launch(Dispatchers.IO) {
-                val res = remoteClient.deliverUserMessage(target, agent.id, text)
-                val notice = if (res.ok) {
-                    "DAEMON · Delivered to ${agent.nick ?: agent.id} on ${target.name}"
-                } else {
-                    "DAEMON · Failed to deliver: ${res.error}"
+                // Auto-open on owning machine if currently closed (CON-254)
+                if (!remoteSessionOpenFlow.value) {
+                    val openRes = remoteClient.openRemoteConversation(target, agent.id, agent.folder)
+                    if (openRes.ok) {
+                        repeat(8) {
+                            delay(1_000)
+                            val tx = remoteClient.fetchSessionTranscript(target, agent.id, agent.folder)
+                            if (tx.ok && tx.open) {
+                                remoteSessionOpenFlow.value = true
+                                return@repeat
+                            }
+                        }
+                    }
                 }
-                remoteMessagesFlow.value = remoteMessagesFlow.value + UiChatMessage(
-                    role = "system",
-                    content = notice,
-                    isError = !res.ok
-                )
+                val res = remoteClient.deliverUserMessage(target, agent.id, text)
+                if (!res.ok) {
+                    remoteMessagesFlow.value = remoteMessagesFlow.value + UiChatMessage(
+                        role = "system",
+                        content = "DAEMON · Failed to deliver: ${res.error}",
+                        isError = true
+                    )
+                }
             }
             return
         }
@@ -557,6 +703,11 @@ class MainActivity : ComponentActivity() {
                 if (currentSettings.autoSyncWorkspace && currentSettings.isHookEnabled("workspace-sync")) {
                     workspaceSync.saveWorkspace()
                 }
+                // Fire native Android notification when Plan Mode / Debug Pipeline / turn completes (CON-254)
+                val lastReply = localEngine.state.value.messages.lastOrNull { it.role == "assistant" }?.content
+                if (!lastReply.isNullOrBlank() && currentSettings.pipelineMode != HarnessPipelineMode.NORMAL) {
+                    notifier.notify("Ultimatool · ${currentSettings.pipelineMode.label} Complete", lastReply)
+                }
             } finally {
                 runCatching { LinuxAgentForegroundService.stop(this@MainActivity) }
             }
@@ -570,7 +721,8 @@ class MainActivity : ComponentActivity() {
                 daemonHub.updateRemoteStatus(target.id, connected = false, error = health.error)
                 return@launch
             }
-            val sessionsRes = remoteClient.listLiveSessions(target)
+            remoteClient.registerMobileClient(target, mobileClientId)
+            val sessionsRes = remoteClient.listAllConversations(target)
             if (sessionsRes.isSuccess) {
                 daemonHub.updateRemoteStatus(
                     target.id,

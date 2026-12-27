@@ -670,6 +670,28 @@ async fn spawn_slave_window(
 }
 
 #[tauri::command]
+async fn daemon_pair_info(data_dir: Option<String>) -> Result<Value, String> {
+    let dir = resolve_data_dir(data_dir);
+    tokio::task::spawn_blocking(move || harness_desktop_bridge::daemon_pair_info(&dir))
+        .await
+        .map_err(|e| format!("join error: {e}"))?
+}
+
+#[tauri::command]
+async fn daemon_ngrok_op(
+    data_dir: Option<String>,
+    op: String,
+    authtoken: Option<String>,
+) -> Result<Value, String> {
+    let dir = resolve_data_dir(data_dir);
+    tokio::task::spawn_blocking(move || {
+        harness_desktop_bridge::daemon_ngrok_op(&dir, &op, authtoken.as_deref())
+    })
+    .await
+    .map_err(|e| format!("join error: {e}"))?
+}
+
+#[tauri::command]
 async fn close_slave_window(app: tauri::AppHandle, nick: String) -> Result<Value, String> {
     use tauri::Manager;
     let label = harness_desktop_bridge::slave_window_label(&nick);
@@ -686,6 +708,8 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             daemon_status,
+            daemon_pair_info,
+            daemon_ngrok_op,
             project_dashboard_snapshot,
             journal_browse,
             journal_get_entry,

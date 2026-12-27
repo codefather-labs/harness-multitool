@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 
 pub mod chrome;
 pub mod client;
+pub mod mobile;
 pub mod monitors;
+pub mod ngrok;
 pub mod ollama_queue;
 pub mod service;
 pub mod signals;
@@ -441,6 +443,10 @@ pub struct Daemon {
     monitors: Arc<monitors::Monitors>,
     /// Strict FIFO per-server GPU request queue for Ollama (CON-190 amended, journal#3007).
     ollama_queue: Arc<ollama_queue::OllamaQueue>,
+    /// Managed `ngrok` v3 public HTTPS tunnel for remote Android access (CON-254).
+    ngrok: Arc<ngrok::NgrokManager>,
+    /// Connected Android Ultimatool clients & pipeline callback fan-out ring (CON-254).
+    mobile: Arc<mobile::MobileHub>,
 }
 
 /// A project handler's run, while it may still answer (CON-183).
@@ -638,6 +644,8 @@ impl Daemon {
             computer: std::sync::RwLock::new(Arc::new(harness_computer_use::ComputerService::native())),
             monitors: monitors::Monitors::new(data_dir.to_path_buf()),
             ollama_queue: Arc::new(ollama_queue::OllamaQueue::default()),
+            ngrok: Arc::new(ngrok::NgrokManager::default()),
+            mobile: Arc::new(mobile::MobileHub::default()),
             wake: Condvar::new(),
             admin,
             view: Mutex::new((view, view_written)),
@@ -817,7 +825,164 @@ impl Daemon {
             let Some(root) = input["root"].as_str().filter(|r| !r.is_empty()) else { return (400, json!({"error": "root is required"})) };
             return self.plan_pipeline_op("plan_pipeline_check", "", root, true, &input);
         }
-        // Live sessions & direct delivery for desktop/external clients (CON-247).
+        // Live sessions & direct delivery for desktop/external clients (CON-247, CON-254).
+        if input["op"] == "pair_info" {
+            let host_name = mobile::host_label();
+            let lan_ip = mobile::detect_lan_ip();
+            let lan_url = format!("http://{lan_ip}:{}", self.port);
+            let local_url = format!("http://127.0.0.1:{}", self.port);
+            let public_url = self.ngrok.public_url();
+            let preferred_url = public_url.as_deref().unwrap_or(&lan_url);
+            let bind_lan = daemon_bind_host_from(std::env::var("MULTITOOL_DAEMON_BIND").ok().as_deref()) != "127.0.0.1";
+            let pair_uri = mobile::build_pair_uri(&host_name, preferred_url, &self.admin);
+            return (
+                200,
+                json!({
+                    "ok": true,
+                    "name": host_name,
+                    "lan_ip": lan_ip,
+                    "lan_url": lan_url,
+                    "local_url": local_url,
+                    "public_url": public_url,
+                    "preferred_url": preferred_url,
+                    "port": self.port,
+                    "token": self.admin,
+                    "bind_lan": bind_lan,
+                    "pair_uri": pair_uri,
+                    "ngrok": self.ngrok.status(&self.data_dir),
+                    "connected_mobiles": self.mobile.connected_count(now_ms()),
+                }),
+            );
+        }
+        if input["op"] == "ngrok_status" {
+            return (200, self.ngrok.status(&self.data_dir));
+        }
+        if input["op"] == "ngrok_install" {
+            return match self.ngrok.install(&self.data_dir) {
+                Ok(path) => (200, json!({"ok": true, "binary": path.display().to_string(), "status": self.ngrok.status(&self.data_dir)})),
+                Err(e) => (400, json!({"error": e})),
+            };
+        }
+        if input["op"] == "ngrok_start" {
+            let authtoken = input["authtoken"].as_str();
+            return match self.ngrok.start(&self.data_dir, self.port, authtoken) {
+                Ok(v) => (200, v),
+                Err(e) => (400, json!({"error": e})),
+            };
+        }
+        if input["op"] == "ngrok_stop" {
+            self.ngrok.stop();
+            return (200, json!({"ok": true, "running": false}));
+        }
+        if input["op"] == "mobile_register" {
+            let client_id = input["client_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("android");
+            let count = self.mobile.register(client_id, now_ms());
+            return (200, json!({"ok": true, "client_id": client_id, "connected_mobiles": count}));
+        }
+        if input["op"] == "mobile_events" {
+            let client_id = input["client_id"].as_str().map(str::trim).unwrap_or("android");
+            let after_seq = input["after_seq"].as_u64().unwrap_or(0);
+            let (latest_seq, events) = self.mobile.poll(client_id, after_seq, now_ms());
+            return (200, json!({"ok": true, "latest_seq": latest_seq, "events": events}));
+        }
+        if input["op"] == "all_conversations" {
+            let live = host.list_agents();
+            let mut by_id: HashMap<String, Value> = HashMap::new();
+            let mut order: Vec<String> = Vec::new();
+            for item in live {
+                let Some(id) = item["id"].as_str().map(str::to_string) else { continue };
+                let mut obj = item.clone();
+                if let Some(map) = obj.as_object_mut() {
+                    map.insert("open".into(), json!(true));
+                    if !map.contains_key("root")
+                        && let Some(f) = map.get("folder").cloned()
+                    {
+                        map.insert("root".into(), f);
+                    }
+                }
+                order.push(id.clone());
+                by_id.insert(id, obj);
+            }
+            let daemon_dir = self.data_dir.join("daemon");
+            for k in known::load(&daemon_dir) {
+                if by_id.contains_key(&k.session) {
+                    continue;
+                }
+                let id = k.session.clone();
+                order.push(id.clone());
+                by_id.insert(
+                    id,
+                    json!({
+                        "id": k.session,
+                        "nick": k.nick,
+                        "title": k.title,
+                        "root": k.root,
+                        "folder": k.root,
+                        "project": k.project(),
+                        "last_open_ms": k.last_open_ms,
+                        "open": false,
+                        "running": false,
+                    }),
+                );
+            }
+            let sessions: Vec<Value> = order.into_iter().filter_map(|id| by_id.remove(&id)).collect();
+            return (200, json!({"sessions": sessions}));
+        }
+        if input["op"] == "open_remote" {
+            let Some(session) = input["session"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return (400, json!({"error": "session is required"}));
+            };
+            if host.open_sessions().iter().any(|s| s.id == session) {
+                return (200, json!({"ok": true, "already_open": true, "open": true, "session": session}));
+            }
+            let root = input["root"]
+                .as_str()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    known::load(&self.data_dir.join("daemon"))
+                        .into_iter()
+                        .find(|k| k.session == session)
+                        .map(|k| k.root)
+                });
+            let Some(root) = root else {
+                return (404, json!({"error": format!("unknown project folder for session {session}")}));
+            };
+            return match terminal::open(None, &root, &["--resume", session]) {
+                Ok(term) => (200, json!({"ok": true, "opened": true, "terminal": term, "session": session, "root": root})),
+                Err(e) => (500, json!({"error": e})),
+            };
+        }
+        if input["op"] == "session_transcript" {
+            let Some(session) = input["session"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                return (400, json!({"error": "session is required"}));
+            };
+            let live = host.list_agents();
+            let live_entry = live.iter().find(|a| a["id"].as_str() == Some(session));
+            let is_open = live_entry.is_some();
+            let is_running = live_entry.and_then(|a| a["running"].as_bool()).unwrap_or(false);
+            let root = input["root"]
+                .as_str()
+                .map(str::trim)
+                .filter(|r| !r.is_empty())
+                .map(str::to_string)
+                .or_else(|| live_entry.and_then(|a| a["folder"].as_str()).map(str::to_string))
+                .or_else(|| {
+                    known::load(&self.data_dir.join("daemon"))
+                        .into_iter()
+                        .find(|k| k.session == session)
+                        .map(|k| k.root)
+                })
+                .unwrap_or_default();
+            let limit = input["limit"].as_u64().unwrap_or(80).clamp(1, 300) as usize;
+            let messages = if root.is_empty() {
+                Vec::new()
+            } else {
+                mobile::read_session_transcript(&root, session, limit)
+            };
+            return (200, json!({"ok": true, "session": session, "open": is_open, "running": is_running, "root": root, "messages": messages}));
+        }
         if input["op"] == "live_sessions" {
             return (200, json!({"sessions": host.list_agents()}));
         }
@@ -1908,9 +2073,10 @@ impl Daemon {
             let _ = request.respond(response);
             return;
         }
-        // Over HTTP only what comes from outside: callbacks, and the health check. Windows, session
-        // servers and the command line talk over the local socket (CON-130).
-        let outside = (method == "GET" && path == "/health") || (method == "POST" && (path.starts_with("/callback/") || path.starts_with("/callback-result/")));
+        // Over HTTP: callbacks, health check, and Bearer-authenticated /conversations for paired
+        // Android / remote clients over LAN or ngrok (CON-253, CON-254).
+        let outside = (method == "GET" && path == "/health")
+            || (method == "POST" && (path == "/conversations" || path.starts_with("/callback/") || path.starts_with("/callback-result/")));
         let (status, reply) = if outside { self.route(&method, path, query, &body, admin) } else { (404, json!({"error": "no such route: windows talk to the daemon over its local socket (CON-130)"})) };
         let response = tiny_http::Response::from_string(reply.to_string())
             .with_status_code(status)
@@ -2530,6 +2696,14 @@ impl Daemon {
                 return true;
             }
             self.sessions.lock().expect("session callbacks").save();
+            // Fan out pipeline/plan/debug/session callbacks to connected Android clients (CON-254).
+            let _ = self.mobile.push_if_connected(
+                &next.label,
+                session,
+                &format!("Ultimatool · {}", next.label),
+                &next.text,
+                now_ms(),
+            );
             if let Some(cb_uuid) = next.uuid.strip_prefix("pasm-") {
                 self.pasm_mark_delivered(cb_uuid, now_ms() as i64);
             }
@@ -3363,5 +3537,92 @@ mod computer_tests {
         assert_eq!(daemon_bind_host_from(Some("   ")), "127.0.0.1");
         assert_eq!(daemon_bind_host_from(Some("0.0.0.0")), "0.0.0.0");
         assert_eq!(daemon_bind_host_from(Some(" 192.168.0.102 ")), "192.168.0.102");
+    }
+
+    #[test]
+    fn con_254_pair_info_all_conversations_transcript_and_mobile_events() {
+        struct StubHost;
+        impl ConversationHost for StubHost {
+            fn op(&self, _window: &str, _input: &Value) -> Result<Value, String> {
+                Ok(json!({"ok": true}))
+            }
+            fn events(&self, _window: &str, _after: u64, _wait: Duration) -> Vec<Value> {
+                Vec::new()
+            }
+            fn stats(&self) -> Value {
+                json!({})
+            }
+            fn close(&self, _only_if_idle: bool) -> bool {
+                true
+            }
+            fn open_sessions(&self) -> Vec<OpenSession> {
+                vec![OpenSession {
+                    id: "sess-open".into(),
+                    title: "Open Chat".into(),
+                    nick: Some("arch".into()),
+                    root: "/tmp/proj".into(),
+                }]
+            }
+            fn list_agents(&self) -> Vec<Value> {
+                vec![json!({"id": "sess-open", "title": "Open Chat", "nick": "arch", "folder": "/tmp/proj", "running": true})]
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(proj.join(".harness/sessions")).unwrap();
+        std::fs::write(
+            proj.join(".harness/sessions/sess-closed.jsonl"),
+            "{\"role\":\"user\",\"content\":\"hello pc\"}\n{\"role\":\"assistant\",\"content\":\"hi android\"}\n",
+        )
+        .unwrap();
+
+        let daemon = Daemon::start(dir.path(), 0).unwrap();
+        *daemon.conversations.lock().unwrap() = Some(Arc::new(StubHost));
+        // Seed a closed conversation in known.json
+        known::note(
+            &dir.path().join("daemon"),
+            &[OpenSession {
+                id: "sess-closed".into(),
+                title: "Closed Chat".into(),
+                nick: Some("worker".into()),
+                root: proj.to_string_lossy().into_owned(),
+            }],
+            1_000,
+        );
+
+        let base = format!("http://127.0.0.1:{}", daemon.port);
+        let auth = format!("Bearer {}", daemon.admin);
+        let post = |body: Value| -> Value {
+            ureq::post(&format!("{base}/conversations"))
+                .header("Authorization", &auth)
+                .send_json(body)
+                .unwrap()
+                .body_mut()
+                .read_json()
+                .unwrap()
+        };
+
+        let pair = post(json!({"op": "pair_info"}));
+        assert_eq!(pair["ok"], true);
+        assert!(pair["pair_uri"].as_str().unwrap().starts_with("ultimatool://pair?"));
+
+        let all = post(json!({"op": "all_conversations"}));
+        let sessions = all["sessions"].as_array().unwrap();
+        assert_eq!(sessions.len(), 2);
+        assert_eq!(sessions[0]["id"], "sess-open");
+        assert_eq!(sessions[0]["open"], true);
+        assert_eq!(sessions[1]["id"], "sess-closed");
+        assert_eq!(sessions[1]["open"], false);
+
+        let tx = post(json!({"op": "session_transcript", "session": "sess-closed"}));
+        assert_eq!(tx["open"], false);
+        assert_eq!(tx["messages"].as_array().unwrap().len(), 2);
+
+        let already = post(json!({"op": "open_remote", "session": "sess-open"}));
+        assert_eq!(already["already_open"], true);
+
+        let reg = post(json!({"op": "mobile_register", "client_id": "samsung-1"}));
+        assert_eq!(reg["connected_mobiles"], 1);
     }
 }
