@@ -78,6 +78,7 @@ import dev.ultimatool.android.agent.WorkspaceSyncManager
 import dev.ultimatool.android.agent.MapPreviewData
 import dev.ultimatool.android.agent.RustChatEventProcessor
 import dev.ultimatool.android.agent.RustPendingAsk
+import dev.ultimatool.android.agent.RustProtocolItem
 import dev.ultimatool.android.harness.LocalJournalEntry
 import org.json.JSONObject
 import dev.ultimatool.android.daemon.DaemonHubRepository
@@ -162,7 +163,7 @@ class MainActivity : ComponentActivity() {
     private val rustSessionIdFlow = MutableStateFlow<String?>(null)
     private val rustAuthorizedAdaptersFlow = MutableStateFlow<List<RustAuthorizedAdapter>>(emptyList())
     private val rustHooksFlow = MutableStateFlow<List<RustHookItem>>(emptyList())
-    private val rustProtocolsFlow = MutableStateFlow<List<String>>(emptyList())
+    private val rustProtocolsFlow = MutableStateFlow<List<RustProtocolItem>>(emptyList())
     private val rustJournalFlow = MutableStateFlow<List<LocalJournalEntry>>(emptyList())
     private val rustGraphFlow = MutableStateFlow(RustGraphSummary(emptyList(), emptyList()))
     private val rustMapPreviewsFlow = MutableStateFlow<Map<Long, MapPreviewData>>(emptyMap())
@@ -746,6 +747,10 @@ class MainActivity : ComponentActivity() {
                                                 rustBridge.hooksToggle(name, scope, enabled)
                                                 rustBridge.hooksList().onSuccess { rustHooksFlow.value = it }
                                             }
+                                        },
+                                        onBindProtocol = { protoName ->
+                                            activeTab = AppTab.CHATS
+                                            handleSendMessage("/protocol $protoName")
                                         },
                                         onRefreshAdapterAuth = {
                                             lifecycleScope.launch(Dispatchers.IO) {

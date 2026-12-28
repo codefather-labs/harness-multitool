@@ -71,7 +71,7 @@ class RustBridgeClientTest {
         assertEquals("strict-tdd", hooks[0].name)
 
         val protos = client.protocolsList().getOrThrow()
-        assertEquals(listOf("plan-pipeline"), protos)
+        assertEquals(listOf("plan-pipeline"), protos.map { it.name })
     }
 
     @Test

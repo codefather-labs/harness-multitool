@@ -51,6 +51,7 @@ import dev.ultimatool.android.agent.ProviderKind
 import dev.ultimatool.android.agent.RustAuthorizedAdapter
 import dev.ultimatool.android.agent.RustBridgeStatus
 import dev.ultimatool.android.agent.RustHookItem
+import dev.ultimatool.android.agent.RustProtocolItem
 import dev.ultimatool.android.agent.ToolApprovalPolicy
 import dev.ultimatool.android.daemon.DaemonTarget
 import dev.ultimatool.android.harness.ZeroTrustMode
@@ -109,8 +110,9 @@ fun SettingsScreen(
     rustBridgeStatus: RustBridgeStatus = RustBridgeStatus(),
     rustAuthorizedAdapters: List<RustAuthorizedAdapter> = emptyList(),
     rustHooks: List<RustHookItem> = emptyList(),
-    rustProtocols: List<String> = emptyList(),
+    rustProtocols: List<RustProtocolItem> = emptyList(),
     onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit = { _, _, _ -> },
+    onBindProtocol: (name: String) -> Unit = {},
     onRefreshAdapterAuth: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenDaemonsHub: () -> Unit,
@@ -245,7 +247,12 @@ fun SettingsScreen(
                 SettingsTab.PROFILES -> ProfilesTab(settings, onUpdate)
                 SettingsTab.THEME -> ThemeTab(settings, onUpdate)
                 SettingsTab.BEHAVIOUR -> BehaviourTab(settings, rustHooks, onToggleRustHook, onUpdate)
-                SettingsTab.PROTOCOLS -> ProtocolsTab(settings, rustProtocols, onUpdate)
+                SettingsTab.PROTOCOLS -> ProtocolsTab(
+                    rustHooks = rustHooks,
+                    rustProtocols = rustProtocols,
+                    onToggleRustHook = onToggleRustHook,
+                    onBindProtocol = onBindProtocol
+                )
                 SettingsTab.JOURNAL -> JournalSettingsTab(settings, onUpdate)
                 SettingsTab.CHATS -> ChatsSettingsTab(settings, onUpdate)
                 SettingsTab.GAMES -> GamesTab(settings, onUpdate)
@@ -933,30 +940,144 @@ private fun BehaviourTab(
 
 @Composable
 private fun ProtocolsTab(
-    settings: AppSettings,
-    rustProtocols: List<String>,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+    rustHooks: List<RustHookItem>,
+    rustProtocols: List<RustProtocolItem>,
+    onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit,
+    onBindProtocol: (name: String) -> Unit
 ) {
-    SettingsCard(title = "BEHAVIORAL PROTOCOLS & HOOKS (CON-242)") {
-        Text("Active Behavioral Protocol", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-        val available = (listOf("none") + rustProtocols + listOf("plan-pipeline", "reverse-engineering", "strict-tdd")).distinct()
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            available.forEach { proto ->
-                FilterChip(
-                    selected = settings.activeProtocol == proto,
-                    onClick = { onUpdate { it.copy(activeProtocol = proto) } },
-                    label = { Text(proto, fontSize = 11.5.sp) }
-                )
-            }
-        }
+    SettingsCard(title = "PROTOCOL HOOKS (${rustHooks.size})") {
         Text(
-            "Protocol message hooks stay attached to a conversation until detached by the agent or user.",
+            "Toggle persistent behavioral protocol hooks across on-start, on-compact, pre/post-message, and pre/post-tool-call.",
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
+        if (rustHooks.isEmpty()) {
+            Text(
+                "No protocol hooks attached yet. Bind a protocol below or propose one in chat with /protocol <name>.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            rustHooks.forEach { h ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(h.name, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = h.event,
+                                fontSize = 10.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = UltimatoolColors.IndigoSoft,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(999.dp))
+                                    .background(UltimatoolColors.IndigoAccent.copy(alpha = 0.14f))
+                                    .padding(horizontal = 6.dp, vertical = 1.dp)
+                            )
+                            Text(
+                                text = h.scope,
+                                fontSize = 10.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        h.text?.takeIf { it.isNotBlank() }?.let { body ->
+                            Text(
+                                text = body,
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Switch(
+                        checked = h.enabled,
+                        onCheckedChange = { checked -> onToggleRustHook(h.name, h.scope, checked) }
+                    )
+                }
+            }
+        }
+    }
+
+    SettingsCard(title = "AVAILABLE PROTOCOLS (${rustProtocols.size})") {
+        if (rustProtocols.isEmpty()) {
+            Text(
+                "No protocols found in this project or user directory.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            rustProtocols.forEach { p ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = p.name,
+                                fontSize = 12.5.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            p.source?.let { src ->
+                                Text(
+                                    text = src,
+                                    fontSize = 9.5.sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(999.dp))
+                                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(999.dp))
+                                        .padding(horizontal = 5.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
+                        p.summary?.let { desc ->
+                            Text(
+                                text = desc,
+                                fontSize = 11.5.sp,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { onBindProtocol(p.name) },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Bind", fontSize = 11.5.sp)
+                    }
+                }
+            }
+        }
     }
 }
 

@@ -45,6 +45,12 @@ data class RustHookItem(
     val text: String?
 )
 
+data class RustProtocolItem(
+    val name: String,
+    val summary: String? = null,
+    val source: String? = null
+)
+
 data class RustGraphSummary(
     val knowledgeNodes: List<KnowledgeNode>,
     val flowchartSteps: List<FlowchartStep>
@@ -869,15 +875,22 @@ class RustBridgeClient(
     suspend fun hooksToggle(name: String, scope: String, enabled: Boolean): Result<JSONObject> =
         call("hooks_toggle", JSONObject().put("name", name).put("scope", scope).put("enabled", enabled))
 
-    suspend fun protocolsList(): Result<List<String>> =
+    suspend fun protocolsList(): Result<List<RustProtocolItem>> =
         call("protocols_list", JSONObject()).map { data ->
             val arr = data.optJSONArray("protocols") ?: JSONArray()
             buildList {
                 for (i in 0 until arr.length()) {
                     val item = arr.opt(i)
                     when (item) {
-                        is String -> if (item.isNotBlank()) add(item)
-                        is JSONObject -> item.optString("name", "").takeIf { it.isNotBlank() }?.let { add(it) }
+                        is String -> if (item.isNotBlank()) add(RustProtocolItem(name = item))
+                        is JSONObject -> {
+                            val name = item.optString("name", "").trim()
+                            if (name.isNotEmpty()) {
+                                val summary = item.optString("summary", item.optString("description", "")).ifBlank { null }
+                                val source = item.optString("source", item.optString("origin", "")).ifBlank { null }
+                                add(RustProtocolItem(name = name, summary = summary, source = source))
+                            }
+                        }
                     }
                 }
             }
