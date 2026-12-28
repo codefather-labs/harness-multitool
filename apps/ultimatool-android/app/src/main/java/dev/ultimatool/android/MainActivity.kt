@@ -229,7 +229,10 @@ class MainActivity : ComponentActivity() {
             onStateUpdated = { updated ->
                 linuxStateFlow.value = updated
                 if (updated.status == "running") {
-                    if (linuxBootInitStarted.compareAndSet(false, true)) {
+                    if (updated.distroId != "debian" && settingsStore.settings.value.distroId == "debian") {
+                        // Still on temporary Alpine while Debian 13 downloads/boots — do not clear Installing status or run Alpine restore
+                        cliProvisioningStatusFlow.value = downloadNoticeFlow.value ?: "Booting Debian 13…"
+                    } else if (linuxBootInitStarted.compareAndSet(false, true)) {
                         lifecycleScope.launch(Dispatchers.IO) {
                             cliProvisioningStatusFlow.value = "Restoring persisted workspace & CLIs…"
                             workspaceSync.restoreWorkspace()
@@ -376,6 +379,7 @@ class MainActivity : ComponentActivity() {
             )
             if (settingsStore.settings.value.distroId == "debian" && !bootDebianDirectly && !initialDebianAutoTriggered) {
                 initialDebianAutoTriggered = true
+                cliProvisioningStatusFlow.value = "Downloading Debian 13…"
                 bootDebianWithDownload()
             }
         }

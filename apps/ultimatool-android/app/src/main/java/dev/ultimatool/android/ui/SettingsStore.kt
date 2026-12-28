@@ -116,7 +116,9 @@ class SettingsStore(
                 sttLanguage = obj.optString("sttLanguage", "auto"),
                 voiceAutoSendOnRelease = obj.optBoolean("voiceAutoSendOnRelease", false),
                 profileName = obj.optString("profileName", "default"),
-                distroId = obj.optString("distroId", "debian"),
+                // CON-255 requires Debian 13 (glibc) for Rust backend (multitool bridge) & all provider CLIs;
+                // migrate any legacy "alpine" persisted in settings.json from earlier builds.
+                distroId = "debian",
                 promptLoad = obj.optString("promptLoad", "medium").ifBlank { "medium" },
                 // Pipelines are per-task, never a stale global persisted default mode
                 pipelineMode = HarnessPipelineMode.NORMAL,

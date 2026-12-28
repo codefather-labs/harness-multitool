@@ -83,10 +83,11 @@ class SettingsStoreTest {
     fun loadsLegacySettingsWithSafeDefaults() {
         val dir = Files.createTempDirectory("ultimatool-settings-legacy").toFile()
         val file = File(dir, "settings.json")
-        file.writeText("""{"providerKind":"ollama","darkTheme":true}""", Charsets.UTF_8)
+        file.writeText("""{"providerKind":"ollama","distroId":"alpine","darkTheme":true}""", Charsets.UTF_8)
 
         val loaded = SettingsStore(file).settings.value
         assertEquals(ProviderKind.OLLAMA, loaded.providerKind)
+        assertEquals("debian", loaded.distroId)
         assertEquals("medium", loaded.promptLoad)
         assertEquals(4, loaded.remoteSyncIntervalSec)
         assertTrue(loaded.autoOpenClosedRemoteChats)
