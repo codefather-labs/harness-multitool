@@ -57,6 +57,7 @@ export interface LinuxBoxWindowApi {
   setViewMode(mode: ViewMode): void;
   setMouseButton(button: MouseButtonMode): void;
   exec(reqId: string, command: string, timeoutMs?: number): Promise<void>;
+  sync(): Promise<void>;
   getState(): ControllerState;
 }
 
@@ -229,6 +230,13 @@ export function attachWindowBridge(
             error: err instanceof Error ? err.message : String(err)
           })
         );
+      }
+    },
+    async sync() {
+      try {
+        await controller.sync();
+      } catch (err) {
+        host?.onRuntimeLog(`Disk sync failed: ${err instanceof Error ? err.message : String(err)}`);
       }
     },
     getState() {

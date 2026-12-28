@@ -285,8 +285,7 @@ class MainActivity : ComponentActivity() {
                         cliProvisioningStatusFlow.value = downloadNoticeFlow.value ?: "Booting Debian 13…"
                     } else if (linuxBootInitStarted.compareAndSet(false, true)) {
                         lifecycleScope.launch(Dispatchers.IO) {
-                            cliProvisioningStatusFlow.value = "Restoring persisted workspace & CLIs…"
-                            workspaceSync.restoreWorkspace()
+                            initializePersistentStorage()
                             ensureLocalPathsReady()
                             refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                             if (updated.distroId == "debian") {
@@ -1305,12 +1304,60 @@ class MainActivity : ComponentActivity() {
 
     private fun cliProvisionMarkerFile(): File = File(File(filesDir, "persist"), "cli-provisioned-v1.flag")
 
+    private val ext4PersistentDiskActive = java.util.concurrent.atomic.AtomicBoolean(false)
+
+    private suspend fun initializePersistentStorage() {
+        val hasExt4Data = linuxBridge.exec(
+            "grep -qE ' /data (ext4|ext2|ext3) ' /proc/mounts 2>/dev/null || mountpoint -q /data 2>/dev/null",
+            timeoutMs = 6_000L
+        ).isSuccess
+        ext4PersistentDiskActive.set(hasExt4Data)
+        if (hasExt4Data) {
+            val alreadyMigrated = linuxBridge.exec(
+                "[ -f \"\$HOME/.ultimatool-ext4-migrated-v1\" ]",
+                timeoutMs = 5_000L
+            ).isSuccess
+            if (!alreadyMigrated) {
+                val persistDir = File(filesDir, "persist")
+                val hasLegacyFiles = persistDir.isDirectory &&
+                    (persistDir.listFiles()?.any { it.isFile && it.length() > 0L } == true)
+                if (hasLegacyFiles) {
+                    cliProvisioningStatusFlow.value = "Migrating workspace to persistent ext4 disk…"
+                    workspaceSync.restoreWorkspace()
+                }
+                linuxBridge.exec(
+                    "mkdir -p \"\$HOME/workspace\" && touch \"\$HOME/.ultimatool-ext4-migrated-v1\"",
+                    timeoutMs = 6_000L
+                )
+                linuxBridge.syncDisk()
+            }
+            cliProvisioningStatusFlow.value = null
+            android.util.Log.i("UltimatoolDisk", "Native ext4 kwdata active (migrated=$alreadyMigrated)")
+            return
+        }
+        // Fallback for ephemeral boot without persistent data disk
+        cliProvisioningStatusFlow.value = "Restoring persisted workspace & CLIs…"
+        workspaceSync.restoreWorkspace()
+    }
+
+    private suspend fun persistNow() {
+        if (ext4PersistentDiskActive.get()) {
+            linuxBridge.syncDisk()
+        } else {
+            runCatching { workspaceSync.saveWorkspace() }
+        }
+    }
+
     private suspend fun provisionProviderClis(distroId: String) {
         if (distroId != "debian") return
         val marker = cliProvisionMarkerFile()
         val hasPersistedAgy = File(File(filesDir, "persist"), "agy-bin").let { it.isFile && it.length() > 1_000_000L }
-        // Never re-run slow network CLI installers once agy is already persisted on device storage
-        if (hasPersistedAgy) {
+        val hasAgyOnDisk = ext4PersistentDiskActive.get() && linuxBridge.exec(
+            "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v agy >/dev/null 2>&1",
+            timeoutMs = 5_000L
+        ).isSuccess
+        // Never re-run slow network CLI installers once agy is already persisted on ext4 or device storage
+        if (hasAgyOnDisk || hasPersistedAgy) {
             if (!marker.isFile) {
                 runCatching {
                     marker.parentFile?.mkdirs()
@@ -1394,7 +1441,7 @@ class MainActivity : ComponentActivity() {
                 installedAny = true
                 if (provider == ProviderKind.AGY) {
                     // Persist immediately after agy + bundled node so even an early restart keeps them
-                    workspaceSync.saveHomeBinaries()
+                    if (ext4PersistentDiskActive.get()) linuxBridge.syncDisk() else workspaceSync.saveHomeBinaries()
                 }
                 if (provider == settingsStore.settings.value.providerKind) {
                     refreshAdapterAuthStatus(provider)
@@ -1409,7 +1456,7 @@ class MainActivity : ComponentActivity() {
             marker.writeText("provisioned:${System.currentTimeMillis()}", Charsets.UTF_8)
         }
         if (installedAny) {
-            workspaceSync.saveHomeBinaries()
+            if (ext4PersistentDiskActive.get()) linuxBridge.syncDisk() else workspaceSync.saveHomeBinaries()
             refreshRustBackendState()
         }
     }
@@ -1484,6 +1531,7 @@ class MainActivity : ComponentActivity() {
             downloadNoticeFlow.value = if (st.isReady) null else st.detail.ifBlank { null }
         }
         if (status.isReady) {
+            rustEventSeq = 0L
             refreshRustBackendState()
         }
     }
@@ -1618,9 +1666,9 @@ class MainActivity : ComponentActivity() {
                 val reducer = RustChatEventProcessor(tabId = tabId, initialMessages = initialWithUser)
                 var lastMapIdLoaded: Long? = null
                 var idleTicks = 0
-                while (isActive && !reducer.finished && idleTicks < 360) {
-                    delay(450)
-                    val poll = rustBridge.chatPollEvents(rustEventSeq).getOrNull()
+                while (isActive && !reducer.finished && idleTicks < 480) {
+                    delay(60)
+                    val poll = rustBridge.chatPollEvents(rustEventSeq, waitMs = 350L).getOrNull()
                     if (poll == null) {
                         idleTicks++
                         continue
@@ -1628,6 +1676,19 @@ class MainActivity : ComponentActivity() {
                     rustEventSeq = poll.latestSeq
                     if (poll.events.isEmpty()) {
                         idleTicks++
+                        // Lightweight fallback every ~2s if event stream is quiet: sync live transcript
+                        if (idleTicks % 5 == 0) {
+                            rustSessionIdFlow.value?.let { sid ->
+                                rustBridge.projectSessionMessages(sid).onSuccess { liveMsgs ->
+                                    if (liveMsgs.size > rustMessagesFlow.value.size ||
+                                        (liveMsgs.lastOrNull()?.content?.length ?: 0) > (rustMessagesFlow.value.lastOrNull()?.content?.length ?: 0) ||
+                                        (liveMsgs.lastOrNull()?.thinking?.length ?: 0) > (rustMessagesFlow.value.lastOrNull()?.thinking?.length ?: 0)
+                                    ) {
+                                        rustMessagesFlow.value = liveMsgs
+                                    }
+                                }
+                            }
+                        }
                         continue
                     }
                     idleTicks = 0
@@ -1661,7 +1722,7 @@ class MainActivity : ComponentActivity() {
                 }
                 refreshRustBackendState()
                 if (settings.autoSyncWorkspace) {
-                    workspaceSync.saveWorkspace()
+                    persistNow()
                 }
             } finally {
                 if (activeRustTabId == tabId) {
@@ -1688,7 +1749,7 @@ class MainActivity : ComponentActivity() {
             }.getOrNull() ?: AdapterAuthStatus(providerId = kind.id, installed = false, signedIn = false)
             adapterAuthFlow.value = probed
             if ((probed.installed || probed.signedIn) && settingsStore.settings.value.autoSyncWorkspace) {
-                runCatching { workspaceSync.saveWorkspace() }
+                persistNow()
             }
         }
     }
@@ -1697,13 +1758,23 @@ class MainActivity : ComponentActivity() {
         lifecycleScope.launch(Dispatchers.IO) {
             var tick = 0
             while (isActive) {
-                delay(10_000)
-                if (linuxStateFlow.value.status == "running" && settingsStore.settings.value.autoSyncWorkspace) {
-                    runCatching { workspaceSync.saveAuthConfigs() }
-                    runCatching { workspaceSync.saveHarnessData() }
+                delay(15_000)
+                if (linuxStateFlow.value.status == "running" &&
+                    settingsStore.settings.value.autoSyncWorkspace &&
+                    !rustRunningFlow.value
+                ) {
                     tick++
-                    if (tick % 2 == 0 && !cliProvisioningInProgress.get()) {
-                        runCatching { workspaceSync.saveWorkspace() }
+                    if (ext4PersistentDiskActive.get()) {
+                        // Native ext4 disk: lightweight kernel.sync() flush every 30s when idle (zero tar CPU!)
+                        if (tick % 2 == 0) {
+                            linuxBridge.syncDisk()
+                        }
+                    } else {
+                        runCatching { workspaceSync.saveAuthConfigs() }
+                        runCatching { workspaceSync.saveHarnessData() }
+                        if (tick % 2 == 0 && !cliProvisioningInProgress.get()) {
+                            runCatching { workspaceSync.saveWorkspace() }
+                        }
                     }
                 }
             }
@@ -1713,8 +1784,12 @@ class MainActivity : ComponentActivity() {
     override fun onStop() {
         super.onStop()
         if (linuxStateFlow.value.status == "running" && settingsStore.settings.value.autoSyncWorkspace) {
-            lifecycleScope.launch(Dispatchers.IO) {
-                runCatching { workspaceSync.saveWorkspace() }
+            if (ext4PersistentDiskActive.get()) {
+                linuxBridge.syncDisk()
+            } else {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching { workspaceSync.saveWorkspace() }
+                }
             }
         }
     }

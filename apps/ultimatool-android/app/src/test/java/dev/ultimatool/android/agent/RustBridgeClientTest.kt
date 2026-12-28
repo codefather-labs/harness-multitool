@@ -20,9 +20,7 @@ class RustBridgeClientTest {
                         0
                     )
                     command.contains("/rpc") -> {
-                        // Decode base64 payload from printf %s '<b64>'
-                        val b64 = Regex("printf %s '([^']+)'").find(command)?.groupValues?.get(1).orEmpty()
-                        val reqJson = String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+                        val reqJson = extractRpcPayload(command)
                         val op = org.json.JSONObject(reqJson).optString("op")
                         val resp = when (op) {
                             "authorized_models" -> """{"ok":true,"data":{"adapters":[{"id":"agy","label":"Antigravity","authorized":true,"account":"v@gmail.com","models":["gemini-4-neon-medium","gemini-4-neon-high"]}]}}"""
@@ -78,8 +76,7 @@ class RustBridgeClientTest {
     fun unwrapsDesktopBridgeSeqEventEnvelopesAndReducesFullStream() = runTest {
         val fakeLinux = object : LinuxCommandExecutor {
             override suspend fun exec(command: String, timeoutMs: Long): LinuxExecResult {
-                val b64 = Regex("printf %s '([^']+)'").find(command)?.groupValues?.get(1).orEmpty()
-                val reqJson = String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+                val reqJson = extractRpcPayload(command)
                 val op = org.json.JSONObject(reqJson).optString("op")
                 val resp = when (op) {
                     "chat_poll_events" -> """{
@@ -174,5 +171,54 @@ class RustBridgeClientTest {
         assertEquals("tool", sessionMsgs[1].role)
         assertEquals("hook", sessionMsgs[2].role)
         assertEquals("callback", sessionMsgs[3].role)
+    }
+
+    @Test
+    fun chatPollEventsSendsWaitMsDirectCurlAndStreamsThinkingThenTextIncrementally() = runTest {
+        var capturedCmd = ""
+        val fakeLinux = object : LinuxCommandExecutor {
+            override suspend fun exec(command: String, timeoutMs: Long): LinuxExecResult {
+                capturedCmd = command
+                return LinuxExecResult(
+                    "1",
+                    """{"ok":true,"data":{"last_seq":3,"events":[
+                        {"seq":1,"event":{"kind":"thinking","tab":1,"text":"Part A "}},
+                        {"seq":2,"event":{"kind":"thinking","tab":1,"text":"Part B"}},
+                        {"seq":3,"event":{"kind":"text","tab":1,"text":"Hello "}}
+                    ]}}""",
+                    "",
+                    0
+                )
+            }
+        }
+
+        val client = RustBridgeClient(fakeLinux)
+        val poll = client.chatPollEvents(afterSeq = 99L, waitMs = 350L).getOrThrow()
+        assertTrue("uses single-process curl without base64", !capturedCmd.contains("base64"))
+        val payload = org.json.JSONObject(extractRpcPayload(capturedCmd))
+        assertEquals(350L, payload.getJSONObject("args").getLong("wait_ms"))
+        // Server reset recovery: afterSeq=99 -> last_seq=3 adopted when events arrive
+        assertEquals(3L, poll.latestSeq)
+
+        val reducer = RustChatEventProcessor(tabId = 1L)
+        for (ev in poll.events) {
+            assertTrue(reducer.apply(ev))
+        }
+        assertEquals("Typing…", reducer.statusText)
+        assertEquals("Part A Part B", reducer.messages().last().thinking)
+        assertEquals("Hello ", reducer.messages().last().content)
+
+        reducer.apply(org.json.JSONObject("""{"kind":"text","tab":1,"text":"world!"}"""))
+        assertEquals("Hello world!", reducer.messages().last().content)
+        reducer.apply(org.json.JSONObject("""{"kind":"turn_finished","tab":1}"""))
+        assertTrue(reducer.finished)
+    }
+
+    private fun extractRpcPayload(command: String): String {
+        val b64 = Regex("printf %s '([^']+)'").find(command)?.groupValues?.get(1)
+        if (!b64.isNullOrBlank()) {
+            return String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+        }
+        return Regex("-d '([^']+)'").find(command)?.groupValues?.get(1).orEmpty()
     }
 }

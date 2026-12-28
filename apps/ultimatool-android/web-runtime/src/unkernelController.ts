@@ -52,6 +52,7 @@ export interface KernelHandleLike {
     opts?: { encoding?: "utf8"; timeout?: number }
   ): Promise<ExecResultLike>;
   frame?(): DisplayFrameLike | null;
+  sync?(): Promise<void>;
   stop(res?: { code?: number; reason?: string }): Promise<ExitResultLike>;
 }
 
@@ -60,6 +61,16 @@ export interface SharedFsLike {
   readFile(path: string): Uint8Array;
   list(path?: string): string[];
 }
+
+export const DEFAULT_DATA_DISK_BYTES = 2 * 1024 * 1024 * 1024;
+
+export const DEFAULT_DATA_DISK_SPEC = {
+  kind: "data" as const,
+  template: "bundled" as const,
+  name: "kwdata",
+  backend: "idb" as const,
+  size: DEFAULT_DATA_DISK_BYTES
+};
 
 export interface BootOptions {
   distroUrl?: string;
@@ -70,6 +81,8 @@ export interface BootOptions {
   rows?: number;
   display?: { width: number; height: number };
   net?: unknown;
+  disks?: unknown[];
+  persistentDisk?: boolean;
 }
 
 export interface UnkernelSdk {
@@ -83,6 +96,7 @@ export interface UnkernelSdk {
     rows?: number;
     display?: { width: number; height: number };
     net?: unknown;
+    disks?: unknown[];
     mounts?: Record<string, SharedFsLike>;
   }): Promise<KernelHandleLike>;
 }
@@ -202,17 +216,35 @@ export class UnkernelController {
         display: options.display,
         net: options.net
       };
+      const desiredDisks =
+        options.disks !== undefined
+          ? options.disks
+          : options.persistentDisk !== false && Boolean(options.distroUrl)
+            ? [DEFAULT_DATA_DISK_SPEC]
+            : undefined;
+      const diskAttempts: Array<unknown[] | undefined> =
+        desiredDisks && desiredDisks.length > 0 ? [desiredDisks, undefined] : [undefined];
+
       let kernel: KernelHandleLike | null = null;
       let lastMemErr: unknown = null;
-      for (const mem of candidates) {
-        try {
-          kernel = await this.sdk.createKernel({
-            ...baseOpts,
-            memoryMiB: mem
-          });
-          break;
-        } catch (memErr) {
-          lastMemErr = memErr;
+      outer: for (const disks of diskAttempts) {
+        for (const mem of candidates) {
+          try {
+            kernel = await this.sdk.createKernel({
+              ...baseOpts,
+              ...(disks ? { disks } : {}),
+              memoryMiB: mem
+            });
+            break outer;
+          } catch (memErr) {
+            lastMemErr = memErr;
+            const msg = memErr instanceof Error ? memErr.message : String(memErr);
+            const isMemError = /memory|allocat|out of memory|oom/i.test(msg);
+            if (!isMemError && disks) {
+              // Non-memory error with persistent disk (e.g. IDB unavailable/locked) — retry ephemeral
+              break;
+            }
+          }
         }
       }
       if (!kernel) {
@@ -295,6 +327,15 @@ export class UnkernelController {
   listSharedFiles(): string[] {
     if (!this.sharedFs) return [];
     return this.sharedFs.list("/");
+  }
+
+  async sync(): Promise<boolean> {
+    const active = this.kernel;
+    if (!active || typeof active.sync !== "function") {
+      return false;
+    }
+    await active.sync();
+    return true;
   }
 
   async stop(): Promise<void> {

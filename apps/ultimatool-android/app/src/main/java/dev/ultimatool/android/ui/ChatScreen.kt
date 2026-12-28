@@ -128,7 +128,9 @@ fun ChatScreen(
         if (rawMode) messages else messages.filter { it.role != "turn_prompt" }
     }
 
-    LaunchedEffect(visibleMessages.size, running) {
+    val lastMsg = visibleMessages.lastOrNull()
+    val streamProgressKey = (lastMsg?.content?.length ?: 0) + (lastMsg?.thinking?.length ?: 0)
+    LaunchedEffect(visibleMessages.size, streamProgressKey, running) {
         val total = visibleMessages.size + if (running) 1 else 0
         if (total > 0) {
             listState.animateScrollToItem(total - 1)

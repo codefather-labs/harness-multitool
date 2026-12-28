@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 use harness_desktop_bridge::{
     BridgeContext, ChatSendRequest, SettingsDefaultsPatch, authorized_models, chat_answer,
-    chat_attach, chat_poll_events, chat_send, chat_stop, daemon_ngrok_op, daemon_pair_info,
+    chat_attach, chat_poll_events_wait, chat_send, chat_stop, daemon_ngrok_op, daemon_pair_info,
     daemon_status, graph_snapshot, hooks_list, hooks_toggle, journal_add_todo, journal_browse,
     journal_delete_entry, journal_edit_entry, journal_get_entry, project_dashboard_snapshot,
     project_init, project_map_preview, project_session_messages, project_sessions, protocols_list,
@@ -63,7 +63,8 @@ pub fn dispatch_op(ctx: &BridgeContext, op: &str, args: &Value) -> Result<Value,
         }
         "chat_poll_events" => {
             let after_seq = args["after_seq"].as_u64().unwrap_or(0);
-            Ok(chat_poll_events(ctx, after_seq))
+            let wait_ms = args["wait_ms"].as_u64().unwrap_or(0);
+            Ok(chat_poll_events_wait(ctx, after_seq, wait_ms))
         }
         "chat_stop" => {
             let tab_id = args["tab_id"].as_u64().unwrap_or(1);

@@ -73,4 +73,20 @@ class LinuxKernelBridgeTest {
         assertEquals("\u001B[A", ExtraKeysEncoder.encodeKey(ExtraKey.UP))
         assertEquals("\t", ExtraKeysEncoder.encodeKey(ExtraKey.TAB))
     }
+
+    @Test
+    fun syncDiskDispatchesWindowSyncJs() {
+        val dispatched = mutableListOf<String>()
+        val bridge = LinuxKernelBridgeCore(
+            dispatcher = object : JsDispatcher {
+                override fun evaluateJs(script: String) {
+                    dispatched.add(script)
+                }
+            },
+            callbackEmitter = { _, _ -> }
+        )
+        bridge.syncDisk()
+        assertEquals(1, dispatched.size)
+        assertTrue(dispatched[0].contains("window.ultimatoolLinux.sync()"))
+    }
 }

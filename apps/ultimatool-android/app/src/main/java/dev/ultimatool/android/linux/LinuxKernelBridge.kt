@@ -205,6 +205,10 @@ class LinuxKernelBridgeCore(
         dispatcher.evaluateJs("window.ultimatoolLinux && window.ultimatoolLinux.reset();")
     }
 
+    fun syncDisk() {
+        dispatcher.evaluateJs("window.ultimatoolLinux && window.ultimatoolLinux.sync && window.ultimatoolLinux.sync();")
+    }
+
     fun installDevTools(mode: String = "auto") {
         val modeArg = DebugCallbackClient.jsonEscape(mode)
         dispatcher.evaluateJs("window.ultimatoolLinux && window.ultimatoolLinux.installDevTools($modeArg);")

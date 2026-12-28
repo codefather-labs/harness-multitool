@@ -2318,24 +2318,44 @@ pub fn chat_answer(ctx: &BridgeContext, tab_id: u64, answer: &str) -> Result<Val
 
 /// Polls buffered live conversation events for `(ctx.data_dir, ctx.root)` after `after_seq` (CON-247).
 pub fn chat_poll_events(ctx: &BridgeContext, after_seq: u64) -> Value {
+    chat_poll_events_wait(ctx, after_seq, 0)
+}
+
+/// Polls buffered live conversation events with optional bounded long-poll (`wait_ms`, capped at
+/// 500 ms) so streaming clients receive `thinking` and `text` deltas with ~20 ms latency instead of
+/// burning empty polling rounds. Automatically recovers when `after_seq > current_head` (e.g.
+/// after a bridge or window restart) so live events are never silently dropped.
+pub fn chat_poll_events_wait(ctx: &BridgeContext, after_seq: u64, wait_ms: u64) -> Value {
     let key = (ctx.data_dir.clone(), ctx.root.clone());
-    let Some(state) = desktop_windows().lock().expect("desktop windows").get(&key).cloned() else {
-        return json!({ "events": [], "last_seq": after_seq });
-    };
-    let guard = state.events.lock().expect("desktop events");
-    let mut out = Vec::new();
-    let mut last_seq = after_seq;
-    for (seq, ev) in guard.iter() {
-        if *seq > after_seq {
-            last_seq = (*seq).max(last_seq);
-            out.push(json!({ "seq": seq, "event": ev }));
+    let wait = std::time::Duration::from_millis(wait_ms.min(500));
+    let deadline = std::time::Instant::now() + wait;
+
+    loop {
+        let state = desktop_windows().lock().expect("desktop windows").get(&key).cloned();
+        if let Some(state) = state {
+            let current_head = state.next_seq.load(Ordering::SeqCst).saturating_sub(1);
+            let effective_after = if after_seq > current_head { 0 } else { after_seq };
+            let guard = state.events.lock().expect("desktop events");
+            let mut out = Vec::new();
+            let mut last_seq = effective_after;
+            for (seq, ev) in guard.iter() {
+                if *seq > effective_after {
+                    last_seq = (*seq).max(last_seq);
+                    out.push(json!({ "seq": seq, "event": ev }));
+                }
+            }
+            drop(guard);
+            if !out.is_empty() || std::time::Instant::now() >= deadline {
+                return json!({
+                    "events": out,
+                    "last_seq": last_seq.max(current_head),
+                });
+            }
+        } else if std::time::Instant::now() >= deadline {
+            return json!({ "events": [], "last_seq": 0 });
         }
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let current_head = state.next_seq.load(Ordering::SeqCst).saturating_sub(1);
-    json!({
-        "events": out,
-        "last_seq": last_seq.max(current_head),
-    })
 }
 
 /// Aggregates real configuration and live daemon state for all 16 `multitool` Settings sections
@@ -6286,5 +6306,69 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert!(daemon_pair_info(&dir.path().join("offline")).is_err());
         assert!(daemon_ngrok_op(&dir.path().join("offline"), "ngrok_status", None).is_err());
+    }
+
+    #[test]
+    fn chat_poll_events_wait_wakes_on_live_deltas_and_recovers_stale_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data-wait");
+        let root = dir.path().join("proj-wait");
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        // Create a dummy DesktopWindowState registered in desktop_windows()
+        let events = Arc::new(Mutex::new(VecDeque::new()));
+        let next_seq = Arc::new(AtomicU64::new(1));
+        let _daemon = harness_daemon::Daemon::start(&data_dir, 0).unwrap();
+        let client = Client::find(&data_dir).expect("daemon client");
+        let state = Arc::new(DesktopWindowState {
+            window: "test-wait-win".to_string(),
+            _client: client,
+            events: events.clone(),
+            next_seq: next_seq.clone(),
+            tab_sessions: Mutex::new(HashMap::new()),
+            tab_choices: Mutex::new(HashMap::new()),
+            tab_modes: Mutex::new(HashMap::new()),
+        });
+        desktop_windows()
+            .lock()
+            .expect("desktop windows")
+            .insert((data_dir.clone(), root.clone()), state);
+
+        // Push a thinking_delta from a background thread after 40ms
+        let ev_bg = events.clone();
+        let seq_bg = next_seq.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            let s = seq_bg.fetch_add(1, Ordering::SeqCst);
+            ev_bg.lock().unwrap().push_back((
+                s,
+                json!({ "kind": "thinking", "tab": 1, "text": "Step 1..." }),
+            ));
+        });
+
+        let started = std::time::Instant::now();
+        let polled = chat_poll_events_wait(&ctx, 0, 400);
+        let elapsed = started.elapsed();
+        assert!(elapsed < std::time::Duration::from_millis(350), "should wake early, took {elapsed:?}");
+        assert_eq!(polled["last_seq"], 1);
+        assert_eq!(polled["events"].as_array().unwrap().len(), 1);
+        assert_eq!(polled["events"][0]["event"]["kind"], "thinking");
+
+        // Stale cursor (after_seq = 999 > current_head = 1) auto-recovers instead of dropping events
+        let recovered = chat_poll_events_wait(&ctx, 999, 0);
+        assert_eq!(recovered["last_seq"], 1);
+        assert_eq!(recovered["events"].as_array().unwrap().len(), 1);
+
+        desktop_windows()
+            .lock()
+            .expect("desktop windows")
+            .remove(&(data_dir, root));
     }
 }

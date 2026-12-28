@@ -629,10 +629,31 @@ class RustBridgeClient(
         return call("chat_send", args, timeoutMs = 45_000L)
     }
 
-    suspend fun chatPollEvents(afterSeq: Long): Result<RustChatPollResult> =
-        call("chat_poll_events", JSONObject().put("after_seq", afterSeq), timeoutMs = 10_000L).map { data ->
+    suspend fun chatPollEvents(afterSeq: Long, waitMs: Long = 0L): Result<RustChatPollResult> {
+        // Lightweight single-process curl (no printf | base64 pipeline) for low-latency token streaming inside Wasm
+        val args = JSONObject().put("after_seq", afterSeq)
+        if (waitMs > 0L) args.put("wait_ms", waitMs.coerceIn(0L, 500L))
+        val envelope = JSONObject()
+            .put("op", "chat_poll_events")
+            .put("project", defaultProject)
+            .put("args", args)
+        val cmd = "curl -sS --max-time 4 -X POST -H 'Content-Type: application/json' " +
+            "-d ${LinuxToolExecutor.shellQuote(envelope.toString())} " +
+            LinuxToolExecutor.shellQuote("$bridgeUrl/rpc")
+        val res = linux.exec(cmd, timeoutMs = 6_000L)
+        if (!res.isSuccess || res.stdout.isBlank()) {
+            return Result.failure(
+                IllegalStateException(res.stderr.ifBlank { res.error ?: "bridge RPC chat_poll_events failed (exit ${res.exitCode})" })
+            )
+        }
+        return runCatching {
+            val parsed = JSONObject(res.stdout.trim())
+            if (!parsed.optBoolean("ok", false)) {
+                throw IllegalStateException(parsed.optString("error", "bridge op chat_poll_events failed"))
+            }
+            val data = parsed.optJSONObject("data") ?: JSONObject()
             val arr = data.optJSONArray("events") ?: JSONArray()
-            var maxSeq = afterSeq
+            var maxSeq = 0L
             val list = buildList {
                 for (i in 0 until arr.length()) {
                     val item = arr.optJSONObject(i) ?: continue
@@ -648,9 +669,15 @@ class RustBridgeClient(
                 data.has("latest_seq") -> data.optLong("latest_seq", afterSeq)
                 else -> afterSeq
             }
-            val latest = maxOf(afterSeq, maxSeq, serverSeq)
+            // If server reset (serverSeq < afterSeq and events arrived), adopt server's new cursor
+            val latest = if (serverSeq < afterSeq && list.isNotEmpty()) {
+                maxOf(maxSeq, serverSeq)
+            } else {
+                maxOf(afterSeq, maxSeq, serverSeq)
+            }
             RustChatPollResult(latestSeq = latest, events = list)
         }
+    }
 
     suspend fun chatStop(tabId: Long): Result<JSONObject> =
         call("chat_stop", JSONObject().put("tab_id", tabId))

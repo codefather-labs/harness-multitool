@@ -164,4 +164,60 @@ describe("UnkernelController unit & mocked integration", () => {
     expect(controller.getState()).toBe("running");
     expect(requestedMems).toEqual([2048, 1536, 1024]);
   });
+
+  it("attaches persistent ext4 kwdata disk spec by default for distro boots and forwards sync()", async () => {
+    const mock = createMockSdk(true);
+    let capturedDisks: unknown[] | undefined;
+    let synced = false;
+    const diskSdk: UnkernelSdk = {
+      ...mock.sdk,
+      async createKernel(opts) {
+        capturedDisks = opts.disks;
+        const h = await mock.sdk.createKernel(opts);
+        return {
+          ...h,
+          async sync() {
+            synced = true;
+          }
+        };
+      }
+    };
+
+    const controller = new UnkernelController(diskSdk);
+    await controller.boot({ distroUrl: "http://127.0.0.1:41234/debian.erofs", distroName: "Debian 13" });
+    expect(capturedDisks).toEqual([
+      {
+        kind: "data",
+        template: "bundled",
+        name: "kwdata",
+        backend: "idb",
+        size: 2 * 1024 * 1024 * 1024
+      }
+    ]);
+    const api = attachWindowBridge(controller);
+    await api.sync();
+    expect(synced).toBe(true);
+  });
+
+  it("falls back to ephemeral boot if persistent data disk fails to open", async () => {
+    const mock = createMockSdk(true);
+    const attempts: Array<unknown[] | undefined> = [];
+    const flakyDiskSdk: UnkernelSdk = {
+      ...mock.sdk,
+      async createKernel(opts) {
+        attempts.push(opts.disks);
+        if (opts.disks && opts.disks.length > 0) {
+          throw new Error("IndexedDB unavailable in this WebView");
+        }
+        return mock.sdk.createKernel(opts);
+      }
+    };
+
+    const controller = new UnkernelController(flakyDiskSdk);
+    await controller.boot({ distroUrl: "http://127.0.0.1:41234/debian.erofs", distroName: "Debian 13" });
+    expect(controller.getState()).toBe("running");
+    expect(attempts.length).toBe(2);
+    expect(attempts[0]?.length).toBe(1);
+    expect(attempts[1]).toBeUndefined();
+  });
 });
