@@ -122,9 +122,10 @@ fun ChatScreen(
         if (rawMode) messages else messages.filter { it.role != "turn_prompt" }
     }
 
-    LaunchedEffect(visibleMessages.size) {
-        if (visibleMessages.isNotEmpty()) {
-            listState.animateScrollToItem(visibleMessages.lastIndex)
+    LaunchedEffect(visibleMessages.size, running) {
+        val total = visibleMessages.size + if (running) 1 else 0
+        if (total > 0) {
+            listState.animateScrollToItem(total - 1)
         }
     }
 
@@ -285,6 +286,11 @@ fun ChatScreen(
                             selectedMsgIds = if (isSelected) selectedMsgIds - msg.id else selectedMsgIds + msg.id
                         }
                     )
+                }
+            }
+            if (running) {
+                item(key = "__live_activity__") {
+                    LiveTurnActivityRow(statusText = statusText.ifBlank { "Waiting for response…" })
                 }
             }
         }
@@ -673,6 +679,48 @@ private fun TelegramVoiceMicButton(
                 modifier = Modifier.size(if (listening) 22.dp else 19.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun LiveTurnActivityRow(statusText: String) {
+    var elapsedSec by remember { mutableStateOf(0) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            kotlinx.coroutines.delay(1_000)
+            elapsedSec++
+        }
+    }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.72f))
+            .border(1.dp, UltimatoolColors.IndigoAccent.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        CircularProgressIndicator(
+            modifier = Modifier.size(15.dp),
+            strokeWidth = 2.dp,
+            color = UltimatoolColors.IndigoSoft
+        )
+        Text(
+            text = statusText,
+            fontSize = 12.5.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "${elapsedSec}s",
+            fontSize = 11.sp,
+            fontFamily = FontFamily.Monospace,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
     }
 }
 

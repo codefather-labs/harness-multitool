@@ -1383,7 +1383,7 @@ class MainActivity : ComponentActivity() {
         rustRunningFlow.value = true
         rustPendingApprovalFlow.value = null
         rustPendingAskFlow.value = null
-        rustStatusTextFlow.value = "Rust daemon (${settings.providerKind.id})…"
+        rustStatusTextFlow.value = "Sending to ${settings.providerKind.id}…"
         rustPollJob?.cancel()
         rustPollJob = lifecycleScope.launch(Dispatchers.IO) {
             runCatching { LinuxAgentForegroundService.start(this@MainActivity, "Ultimatool Rust daemon active") }
@@ -1416,6 +1416,7 @@ class MainActivity : ComponentActivity() {
                 sendRes.getOrNull()?.optString("session_id", "")?.takeIf { it.isNotBlank() }?.let {
                     rustSessionIdFlow.value = it
                 }
+                rustStatusTextFlow.value = "Waiting for ${settings.providerKind.id}…"
 
                 val reducer = RustChatEventProcessor(tabId = tabId, initialMessages = initialWithUser)
                 var lastMapIdLoaded: Long? = null
