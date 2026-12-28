@@ -45,6 +45,7 @@ import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -87,6 +88,7 @@ fun ChatScreen(
     draftText: String,
     running: Boolean,
     statusText: String,
+    provisioningStatus: String? = null,
     remoteClosedHostName: String? = null,
     onOpenRemoteSession: (() -> Unit)? = null,
     pendingApproval: PendingToolApproval?,
@@ -342,27 +344,76 @@ fun ChatScreen(
             }
         }
 
+        val inputLocked = !provisioningStatus.isNullOrBlank()
+
+        // Adapter / Linux setup spinner banner ("бублик загрузки") locking chat input while installing
+        if (inputLocked) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 6.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .border(1.dp, UltimatoolColors.IndigoAccent.copy(alpha = 0.7f), RoundedCornerShape(12.dp))
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(24.dp),
+                    strokeWidth = 2.8.dp,
+                    color = UltimatoolColors.IndigoAccent
+                )
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "Setting up adapters…",
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = provisioningStatus.orEmpty(),
+                        fontSize = 11.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
         // Floating Desktop-Inherited Composer Card (matching mobile_v1_01 & 03)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(16.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
+                .background(
+                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = if (inputLocked) 0.55f else 1f)
+                )
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
                 .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
             OutlinedTextField(
                 value = draftText,
-                onValueChange = onDraftChange,
-                placeholder = { Text("Ask Ultimatool or hold mic…", fontSize = 13.5.sp) },
+                onValueChange = { if (!inputLocked) onDraftChange(it) },
+                enabled = !inputLocked,
+                placeholder = {
+                    Text(
+                        if (inputLocked) "Installing adapters… input locked" else "Ask Ultimatool or hold mic…",
+                        fontSize = 13.5.sp
+                    )
+                },
                 modifier = Modifier.fillMaxWidth(),
                 maxLines = 4,
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedBorderColor = Color.Transparent,
                     unfocusedBorderColor = Color.Transparent,
+                    disabledBorderColor = Color.Transparent,
                     focusedContainerColor = Color.Transparent,
-                    unfocusedContainerColor = Color.Transparent
+                    unfocusedContainerColor = Color.Transparent,
+                    disabledContainerColor = Color.Transparent
                 )
             )
             Row(
@@ -403,13 +454,13 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (draftText.isNotBlank() && !voiceState.listening) {
+                    if (!inputLocked && draftText.isNotBlank() && !voiceState.listening) {
                         Box(
                             modifier = Modifier
                                 .size(38.dp)
                                 .clip(CircleShape)
                                 .background(MaterialTheme.colorScheme.primary)
-                                .clickable(enabled = !running) {
+                                .clickable(enabled = !running && !inputLocked) {
                                     val toSend = draftText.trim()
                                     if (toSend.isNotEmpty()) {
                                         onDraftChange("")
@@ -429,10 +480,10 @@ fun ChatScreen(
 
                     // Telegram-style Hold-to-Speak Microphone Button with live RMS concentric ripples (journal#3173)
                     TelegramVoiceMicButton(
-                        listening = voiceState.listening,
-                        rmsLevel = voiceState.rmsLevel,
-                        onHoldStart = onVoiceHoldStart,
-                        onHoldRelease = onVoiceHoldRelease
+                        listening = if (inputLocked) false else voiceState.listening,
+                        rmsLevel = if (inputLocked) 0f else voiceState.rmsLevel,
+                        onHoldStart = { if (!inputLocked) onVoiceHoldStart() },
+                        onHoldRelease = { if (!inputLocked) onVoiceHoldRelease() }
                     )
                 }
             }

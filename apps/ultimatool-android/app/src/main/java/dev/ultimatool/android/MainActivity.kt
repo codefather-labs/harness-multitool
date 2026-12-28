@@ -603,6 +603,7 @@ class MainActivity : ComponentActivity() {
                                             else -> localState.running
                                         },
                                         statusText = if (useRustLocal) rustStatusText else localState.statusText,
+                                        provisioningStatus = if (remotePair == null) (cliProvisioningStatus ?: downloadNotice) else null,
                                         remoteClosedHostName = if (remotePair != null && !remoteSessionOpen) remotePair.first.name else null,
                                         onOpenRemoteSession = if (remotePair != null && !remoteSessionOpen) {
                                             { triggerOpenRemote(remotePair.first, remotePair.second) }
