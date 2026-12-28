@@ -12,6 +12,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -28,6 +29,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -99,6 +101,7 @@ fun ChatScreen(
     pendingAsk: RustPendingAsk? = null,
     activePlan: MapPreviewData? = null,
     mapPreviews: Map<Long, MapPreviewData> = emptyMap(),
+    pendingAttachments: List<String> = emptyList(),
     voiceState: VoiceInputState,
     onDraftChange: (String) -> Unit,
     onOpenDrawer: () -> Unit,
@@ -106,6 +109,8 @@ fun ChatScreen(
     onOpenSettings: () -> Unit,
     onOpenWorkspace: () -> Unit = {},
     onExportMd: ((String) -> Unit)? = null,
+    onAttachClick: () -> Unit = {},
+    onRemoveAttachment: (Int) -> Unit = {},
     onDismissActivePlan: () -> Unit = {},
     onSendText: (String) -> Unit,
     onStopRun: (() -> Unit)? = null,
@@ -502,6 +507,49 @@ fun ChatScreen(
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(16.dp))
                 .padding(horizontal = 10.dp, vertical = 8.dp)
         ) {
+            if (pendingAttachments.isNotEmpty()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(bottom = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    pendingAttachments.forEachIndexed { idx, name ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(UltimatoolColors.IndigoAccent.copy(alpha = 0.16f))
+                                .border(0.8.dp, UltimatoolColors.IndigoAccent.copy(alpha = 0.6f), RoundedCornerShape(8.dp))
+                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                Icons.Default.AttachFile,
+                                contentDescription = null,
+                                tint = UltimatoolColors.IndigoSoft,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = name,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                            Icon(
+                                Icons.Default.Close,
+                                contentDescription = "Remove attachment",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .size(13.dp)
+                                    .clickable { onRemoveAttachment(idx) }
+                            )
+                        }
+                    }
+                }
+            }
             OutlinedTextField(
                 value = draftText,
                 onValueChange = { if (!inputLocked) onDraftChange(it) },
@@ -535,12 +583,19 @@ fun ChatScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    Icon(
-                        Icons.Default.AttachFile,
-                        contentDescription = "Attach",
-                        modifier = Modifier.size(18.dp),
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
+                    IconButton(
+                        onClick = onAttachClick,
+                        enabled = !inputLocked,
+                        modifier = Modifier.size(30.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.AttachFile,
+                            contentDescription = "Attach file",
+                            modifier = Modifier.size(18.dp),
+                            tint = if (pendingAttachments.isNotEmpty()) UltimatoolColors.IndigoSoft
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     Text(
                         text = activeModelLabel,
                         fontSize = 11.sp,
@@ -577,7 +632,7 @@ fun ChatScreen(
                                 modifier = Modifier.size(18.dp)
                             )
                         }
-                    } else if (!inputLocked && draftText.isNotBlank() && !voiceState.listening) {
+                    } else if (!inputLocked && (draftText.isNotBlank() || pendingAttachments.isNotEmpty()) && !voiceState.listening) {
                         Box(
                             modifier = Modifier
                                 .size(38.dp)
@@ -585,7 +640,7 @@ fun ChatScreen(
                                 .background(MaterialTheme.colorScheme.primary)
                                 .clickable(enabled = !running && !inputLocked) {
                                     val toSend = draftText.trim()
-                                    if (toSend.isNotEmpty()) {
+                                    if (toSend.isNotEmpty() || pendingAttachments.isNotEmpty()) {
                                         onDraftChange("")
                                         onSendText(toSend)
                                     }

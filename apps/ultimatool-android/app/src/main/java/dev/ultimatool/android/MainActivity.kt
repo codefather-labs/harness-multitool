@@ -13,6 +13,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
@@ -168,6 +169,8 @@ class MainActivity : ComponentActivity() {
     private val rustGraphFlow = MutableStateFlow(RustGraphSummary(emptyList(), emptyList()))
     private val rustMapPreviewsFlow = MutableStateFlow<Map<Long, MapPreviewData>>(emptyMap())
     private val rustActivePlanFlow = MutableStateFlow<MapPreviewData?>(null)
+    private data class StagedAttachment(val name: String, val hostFile: File)
+    private val pendingAttachmentsFlow = MutableStateFlow<List<StagedAttachment>>(emptyList())
     private var rustEventSeq = 0L
     private val rustTabIdCounter = AtomicLong(1L)
     @Volatile private var activeRustTabId: Long = 1L
@@ -194,6 +197,39 @@ class MainActivity : ComponentActivity() {
     private val requestNotifPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { }
+
+    private val pickAttachmentsLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNullOrEmpty()) return@registerForActivityResult
+        lifecycleScope.launch(Dispatchers.IO) {
+            val attachDir = File(File(filesDir, "persist"), "attachments").apply { mkdirs() }
+            val added = mutableListOf<StagedAttachment>()
+            for (uri in uris) {
+                runCatching {
+                    val rawName = queryDisplayName(uri) ?: "file-${System.currentTimeMillis()}"
+                    val safeName = rawName.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "attachment" }
+                    val outFile = File(attachDir, "${System.currentTimeMillis()}-$safeName")
+                    contentResolver.openInputStream(uri)?.use { input ->
+                        outFile.outputStream().use { output -> input.copyTo(output) }
+                    }
+                    if (outFile.isFile && outFile.length() > 0L) {
+                        added.add(StagedAttachment(name = rawName, hostFile = outFile))
+                    }
+                }
+            }
+            if (added.isNotEmpty()) {
+                pendingAttachmentsFlow.value = pendingAttachmentsFlow.value + added
+                runOnUiThread {
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Attached ${added.joinToString(", ") { it.name }}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+    }
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
@@ -423,6 +459,7 @@ class MainActivity : ComponentActivity() {
             val rustGraph by rustGraphFlow.collectAsState()
             val rustMapPreviews by rustMapPreviewsFlow.collectAsState()
             val rustActivePlan by rustActivePlanFlow.collectAsState()
+            val pendingAttachments by pendingAttachmentsFlow.collectAsState()
             val daemons by daemonHub.daemons.collectAsState()
             val activeDaemonId by daemonHub.activeDaemonId.collectAsState()
             val voiceState by voiceController.state.collectAsState()
@@ -655,6 +692,7 @@ class MainActivity : ComponentActivity() {
                                         pendingAsk = if (useRustLocal) rustPendingAsk else null,
                                         activePlan = if (useRustLocal) rustActivePlan else null,
                                         mapPreviews = if (useRustLocal) rustMapPreviews else emptyMap(),
+                                        pendingAttachments = pendingAttachments.map { it.name },
                                         voiceState = voiceState,
                                         onDraftChange = { chatDraftFlow.value = it },
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
@@ -662,6 +700,22 @@ class MainActivity : ComponentActivity() {
                                         onOpenSettings = { activeTab = AppTab.SETTINGS },
                                         onOpenWorkspace = { activeTab = AppTab.WORKSPACE },
                                         onExportMd = { mdText -> exportMarkdownToDownloads(mdText) },
+                                        onAttachClick = {
+                                            runCatching { pickAttachmentsLauncher.launch(arrayOf("*/*")) }
+                                                .onFailure { err ->
+                                                    Toast.makeText(
+                                                        this@MainActivity,
+                                                        "File picker unavailable: ${err.message}",
+                                                        Toast.LENGTH_SHORT
+                                                    ).show()
+                                                }
+                                        },
+                                        onRemoveAttachment = { idx ->
+                                            val cur = pendingAttachmentsFlow.value
+                                            if (idx in cur.indices) {
+                                                pendingAttachmentsFlow.value = cur.filterIndexed { i, _ -> i != idx }
+                                            }
+                                        },
                                         onDismissActivePlan = { rustActivePlanFlow.value = null },
                                         onSendText = { text ->
                                             if (text.trim() == "/clear") {
@@ -1037,7 +1091,55 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull()
+
+    private suspend fun stageAttachmentsIntoLinux(attachments: List<StagedAttachment>): List<String> {
+        if (attachments.isEmpty()) return emptyList()
+        val baseUrl = distroServer.guestHostBaseUrl()
+        val guestPaths = mutableListOf<String>()
+        for (att in attachments) {
+            val safe = att.name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "attachment" }
+            val guestPath = "/home/user/workspace/attachments/$safe"
+            val persistLeaf = "att-${System.nanoTime()}-$safe"
+            val persistFile = distroServer.persistFile(persistLeaf)
+            runCatching {
+                persistFile.parentFile?.mkdirs()
+                att.hostFile.copyTo(persistFile, overwrite = true)
+                val url = "$baseUrl/persist/$persistLeaf"
+                val ok = linuxBridge.exec(
+                    "mkdir -p /home/user/workspace/attachments && curl -fsS ${LinuxToolExecutor.shellQuote(url)} -o ${LinuxToolExecutor.shellQuote(guestPath)}",
+                    timeoutMs = 30_000L
+                ).isSuccess
+                if (ok) guestPaths.add(guestPath)
+            }
+            runCatching { persistFile.delete() }
+        }
+        return guestPaths
+    }
+
     private fun handleSendMessage(text: String) {
+        val attachments = pendingAttachmentsFlow.value
+        if (attachments.isNotEmpty()) {
+            pendingAttachmentsFlow.value = emptyList()
+            lifecycleScope.launch(Dispatchers.IO) {
+                val paths = stageAttachmentsIntoLinux(attachments)
+                val prefix = paths.joinToString("\n") { "[attached: $it]" }
+                val combined = listOf(prefix, text.trim()).filter { it.isNotBlank() }.joinToString("\n\n")
+                if (combined.isNotBlank()) {
+                    runOnUiThread { dispatchPreparedMessage(combined) }
+                }
+            }
+            return
+        }
+        if (text.isBlank()) return
+        dispatchPreparedMessage(text)
+    }
+
+    private fun dispatchPreparedMessage(text: String) {
         val remotePair = remoteSessionFlow.value
         if (remotePair != null) {
             val (target, agent) = remotePair
@@ -1072,6 +1174,29 @@ class MainActivity : ComponentActivity() {
         val currentSettings = settingsStore.settings.value
         if (rustBridgeStatusFlow.value.isReady) {
             handleSendViaRustBridge(text, currentSettings)
+            return
+        }
+        // In Debian 13, ensure Rust daemon (`multitool bridge serve`) starts before sending
+        // so messages NEVER silently bypass Multitool hooks, MCP tools, and journal!
+        if (linuxStateFlow.value.distroId == "debian") {
+            rustRunningFlow.value = true
+            rustStatusTextFlow.value = "Starting Rust daemon…"
+            lifecycleScope.launch(Dispatchers.IO) {
+                bootRustBackendInDebian()
+                if (rustBridgeStatusFlow.value.isReady) {
+                    runOnUiThread { handleSendViaRustBridge(text, currentSettings) }
+                } else {
+                    rustRunningFlow.value = false
+                    rustStatusTextFlow.value = ""
+                    rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(
+                        role = "callback",
+                        inboundKind = "error",
+                        meta = "RUST DAEMON",
+                        content = "Rust daemon is still starting (${rustBridgeStatusFlow.value.detail.ifBlank { "offline" }}). Please wait a moment and try again.",
+                        isError = true
+                    )
+                }
+            }
             return
         }
         lifecycleScope.launch(Dispatchers.IO) {
