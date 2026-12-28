@@ -326,7 +326,15 @@ impl Channel {
 
     pub(crate) fn new(config: Config) -> Channel {
         let timeout = Duration::from_secs(config.poll_timeout_s + 10);
-        let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).timeout_global(Some(timeout)).build().into();
+        // Prefer IPv4 + bounded connect timeout so broken/blackholed IPv6 routes to
+        // api.telegram.org never hang voice/file downloads for the entire global timeout.
+        let agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(timeout))
+            .build()
+            .into();
         Channel {
             config,
             agent,
@@ -547,8 +555,28 @@ impl Requester {
     }
 
     /// A file a message has, by its id, in memory: for a voice note. The address holds the token:
-    /// errors are cleaned.
+    /// errors are cleaned. Retries transient network/connect timeouts up to 3 times.
     fn fetch_file(&self, id: &str) -> Result<Vec<u8>, String> {
+        let mut last_err = String::new();
+        for attempt in 0..3u32 {
+            match self.fetch_file_once(id) {
+                Ok(bytes) => return Ok(bytes),
+                Err(err) => {
+                    let transient = err.contains("reaching Telegram:")
+                        || err.contains("fetching the file:")
+                        || err.contains("timeout");
+                    last_err = err;
+                    if !transient || attempt == 2 {
+                        return Err(last_err);
+                    }
+                    std::thread::sleep(Duration::from_millis(300 * u64::from(attempt + 1)));
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_file_once(&self, id: &str) -> Result<Vec<u8>, String> {
         let path = self.file_path(id)?;
         if self.local {
             let bytes = std::fs::read(&path).map_err(|e| format!("reading the file the server got: {e}"))?;
