@@ -50,21 +50,22 @@ class WorkspaceSyncManager(
      * excluding large binaries, caches, and logs so auth never times out or OOMs.
      */
     suspend fun saveAuthConfigs(): Boolean {
-        val tarCmd = """
-            mkdir -p "${'$'}HOME/.config" "${'$'}HOME/.gemini" &&
-            tar -czf - \
-              --exclude='*.log' \
-              --exclude='*/cache/*' \
-              --exclude='*/crashes/*' \
-              --exclude='*/log/*' \
-              --exclude='*/bin/*' \
-              --exclude='*/updater/*' \
-              --exclude='*/media_cas/*' \
-              --exclude='*/conversation_summaries.db*' \
-              -C "${'$'}HOME" \
-              ${'$'}(for d in .config .gemini .claude .codex .opencode .bashrc; do [ -e "${'$'}HOME/${'$'}d" ] && printf '%s ' "${'$'}d"; done) \
-              2>/dev/null
-        """.trimIndent().replace("\n", " ")
+        val tarCmd =
+            "mkdir -p \"\$HOME/.config\" \"\$HOME/.gemini\" && " +
+                "tar -czf - " +
+                "--exclude='*.log' " +
+                "--exclude='*/cache/*' " +
+                "--exclude='*/crashes/*' " +
+                "--exclude='*/log/*' " +
+                "--exclude='*/bin/*' " +
+                "--exclude='*/updater/*' " +
+                "--exclude='*/media_cas/*' " +
+                "--exclude='*/brain/*' " +
+                "--exclude='*/annotations/*' " +
+                "--exclude='*/conversation_summaries.db*' " +
+                "-C \"\$HOME\" " +
+                "\$(for d in .config .gemini .claude .codex .opencode .bashrc; do [ -e \"\$HOME/\$d\" ] && printf '%s ' \"\$d\"; done) " +
+                "2>/dev/null"
         return saveViaHttpOrBase64(
             archiveName = "auth-configs.tar.gz",
             tarCommand = tarCmd,
@@ -83,30 +84,40 @@ class WorkspaceSyncManager(
     /**
      * Streams `~/.local/bin`, `~/.local/lib` (global npm provider CLIs: claude, codex, opencode, gemini),
      * `~/.local/share/antigravity-cli`, `~/.local/share/opencode`, and `~/.local/share/harness-multitool`
-     * directly over Android loopback HTTP (`/persist/home-bins.tar.gz`) with zero base64 or JS heap limits.
+     * as an **uncompressed** tar (`home-bins.tar`) over Android loopback HTTP (`/persist/home-bins.tar`).
+     * Uncompressed tar avoids multi-minute gzip CPU stalls on large ELF binaries like `agy` (~45 MB on arm64)
+     * and excludes `multitool` (already cached in `persist/multitool-aarch64.tar.gz`) and `*.old`.
      */
     suspend fun saveHomeBinaries(): Boolean {
         val baseUrl = persistBaseUrlProvider() ?: return false
-        val url = "$baseUrl/persist/home-bins.tar.gz"
-        val cmd = """
-            if [ -d "${'$'}HOME/.local/bin" ] || [ -d "${'$'}HOME/.local/lib" ] || [ -d "${'$'}HOME/.local/share/harness-multitool" ]; then
-              tar -czf - \
-                --exclude='*.log' \
-                --exclude='*/.cache/*' \
-                -C "${'$'}HOME" \
-                ${'$'}(for d in .local/bin .local/lib .local/share/harness-multitool .local/share/antigravity-cli .local/share/opencode; do [ -e "${'$'}HOME/${'$'}d" ] && printf '%s ' "${'$'}d"; done) \
-                2>/dev/null | curl -fsS -X PUT -H 'Expect:' --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null
-            fi
-        """.trimIndent().replace("\n", " ")
+        val url = "$baseUrl/persist/home-bins.tar"
+        val cmd =
+            "if [ -d \"\$HOME/.local/bin\" ] || [ -d \"\$HOME/.local/lib\" ] || [ -d \"\$HOME/.local/share/harness-multitool\" ]; then " +
+                "tar -cf /tmp/home-bins.tar " +
+                "--exclude='*.log' " +
+                "--exclude='*.old' " +
+                "--exclude='.local/bin/multitool' " +
+                "--exclude='*/.cache/*' " +
+                "-C \"\$HOME\" " +
+                "\$(for d in .local/bin .local/lib .local/share/harness-multitool .local/share/antigravity-cli .local/share/opencode .local/share/node; do [ -e \"\$HOME/\$d\" ] && printf '%s ' \"\$d\"; done) " +
+                "2>/dev/null; " +
+                "rc=0; [ -s /tmp/home-bins.tar ] && curl -fsS -X PUT -H 'Expect:' -T /tmp/home-bins.tar ${LinuxToolExecutor.shellQuote(url)} >/dev/null || rc=1; " +
+                "rm -f /tmp/home-bins.tar; exit \$rc; " +
+                "fi"
         return linux.exec(cmd, timeoutMs = 120_000L).isSuccess
     }
 
     suspend fun restoreHomeBinaries(): Boolean {
         val baseUrl = persistBaseUrlProvider() ?: return false
-        val target = File(persistDir, "home-bins.tar.gz")
-        if (!target.isFile || target.length() == 0L) return false
-        val url = "$baseUrl/persist/home-bins.tar.gz"
-        val cmd = "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/.local/lib\" && curl -fsS ${LinuxToolExecutor.shellQuote(url)} | tar -xzf - -C \"\$HOME\" 2>/dev/null || true"
+        val rawTar = File(persistDir, "home-bins.tar")
+        val gzTar = File(persistDir, "home-bins.tar.gz")
+        val (name, tarFlag) = when {
+            rawTar.isFile && rawTar.length() > 0L -> "home-bins.tar" to "-xf"
+            gzTar.isFile && gzTar.length() > 0L -> "home-bins.tar.gz" to "-xzf"
+            else -> return false
+        }
+        val url = "$baseUrl/persist/$name"
+        val cmd = "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/.local/lib\" && curl -fsS ${LinuxToolExecutor.shellQuote(url)} | tar $tarFlag - -C \"\$HOME\" 2>/dev/null || true"
         return linux.exec(cmd, timeoutMs = 120_000L).isSuccess
     }
 

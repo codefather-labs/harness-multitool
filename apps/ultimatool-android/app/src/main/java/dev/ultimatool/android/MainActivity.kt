@@ -163,6 +163,7 @@ class MainActivity : ComponentActivity() {
     private var lastProvisionedDistro: String? = null
     private var initialDebianAutoTriggered = false
     private val linuxBootInitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val cliProvisioningInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -228,6 +229,7 @@ class MainActivity : ComponentActivity() {
                     if (linuxBootInitStarted.compareAndSet(false, true)) {
                         lifecycleScope.launch(Dispatchers.IO) {
                             workspaceSync.restoreWorkspace()
+                            refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                             if (updated.distroId == "debian") {
                                 bootRustBackendInDebian()
                             }
@@ -247,13 +249,13 @@ class MainActivity : ComponentActivity() {
         workspaceSync = WorkspaceSyncManager(
             linux = linuxBridge,
             hostArchiveFile = File(filesDir, "workspace.tar.gz"),
-            persistBaseUrlProvider = { distroServer.baseUrl() }
+            persistBaseUrlProvider = { distroServer.guestHostBaseUrl() }
         )
         delegateClient = LinuxDelegateClient(linuxBridge)
         rustBridge = RustBridgeClient(
             linux = linuxBridge,
             persistDir = File(filesDir, "persist"),
-            persistBaseUrlProvider = { distroServer.baseUrl() }
+            persistBaseUrlProvider = { distroServer.guestHostBaseUrl() }
         )
         localEngine = LocalDaemonEngine(
             llmClient = HybridLlmClient(
@@ -1049,10 +1051,15 @@ class MainActivity : ComponentActivity() {
             ).isSuccess
             if (exists) continue
             downloadNoticeFlow.value = "Installing ${provider.label}…"
-            linuxBridge.exec(
-                "export PATH=\"\$HOME/.local/bin:\$PATH\" NPM_CONFIG_PREFIX=\"\$HOME/.local\"; $installCmd >/dev/null 2>&1 || true",
-                timeoutMs = 240_000L
-            )
+            cliProvisioningInProgress.set(true)
+            try {
+                linuxBridge.exec(
+                    "export PATH=\"\$HOME/.local/bin:\$PATH\" NPM_CONFIG_PREFIX=\"\$HOME/.local\"; $installCmd >/dev/null 2>&1 || true",
+                    timeoutMs = 240_000L
+                )
+            } finally {
+                cliProvisioningInProgress.set(false)
+            }
             val nowExists = linuxBridge.exec(
                 "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v $bin >/dev/null 2>&1",
                 timeoutMs = 6_000L
@@ -1060,6 +1067,9 @@ class MainActivity : ComponentActivity() {
             if (nowExists) {
                 installedAny = true
                 workspaceSync.saveHomeBinaries()
+                if (provider == settingsStore.settings.value.providerKind) {
+                    refreshAdapterAuthStatus(provider)
+                }
             }
         }
         downloadNoticeFlow.value = null
@@ -1325,7 +1335,7 @@ class MainActivity : ComponentActivity() {
                 if (linuxStateFlow.value.status == "running" && settingsStore.settings.value.autoSyncWorkspace) {
                     runCatching { workspaceSync.saveAuthConfigs() }
                     tick++
-                    if (tick % 2 == 0) {
+                    if (tick % 2 == 0 && !cliProvisioningInProgress.get()) {
                         runCatching { workspaceSync.saveWorkspace() }
                     }
                 }

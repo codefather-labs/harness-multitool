@@ -40,6 +40,14 @@ class DistroLocalHttpServer(
 
     fun baseUrl(): String = "http://127.0.0.1:$port"
 
+    /**
+     * Base URL reachable from inside the embedded `unkernel` Linux guest:
+     * `127.0.0.1` is the guest loopback and `10.0.2.2` is `unkernel`'s internal virtual gateway,
+     * neither of which routes to `androidNet.ts`. `198.18.0.2` (RFC 2544) routes out through
+     * `androidNet.ts` `/tcp` WebSocket relay, which maps `198.18.0.2` -> Android host `127.0.0.1`.
+     */
+    fun guestHostBaseUrl(): String = "http://198.18.0.2:$port"
+
     fun distroUrl(fileName: String): String = "${baseUrl()}/distros/$fileName"
 
     fun persistUrl(name: String): String = "${baseUrl()}/persist/$name"
@@ -142,6 +150,7 @@ class DistroLocalHttpServer(
             }
 
             if (path.startsWith("/persist/")) {
+                socket.soTimeout = 120_000
                 handlePersist(method, path.removePrefix("/persist/"), headers, rawIn, out)
                 socket.close()
                 return
@@ -346,9 +355,10 @@ class DistroLocalHttpServer(
             return
         }
 
+        val resolvedHost = if (host == "198.18.0.2" || host == "10.0.2.2") "127.0.0.1" else host
         val remoteSock = Socket()
         try {
-            remoteSock.connect(InetSocketAddress(host, remotePort), 10000)
+            remoteSock.connect(InetSocketAddress(resolvedHost, remotePort), 10000)
             remoteSock.tcpNoDelay = true
         } catch (_: Throwable) {
             val err = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"

@@ -2,8 +2,10 @@ package dev.ultimatool.android.ui
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -15,8 +17,12 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material3.Button
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -421,38 +427,135 @@ private fun ProviderTab(
         }
 
         val rustModels = rustAuthorizedAdapters.firstOrNull {
-            it.id.equals(settings.providerKind.id, ignoreCase = true)
+            it.id.equals(settings.providerKind.id, ignoreCase = true) ||
+                (settings.providerKind == ProviderKind.CLAUDE_CODE && it.id.contains("claude", ignoreCase = true))
         }?.models.orEmpty()
-        if (rustModels.isNotEmpty()) {
+        val modelOptions = (rustModels.ifEmpty { defaultModelsForProvider(settings.providerKind) })
+            .distinct()
+        var modelMenuExpanded by remember(settings.providerKind) { mutableStateOf(false) }
+        var showCustomModelInput by remember(settings.providerKind) {
+            mutableStateOf(
+                settings.providerKind == ProviderKind.CUSTOM_OPENAI ||
+                    (settings.providerKind == ProviderKind.OLLAMA && settings.model !in modelOptions)
+            )
+        }
+
+        Box(modifier = Modifier.fillMaxWidth()) {
             Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
+                    .clickable { modelMenuExpanded = true }
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                rustModels.take(10).forEach { m ->
-                    FilterChip(
-                        selected = settings.model == m,
-                        onClick = { onUpdate { it.copy(model = m) } },
-                        label = { Text(m, fontSize = 11.sp) }
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(
+                        text = "MODEL (${modelOptions.size} available)",
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = settings.model.ifBlank { settings.providerKind.defaultModel },
+                        fontSize = 13.5.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Medium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Icon(
+                    imageVector = Icons.Default.ArrowDropDown,
+                    contentDescription = "Select model",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            DropdownMenu(
+                expanded = modelMenuExpanded,
+                onDismissRequest = { modelMenuExpanded = false }
+            ) {
+                modelOptions.forEach { m ->
+                    val isSelected = settings.model == m
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = m,
+                                fontSize = 13.sp,
+                                fontFamily = FontFamily.Monospace,
+                                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
+                            )
+                        },
+                        trailingIcon = if (isSelected) {
+                            { Icon(Icons.Default.Check, contentDescription = null, tint = MaterialTheme.colorScheme.primary) }
+                        } else {
+                            null
+                        },
+                        onClick = {
+                            onUpdate { it.copy(model = m) }
+                            showCustomModelInput = false
+                            modelMenuExpanded = false
+                        }
+                    )
+                }
+                if (!settings.providerKind.isLinuxDelegate) {
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = { Text("Custom model…", fontSize = 13.sp, color = MaterialTheme.colorScheme.primary) },
+                        onClick = {
+                            showCustomModelInput = true
+                            modelMenuExpanded = false
+                        }
                     )
                 }
             }
         }
-        OutlinedTextField(
-            value = settings.model,
-            onValueChange = { v -> onUpdate { it.copy(model = v) } },
-            label = { Text("Model") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        OutlinedTextField(
-            value = settings.apiKey,
-            onValueChange = { v -> onUpdate { it.copy(apiKey = v) } },
-            label = { Text("API Key / Token (optional for local Ollama / CLI login)") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            visualTransformation = PasswordVisualTransformation()
-        )
+
+        if (showCustomModelInput && !settings.providerKind.isLinuxDelegate) {
+            OutlinedTextField(
+                value = settings.model,
+                onValueChange = { v -> onUpdate { it.copy(model = v) } },
+                label = { Text("Custom Model ID") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+        }
+        if (!settings.providerKind.isLinuxDelegate) {
+            OutlinedTextField(
+                value = settings.apiKey,
+                onValueChange = { v -> onUpdate { it.copy(apiKey = v) } },
+                label = { Text("API Key / Token (optional for local Ollama)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true,
+                visualTransformation = PasswordVisualTransformation()
+            )
+        }
     }
+}
+
+private fun defaultModelsForProvider(kind: ProviderKind): List<String> = when (kind) {
+    ProviderKind.AGY -> listOf(
+        "gemini-4-neon-medium",
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "gemini-4-neon-low",
+        "claude-sonnet-4-5",
+        "claude-opus-4-5"
+    )
+    ProviderKind.CLAUDE_CODE -> listOf("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5")
+    ProviderKind.CODEX -> listOf("o4-mini", "gpt-5", "gpt-4.1")
+    ProviderKind.OPENCODE -> listOf("default")
+    ProviderKind.GEMINI_CLI -> listOf("gemini-2.5-pro", "gemini-2.5-flash")
+    ProviderKind.OLLAMA -> listOf("qwen2.5-coder:14b", "qwen2.5-coder:7b", "deepseek-r1:14b", "llama3.3:70b")
+    ProviderKind.ANTHROPIC -> listOf("claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5")
+    ProviderKind.OPENAI -> listOf("gpt-4o-mini", "gpt-4o", "o4-mini", "gpt-4.1")
+    ProviderKind.GEMINI -> listOf("gemini-2.5-flash", "gemini-2.5-pro")
+    ProviderKind.OPENROUTER -> listOf("anthropic/claude-sonnet-4.5", "openai/gpt-4o", "google/gemini-2.5-pro")
+    ProviderKind.DEEPSEEK -> listOf("deepseek-chat", "deepseek-reasoner")
+    ProviderKind.CUSTOM_OPENAI -> listOf("default")
 }
 
 @Composable

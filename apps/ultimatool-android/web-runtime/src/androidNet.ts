@@ -67,9 +67,33 @@ export function createAndroidNetBackend(
       const pendingWrites: Uint8Array[] = [];
       const pausedReads: Uint8Array[] = [];
 
+      let drainTimer: ReturnType<typeof setTimeout> | null = null;
+      const scheduleDrain = () => {
+        if (closed || drainTimer !== null) return;
+        const HIGH_WATER = 128 * 1024;
+        const LOW_WATER = 32 * 1024;
+        if ((ws.bufferedAmount ?? 0) < HIGH_WATER) {
+          ev.onDrain();
+          return;
+        }
+        drainTimer = setTimeout(() => {
+          drainTimer = null;
+          if (closed) return;
+          if ((ws.bufferedAmount ?? 0) < LOW_WATER) {
+            ev.onDrain();
+          } else {
+            scheduleDrain();
+          }
+        }, 10);
+      };
+
       const finish = (err: Error | null) => {
         if (closed) return;
         closed = true;
+        if (drainTimer !== null) {
+          clearTimeout(drainTimer);
+          drainTimer = null;
+        }
         if (!err) ev.onEnd();
         ev.onClose(err);
       };
@@ -120,7 +144,7 @@ export function createAndroidNetBackend(
             pendingWrites.push(copy);
           } else {
             ws.send(copy);
-            ev.onDrain();
+            scheduleDrain();
           }
         },
         end() {
