@@ -369,10 +369,11 @@ private fun ProviderTab(
                         fontSize = 13.sp,
                         fontWeight = FontWeight.SemiBold
                     )
+                    val isRestoring = cliProvisioningStatus.orEmpty().contains("Restoring", ignoreCase = true)
                     val pillText = when {
                         auth?.signedIn == true -> "Signed in"
                         auth?.installed == true -> "Installed"
-                        isInstallingThis -> "Installing…"
+                        isInstallingThis -> if (isRestoring) "Restoring…" else "Installing…"
                         auth == null || auth.checking -> "Checking…"
                         else -> "Not installed"
                     }

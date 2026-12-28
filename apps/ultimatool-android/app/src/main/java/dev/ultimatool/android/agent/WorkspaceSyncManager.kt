@@ -33,6 +33,7 @@ class WorkspaceSyncManager(
 
     suspend fun saveWorkspace(): Boolean {
         val authOk = saveAuthConfigs()
+        val dataOk = saveHarnessData()
         val wsOk = saveViaHttpOrBase64(
             archiveName = "workspace.tar.gz",
             tarCommand = "mkdir -p \"\$HOME/workspace\" && tar -czf - -C \"\$HOME/workspace\" . 2>/dev/null",
@@ -40,11 +41,12 @@ class WorkspaceSyncManager(
             timeoutMs = 30_000L
         )
         saveHomeBinaries()
-        return authOk || wsOk
+        return authOk || dataOk || wsOk
     }
 
     suspend fun restoreWorkspace(): Boolean {
         val authOk = restoreAuthConfigs()
+        val dataOk = restoreHarnessData()
         val binOk = restoreHomeBinaries()
         val wsOk = restoreViaHttpOrBase64(
             archiveName = "workspace.tar.gz",
@@ -52,8 +54,34 @@ class WorkspaceSyncManager(
             fallbackFile = hostArchiveFile,
             timeoutMs = 30_000L
         )
-        return authOk || binOk || wsOk
+        return authOk || dataOk || binOk || wsOk
     }
+
+    /**
+     * Fast (<300ms) dedicated persistence of `~/.local/share/harness-multitool` (all Rust daemon
+     * conversations, `.jsonl` transcripts, journal, mind maps, flowcharts) so chats ALWAYS survive
+     * app restarts and APK updates without re-uploading 120 MB of CLI binaries.
+     */
+    suspend fun saveHarnessData(): Boolean {
+        val tarCmd =
+            "if [ -d \"\$HOME/.local/share/harness-multitool\" ]; then " +
+                "tar -czf - --exclude='*.log' --exclude='*.lock' --exclude='*.sock' " +
+                "-C \"\$HOME\" .local/share/harness-multitool 2>/dev/null; " +
+                "fi"
+        return saveViaHttpOrBase64(
+            archiveName = "harness-data.tar.gz",
+            tarCommand = tarCmd,
+            fallbackFile = File(persistDir, "harness-data.tar.gz"),
+            timeoutMs = 20_000L
+        )
+    }
+
+    suspend fun restoreHarnessData(): Boolean = restoreViaHttpOrBase64(
+        archiveName = "harness-data.tar.gz",
+        extractCommand = "mkdir -p \"\$HOME/.local/share\" && tar -xzf - -C \"\$HOME\" 2>/dev/null || true",
+        fallbackFile = File(persistDir, "harness-data.tar.gz"),
+        timeoutMs = 20_000L
+    )
 
     /**
      * Fast (<300ms) lightweight persistence of OAuth credentials and CLI config files,
@@ -152,7 +180,7 @@ class WorkspaceSyncManager(
                 "--exclude='.local/bin/agy' " +
                 "--exclude='*/.cache/*' " +
                 "-C \"\$HOME\" " +
-                "\$(for d in .local/bin .local/lib .local/share/harness-multitool .local/share/antigravity-cli .local/share/opencode; do [ -e \"\$HOME/\$d\" ] && printf '%s ' \"\$d\"; done) " +
+                "\$(for d in .local/bin .local/lib .local/share/antigravity-cli .local/share/opencode; do [ -e \"\$HOME/\$d\" ] && printf '%s ' \"\$d\"; done) " +
                 "2>/dev/null; " +
                 "rc=0; [ -s \"\$tmpf\" ] && curl -fsS -X PUT -H 'Expect:' -T \"\$tmpf\" ${LinuxToolExecutor.shellQuote(url)} >/dev/null || rc=1; " +
                 "rm -f \"\$tmpf\"; exit \$rc; " +

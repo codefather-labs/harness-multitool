@@ -754,7 +754,11 @@ class MainActivity : ComponentActivity() {
                                         },
                                         onRefreshAdapterAuth = {
                                             lifecycleScope.launch(Dispatchers.IO) {
-                                                if (rustStatus.isReady) refreshRustBackendState()
+                                                if (rustStatus.isReady) {
+                                                    refreshRustBackendState()
+                                                } else if (linuxState.status == "running" && linuxState.distroId == "debian") {
+                                                    bootRustBackendInDebian()
+                                                }
                                             }
                                             refreshAdapterAuthStatus(settings.providerKind)
                                         },
@@ -1180,8 +1184,14 @@ class MainActivity : ComponentActivity() {
         if (distroId != "debian") return
         val marker = cliProvisionMarkerFile()
         val hasPersistedAgy = File(File(filesDir, "persist"), "agy-bin").let { it.isFile && it.length() > 1_000_000L }
-        // Never re-run slow network CLI installers on every launch once initial provisioning completed
-        if (marker.isFile && hasPersistedAgy) {
+        // Never re-run slow network CLI installers once agy is already persisted on device storage
+        if (hasPersistedAgy) {
+            if (!marker.isFile) {
+                runCatching {
+                    marker.parentFile?.mkdirs()
+                    marker.writeText("provisioned:${System.currentTimeMillis()}", Charsets.UTF_8)
+                }
+            }
             cliProvisioningProviderIdFlow.value = null
             cliProvisioningStatusFlow.value = null
             downloadNoticeFlow.value = null
@@ -1355,7 +1365,20 @@ class MainActivity : ComponentActivity() {
 
     private suspend fun refreshRustBackendState() {
         rustBridge.projectSessions().onSuccess { sessions ->
-            if (sessions.isNotEmpty()) localSessionsFlow.value = sessions
+            if (sessions.isNotEmpty()) {
+                localSessionsFlow.value = sessions
+                // On cold start, automatically reopen the most recent persisted conversation if none selected yet
+                if (rustSessionIdFlow.value == null && rustMessagesFlow.value.isEmpty() && !rustRunningFlow.value) {
+                    val latest = sessions.first()
+                    rustSessionIdFlow.value = latest.id
+                    rustBridge.projectSessionMessages(latest.id).onSuccess { msgs ->
+                        if (msgs.isNotEmpty() && rustSessionIdFlow.value == latest.id) {
+                            rustMessagesFlow.value = msgs
+                            preloadMapPreviews(msgs)
+                        }
+                    }
+                }
+            }
         }
         rustBridge.authorizedModels().onSuccess { rustAuthorizedAdaptersFlow.value = it }
         rustBridge.hooksList().onSuccess { rustHooksFlow.value = it }
@@ -1533,8 +1556,11 @@ class MainActivity : ComponentActivity() {
         }
         adapterAuthFlow.value = AdapterAuthStatus(providerId = kind.id, checking = true)
         lifecycleScope.launch(Dispatchers.IO) {
-            val probed = runCatching { delegateClient.probeAdapterAuth(kind) }
-                .getOrElse { AdapterAuthStatus(providerId = kind.id, installed = false, signedIn = false) }
+            val probed = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                    delegateClient.probeAdapterAuth(kind)
+                }
+            }.getOrNull() ?: AdapterAuthStatus(providerId = kind.id, installed = false, signedIn = false)
             adapterAuthFlow.value = probed
             if ((probed.installed || probed.signedIn) && settingsStore.settings.value.autoSyncWorkspace) {
                 runCatching { workspaceSync.saveWorkspace() }
@@ -1549,6 +1575,7 @@ class MainActivity : ComponentActivity() {
                 delay(10_000)
                 if (linuxStateFlow.value.status == "running" && settingsStore.settings.value.autoSyncWorkspace) {
                     runCatching { workspaceSync.saveAuthConfigs() }
+                    runCatching { workspaceSync.saveHarnessData() }
                     tick++
                     if (tick % 2 == 0 && !cliProvisioningInProgress.get()) {
                         runCatching { workspaceSync.saveWorkspace() }

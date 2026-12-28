@@ -404,7 +404,14 @@ class RustBridgeClient(
         ).isSuccess
 
         if (!hasBridge) {
-            onStatus(RustBridgeStatus(state = "installing", detail = "Downloading Rust backend (aarch64)…"))
+            val cachedHost = persistDir?.let { File(it, "multitool-aarch64.tar.gz") }
+            val hasHostCache = cachedHost != null && cachedHost.isFile && cachedHost.length() >= 1_000_000L
+            onStatus(
+                RustBridgeStatus(
+                    state = if (hasHostCache) "starting" else "installing",
+                    detail = if (hasHostCache) "Restoring Rust backend from cache…" else "Downloading Rust backend (aarch64)…"
+                )
+            )
             val installedFromHostCache = tryInstallViaAndroidHostCache(onStatus)
             if (!installedFromHostCache) {
                 val installCmd = """
@@ -440,7 +447,7 @@ class RustBridgeClient(
                 ">/tmp/multitool-bridge.log 2>&1 </dev/null &"
         linux.exec(startCmd, timeoutMs = 8_000L)
 
-        repeat(20) {
+        repeat(40) {
             delay(500)
             val st = checkHealth()
             if (st.isReady) {
@@ -495,7 +502,7 @@ class RustBridgeClient(
             }.getOrDefault(false)
             if (!ok) return false
         }
-        onStatus(RustBridgeStatus(state = "installing", detail = "Unpacking Rust backend…"))
+        onStatus(RustBridgeStatus(state = "starting", detail = "Restoring Rust backend from cache…"))
         val localUrl = "$baseUrl/persist/multitool-aarch64.tar.gz"
         val unpackCmd = """
             set -e
