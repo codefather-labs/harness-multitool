@@ -1125,8 +1125,19 @@ class MainActivity : ComponentActivity() {
         downloadNoticeFlow.value = null
     }
 
+    private fun cliProvisionMarkerFile(): File = File(File(filesDir, "persist"), "cli-provisioned-v1.flag")
+
     private suspend fun provisionProviderClis(distroId: String) {
         if (distroId != "debian") return
+        val marker = cliProvisionMarkerFile()
+        val hasPersistedAgy = File(File(filesDir, "persist"), "agy-bin").let { it.isFile && it.length() > 1_000_000L }
+        // Never re-run slow network CLI installers on every launch once initial provisioning completed
+        if (marker.isFile && hasPersistedAgy) {
+            cliProvisioningProviderIdFlow.value = null
+            cliProvisioningStatusFlow.value = null
+            downloadNoticeFlow.value = null
+            return
+        }
         val providers = ProviderKind.LINUX_DELEGATES.filter {
             !it.cliBinary.isNullOrBlank() && !it.installCommand.isNullOrBlank()
         }
@@ -1209,6 +1220,10 @@ class MainActivity : ComponentActivity() {
         cliProvisioningProviderIdFlow.value = null
         cliProvisioningStatusFlow.value = null
         downloadNoticeFlow.value = null
+        runCatching {
+            marker.parentFile?.mkdirs()
+            marker.writeText("provisioned:${System.currentTimeMillis()}", Charsets.UTF_8)
+        }
         if (installedAny) {
             workspaceSync.saveHomeBinaries()
             refreshRustBackendState()

@@ -460,8 +460,9 @@ fun ChatScreen(
                     color = UltimatoolColors.IndigoAccent
                 )
                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    val isRestoring = provisioningStatus.orEmpty().contains("Restoring", ignoreCase = true)
                     Text(
-                        text = "Setting up adapters…",
+                        text = if (isRestoring) "Waking up Linux workspace…" else "Setting up adapters…",
                         fontSize = 12.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = MaterialTheme.colorScheme.onSurface
