@@ -165,6 +165,10 @@ class MainActivity : ComponentActivity() {
     private val rustAuthorizedAdaptersFlow = MutableStateFlow<List<RustAuthorizedAdapter>>(emptyList())
     private val rustHooksFlow = MutableStateFlow<List<RustHookItem>>(emptyList())
     private val rustProtocolsFlow = MutableStateFlow<List<RustProtocolItem>>(emptyList())
+    private val rustSettingsSnapshotFlow = MutableStateFlow(dev.ultimatool.android.agent.RustSettingsSnapshot())
+    private val rustRouterRulesFlow = MutableStateFlow<List<dev.ultimatool.android.agent.RustRouterRule>>(emptyList())
+    private val rustProjectCallbacksFlow = MutableStateFlow<List<dev.ultimatool.android.agent.RustProjectCallback>>(emptyList())
+    private val rustTunnelStateFlow = MutableStateFlow(dev.ultimatool.android.agent.RustTunnelState())
     private val rustJournalFlow = MutableStateFlow<List<LocalJournalEntry>>(emptyList())
     private val rustGraphFlow = MutableStateFlow(RustGraphSummary(emptyList(), emptyList()))
     private val rustMapPreviewsFlow = MutableStateFlow<Map<Long, MapPreviewData>>(emptyMap())
@@ -454,6 +458,10 @@ class MainActivity : ComponentActivity() {
             val rustAuthorizedAdapters by rustAuthorizedAdaptersFlow.collectAsState()
             val rustHooks by rustHooksFlow.collectAsState()
             val rustProtocols by rustProtocolsFlow.collectAsState()
+            val rustSettingsSnapshot by rustSettingsSnapshotFlow.collectAsState()
+            val rustRouterRules by rustRouterRulesFlow.collectAsState()
+            val rustProjectCallbacks by rustProjectCallbacksFlow.collectAsState()
+            val rustTunnelState by rustTunnelStateFlow.collectAsState()
             val rustJournal by rustJournalFlow.collectAsState()
             val rustGraph by rustGraphFlow.collectAsState()
             val rustMapPreviews by rustMapPreviewsFlow.collectAsState()
@@ -795,6 +803,127 @@ class MainActivity : ComponentActivity() {
                                         rustAuthorizedAdapters = rustAuthorizedAdapters,
                                         rustHooks = rustHooks,
                                         rustProtocols = rustProtocols,
+                                        rustSnapshot = rustSettingsSnapshot,
+                                        rustRouterRules = rustRouterRules,
+                                        rustProjectCallbacks = rustProjectCallbacks,
+                                        rustTunnelState = rustTunnelState,
+                                        localSessions = localSessions,
+                                        rustActions = dev.ultimatool.android.ui.RustSettingsActions(
+                                            onSaveDefaults = { patch ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.saveSettingsDefaults(patch)
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            },
+                                            onSaveCommsAdmin = { patch ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.saveCommsAdminSettings(patch)
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            },
+                                            onSyncMcp = {
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.syncMcpServers()
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            },
+                                            onSaveRouterRules = { rules ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.saveRouterRules(rules)
+                                                    rustBridge.routerRules().onSuccess { rustRouterRulesFlow.value = it }
+                                                }
+                                            },
+                                            onTunnelAction = { action ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.dashboardTunnelAction(action).onSuccess { rustTunnelStateFlow.value = it }
+                                                }
+                                            },
+                                            onReloadCallbacks = {
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.reloadCallbacks()
+                                                    rustBridge.projectCallbacksList(activeRustTabId).onSuccess { rustProjectCallbacksFlow.value = it }
+                                                }
+                                            },
+                                            onToggleCallback = { name, on, approve ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.callbackApproveAndSubscribe(activeRustTabId, name, on, approve)
+                                                    rustBridge.projectCallbacksList(activeRustTabId).onSuccess { rustProjectCallbacksFlow.value = it }
+                                                }
+                                            },
+                                            onTelegramStepDown = {
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.telegramMeshStepDown()
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            },
+                                            onManageProfile = { action, name ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.profileManage(action, name)
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            },
+                                            onCreateHook = { name, event, scope, text ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.hooksCreate(name, event, scope, text = text)
+                                                    rustBridge.hooksList().onSuccess { rustHooksFlow.value = it }
+                                                }
+                                            },
+                                            onDeleteHook = { name, scope ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.hooksDelete(name, scope)
+                                                    rustBridge.hooksList().onSuccess { rustHooksFlow.value = it }
+                                                }
+                                            },
+                                            onMigrateJournal = { adapter, url, db, user, pass ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    val res = rustBridge.journalMigrate(adapter, url, db, user, pass)
+                                                    runOnUiThread {
+                                                        val msg = if (res.isSuccess) "Journal migration complete" else "Migration failed: ${res.exceptionOrNull()?.message}"
+                                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                                    }
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            },
+                                            onOpenChatSession = { sid ->
+                                                activeTab = AppTab.CHATS
+                                                rustSessionIdFlow.value = sid
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.projectSessionMessages(sid).onSuccess { msgs ->
+                                                        rustMessagesFlow.value = msgs
+                                                        preloadMapPreviews(msgs)
+                                                    }
+                                                }
+                                            },
+                                            onExportChatZip = { sid ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    val res = rustBridge.chatDumpZip(sid)
+                                                    runOnUiThread {
+                                                        val msg = res.getOrNull()?.optString("path")?.takeIf { it.isNotBlank() }
+                                                            ?.let { "Exported: $it" }
+                                                            ?: "Export failed: ${res.exceptionOrNull()?.message}"
+                                                        Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                                                    }
+                                                }
+                                            },
+                                            onDeleteChatSession = { sid ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.chatDeleteSession(sid)
+                                                    rustBridge.projectSessions().onSuccess { localSessionsFlow.value = it }
+                                                }
+                                            },
+                                            onStopMonitor = { id ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.monitorStop(id)
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            },
+                                            onManageTeam = { action, name, admin, remote ->
+                                                lifecycleScope.launch(Dispatchers.IO) {
+                                                    rustBridge.teamManage(action, name, admin, remote)
+                                                    rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+                                                }
+                                            }
+                                        ),
                                         onToggleRustHook = { name, scope, enabled ->
                                             lifecycleScope.launch(Dispatchers.IO) {
                                                 rustBridge.hooksToggle(name, scope, enabled)
@@ -1554,6 +1683,10 @@ class MainActivity : ComponentActivity() {
         rustBridge.protocolsList().onSuccess { rustProtocolsFlow.value = it }
         rustBridge.journalBrowse().onSuccess { rustJournalFlow.value = it }
         rustBridge.graphSnapshot().onSuccess { rustGraphFlow.value = it }
+        rustBridge.settingsSnapshotParsed().onSuccess { rustSettingsSnapshotFlow.value = it }
+        rustBridge.routerRules().onSuccess { rustRouterRulesFlow.value = it }
+        rustBridge.projectCallbacksList(activeRustTabId).onSuccess { rustProjectCallbacksFlow.value = it }
+        rustBridge.dashboardTunnelAction("status").onSuccess { rustTunnelStateFlow.value = it }
     }
 
     private fun syncSettingsToRustBackend(s: dev.ultimatool.android.ui.AppSettings) {

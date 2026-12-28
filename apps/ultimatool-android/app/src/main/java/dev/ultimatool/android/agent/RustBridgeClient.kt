@@ -51,6 +51,97 @@ data class RustProtocolItem(
     val source: String? = null
 )
 
+data class RustRouterRule(
+    val pattern: String,
+    val provider: String,
+    val model: String
+)
+
+data class RustProjectCallback(
+    val name: String,
+    val description: String? = null,
+    val standing: String = "unapproved",
+    val subscribed: String = "no"
+)
+
+data class RustMonitorItem(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val status: String = "running"
+)
+
+data class RustTeamMember(
+    val name: String,
+    val admin: Boolean = false
+)
+
+data class RustTunnelState(
+    val open: Boolean = false,
+    val url: String? = null
+)
+
+data class RustSettingsSnapshot(
+    val configPath: String? = null,
+    val provider: String = "",
+    val model: String = "",
+    val promptLoad: String = "medium",
+    val ollamaUrl: String = "http://127.0.0.1:11434",
+    val hooksOff: List<String> = emptyList(),
+    val enabledToolsCount: Int = 0,
+    val mcpServers: List<String> = emptyList(),
+    val mcpOff: List<String> = emptyList(),
+    val planFirst: String = "remind",
+    val maxTokens: Long = 64000L,
+    val maxTurns: Long = 0L,
+    val maxCostUsd: Double = 0.0,
+    val zeroTrustMode: String = "off",
+    val zeroTrustOnDanger: String = "escalate",
+    val reviewerProvider: String = "",
+    val reviewerModel: String = "",
+    val compactAtTokens: Long = 0L,
+    val mapMaxNodes: Long = 200L,
+    val searchMaxLinked: Long = 100L,
+    val routerConnected: Boolean = false,
+    val routerPid: Long? = null,
+    val routerPort: Long? = null,
+    val routerSocketClients: Long? = null,
+    val routerMemoryOps: Long? = null,
+    val routerRssMb: Long? = null,
+    val projectCallbacks: List<String> = emptyList(),
+    val telegramOn: Boolean = false,
+    val telegramRole: String = "—",
+    val telegramNode: String = "—",
+    val telegramPeers: Long? = null,
+    val telegramBound: Long? = null,
+    val telegramDelivered: Long? = null,
+    val telegramHubPort: Long? = null,
+    val telegramAllowedUsers: List<Long> = emptyList(),
+    val voiceProvider: String = "whisper",
+    val voiceModel: String = "base",
+    val voiceDevice: String = "",
+    val profiles: List<String> = listOf("default"),
+    val activeProfile: String = "default",
+    val onExit: String = "ask",
+    val onLoss: String = "finish-work",
+    val journalBackend: String = "sqlite",
+    val journalHasSqlite: Boolean = false,
+    val journalTracker: String = "none",
+    val journalTrackerPlace: String = "",
+    val gamesEnabled: Boolean = false,
+    val gamesTexasHoldem: Boolean = true,
+    val chatsDaemonWindows: Long = 0L,
+    val chatsDaemonBusy: Long = 0L,
+    val pipelineRetentionDays: Long = 14L,
+    val stepDebugWindows: Long = 0L,
+    val verifierGateActive: Boolean = false,
+    val verifierGatePhase: String = "idle",
+    val verifierGateRound: Int = 0,
+    val monitors: List<RustMonitorItem> = emptyList(),
+    val teamRemote: String = "",
+    val teamMembers: List<RustTeamMember> = emptyList()
+)
+
 data class RustGraphSummary(
     val knowledgeNodes: List<KnowledgeNode>,
     val flowchartSteps: List<FlowchartStep>
@@ -909,6 +1000,158 @@ class RustBridgeClient(
     suspend fun hooksToggle(name: String, scope: String, enabled: Boolean): Result<JSONObject> =
         call("hooks_toggle", JSONObject().put("name", name).put("scope", scope).put("enabled", enabled))
 
+    suspend fun hooksCreate(
+        name: String,
+        event: String,
+        scope: String,
+        text: String? = null,
+        protocol: String? = null
+    ): Result<JSONObject> {
+        val args = JSONObject()
+            .put("name", name)
+            .put("event", event)
+            .put("scope", scope)
+        if (!text.isNullOrBlank()) args.put("text", text)
+        if (!protocol.isNullOrBlank()) args.put("protocol", protocol)
+        return call("hooks_create", args)
+    }
+
+    suspend fun hooksDelete(name: String, scope: String): Result<JSONObject> =
+        call("hooks_delete", JSONObject().put("name", name).put("scope", scope))
+
+    suspend fun syncMcpServers(): Result<JSONObject> =
+        call("sync_mcp_servers", JSONObject(), timeoutMs = 20_000L)
+
+    suspend fun routerRules(): Result<List<RustRouterRule>> =
+        call("router_rules", JSONObject()).map { data ->
+            val arr = data.optJSONArray("rules") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val pattern = o.optString("pattern", "").trim()
+                    if (pattern.isEmpty()) continue
+                    add(
+                        RustRouterRule(
+                            pattern = pattern,
+                            provider = o.optString("provider", ""),
+                            model = o.optString("model", "")
+                        )
+                    )
+                }
+            }
+        }
+
+    suspend fun saveRouterRules(rules: List<RustRouterRule>): Result<JSONObject> {
+        val arr = JSONArray()
+        rules.forEach { r ->
+            arr.put(
+                JSONObject()
+                    .put("pattern", r.pattern)
+                    .put("provider", r.provider)
+                    .put("model", r.model)
+            )
+        }
+        return call("save_router_rules", JSONObject().put("rules", arr))
+    }
+
+    suspend fun dashboardTunnelAction(action: String): Result<RustTunnelState> =
+        call("dashboard_tunnel_action", JSONObject().put("action", action), timeoutMs = 20_000L).map { data ->
+            RustTunnelState(
+                open = data.optBoolean("open", false),
+                url = data.optString("url", "").ifBlank { null }
+            )
+        }
+
+    suspend fun projectCallbacksList(tabId: Long? = null): Result<List<RustProjectCallback>> {
+        val args = JSONObject()
+        if (tabId != null) args.put("tab_id", tabId)
+        return call("project_callbacks_list", args).map { data ->
+            val arr = data.optJSONArray("callbacks") ?: JSONArray()
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val name = o.optString("name", "").trim()
+                    if (name.isEmpty()) continue
+                    add(
+                        RustProjectCallback(
+                            name = name,
+                            description = o.optString("description", "").ifBlank { null },
+                            standing = o.optString("standing", "unapproved"),
+                            subscribed = o.optString("subscribed", "no")
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    suspend fun callbackApproveAndSubscribe(
+        tabId: Long,
+        name: String,
+        on: Boolean,
+        approve: Boolean
+    ): Result<JSONObject> = call(
+        "callback_approve_and_subscribe",
+        JSONObject()
+            .put("tab_id", tabId)
+            .put("name", name)
+            .put("on", on)
+            .put("approve", approve)
+    )
+
+    suspend fun reloadCallbacks(): Result<JSONObject> =
+        call("reload_callbacks", JSONObject())
+
+    suspend fun saveCommsAdminSettings(patch: JSONObject): Result<JSONObject> =
+        call("save_comms_admin_settings", patch)
+
+    suspend fun telegramMeshStepDown(): Result<JSONObject> =
+        call("telegram_mesh_step_down", JSONObject())
+
+    suspend fun profileManage(action: String, name: String): Result<JSONObject> =
+        call("profile_manage", JSONObject().put("action", action).put("name", name))
+
+    suspend fun teamManage(
+        action: String,
+        name: String? = null,
+        admin: Boolean = false,
+        remote: String? = null
+    ): Result<JSONObject> {
+        val args = JSONObject().put("action", action).put("admin", admin)
+        if (name != null) args.put("name", name)
+        if (remote != null) args.put("remote", remote)
+        return call("team_manage", args)
+    }
+
+    suspend fun journalMigrate(
+        adapter: String,
+        url: String,
+        database: String,
+        user: String,
+        password: String
+    ): Result<JSONObject> = call(
+        "journal_migrate_bridge",
+        JSONObject()
+            .put("adapter", adapter)
+            .put("url", url)
+            .put("database", database)
+            .put("user", user)
+            .put("password", password),
+        timeoutMs = 60_000L
+    )
+
+    suspend fun chatDeleteSession(sessionId: String): Result<JSONObject> =
+        call("chat_delete_session", JSONObject().put("session_id", sessionId))
+
+    suspend fun chatDumpZip(sessionId: String): Result<JSONObject> =
+        call("chat_dump_zip", JSONObject().put("session_id", sessionId))
+
+    suspend fun monitorStop(id: String): Result<JSONObject> =
+        call("monitor_stop", JSONObject().put("id", id))
+
+    suspend fun settingsSnapshotParsed(): Result<RustSettingsSnapshot> =
+        settingsSnapshot().map { parseSettingsSnapshot(it) }
+
     suspend fun protocolsList(): Result<List<RustProtocolItem>> =
         call("protocols_list", JSONObject()).map { data ->
             val arr = data.optJSONArray("protocols") ?: JSONArray()
@@ -933,5 +1176,132 @@ class RustBridgeClient(
     companion object {
         const val DEFAULT_BRIDGE_URL = "http://127.0.0.1:40730"
         const val DEFAULT_PROJECT = "/home/user/workspace"
+
+        fun parseSettingsSnapshot(data: JSONObject): RustSettingsSnapshot {
+            fun strList(arr: JSONArray?): List<String> = buildList {
+                if (arr == null) return@buildList
+                for (i in 0 until arr.length()) {
+                    arr.optString(i, "").takeIf { it.isNotBlank() }?.let { add(it) }
+                }
+            }
+            fun longList(arr: JSONArray?): List<Long> = buildList {
+                if (arr == null) return@buildList
+                for (i in 0 until arr.length()) {
+                    val v = arr.optLong(i, -1L)
+                    if (v > 0L) add(v)
+                }
+            }
+            fun optLongOrNull(o: JSONObject?, key: String): Long? =
+                if (o != null && o.has(key) && !o.isNull(key)) o.optLong(key) else null
+
+            val prov = data.optJSONObject("provider")
+            val tools = data.optJSONObject("tools")
+            val policy = data.optJSONObject("policy")
+            val zt = policy?.optJSONObject("zero_trust")
+            val mem = data.optJSONObject("memory")
+            val router = data.optJSONObject("router")
+            val cbs = data.optJSONObject("callbacks")
+            val tg = data.optJSONObject("telegram")
+            val tgLive = tg?.optJSONObject("live")
+            val voice = data.optJSONObject("voice")
+            val beh = data.optJSONObject("behaviour")
+            val jrn = data.optJSONObject("journal")
+            val games = data.optJSONObject("games")
+            val chats = data.optJSONObject("chats")
+            val pipe = data.optJSONObject("pipelines")
+            val vg = pipe?.optJSONObject("verifier_gate")
+            val team = data.optJSONObject("team")
+
+            val monitors = buildList {
+                val arr = pipe?.optJSONArray("monitors")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        val id = m.optString("id", "").trim()
+                        if (id.isEmpty()) continue
+                        add(
+                            RustMonitorItem(
+                                id = id,
+                                name = m.optString("name", id).ifBlank { id },
+                                description = m.optString("description", ""),
+                                status = m.optString("status", "running")
+                            )
+                        )
+                    }
+                }
+            }
+            val teamMembers = buildList {
+                val arr = team?.optJSONArray("members")
+                if (arr != null) {
+                    for (i in 0 until arr.length()) {
+                        val m = arr.optJSONObject(i) ?: continue
+                        val name = m.optString("name", "").trim()
+                        if (name.isEmpty()) continue
+                        add(RustTeamMember(name = name, admin = m.optBoolean("admin", false)))
+                    }
+                }
+            }
+
+            return RustSettingsSnapshot(
+                configPath = data.optString("config_path", "").ifBlank { null },
+                provider = prov?.optString("provider", "").orEmpty(),
+                model = prov?.optString("model", "").orEmpty(),
+                promptLoad = prov?.optString("prompt_load", "medium").orEmpty().ifBlank { "medium" },
+                ollamaUrl = prov?.optString("ollama_url", "http://127.0.0.1:11434").orEmpty(),
+                hooksOff = strList(prov?.optJSONArray("hooks_off")),
+                enabledToolsCount = tools?.optJSONArray("enabled")?.length() ?: 0,
+                mcpServers = strList(tools?.optJSONArray("mcp_servers")),
+                mcpOff = strList(tools?.optJSONArray("mcp_off")),
+                planFirst = policy?.optString("plan_first", "remind").orEmpty().ifBlank { "remind" },
+                maxTokens = policy?.optLong("max_tokens", 64000L) ?: 64000L,
+                maxTurns = policy?.optLong("max_turns", 0L) ?: 0L,
+                maxCostUsd = policy?.optDouble("max_cost_usd", 0.0)?.takeIf { !it.isNaN() } ?: 0.0,
+                zeroTrustMode = zt?.optString("mode", "off").orEmpty().ifBlank { "off" },
+                zeroTrustOnDanger = zt?.optString("on_danger", "escalate").orEmpty().ifBlank { "escalate" },
+                reviewerProvider = zt?.optString("reviewer_provider", "").orEmpty(),
+                reviewerModel = zt?.optString("reviewer_model", "").orEmpty(),
+                compactAtTokens = mem?.optLong("compact_at_tokens", 0L) ?: 0L,
+                mapMaxNodes = mem?.optLong("map_max_nodes", 200L) ?: 200L,
+                searchMaxLinked = mem?.optLong("search_max_linked", 100L) ?: 100L,
+                routerConnected = router?.optBoolean("connected", false) ?: false,
+                routerPid = optLongOrNull(router, "pid"),
+                routerPort = optLongOrNull(router, "port"),
+                routerSocketClients = optLongOrNull(router, "socket_clients"),
+                routerMemoryOps = optLongOrNull(router, "memory_ops"),
+                routerRssMb = optLongOrNull(router, "rss_mb"),
+                projectCallbacks = strList(cbs?.optJSONArray("project_callbacks")),
+                telegramOn = tgLive?.optBoolean("on", false) ?: false,
+                telegramRole = tgLive?.optString("role", tg?.optString("role", "—") ?: "—").orEmpty().ifBlank { "—" },
+                telegramNode = tgLive?.optString("node", tg?.optString("node", "—") ?: "—").orEmpty().ifBlank { "—" },
+                telegramPeers = optLongOrNull(tgLive, "peers"),
+                telegramBound = optLongOrNull(tgLive, "bound"),
+                telegramDelivered = optLongOrNull(tgLive, "delivered"),
+                telegramHubPort = optLongOrNull(tgLive, "hub_port"),
+                telegramAllowedUsers = longList(tg?.optJSONArray("allowed_users")),
+                voiceProvider = voice?.optString("provider", "whisper").orEmpty().ifBlank { "whisper" },
+                voiceModel = voice?.optString("model", "base").orEmpty().ifBlank { "base" },
+                voiceDevice = voice?.optString("device", "").orEmpty(),
+                profiles = strList(data.optJSONArray("profiles")).ifEmpty { listOf("default") },
+                activeProfile = data.optString("active_profile", "default").ifBlank { "default" },
+                onExit = beh?.optString("on_exit", "ask").orEmpty().ifBlank { "ask" },
+                onLoss = beh?.optString("on_loss", "finish-work").orEmpty().ifBlank { "finish-work" },
+                journalBackend = jrn?.optString("backend", "sqlite").orEmpty().ifBlank { "sqlite" },
+                journalHasSqlite = jrn?.optBoolean("has_sqlite", false) ?: false,
+                journalTracker = jrn?.optString("tracker", "none").orEmpty().ifBlank { "none" },
+                journalTrackerPlace = jrn?.optString("tracker_place", "").orEmpty(),
+                gamesEnabled = games?.optBoolean("enabled", false) ?: false,
+                gamesTexasHoldem = games?.optBoolean("texas_holdem", true) ?: true,
+                chatsDaemonWindows = chats?.optLong("daemon_windows", 0L) ?: 0L,
+                chatsDaemonBusy = chats?.optLong("daemon_busy", 0L) ?: 0L,
+                pipelineRetentionDays = pipe?.optLong("retention_days", 14L) ?: 14L,
+                stepDebugWindows = pipe?.optLong("step_debug_windows", 0L) ?: 0L,
+                verifierGateActive = vg?.optBoolean("active", false) ?: false,
+                verifierGatePhase = vg?.optString("phase", "idle").orEmpty().ifBlank { "idle" },
+                verifierGateRound = vg?.optInt("round", 0) ?: 0,
+                monitors = monitors,
+                teamRemote = team?.optString("remote", "").orEmpty(),
+                teamMembers = teamMembers
+            )
+        }
     }
 }

@@ -214,6 +214,91 @@ class RustBridgeClientTest {
         assertTrue(reducer.finished)
     }
 
+    @Test
+    fun parsesFull19TabSettingsSnapshotAndDispatchesMutationRpcs() = runTest {
+        val seenOps = mutableListOf<String>()
+        val fakeLinux = object : LinuxCommandExecutor {
+            override suspend fun exec(command: String, timeoutMs: Long): LinuxExecResult {
+                val payload = org.json.JSONObject(extractRpcPayload(command))
+                val op = payload.optString("op")
+                seenOps.add(op)
+                val resp = when (op) {
+                    "settings_snapshot" -> """{
+                        "ok":true,
+                        "data":{
+                            "provider":{"provider":"agy","model":"gemini-4-neon-medium","prompt_load":"high","hooks_off":["docs-mirror"]},
+                            "tools":{"enabled":["read_file","edit_file"],"mcp_servers":["harness","rea"],"mcp_off":["rea"]},
+                            "policy":{"plan_first":"always","max_tokens":32000,"max_turns":40,"max_cost_usd":5.5,"zero_trust":{"mode":"reviewer","on_danger":"deny","reviewer_provider":"agy","reviewer_model":"gemini-4-neon-low"}},
+                            "memory":{"compact_at_tokens":120000,"map_max_nodes":300,"search_max_linked":80},
+                            "router":{"connected":true,"pid":4242,"port":40725,"socket_clients":3,"memory_ops":99,"rss_mb":48},
+                            "callbacks":{"project_callbacks":["ci-hook"]},
+                            "telegram":{"live":{"on":true,"role":"master","node":"phone","peers":1,"bound":2,"delivered":12,"hub_port":40726},"allowed_users":[111222]},
+                            "voice":{"provider":"openai","model":"whisper-1","device":"default"},
+                            "profiles":["default","work"],
+                            "active_profile":"work",
+                            "behaviour":{"on_exit":"keep","on_loss":"finish-work"},
+                            "journal":{"backend":"sqlite","has_sqlite":true,"tracker":"github","tracker_place":"org/repo"},
+                            "games":{"enabled":true,"texas_holdem":true},
+                            "chats":{"daemon_windows":2,"daemon_busy":1},
+                            "pipelines":{"retention_days":21,"step_debug_windows":1,"verifier_gate":{"active":true,"phase":"review","round":2},"monitors":[{"id":"mon-1","name":"ci-watch","description":"gh run watch","status":"running"}]},
+                            "team":{"remote":"git@github.com:org/team.git","members":[{"name":"alice","admin":true}]}
+                        }
+                    }"""
+                    "router_rules" -> """{"ok":true,"data":{"rules":[{"pattern":"review","provider":"agy","model":"gemini-4-neon-high"}]}}"""
+                    "dashboard_tunnel_action" -> """{"ok":true,"data":{"open":true,"url":"https://demo.trycloudflare.com"}}"""
+                    "project_callbacks_list" -> """{"ok":true,"data":{"callbacks":[{"name":"ci-hook","description":"CI notifier","standing":"approved","subscribed":"yes"}]}}"""
+                    else -> """{"ok":true,"data":{"ok":true}}"""
+                }
+                return LinuxExecResult("1", resp, "", 0)
+            }
+        }
+
+        val client = RustBridgeClient(fakeLinux)
+        val snap = client.settingsSnapshotParsed().getOrThrow()
+        assertEquals("agy", snap.provider)
+        assertEquals("high", snap.promptLoad)
+        assertEquals(listOf("harness", "rea"), snap.mcpServers)
+        assertEquals(listOf("rea"), snap.mcpOff)
+        assertEquals("always", snap.planFirst)
+        assertEquals(32000L, snap.maxTokens)
+        assertEquals("reviewer", snap.zeroTrustMode)
+        assertEquals("deny", snap.zeroTrustOnDanger)
+        assertEquals(300L, snap.mapMaxNodes)
+        assertEquals(4242L, snap.routerPid)
+        assertTrue(snap.telegramOn)
+        assertEquals("master", snap.telegramRole)
+        assertEquals(listOf(111222L), snap.telegramAllowedUsers)
+        assertEquals("openai", snap.voiceProvider)
+        assertEquals("work", snap.activeProfile)
+        assertEquals("keep", snap.onExit)
+        assertEquals("github", snap.journalTracker)
+        assertTrue(snap.gamesEnabled)
+        assertEquals(21L, snap.pipelineRetentionDays)
+        assertTrue(snap.verifierGateActive)
+        assertEquals("review", snap.verifierGatePhase)
+        assertEquals(2, snap.verifierGateRound)
+        assertEquals(1, snap.monitors.size)
+        assertEquals("mon-1", snap.monitors[0].id)
+        assertEquals("git@github.com:org/team.git", snap.teamRemote)
+        assertEquals(1, snap.teamMembers.size)
+        assertTrue(snap.teamMembers[0].admin)
+
+        assertEquals(1, client.routerRules().getOrThrow().size)
+        assertTrue(client.dashboardTunnelAction("open").getOrThrow().open)
+        assertEquals(1, client.projectCallbacksList(1L).getOrThrow().size)
+        assertTrue(client.hooksCreate("r1", "pre-message", "project", text = "check").isSuccess)
+        assertTrue(client.hooksDelete("r1", "project").isSuccess)
+        assertTrue(client.syncMcpServers().isSuccess)
+        assertTrue(client.saveRouterRules(listOf(RustRouterRule("review", "agy", "m1"))).isSuccess)
+        assertTrue(client.saveCommsAdminSettings(org.json.JSONObject().put("pipeline_retention_days", 30)).isSuccess)
+        assertTrue(client.profileManage("add", "dev").isSuccess)
+        assertTrue(client.teamManage("add_member", name = "bob", admin = false).isSuccess)
+        assertTrue(client.monitorStop("mon-1").isSuccess)
+        assertTrue(client.chatDeleteSession("s-1").isSuccess)
+        assertTrue(client.chatDumpZip("s-1").isSuccess)
+        assertTrue(seenOps.containsAll(listOf("settings_snapshot", "hooks_create", "hooks_delete", "sync_mcp_servers", "save_router_rules", "save_comms_admin_settings", "profile_manage", "team_manage", "monitor_stop")))
+    }
+
     private fun extractRpcPayload(command: String): String {
         val b64 = Regex("printf %s '([^']+)'").find(command)?.groupValues?.get(1)
         if (!b64.isNullOrBlank()) {

@@ -40,6 +40,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -47,15 +49,42 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.ultimatool.android.agent.AdapterAuthStatus
 import dev.ultimatool.android.agent.LinuxToolExecutor
+import dev.ultimatool.android.agent.LocalSessionSummary
 import dev.ultimatool.android.agent.ProviderKind
 import dev.ultimatool.android.agent.RustAuthorizedAdapter
 import dev.ultimatool.android.agent.RustBridgeStatus
 import dev.ultimatool.android.agent.RustHookItem
+import dev.ultimatool.android.agent.RustProjectCallback
 import dev.ultimatool.android.agent.RustProtocolItem
+import dev.ultimatool.android.agent.RustRouterRule
+import dev.ultimatool.android.agent.RustSettingsSnapshot
+import dev.ultimatool.android.agent.RustTunnelState
 import dev.ultimatool.android.agent.ToolApprovalPolicy
 import dev.ultimatool.android.daemon.DaemonTarget
 import dev.ultimatool.android.harness.ZeroTrustMode
 import dev.ultimatool.android.harness.ZeroTrustOnDanger
+import org.json.JSONArray
+import org.json.JSONObject
+
+data class RustSettingsActions(
+    val onSaveDefaults: (JSONObject) -> Unit = {},
+    val onSaveCommsAdmin: (JSONObject) -> Unit = {},
+    val onSyncMcp: () -> Unit = {},
+    val onSaveRouterRules: (List<RustRouterRule>) -> Unit = {},
+    val onTunnelAction: (String) -> Unit = {},
+    val onReloadCallbacks: () -> Unit = {},
+    val onToggleCallback: (name: String, on: Boolean, approve: Boolean) -> Unit = { _, _, _ -> },
+    val onTelegramStepDown: () -> Unit = {},
+    val onManageProfile: (action: String, name: String) -> Unit = { _, _ -> },
+    val onCreateHook: (name: String, event: String, scope: String, text: String) -> Unit = { _, _, _, _ -> },
+    val onDeleteHook: (name: String, scope: String) -> Unit = { _, _ -> },
+    val onMigrateJournal: (adapter: String, url: String, db: String, user: String, pass: String) -> Unit = { _, _, _, _, _ -> },
+    val onOpenChatSession: (sessionId: String) -> Unit = {},
+    val onExportChatZip: (sessionId: String) -> Unit = {},
+    val onDeleteChatSession: (sessionId: String) -> Unit = {},
+    val onStopMonitor: (id: String) -> Unit = {},
+    val onManageTeam: (action: String, name: String?, admin: Boolean, remote: String?) -> Unit = { _, _, _, _ -> }
+)
 
 private enum class SettingsGroup(val label: String) {
     CORE("CORE"),
@@ -111,6 +140,12 @@ fun SettingsScreen(
     rustAuthorizedAdapters: List<RustAuthorizedAdapter> = emptyList(),
     rustHooks: List<RustHookItem> = emptyList(),
     rustProtocols: List<RustProtocolItem> = emptyList(),
+    rustSnapshot: RustSettingsSnapshot = RustSettingsSnapshot(),
+    rustRouterRules: List<RustRouterRule> = emptyList(),
+    rustProjectCallbacks: List<RustProjectCallback> = emptyList(),
+    rustTunnelState: RustTunnelState = RustTunnelState(),
+    localSessions: List<LocalSessionSummary> = emptyList(),
+    rustActions: RustSettingsActions = RustSettingsActions(),
     onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit = { _, _, _ -> },
     onRefreshAdapterAuth: () -> Unit,
     onOpenDrawer: () -> Unit,
@@ -232,30 +267,31 @@ fun SettingsScreen(
                     onRunInTerminal = onRunInTerminal,
                     onUpdate = onUpdate
                 )
-                SettingsTab.TOOLS -> ToolsTab(settings, onUpdate)
-                SettingsTab.POLICY -> PolicyTab(settings, onUpdate)
-                SettingsTab.MEMORY -> MemoryTab(settings, onUpdate)
-                SettingsTab.ROUTER -> RouterTab(settings, onUpdate)
+                SettingsTab.TOOLS -> ToolsTab(settings, rustSnapshot, rustActions, onUpdate)
+                SettingsTab.POLICY -> PolicyTab(settings, rustSnapshot, rustActions, onUpdate)
+                SettingsTab.MEMORY -> MemoryTab(settings, rustSnapshot, rustActions, onUpdate)
+                SettingsTab.ROUTER -> RouterTab(rustSnapshot, rustRouterRules, rustActions)
                 // INTERFACE (5)
-                SettingsTab.FRONTEND -> FrontendTab(settings, onUpdate)
-                SettingsTab.CALLBACKS -> CallbacksTab(settings, onUpdate)
-                SettingsTab.TELEGRAM -> TelegramTab(settings, onUpdate)
-                SettingsTab.VOICE -> VoiceTab(settings, onUpdate)
+                SettingsTab.FRONTEND -> FrontendTab(settings, rustTunnelState, rustActions, onUpdate)
+                SettingsTab.CALLBACKS -> CallbacksTab(settings, rustSnapshot, rustProjectCallbacks, rustActions, onUpdate)
+                SettingsTab.TELEGRAM -> TelegramTab(rustSnapshot, rustActions)
+                SettingsTab.VOICE -> VoiceTab(settings, rustSnapshot, rustActions, onUpdate)
                 SettingsTab.MOBILE_QR -> MobileQrTab(daemons, onScanQr, onOpenDaemonsHub)
                 // WORKSPACE (9)
-                SettingsTab.PROFILES -> ProfilesTab(settings, onUpdate)
+                SettingsTab.PROFILES -> ProfilesTab(settings, rustSnapshot, rustActions, onUpdate)
                 SettingsTab.THEME -> ThemeTab(settings, onUpdate)
-                SettingsTab.BEHAVIOUR -> BehaviourTab(settings, rustHooks, onToggleRustHook, onUpdate)
+                SettingsTab.BEHAVIOUR -> BehaviourTab(settings, rustSnapshot, rustHooks, onToggleRustHook, rustActions, onUpdate)
                 SettingsTab.PROTOCOLS -> ProtocolsTab(
                     rustHooks = rustHooks,
                     rustProtocols = rustProtocols,
-                    onToggleRustHook = onToggleRustHook
+                    onToggleRustHook = onToggleRustHook,
+                    actions = rustActions
                 )
-                SettingsTab.JOURNAL -> JournalSettingsTab(settings, onUpdate)
-                SettingsTab.CHATS -> ChatsSettingsTab(settings, onUpdate)
-                SettingsTab.GAMES -> GamesTab(settings, onUpdate)
-                SettingsTab.PIPELINES -> PipelinesTab(settings, onUpdate)
-                SettingsTab.TEAM -> TeamTab(daemons, onOpenDaemonsHub)
+                SettingsTab.JOURNAL -> JournalSettingsTab(rustSnapshot, rustActions)
+                SettingsTab.CHATS -> ChatsSettingsTab(settings, rustSnapshot, localSessions, rustActions, onUpdate)
+                SettingsTab.GAMES -> GamesTab(rustSnapshot, rustActions)
+                SettingsTab.PIPELINES -> PipelinesTab(rustSnapshot, rustActions)
+                SettingsTab.TEAM -> TeamTab(rustSnapshot, rustActions, daemons, onOpenDaemonsHub)
             }
             Spacer(Modifier.height(20.dp))
         }
@@ -592,8 +628,53 @@ private fun defaultModelsForProvider(kind: ProviderKind): List<String> = when (k
 @Composable
 private fun ToolsTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
+    SettingsCard(title = "MCP SERVERS & BRIDGE (CON-237)") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("Cross-delegate MCP Sync", fontSize = 13.sp, fontWeight = FontWeight.Medium)
+                Text(
+                    "Sync MCP servers across delegates in ~/.config/harness-multitool/config.toml",
+                    fontSize = 11.5.sp,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            OutlinedButton(onClick = { actions.onSyncMcp() }, shape = RoundedCornerShape(8.dp)) {
+                Text("Sync MCP", fontSize = 12.sp)
+            }
+        }
+        StatRow("Enabled Built-in Tools", snapshot.enabledToolsCount.toString())
+        StatRow("Configured MCP Servers", snapshot.mcpServers.size.toString())
+        if (snapshot.mcpServers.isEmpty()) {
+            Text(
+                "No MCP servers configured yet. Tap Sync MCP to discover servers from installed CLIs.",
+                fontSize = 11.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            snapshot.mcpServers.forEach { srv ->
+                val enabled = srv !in snapshot.mcpOff
+                ToggleRow(
+                    title = srv,
+                    subtitle = if (enabled) "Enabled" else "Disabled",
+                    checked = enabled,
+                    onCheckedChange = { next ->
+                        actions.onSaveDefaults(
+                            JSONObject().put("mcp_toggle", JSONArray().put(srv).put(next))
+                        )
+                    }
+                )
+            }
+        }
+    }
     SettingsCard(title = "BUILT-IN EMBEDDED LINUX TOOLS") {
         LinuxToolExecutor.defaultToolSpecs().forEach { tool ->
             val enabled = tool.name in settings.enabledTools
@@ -610,22 +691,28 @@ private fun ToolsTab(
             )
         }
     }
-    SettingsCard(title = "MCP SERVERS (CON-237)") {
-        OutlinedTextField(
-            value = settings.mcpServersSummary,
-            onValueChange = { v -> onUpdate { it.copy(mcpServersSummary = v) } },
-            label = { Text("Extra MCP server endpoints (comma-separated)") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-    }
 }
 
 @Composable
 private fun PolicyTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
+    var planFirst by remember(snapshot.planFirst) { mutableStateOf(snapshot.planFirst) }
+    var maxTokensDraft by remember(snapshot.maxTokens) { mutableStateOf(snapshot.maxTokens.toString()) }
+    var maxTurnsDraft by remember(snapshot.maxTurns) {
+        mutableStateOf(if (snapshot.maxTurns > 0L) snapshot.maxTurns.toString() else "")
+    }
+    var maxCostDraft by remember(snapshot.maxCostUsd) {
+        mutableStateOf(if (snapshot.maxCostUsd > 0.0) snapshot.maxCostUsd.toString() else "")
+    }
+    var reviewerProviderDraft by remember(snapshot.reviewerProvider) { mutableStateOf(snapshot.reviewerProvider) }
+    var reviewerModelDraft by remember(snapshot.reviewerModel, settings.reviewerModel) {
+        mutableStateOf(snapshot.reviewerModel.ifBlank { settings.reviewerModel })
+    }
+
     SettingsCard(title = "ZERO TRUST TOOL APPROVAL (CON-252)") {
         Row(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -645,6 +732,7 @@ private fun PolicyTab(
                                 }
                             )
                         }
+                        actions.onSaveDefaults(JSONObject().put("zero_trust_mode", mode.id))
                     },
                     label = { Text(mode.label, fontSize = 11.5.sp) }
                 )
@@ -655,57 +743,146 @@ private fun PolicyTab(
                 ZeroTrustOnDanger.entries.forEach { act ->
                     FilterChip(
                         selected = settings.zeroTrustOnDanger == act,
-                        onClick = { onUpdate { it.copy(zeroTrustOnDanger = act) } },
+                        onClick = {
+                            onUpdate { it.copy(zeroTrustOnDanger = act) }
+                            actions.onSaveDefaults(JSONObject().put("zero_trust_on_danger", act.id))
+                        },
                         label = { Text(act.label, fontSize = 11.5.sp) }
                     )
                 }
             }
             OutlinedTextField(
-                value = settings.reviewerModel,
-                onValueChange = { v -> onUpdate { it.copy(reviewerModel = v) } },
-                label = { Text("Security Reviewer Model (optional)") },
+                value = reviewerProviderDraft,
+                onValueChange = { reviewerProviderDraft = it },
+                label = { Text("Reviewer Provider (optional)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = reviewerModelDraft,
+                onValueChange = {
+                    reviewerModelDraft = it
+                    onUpdate { s -> s.copy(reviewerModel = it) }
+                },
+                label = { Text("Reviewer Model (optional)") },
                 modifier = Modifier.fillMaxWidth(),
                 singleLine = true
             )
         }
-        Text(
-            text = "Effective policy: ${settings.effectiveApprovalPolicy().name}",
-            fontSize = 11.5.sp,
-            fontFamily = FontFamily.Monospace,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
+    SettingsCard(title = "EXECUTION GUARDRAILS & CAPS") {
+        Text("Plan First Guard", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf("remind", "always", "auto", "never").forEach { mode ->
+                FilterChip(
+                    selected = planFirst == mode,
+                    onClick = {
+                        planFirst = mode
+                        actions.onSaveDefaults(JSONObject().put("plan_first", mode))
+                    },
+                    label = { Text(mode, fontSize = 11.5.sp) }
+                )
+            }
+        }
+        OutlinedTextField(
+            value = maxTokensDraft,
+            onValueChange = { maxTokensDraft = it },
+            label = { Text("Max Output Tokens") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
         )
+        OutlinedTextField(
+            value = maxTurnsDraft,
+            onValueChange = { maxTurnsDraft = it },
+            label = { Text("Max Turns per Run (0 = Unlimited)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        OutlinedTextField(
+            value = maxCostDraft,
+            onValueChange = { maxCostDraft = it },
+            label = { Text("Max Cost USD (0 = Unlimited)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Button(
+            onClick = {
+                actions.onSaveDefaults(
+                    JSONObject()
+                        .put("max_tokens", maxTokensDraft.trim().toLongOrNull() ?: 64000L)
+                        .put("max_turns", maxTurnsDraft.trim().toLongOrNull() ?: 0L)
+                        .put("max_cost_usd", maxCostDraft.trim().toDoubleOrNull() ?: 0.0)
+                        .put("reviewer_provider", reviewerProviderDraft.trim())
+                        .put("reviewer_model", reviewerModelDraft.trim())
+                )
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save Policy")
+        }
     }
 }
 
 @Composable
 private fun MemoryTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    SettingsCard(title = "CONTEXT COMPACTION & WORKSPACE SYNC") {
-        Text("Auto-compact token limit", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            listOf(
-                0 to "Auto",
-                64_000 to "64k",
-                128_000 to "128k",
-                256_000 to "256k",
-                512_000 to "512k",
-                1_000_000 to "1M"
-            ).forEach { (limit, label) ->
-                FilterChip(
-                    selected = settings.autoCompactTokenLimit == limit,
-                    onClick = { onUpdate { it.copy(autoCompactTokenLimit = limit) } },
-                    label = { Text(label, fontSize = 12.sp) }
+    var compactDraft by remember(snapshot.compactAtTokens) {
+        mutableStateOf(if (snapshot.compactAtTokens > 0L) snapshot.compactAtTokens.toString() else "")
+    }
+    var mapMaxNodesDraft by remember(snapshot.mapMaxNodes) { mutableStateOf(snapshot.mapMaxNodes.toString()) }
+    var searchMaxLinkedDraft by remember(snapshot.searchMaxLinked) { mutableStateOf(snapshot.searchMaxLinked.toString()) }
+
+    SettingsCard(title = "CONTEXT & MEMORY LIMITS") {
+        OutlinedTextField(
+            value = compactDraft,
+            onValueChange = { compactDraft = it },
+            label = { Text("Auto-Compact Threshold (tokens, 0 = 70% default)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        OutlinedTextField(
+            value = mapMaxNodesDraft,
+            onValueChange = { mapMaxNodesDraft = it },
+            label = { Text("Map Max Nodes (CON-114)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        OutlinedTextField(
+            value = searchMaxLinkedDraft,
+            onValueChange = { searchMaxLinkedDraft = it },
+            label = { Text("Journal Search Max Linked (CON-118)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Button(
+            onClick = {
+                val compact = compactDraft.trim().toLongOrNull() ?: 0L
+                onUpdate { it.copy(autoCompactTokenLimit = compact.toInt()) }
+                actions.onSaveDefaults(
+                    JSONObject()
+                        .put("compact_at_tokens", compact)
+                        .put("map_max_nodes", mapMaxNodesDraft.trim().toLongOrNull() ?: 200L)
+                        .put("search_max_linked", searchMaxLinkedDraft.trim().toLongOrNull() ?: 100L)
                 )
-            }
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save Memory Limits")
         }
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
         ToggleRow(
             title = "Auto-sync /workspace",
-            subtitle = "Persist embedded Linux /workspace to Android storage after every turn",
+            subtitle = "Flush persistent ext4 disk on idle and backgrounding",
             checked = settings.autoSyncWorkspace,
             onCheckedChange = { v -> onUpdate { it.copy(autoSyncWorkspace = v) } }
         )
@@ -714,22 +891,96 @@ private fun MemoryTab(
 
 @Composable
 private fun RouterTab(
-    settings: AppSettings,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+    snapshot: RustSettingsSnapshot,
+    rules: List<RustRouterRule>,
+    actions: RustSettingsActions
 ) {
-    SettingsCard(title = "MODEL ROUTER RULES") {
+    var rulePattern by remember { mutableStateOf("") }
+    var ruleProvider by remember { mutableStateOf("agy") }
+    var ruleModel by remember { mutableStateOf("") }
+
+    SettingsCard(title = "LOCAL DAEMON & ROUTER TELEMETRY") {
+        StatRow("Daemon Status", if (snapshot.routerConnected) "Connected" else "Offline")
+        StatRow("PID", snapshot.routerPid?.toString() ?: "—")
+        StatRow("Port", snapshot.routerPort?.toString() ?: "—")
+        StatRow("Socket Clients", snapshot.routerSocketClients?.toString() ?: "—")
+        StatRow("Memory Ops", snapshot.routerMemoryOps?.toString() ?: "—")
+        StatRow("Daemon RSS", snapshot.routerRssMb?.let { "$it MB" } ?: "—")
+    }
+
+    SettingsCard(title = "TASK ROUTING RULES (${rules.size})") {
         OutlinedTextField(
-            value = settings.routerRuleSummary,
-            onValueChange = { v -> onUpdate { it.copy(routerRuleSummary = v) } },
-            label = { Text("Active Routing Rule") },
+            value = rulePattern,
+            onValueChange = { rulePattern = it },
+            label = { Text("Pattern (e.g. code-review)") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true
         )
-        Text(
-            "Controls which provider/model handles turns when multiple adapters are configured.",
-            fontSize = 11.5.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = ruleProvider,
+                onValueChange = { ruleProvider = it },
+                label = { Text("Provider") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            OutlinedTextField(
+                value = ruleModel,
+                onValueChange = { ruleModel = it },
+                label = { Text("Model") },
+                modifier = Modifier.weight(1.3f),
+                singleLine = true
+            )
+        }
+        Button(
+            onClick = {
+                if (rulePattern.isNotBlank()) {
+                    actions.onSaveRouterRules(
+                        rules + RustRouterRule(
+                            pattern = rulePattern.trim(),
+                            provider = ruleProvider.trim().ifBlank { "agy" },
+                            model = ruleModel.trim()
+                        )
+                    )
+                    rulePattern = ""
+                }
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Add Routing Rule")
+        }
+        if (rules.isEmpty()) {
+            Text(
+                "No custom routing rules configured.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            rules.forEachIndexed { idx, r ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(r.pattern, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                        Text("→ ${r.provider} · ${r.model.ifBlank { "default" }}", fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    OutlinedButton(
+                        onClick = { actions.onSaveRouterRules(rules.filterIndexed { i, _ -> i != idx }) },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Delete", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -738,8 +989,46 @@ private fun RouterTab(
 @Composable
 private fun FrontendTab(
     settings: AppSettings,
+    tunnelState: RustTunnelState,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
+    val clipboard = LocalClipboardManager.current
+    SettingsCard(title = "PROJECT & PUBLIC DASHBOARD TUNNEL (CON-215)") {
+        StatRow("Active Project", "/home/user/workspace")
+        StatRow("Tunnel Status", if (tunnelState.open) "Open" else "Closed")
+        tunnelState.url?.let { url ->
+            Text(
+                text = url,
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                color = UltimatoolColors.EmeraldOk
+            )
+        }
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { actions.onTunnelAction(if (tunnelState.open) "close" else "open") },
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(if (tunnelState.open) "Close Tunnel" else "Open Tunnel", fontSize = 12.sp)
+            }
+            OutlinedButton(
+                onClick = { actions.onTunnelAction("status") },
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("Refresh", fontSize = 12.sp)
+            }
+            tunnelState.url?.let { url ->
+                OutlinedButton(
+                    onClick = { clipboard.setText(AnnotatedString(url)) },
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("Copy", fontSize = 12.sp)
+                }
+            }
+        }
+    }
     SettingsCard(title = "FRONTEND CANVAS & DENSITY") {
         ToggleRow(
             title = "Engineering Dot Grid",
@@ -759,16 +1048,66 @@ private fun FrontendTab(
 @Composable
 private fun CallbacksTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
+    projectCallbacks: List<RustProjectCallback>,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    SettingsCard(title = "SESSION CALLBACKS & ANDROID NOTIFICATIONS") {
-        OutlinedTextField(
-            value = settings.callbackUrl,
-            onValueChange = { v -> onUpdate { it.copy(callbackUrl = v) } },
-            label = { Text("Session Callback URL (optional)") },
+    val cbList = projectCallbacks.ifEmpty {
+        snapshot.projectCallbacks.map { RustProjectCallback(name = it) }
+    }
+    SettingsCard(title = "PROJECT CALLBACKS (CON-183)") {
+        Row(
             modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                "Approve (SHA-256 pin) and subscribe to custom callbacks in .harness/callbacks/",
+                fontSize = 11.5.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
+            )
+            OutlinedButton(onClick = { actions.onReloadCallbacks() }, shape = RoundedCornerShape(8.dp)) {
+                Text("Reload", fontSize = 11.5.sp)
+            }
+        }
+        if (cbList.isEmpty()) {
+            Text(
+                "No custom project callbacks detected in /home/user/workspace.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            cbList.forEach { cb ->
+                val isSub = cb.subscribed == "yes"
+                val needsApprove = cb.standing != "approved"
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(cb.name, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                        Text("${cb.standing} · ${if (isSub) "subscribed" else "off"}", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        cb.description?.let { Text(it, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                    }
+                    OutlinedButton(
+                        onClick = { actions.onToggleCallback(cb.name, !isSub, !isSub && needsApprove) },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text(if (isSub) "Unsubscribe" else if (needsApprove) "Approve & Sub" else "Subscribe", fontSize = 11.sp)
+                    }
+                }
+            }
+        }
+    }
+    SettingsCard(title = "ANDROID PUSH NOTIFICATIONS") {
         ToggleRow(
             title = "Pipeline Push Notifications",
             subtitle = "Notify on Android when Plan Mode, Debug Pipeline, or a turn completes",
@@ -780,25 +1119,123 @@ private fun CallbacksTab(
 
 @Composable
 private fun TelegramTab(
-    settings: AppSettings,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions
 ) {
-    SettingsCard(title = "TELEGRAM BRIDGE") {
-        ToggleRow(
-            title = "Telegram Bridge Sync",
-            subtitle = "Mirror notifications and approvals with connected remote master daemon",
-            checked = settings.telegramBridgeEnabled,
-            onCheckedChange = { v -> onUpdate { it.copy(telegramBridgeEnabled = v) } }
+    var tgTokenDraft by remember { mutableStateOf("") }
+    var tgUsersDraft by remember(snapshot.telegramAllowedUsers) {
+        mutableStateOf(snapshot.telegramAllowedUsers.joinToString(", "))
+    }
+
+    SettingsCard(title = "TELEGRAM BOT & FAILOVER MESH") {
+        OutlinedTextField(
+            value = tgTokenDraft,
+            onValueChange = { tgTokenDraft = it },
+            label = { Text("Bot Token (leave blank to keep)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation()
         )
+        OutlinedTextField(
+            value = tgUsersDraft,
+            onValueChange = { tgUsersDraft = it },
+            label = { Text("Allowed User IDs (comma-separated)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = { actions.onTelegramStepDown() },
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Mesh Step Down", fontSize = 12.sp)
+            }
+            Button(
+                onClick = {
+                    val users = JSONArray()
+                    tgUsersDraft.split(",")
+                        .mapNotNull { it.trim().toLongOrNull() }
+                        .filter { it > 0L }
+                        .forEach { users.put(it) }
+                    val patch = JSONObject().put("telegram_users", users)
+                    if (tgTokenDraft.isNotBlank()) patch.put("telegram_token", tgTokenDraft.trim())
+                    actions.onSaveCommsAdmin(patch)
+                    tgTokenDraft = ""
+                },
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text("Save Telegram", fontSize = 12.sp)
+            }
+        }
+    }
+    SettingsCard(title = "LIVE MESH TELEMETRY") {
+        StatRow("Telegram Enabled", if (snapshot.telegramOn) "Yes" else "No")
+        StatRow("Mesh Role", snapshot.telegramRole)
+        StatRow("Node Name", snapshot.telegramNode)
+        StatRow("Connected Peers", snapshot.telegramPeers?.toString() ?: "—")
+        StatRow("Bound Conversations", snapshot.telegramBound?.toString() ?: "—")
+        StatRow("Delivered Messages", snapshot.telegramDelivered?.toString() ?: "—")
+        StatRow("Hub Port", snapshot.telegramHubPort?.toString() ?: "—")
     }
 }
 
 @Composable
 private fun VoiceTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    SettingsCard(title = "NATIVE ANDROID SPEECH-TO-TEXT") {
+    var voiceProvider by remember(snapshot.voiceProvider) { mutableStateOf(snapshot.voiceProvider) }
+    var voiceModel by remember(snapshot.voiceModel) { mutableStateOf(snapshot.voiceModel) }
+    var voiceDevice by remember(snapshot.voiceDevice) { mutableStateOf(snapshot.voiceDevice) }
+
+    SettingsCard(title = "DAEMON VOICE TRANSCRIPTION (STT)") {
+        Text("STT Provider", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            listOf("whisper" to "Local Whisper", "openai" to "OpenAI API", "deepgram" to "Deepgram").forEach { (id, label) ->
+                FilterChip(
+                    selected = voiceProvider == id,
+                    onClick = { voiceProvider = id },
+                    label = { Text(label, fontSize = 11.5.sp) }
+                )
+            }
+        }
+        OutlinedTextField(
+            value = voiceModel,
+            onValueChange = { voiceModel = it },
+            label = { Text("Voice Model") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        OutlinedTextField(
+            value = voiceDevice,
+            onValueChange = { voiceDevice = it },
+            label = { Text("Input Device (optional)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Button(
+            onClick = {
+                actions.onSaveCommsAdmin(
+                    JSONObject()
+                        .put("voice_provider", voiceProvider)
+                        .put("voice_model", voiceModel.trim().ifBlank { "base" })
+                        .put("voice_device", voiceDevice.trim())
+                )
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save Voice Settings")
+        }
+    }
+    SettingsCard(title = "NATIVE ANDROID HOLD-TO-SPEAK STT") {
         Text("Hold-to-Speak Language", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("auto" to "Auto", "ru-RU" to "Русский", "en-US" to "English").forEach { (tag, label) ->
@@ -814,6 +1251,30 @@ private fun VoiceTab(
             subtitle = "When off, live transcription stays in the input box for review before sending",
             checked = settings.voiceAutoSendOnRelease,
             onCheckedChange = { v -> onUpdate { it.copy(voiceAutoSendOnRelease = v) } }
+        )
+    }
+}
+
+@Composable
+private fun StatRow(label: String, value: String) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 2.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            fontSize = 12.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Medium,
+            color = MaterialTheme.colorScheme.onSurface
         )
     }
 }
@@ -859,19 +1320,68 @@ private fun MobileQrTab(
 @Composable
 private fun ProfilesTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    SettingsCard(title = "ACTIVE PROFILE & EMBEDDED LINUX") {
-        OutlinedTextField(
-            value = settings.profileName,
-            onValueChange = { v -> onUpdate { it.copy(profileName = v) } },
-            label = { Text("Profile Name") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true
-        )
-        Text("Default Embedded Linux Distro", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+    var newProfileName by remember { mutableStateOf("") }
+    SettingsCard(title = "MULTITOOL PROFILES (CON-125)") {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = newProfileName,
+                onValueChange = { newProfileName = it },
+                label = { Text("New profile (e.g. work)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            Button(
+                onClick = {
+                    if (newProfileName.isNotBlank()) {
+                        actions.onManageProfile("add", newProfileName.trim())
+                        newProfileName = ""
+                    }
+                },
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("Add", fontSize = 12.sp)
+            }
+        }
+        snapshot.profiles.forEach { p ->
+            val isActive = snapshot.activeProfile == p
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(MaterialTheme.colorScheme.surface)
+                    .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(p, fontSize = 13.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                    if (isActive) {
+                        StatusPill(text = "active", dotColor = UltimatoolColors.EmeraldOk)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (!isActive) {
+                        OutlinedButton(onClick = { actions.onManageProfile("use", p) }, shape = RoundedCornerShape(8.dp)) {
+                            Text("Use", fontSize = 11.5.sp)
+                        }
+                    }
+                    if (p != "default") {
+                        OutlinedButton(onClick = { actions.onManageProfile("delete", p) }, shape = RoundedCornerShape(8.dp)) {
+                            Text("Delete", fontSize = 11.5.sp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    SettingsCard(title = "EMBEDDED LINUX DISTRO") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf("alpine" to "Alpine", "debian" to "Debian").forEach { (id, label) ->
+            listOf("alpine" to "Alpine", "debian" to "Debian 13").forEach { (id, label) ->
                 FilterChip(
                     selected = settings.distroId == id,
                     onClick = { onUpdate { it.copy(distroId = id) } },
@@ -887,10 +1397,10 @@ private fun ThemeTab(
     settings: AppSettings,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    SettingsCard(title = "THEME") {
+    SettingsCard(title = "APPEARANCE") {
         ToggleRow(
             title = "Obsidian Dark Theme",
-            subtitle = "Switch between Obsidian Dark and Daylight Alabaster Light",
+            subtitle = "Switch between Matte Graphite Dark and Daylight Alabaster Light",
             checked = settings.darkTheme,
             onCheckedChange = { v -> onUpdate { it.copy(darkTheme = v) } }
         )
@@ -900,30 +1410,118 @@ private fun ThemeTab(
 @Composable
 private fun BehaviourTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
     rustHooks: List<RustHookItem>,
     onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
+    var hookName by remember { mutableStateOf("") }
+    var hookText by remember { mutableStateOf("") }
+    var hookScope by remember { mutableStateOf("project") }
+    var hookEvent by remember { mutableStateOf("pre-message") }
+
+    SettingsCard(title = "SESSION LIFECYCLE (CON-181)") {
+        Text("On Exit", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("ask", "stop", "finish-command", "finish-work", "keep").forEach { mode ->
+                FilterChip(
+                    selected = snapshot.onExit == mode,
+                    onClick = { actions.onSaveCommsAdmin(JSONObject().put("on_exit", mode)) },
+                    label = { Text(mode, fontSize = 11.sp) }
+                )
+            }
+        }
+        Text("On Accidental Loss", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("stop", "finish-command", "finish-work", "keep").forEach { mode ->
+                FilterChip(
+                    selected = snapshot.onLoss == mode,
+                    onClick = { actions.onSaveCommsAdmin(JSONObject().put("on_loss", mode)) },
+                    label = { Text(mode, fontSize = 11.sp) }
+                )
+            }
+        }
+    }
     SettingsCard(title = "PROMPT LOAD LEVEL (CON-234)") {
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf("low" to "Low", "medium" to "Medium", "high" to "High").forEach { (tier, label) ->
                 FilterChip(
                     selected = settings.promptLoad == tier,
-                    onClick = { onUpdate { it.copy(promptLoad = tier) } },
+                    onClick = {
+                        onUpdate { it.copy(promptLoad = tier) }
+                        actions.onSaveDefaults(JSONObject().put("prompt_load", tier))
+                    },
                     label = { Text(label, fontSize = 12.sp) }
                 )
             }
         }
     }
+    SettingsCard(title = "ADD MESSAGE HOOK") {
+        OutlinedTextField(
+            value = hookName,
+            onValueChange = { hookName = it },
+            label = { Text("Hook Name (e.g. pii-guard)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        OutlinedTextField(
+            value = hookText,
+            onValueChange = { hookText = it },
+            label = { Text("Instruction / Rule") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("session", "project", "global").forEach { sc ->
+                FilterChip(selected = hookScope == sc, onClick = { hookScope = sc }, label = { Text(sc, fontSize = 11.sp) })
+            }
+        }
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("on-start", "on-compact", "pre-message", "post-message", "pre-tool-call", "post-tool-call").forEach { ev ->
+                FilterChip(selected = hookEvent == ev, onClick = { hookEvent = ev }, label = { Text(ev, fontSize = 11.sp) })
+            }
+        }
+        Button(
+            onClick = {
+                if (hookName.isNotBlank() && hookText.isNotBlank()) {
+                    actions.onCreateHook(hookName.trim(), hookEvent, hookScope, hookText.trim())
+                    hookName = ""
+                    hookText = ""
+                }
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Add Hook")
+        }
+    }
     if (rustHooks.isNotEmpty()) {
-        SettingsCard(title = "PROJECT & GLOBAL HOOKS (RUST BACKEND)") {
+        SettingsCard(title = "ACTIVE MESSAGE HOOKS (${rustHooks.size})") {
             rustHooks.forEach { hook ->
-                ToggleRow(
-                    title = "${hook.name} (${hook.event})",
-                    subtitle = "${hook.scope} · ${hook.protocol ?: hook.text?.take(56) ?: "active"}",
-                    checked = hook.enabled,
-                    onCheckedChange = { on -> onToggleRustHook(hook.name, hook.scope, on) }
-                )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text("${hook.name} (${hook.event} · ${hook.scope})", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        (hook.protocol ?: hook.text)?.let {
+                            Text(it, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Switch(checked = hook.enabled, onCheckedChange = { on -> onToggleRustHook(hook.name, hook.scope, on) })
+                        OutlinedButton(onClick = { actions.onDeleteHook(hook.name, hook.scope) }, shape = RoundedCornerShape(8.dp)) {
+                            Text("Del", fontSize = 10.5.sp)
+                        }
+                    }
+                }
             }
         }
     }
@@ -948,17 +1546,23 @@ private fun BehaviourTab(
 private fun ProtocolsTab(
     rustHooks: List<RustHookItem>,
     rustProtocols: List<RustProtocolItem>,
-    onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit
+    onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit,
+    actions: RustSettingsActions
 ) {
+    var hookName by remember { mutableStateOf("") }
+    var hookText by remember { mutableStateOf("") }
+    var hookScope by remember { mutableStateOf("project") }
+    var hookEvent by remember { mutableStateOf("pre-message") }
+
     SettingsCard(title = "PROTOCOL HOOKS (${rustHooks.size})") {
         Text(
-            "Toggle persistent behavioral protocol hooks across on-start, on-compact, pre/post-message, and pre/post-tool-call.",
+            "Toggle, edit, or detach persistent behavioral protocol hooks across on-start, on-compact, pre/post-message, and pre/post-tool-call.",
             fontSize = 11.5.sp,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
         if (rustHooks.isEmpty()) {
             Text(
-                "No protocol hooks attached yet. Ask the agent in chat to apply a protocol or use /protocol <name>.",
+                "No protocol hooks attached yet. Ask the agent in chat to apply a protocol or create a hook below.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1009,12 +1613,71 @@ private fun ProtocolsTab(
                             )
                         }
                     }
-                    Switch(
-                        checked = h.enabled,
-                        onCheckedChange = { checked -> onToggleRustHook(h.name, h.scope, checked) }
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedButton(
+                            onClick = {
+                                hookName = h.name
+                                hookEvent = h.event
+                                hookScope = h.scope
+                                hookText = h.text.orEmpty()
+                            },
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Edit", fontSize = 10.5.sp)
+                        }
+                        Switch(
+                            checked = h.enabled,
+                            onCheckedChange = { checked -> onToggleRustHook(h.name, h.scope, checked) }
+                        )
+                        OutlinedButton(
+                            onClick = { actions.onDeleteHook(h.name, h.scope) },
+                            shape = RoundedCornerShape(8.dp)
+                        ) {
+                            Text("Del", fontSize = 10.5.sp)
+                        }
+                    }
                 }
             }
+        }
+    }
+
+    SettingsCard(title = "CREATE / EDIT PROTOCOL HOOK") {
+        OutlinedTextField(
+            value = hookName,
+            onValueChange = { hookName = it },
+            label = { Text("Name (e.g. facts-first)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        OutlinedTextField(
+            value = hookText,
+            onValueChange = { hookText = it },
+            label = { Text("Instructions") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("session", "project", "global").forEach { sc ->
+                FilterChip(selected = hookScope == sc, onClick = { hookScope = sc }, label = { Text(sc, fontSize = 11.sp) })
+            }
+        }
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("on-start", "on-compact", "pre-message", "post-message", "pre-tool-call", "post-tool-call").forEach { ev ->
+                FilterChip(selected = hookEvent == ev, onClick = { hookEvent = ev }, label = { Text(ev, fontSize = 11.sp) })
+            }
+        }
+        Button(
+            onClick = {
+                if (hookName.isNotBlank() && hookText.isNotBlank()) {
+                    actions.onCreateHook(hookName.trim(), hookEvent, hookScope, hookText.trim())
+                    hookName = ""
+                    hookText = ""
+                }
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save Protocol Hook")
         }
     }
 
@@ -1080,30 +1743,117 @@ private fun ProtocolsTab(
 
 @Composable
 private fun JournalSettingsTab(
-    settings: AppSettings,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions
 ) {
-    SettingsCard(title = "JOURNAL STORAGE & DOCS MIRROR") {
-        ToggleRow(
-            title = "Auto-mirror docs & journal",
-            subtitle = "Keep project specifications, constraints and journal entries aligned",
-            checked = settings.journalAutoMirror,
-            onCheckedChange = { v -> onUpdate { it.copy(journalAutoMirror = v) } }
+    var trackerPlace by remember(snapshot.journalTrackerPlace) { mutableStateOf(snapshot.journalTrackerPlace) }
+    var trackerToken by remember { mutableStateOf("") }
+    var migrateAdapter by remember { mutableStateOf("postgres") }
+    var migrateUrl by remember { mutableStateOf("") }
+    var migrateDb by remember { mutableStateOf("harness") }
+    var migrateUser by remember { mutableStateOf("postgres") }
+    var migratePass by remember { mutableStateOf("") }
+
+    SettingsCard(title = "JOURNAL STORAGE & ISSUE TRACKERS (CON-231)") {
+        Text("Storage Backend", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            listOf("sqlite" to "SQLite", "postgres" to "PostgreSQL").forEach { (id, label) ->
+                FilterChip(
+                    selected = snapshot.journalBackend == id,
+                    onClick = { actions.onSaveCommsAdmin(JSONObject().put("journal_backend", id)) },
+                    label = { Text(label, fontSize = 12.sp) }
+                )
+            }
+        }
+        StatRow(".harness/journal.sqlite", if (snapshot.journalHasSqlite) "Present" else "Not present")
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+        Text("External Issue Tracker", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+        Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            listOf("none", "github", "clickup", "asana", "jira").forEach { tr ->
+                FilterChip(
+                    selected = snapshot.journalTracker == tr,
+                    onClick = { actions.onSaveCommsAdmin(JSONObject().put("journal_tracker", tr)) },
+                    label = { Text(tr, fontSize = 11.5.sp) }
+                )
+            }
+        }
+        OutlinedTextField(
+            value = trackerPlace,
+            onValueChange = { trackerPlace = it },
+            label = { Text("Tracker Place (owner/repo or workspace)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
         )
-        Text(
-            "Per-project & per-conversation entries are managed in Sidebar → Journal, Graph & Flowcharts.",
-            fontSize = 11.5.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
+        OutlinedTextField(
+            value = trackerToken,
+            onValueChange = { trackerToken = it },
+            label = { Text("Tracker API Token") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation()
         )
+        Button(
+            onClick = {
+                val patch = JSONObject()
+                    .put("journal_tracker_place", trackerPlace.trim())
+                    .put("journal_tracker_enabled", true)
+                if (trackerToken.isNotBlank()) patch.put("journal_tracker_token", trackerToken.trim())
+                actions.onSaveCommsAdmin(patch)
+                trackerToken = ""
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save Tracker Settings")
+        }
+    }
+
+    SettingsCard(title = "MIGRATE STORAGE (SQLITE ↔ POSTGRES)") {
+        OutlinedTextField(value = migrateAdapter, onValueChange = { migrateAdapter = it }, label = { Text("Adapter (postgres / sqlite)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        OutlinedTextField(value = migrateUrl, onValueChange = { migrateUrl = it }, label = { Text("URL (postgres://host:5432)") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(value = migrateDb, onValueChange = { migrateDb = it }, label = { Text("Database") }, modifier = Modifier.weight(1f), singleLine = true)
+            OutlinedTextField(value = migrateUser, onValueChange = { migrateUser = it }, label = { Text("User") }, modifier = Modifier.weight(1f), singleLine = true)
+        }
+        OutlinedTextField(
+            value = migratePass,
+            onValueChange = { migratePass = it },
+            label = { Text("Password (optional)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation()
+        )
+        Button(
+            onClick = {
+                actions.onMigrateJournal(
+                    migrateAdapter.trim().ifBlank { "postgres" },
+                    migrateUrl.trim(),
+                    migrateDb.trim(),
+                    migrateUser.trim(),
+                    migratePass
+                )
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Migrate Journal Storage")
+        }
     }
 }
 
 @Composable
 private fun ChatsSettingsTab(
     settings: AppSettings,
+    snapshot: RustSettingsSnapshot,
+    sessions: List<LocalSessionSummary>,
+    actions: RustSettingsActions,
     onUpdate: ((AppSettings) -> AppSettings) -> Unit
 ) {
-    SettingsCard(title = "REMOTE CONVERSATION SYNC (CON-254)") {
+    SettingsCard(title = "CONVERSATIONS & DAEMON WINDOWS") {
+        StatRow("Loaded Chats", sessions.size.toString())
+        StatRow("Active Daemon Windows", snapshot.chatsDaemonWindows.toString())
+        StatRow("Currently Running Agents", snapshot.chatsDaemonBusy.toString())
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
         Text("Remote sync interval", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             listOf(2 to "2s", 4 to "4s", 10 to "10s").forEach { (sec, label) ->
@@ -1116,67 +1866,138 @@ private fun ChatsSettingsTab(
         }
         ToggleRow(
             title = "Auto-open closed remote chats",
-            subtitle = "Send open_remote to the owning daemon when tapping a red/closed conversation",
+            subtitle = "Send open_remote when tapping a closed remote conversation",
             checked = settings.autoOpenClosedRemoteChats,
             onCheckedChange = { v -> onUpdate { it.copy(autoOpenClosedRemoteChats = v) } }
         )
+    }
+    SettingsCard(title = "PROJECT SESSIONS (${sessions.size})") {
+        if (sessions.isEmpty()) {
+            Text("No saved conversations yet.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            sessions.take(25).forEach { s ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 6.dp)) {
+                        Text(s.title, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+                        Text(s.id, fontSize = 10.5.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedButton(onClick = { actions.onOpenChatSession(s.id) }, shape = RoundedCornerShape(8.dp)) {
+                            Text("Open", fontSize = 10.5.sp)
+                        }
+                        OutlinedButton(onClick = { actions.onExportChatZip(s.id) }, shape = RoundedCornerShape(8.dp)) {
+                            Text(".zip", fontSize = 10.5.sp)
+                        }
+                        OutlinedButton(onClick = { actions.onDeleteChatSession(s.id) }, shape = RoundedCornerShape(8.dp)) {
+                            Text("Del", fontSize = 10.5.sp)
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
 @Composable
 private fun GamesTab(
-    settings: AppSettings,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions
 ) {
-    SettingsCard(title = "HARNESS AGENT GAMES") {
+    SettingsCard(title = "AGENT ARENA & GAMES (ADR 0029)") {
         ToggleRow(
-            title = "Enable Harness Games",
-            subtitle = "Allow agent table games on connected remote daemons",
-            checked = settings.gamesEnabled,
-            onCheckedChange = { v -> onUpdate { it.copy(gamesEnabled = v) } }
+            title = "Enable Agent Games",
+            subtitle = "Allow multi-agent games hosted by multitool-daemon",
+            checked = snapshot.gamesEnabled,
+            onCheckedChange = { v -> actions.onSaveCommsAdmin(JSONObject().put("games_enabled", v)) }
+        )
+        ToggleRow(
+            title = "Texas Hold'em Tables",
+            subtitle = "Enable built-in Texas Hold'em tables for agents",
+            checked = snapshot.gamesTexasHoldem,
+            onCheckedChange = { v -> actions.onSaveCommsAdmin(JSONObject().put("games_texas_holdem", v)) }
         )
     }
 }
 
 @Composable
 private fun PipelinesTab(
-    settings: AppSettings,
-    onUpdate: ((AppSettings) -> AppSettings) -> Unit
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions
 ) {
-    SettingsCard(title = "TASK-SPECIFIC PIPELINES (CON-226)") {
-        Text(
-            "Each pipeline serves its own task independently — there is no global default pipeline mode.",
-            fontSize = 11.5.sp,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-        ToggleRow(
-            title = "Planning Pipeline",
-            subtitle = "Read-only research, architecture maps and user approval gate before edits",
-            checked = settings.planPipelineEnabled,
-            onCheckedChange = { v -> onUpdate { it.copy(planPipelineEnabled = v) } }
-        )
-        ToggleRow(
-            title = "Debug Pipeline Step Approval",
-            subtitle = "Pause at /debug/approve breakpoints during callback verification",
-            checked = settings.debugPipelineStepApproval,
-            onCheckedChange = { v -> onUpdate { it.copy(debugPipelineStepApproval = v) } }
-        )
-        ToggleRow(
-            title = "Verifier-Subagent Gate (CON-244)",
-            subtitle = "Require independent verification proof before closing pipeline todos",
-            checked = settings.verifierGateEnabled,
-            onCheckedChange = { v -> onUpdate { it.copy(verifierGateEnabled = v) } }
-        )
-        HorizontalDivider(color = MaterialTheme.colorScheme.outline)
-        Text("Orchestration Max Parallel Agents", fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            listOf(2, 4, 8).forEach { count ->
-                FilterChip(
-                    selected = settings.orchestrationMaxAgents == count,
-                    onClick = { onUpdate { it.copy(orchestrationMaxAgents = count) } },
-                    label = { Text("$count agents", fontSize = 12.sp) }
-                )
+    var retentionDraft by remember(snapshot.pipelineRetentionDays) {
+        mutableStateOf(snapshot.pipelineRetentionDays.toString())
+    }
+    val verifierLabel = if (snapshot.verifierGateActive) {
+        "${snapshot.verifierGatePhase} (R${maxOf(1, snapshot.verifierGateRound)})"
+    } else {
+        "Idle"
+    }
+
+    SettingsCard(title = "PIPELINES & VERIFIER GATE (CON-216 / CON-244)") {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = retentionDraft,
+                onValueChange = { retentionDraft = it },
+                label = { Text("Closed PASM Run Retention (days)") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            Button(
+                onClick = {
+                    val days = retentionDraft.trim().toLongOrNull() ?: 14L
+                    actions.onSaveCommsAdmin(JSONObject().put("pipeline_retention_days", days))
+                },
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("Save", fontSize = 12.sp)
+            }
+        }
+        StatRow("Step-Debug Windows", snapshot.stepDebugWindows.toString())
+        StatRow("Verifier Gate", verifierLabel)
+    }
+
+    SettingsCard(title = "ACTIVE DAEMON MONITORS (${snapshot.monitors.size})") {
+        if (snapshot.monitors.isEmpty()) {
+            Text(
+                "No active monitors running.",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        } else {
+            snapshot.monitors.forEach { m ->
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                        Text(m.name, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                        if (m.description.isNotBlank()) {
+                            Text(m.description, fontSize = 11.5.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                    OutlinedButton(onClick = { actions.onStopMonitor(m.id) }, shape = RoundedCornerShape(8.dp)) {
+                        Text("Stop", fontSize = 11.5.sp)
+                    }
+                }
             }
         }
     }
@@ -1184,38 +2005,95 @@ private fun PipelinesTab(
 
 @Composable
 private fun TeamTab(
+    snapshot: RustSettingsSnapshot,
+    actions: RustSettingsActions,
     daemons: List<DaemonTarget>,
     onOpenDaemonsHub: () -> Unit
 ) {
-    SettingsCard(title = "CONNECTED DAEMONS MESH (CON-240)") {
-        val remotes = daemons.filter { !it.isLocal }
-        if (remotes.isEmpty()) {
-            Text(
-                "No remote PCs paired yet. Pair any LAN or ngrok multitool-daemon via Mobile QR or Daemons Hub.",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+    var remoteDraft by remember(snapshot.teamRemote) { mutableStateOf(snapshot.teamRemote) }
+    var memberDraft by remember { mutableStateOf("") }
+    var memberAdmin by remember { mutableStateOf(false) }
+
+    SettingsCard(title = "TEAM COLLABORATION (CON-225)") {
+        OutlinedTextField(
+            value = remoteDraft,
+            onValueChange = { remoteDraft = it },
+            label = { Text("Team Git Remote (git@github.com:org/team.git)") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        Button(
+            onClick = { actions.onManageTeam("set_remote", null, false, remoteDraft.trim()) },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Save Team Remote")
+        }
+    }
+
+    SettingsCard(title = "TEAM MEMBERS (${snapshot.teamMembers.size})") {
+        OutlinedTextField(
+            value = memberDraft,
+            onValueChange = { memberDraft = it },
+            label = { Text("Member handle") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true
+        )
+        ToggleRow(
+            title = "Admin privileges",
+            subtitle = "Grant team admin role in .harness/team.toml",
+            checked = memberAdmin,
+            onCheckedChange = { memberAdmin = it }
+        )
+        Button(
+            onClick = {
+                if (memberDraft.isNotBlank()) {
+                    actions.onManageTeam("add_member", memberDraft.trim(), memberAdmin, null)
+                    memberDraft = ""
+                    memberAdmin = false
+                }
+            },
+            shape = RoundedCornerShape(8.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Add Member")
+        }
+        if (snapshot.teamMembers.isEmpty()) {
+            Text("No team members configured yet.", fontSize = 12.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
         } else {
-            remotes.forEach { d ->
+            snapshot.teamMembers.forEach { m ->
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(0.5.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(d.name, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                    StatusPill(
-                        text = if (d.connected) "Connected" else "Offline",
-                        dotColor = if (d.connected) UltimatoolColors.EmeraldOk else MaterialTheme.colorScheme.error
-                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Text(m.name, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold)
+                        if (m.admin) StatusPill(text = "admin", dotColor = UltimatoolColors.IndigoSoft)
+                    }
+                    OutlinedButton(
+                        onClick = { actions.onManageTeam("remove_member", m.name, false, null) },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Remove", fontSize = 11.sp)
+                    }
                 }
             }
         }
-        Button(
+    }
+
+    SettingsCard(title = "CONNECTED DAEMONS MESH (${daemons.count { !it.isLocal }})") {
+        OutlinedButton(
             onClick = onOpenDaemonsHub,
             shape = RoundedCornerShape(8.dp),
             modifier = Modifier.fillMaxWidth()
         ) {
-            Text("Manage Remote Daemons")
+            Text("Open Daemons Hub")
         }
     }
 }

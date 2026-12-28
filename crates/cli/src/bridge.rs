@@ -10,12 +10,17 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use harness_desktop_bridge::{
-    BridgeContext, ChatSendRequest, SettingsDefaultsPatch, authorized_models, chat_answer,
-    chat_attach, chat_poll_events_wait, chat_send, chat_stop, daemon_ngrok_op, daemon_pair_info,
-    daemon_status, graph_snapshot, hooks_list, hooks_toggle, journal_add_todo, journal_browse,
-    journal_delete_entry, journal_edit_entry, journal_get_entry, project_dashboard_snapshot,
-    project_init, project_map_preview, project_session_messages, project_sessions, protocols_list,
-    save_provider_api_key, save_settings_defaults, settings_snapshot,
+    BridgeContext, ChatSendRequest, CommsAdminSettingsPatch, CreateHookRequest, RouterRule,
+    SettingsDefaultsPatch, authorized_models, callback_approve_and_subscribe, chat_answer,
+    chat_attach, chat_delete_session, chat_dump_zip, chat_poll_events_wait, chat_send, chat_stop,
+    daemon_ngrok_op, daemon_pair_info, daemon_status, dashboard_tunnel_action, graph_snapshot,
+    hooks_create, hooks_delete, hooks_list, hooks_toggle, journal_add_todo, journal_browse,
+    journal_delete_entry, journal_edit_entry, journal_get_entry, journal_migrate_bridge,
+    monitor_stop, monitors_list, profile_manage, project_callbacks_list,
+    project_dashboard_snapshot, project_init, project_map_preview, project_session_messages,
+    project_sessions, protocols_list, reload_callbacks, router_rules, save_comms_admin_settings,
+    save_provider_api_key, save_router_rules, save_settings_defaults, settings_snapshot,
+    sync_mcp_servers, team_manage, telegram_mesh_step_down,
 };
 use serde_json::{Value, json};
 
@@ -126,7 +131,79 @@ pub fn dispatch_op(ctx: &BridgeContext, op: &str, args: &Value) -> Result<Value,
             let enabled = args["enabled"].as_bool().unwrap_or(true);
             hooks_toggle(ctx, name, scope, enabled)
         }
+        "hooks_create" => {
+            let req: CreateHookRequest = serde_json::from_value(args.clone())
+                .map_err(|e| format!("invalid CreateHookRequest: {e}"))?;
+            hooks_create(ctx, req)
+        }
+        "hooks_delete" => {
+            let name = args["name"].as_str().ok_or_else(|| "missing args.name".to_string())?;
+            let scope = args["scope"].as_str().unwrap_or("project");
+            hooks_delete(ctx, name, scope)
+        }
         "protocols_list" => Ok(protocols_list(ctx)),
+        "monitors_list" => Ok(monitors_list(&ctx.data_dir)),
+        "monitor_stop" => {
+            let id = args["id"].as_str().ok_or_else(|| "missing args.id".to_string())?;
+            monitor_stop(&ctx.data_dir, id)
+        }
+        "sync_mcp_servers" => sync_mcp_servers(ctx),
+        "project_callbacks_list" => {
+            let tab_id = args["tab_id"].as_u64();
+            Ok(project_callbacks_list(ctx, tab_id))
+        }
+        "callback_approve_and_subscribe" => {
+            let tab_id = args["tab_id"].as_u64().unwrap_or(1);
+            let name = args["name"].as_str().ok_or_else(|| "missing args.name".to_string())?;
+            let on = args["on"].as_bool().unwrap_or(true);
+            let approve = args["approve"].as_bool().unwrap_or(false);
+            callback_approve_and_subscribe(ctx, tab_id, name, on, approve)
+        }
+        "reload_callbacks" => Ok(reload_callbacks(ctx)),
+        "save_comms_admin_settings" => {
+            let patch: CommsAdminSettingsPatch = serde_json::from_value(args.clone())
+                .map_err(|e| format!("invalid CommsAdminSettingsPatch: {e}"))?;
+            save_comms_admin_settings(ctx, patch)
+        }
+        "telegram_mesh_step_down" => telegram_mesh_step_down(ctx),
+        "profile_manage" => {
+            let action = args["action"].as_str().ok_or_else(|| "missing args.action".to_string())?;
+            let name = args["name"].as_str().unwrap_or("");
+            profile_manage(ctx, action, name)
+        }
+        "team_manage" => {
+            let action = args["action"].as_str().ok_or_else(|| "missing args.action".to_string())?;
+            let name = args["name"].as_str();
+            let admin = args["admin"].as_bool().unwrap_or(false);
+            let remote = args["remote"].as_str();
+            team_manage(ctx, action, name, admin, remote)
+        }
+        "dashboard_tunnel_action" => {
+            let action = args["action"].as_str().unwrap_or("status");
+            dashboard_tunnel_action(ctx, action)
+        }
+        "router_rules" => Ok(router_rules(ctx)),
+        "save_router_rules" => {
+            let rules: Vec<RouterRule> = serde_json::from_value(args["rules"].clone())
+                .map_err(|e| format!("invalid args.rules: {e}"))?;
+            save_router_rules(ctx, &rules)
+        }
+        "journal_migrate_bridge" => {
+            let adapter = args["adapter"].as_str().unwrap_or("postgres");
+            let url = args["url"].as_str().unwrap_or("");
+            let database = args["database"].as_str().unwrap_or("");
+            let user = args["user"].as_str().unwrap_or("");
+            let password = args["password"].as_str().unwrap_or("");
+            journal_migrate_bridge(ctx, adapter, url, database, user, password)
+        }
+        "chat_delete_session" => {
+            let session_id = args["session_id"].as_str().ok_or_else(|| "missing args.session_id".to_string())?;
+            chat_delete_session(ctx, session_id)
+        }
+        "chat_dump_zip" => {
+            let session_id = args["session_id"].as_str().ok_or_else(|| "missing args.session_id".to_string())?;
+            chat_dump_zip(ctx, session_id)
+        }
         other => Err(format!("unknown bridge op: {other}")),
     }
 }
@@ -331,6 +408,39 @@ mod tests {
         let (st, protos) = http_request(addr, "POST", "/rpc", Some(r#"{"op":"protocols_list","args":{}}"#));
         assert_eq!(st, 200);
         assert_eq!(protos["ok"], true);
+
+        let (st, mons) = http_request(addr, "POST", "/rpc", Some(r#"{"op":"monitors_list","args":{}}"#));
+        assert_eq!(st, 200);
+        assert_eq!(mons["ok"], true);
+        assert!(mons["data"]["monitors"].is_array());
+
+        let (st, rules) = http_request(addr, "POST", "/rpc", Some(r#"{"op":"router_rules","args":{}}"#));
+        assert_eq!(st, 200);
+        assert_eq!(rules["ok"], true);
+        assert!(rules["data"]["rules"].is_array());
+
+        let (st, team) = http_request(addr, "POST", "/rpc", Some(r#"{"op":"team_manage","args":{"action":"get"}}"#));
+        assert_eq!(st, 200);
+        assert_eq!(team["ok"], true);
+        assert!(team["data"]["team"]["members"].is_array());
+
+        let (st, created) = http_request(
+            addr,
+            "POST",
+            "/rpc",
+            Some(r#"{"op":"hooks_create","args":{"name":"test-rule","event":"pre-message","scope":"project","text":"Stay sharp"}}"#),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(created["ok"], true);
+
+        let (st, deleted) = http_request(
+            addr,
+            "POST",
+            "/rpc",
+            Some(r#"{"op":"hooks_delete","args":{"name":"test-rule","scope":"project"}}"#),
+        );
+        assert_eq!(st, 200);
+        assert_eq!(deleted["ok"], true);
 
         let (st, err) = http_request(addr, "POST", "/rpc", Some(r#"{"op":"nope","args":{}}"#));
         assert_eq!(st, 400);
