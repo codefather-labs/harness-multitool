@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ultimatool.android.agent.MapPreviewNode
 import dev.ultimatool.android.harness.FlowchartStep
 import dev.ultimatool.android.harness.KnowledgeNode
 import dev.ultimatool.android.harness.LocalJournalEntry
@@ -268,6 +269,21 @@ fun HarnessWorkspaceScreen(
                             EmptyScopeHint("No Knowledge Graph nodes for \"$scopeLabel\" yet.")
                         }
                     } else {
+                        item(key = "graph-visual-canvas") {
+                            val previewNodes = buildList {
+                                add(MapPreviewNode(id = 0L, kind = "topic", text = scopeLabel.substringAfter("·").trim().ifBlank { "Workspace" }, state = "open"))
+                                knowledgeNodes.forEach { n ->
+                                    add(MapPreviewNode(id = n.id.toLong(), kind = n.kind, text = n.title, state = "open"))
+                                }
+                            }
+                            WorkspaceCard(title = "VISUAL MIND MAP CANVAS") {
+                                VisualMindMapCanvas(
+                                    title = scopeLabel,
+                                    nodes = previewNodes,
+                                    rootId = 0L
+                                )
+                            }
+                        }
                         items(knowledgeNodes, key = { "node-${it.id}" }) { node ->
                             Column(
                                 modifier = Modifier
@@ -327,6 +343,32 @@ fun HarnessWorkspaceScreen(
                             EmptyScopeHint("No flowchart steps for \"$scopeLabel\" yet.")
                         }
                     } else {
+                        item(key = "flowchart-visual-canvas") {
+                            val fcNodes = buildList {
+                                add(MapPreviewNode(id = -1L, kind = "start", text = "Start", state = "done"))
+                                flowchartSteps.forEach { s ->
+                                    add(MapPreviewNode(id = s.id.toLong(), kind = "process", text = s.title, state = s.status))
+                                }
+                                val allDone = flowchartSteps.all { it.status == "done" }
+                                add(MapPreviewNode(id = -2L, kind = "end", text = "Done", state = if (allDone) "done" else "open"))
+                            }
+                            WorkspaceCard(title = "VISUAL FLOWCHART CANVAS (TAP STEP TO CYCLE)") {
+                                VisualFlowchartCanvas(
+                                    nodes = fcNodes,
+                                    onNodeTap = { tapped ->
+                                        val step = flowchartSteps.firstOrNull { it.id.toLong() == tapped.id }
+                                        if (step != null) {
+                                            val nextStatus = when (step.status) {
+                                                "open" -> "done"
+                                                "done" -> "dropped"
+                                                else -> "open"
+                                            }
+                                            onCycleFlowchartStepStatus(step.id, nextStatus)
+                                        }
+                                    }
+                                )
+                            }
+                        }
                         items(flowchartSteps, key = { "step-${it.id}" }) { step ->
                             val nextStatus = when (step.status) {
                                 "open" -> "done"

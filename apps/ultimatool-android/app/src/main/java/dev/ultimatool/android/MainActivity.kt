@@ -4,12 +4,15 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
+import android.provider.MediaStore
 import android.view.View
 import android.view.ViewGroup
 import android.widget.Toast
@@ -657,6 +660,7 @@ class MainActivity : ComponentActivity() {
                                         onToggleTheme = { settingsStore.update { it.copy(darkTheme = !it.darkTheme) } },
                                         onOpenSettings = { activeTab = AppTab.SETTINGS },
                                         onOpenWorkspace = { activeTab = AppTab.WORKSPACE },
+                                        onExportMd = { mdText -> exportMarkdownToDownloads(mdText) },
                                         onDismissActivePlan = { rustActivePlanFlow.value = null },
                                         onSendText = { text ->
                                             if (text.trim() == "/clear") {
@@ -864,6 +868,46 @@ class MainActivity : ComponentActivity() {
                 cm?.setPrimaryClip(ClipData.newPlainText("Ultimatool URL", text))
                 Toast.makeText(this, "Copied to clipboard", Toast.LENGTH_SHORT).show()
             } catch (_: Throwable) {
+            }
+        }
+    }
+
+    private fun exportMarkdownToDownloads(markdown: String) {
+        val fileName = "ultimatool-${System.currentTimeMillis()}.md"
+        lifecycleScope.launch(Dispatchers.IO) {
+            val savedPath = runCatching {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                        put(MediaStore.Downloads.MIME_TYPE, "text/markdown")
+                        put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    }
+                    val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IllegalStateException("MediaStore insert returned null")
+                    contentResolver.openOutputStream(uri)?.use { out ->
+                        out.write(markdown.toByteArray(Charsets.UTF_8))
+                    } ?: throw IllegalStateException("Could not open output stream")
+                    "Downloads/$fileName"
+                } else {
+                    @Suppress("DEPRECATION")
+                    val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    dir.mkdirs()
+                    val outFile = File(dir, fileName)
+                    outFile.writeText(markdown, Charsets.UTF_8)
+                    outFile.absolutePath
+                }
+            }
+            runOnUiThread {
+                if (savedPath.isSuccess) {
+                    Toast.makeText(this@MainActivity, "Saved ${savedPath.getOrNull()}", Toast.LENGTH_LONG).show()
+                } else {
+                    copyToClipboard(markdown)
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Download failed (${savedPath.exceptionOrNull()?.message ?: "copied to clipboard"})",
+                        Toast.LENGTH_LONG
+                    ).show()
+                }
             }
         }
     }

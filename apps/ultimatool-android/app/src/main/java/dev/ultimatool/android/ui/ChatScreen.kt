@@ -105,6 +105,7 @@ fun ChatScreen(
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenWorkspace: () -> Unit = {},
+    onExportMd: ((String) -> Unit)? = null,
     onDismissActivePlan: () -> Unit = {},
     onSendText: (String) -> Unit,
     onStopRun: (() -> Unit)? = null,
@@ -281,7 +282,10 @@ fun ChatScreen(
                         liveThinking = running && msg.id == visibleMessages.lastOrNull()?.id && msg.content.isBlank(),
                         selected = isSelected,
                         onCopy = { txt -> clipboard.setText(AnnotatedString(txt)) },
-                        onExportMd = { txt -> clipboard.setText(AnnotatedString(txt)) },
+                        onExportMd = { txt ->
+                            if (onExportMd != null) onExportMd(txt)
+                            else clipboard.setText(AnnotatedString(txt))
+                        },
                         onToggleSelect = {
                             selectedMsgIds = if (isSelected) selectedMsgIds - msg.id else selectedMsgIds + msg.id
                         }
@@ -769,66 +773,18 @@ private fun AssistantStreamItem(
             DesktopThinkingBlock(thinking = msg.thinking, live = liveThinking)
         }
 
-        if (msg.content.contains("```")) {
-            val parts = msg.content.split("```")
-            parts.forEachIndexed { idx, part ->
-                val trimmed = part.trim()
-                if (trimmed.isEmpty()) return@forEachIndexed
-                if (idx % 2 == 1) {
-                    val firstNl = trimmed.indexOf('\n')
-                    val lang = if (firstNl > 0) trimmed.substring(0, firstNl).trim() else "code"
-                    val code = if (firstNl > 0) trimmed.substring(firstNl + 1) else trimmed
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(MaterialTheme.colorScheme.surfaceVariant)
-                            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(MaterialTheme.colorScheme.surface)
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(lang, fontSize = 11.sp, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                                modifier = Modifier.clickable { clipboard.setText(AnnotatedString(code)) }
-                            ) {
-                                Icon(Icons.Default.ContentCopy, contentDescription = "Copy", modifier = Modifier.size(13.dp))
-                                Text("Copy", fontSize = 11.sp, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                        }
-                        Text(
-                            text = code,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(10.dp)
-                        )
-                    }
-                } else {
-                    Text(
-                        text = trimmed,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                        color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+        if (msg.content.isNotBlank()) {
+            MarkdownMessage(
+                content = msg.content,
+                isError = msg.isError,
+                onCopyCode = { code -> clipboard.setText(AnnotatedString(code)) },
+                mermaidRenderer = { src ->
+                    MermaidVisualCard(
+                        source = src,
+                        onCopy = { code -> clipboard.setText(AnnotatedString(code)) }
                     )
                 }
-            }
-        } else {
-            Text(
-                text = msg.content,
-                fontSize = 14.sp,
-                lineHeight = 20.sp,
-                color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
             )
-        }
-        if (msg.content.isNotBlank()) {
             DesktopMessageActionBar(
                 text = msg.content,
                 selected = selected,

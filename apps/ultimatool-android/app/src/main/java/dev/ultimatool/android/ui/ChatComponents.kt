@@ -774,7 +774,6 @@ fun DesktopInlineMapCard(
     onOpenWorkspace: () -> Unit
 ) {
     val isFlowchart = preview.kind == "flowchart"
-    val nodes = preview.nodes.filter { it.kind != "topic" }.take(8)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -815,48 +814,14 @@ fun DesktopInlineMapCard(
                 modifier = Modifier.clickable(onClick = onOpenWorkspace)
             )
         }
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            nodes.forEachIndexed { idx, node ->
-                val isDone = node.state == "done"
-                val isActive = node.active || (!isDone && node.kind != "start" && node.kind != "end" && idx == nodes.indexOfFirst { it.state != "done" && it.kind != "start" })
-                val stroke = when {
-                    isDone -> UltimatoolColors.EmeraldOk
-                    isActive -> UltimatoolColors.IndigoAccent
-                    else -> MaterialTheme.colorScheme.outline
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(if (node.kind == "start" || node.kind == "end") 999.dp else 8.dp))
-                        .background(stroke.copy(alpha = 0.12f))
-                        .border(1.dp, stroke, RoundedCornerShape(if (node.kind == "start" || node.kind == "end") 999.dp else 8.dp))
-                        .padding(horizontal = 8.dp, vertical = 5.dp)
-                ) {
-                    if (isDone) {
-                        Icon(Icons.Default.Check, contentDescription = null, tint = UltimatoolColors.EmeraldOk, modifier = Modifier.size(11.dp))
-                    }
-                    Text(
-                        text = node.text.take(24),
-                        fontSize = 11.sp,
-                        maxLines = 1
-                    )
-                }
-                if (isFlowchart && idx < nodes.lastIndex) {
-                    Icon(
-                        Icons.AutoMirrored.Filled.ArrowForward,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(12.dp)
-                    )
-                }
-            }
+        if (isFlowchart) {
+            VisualFlowchartCanvas(nodes = preview.nodes)
+        } else {
+            VisualMindMapCanvas(
+                title = preview.title,
+                nodes = preview.nodes,
+                rootId = preview.rootId
+            )
         }
     }
 }
