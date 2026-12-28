@@ -219,13 +219,20 @@ class DistroLocalHttpServer(
                 }
                 val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
                 val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
-                val tmp = File(persistDir, "$safeName.tmp")
+                val tmp = File(persistDir, "$safeName.${System.nanoTime()}.tmp")
+                var complete = true
                 try {
                     tmp.outputStream().use { fos ->
                         if (isChunked) {
                             while (true) {
-                                val sizeLine = readHttpLine(rawIn)?.trim()?.substringBefore(';') ?: break
-                                val chunkSize = sizeLine.toIntOrNull(16) ?: break
+                                val sizeLine = readHttpLine(rawIn)?.trim()?.substringBefore(';') ?: run {
+                                    complete = false
+                                    break
+                                }
+                                val chunkSize = sizeLine.toIntOrNull(16) ?: run {
+                                    complete = false
+                                    break
+                                }
                                 if (chunkSize <= 0) {
                                     readHttpLine(rawIn) // trailing CRLF
                                     break
@@ -234,10 +241,14 @@ class DistroLocalHttpServer(
                                 val buf = ByteArray(32 * 1024)
                                 while (remaining > 0) {
                                     val n = rawIn.read(buf, 0, minOf(buf.size, remaining))
-                                    if (n <= 0) break
+                                    if (n <= 0) {
+                                        complete = false
+                                        break
+                                    }
                                     fos.write(buf, 0, n)
                                     remaining -= n
                                 }
+                                if (!complete) break
                                 readHttpLine(rawIn) // chunk CRLF
                             }
                         } else if (contentLength >= 0L) {
@@ -245,10 +256,14 @@ class DistroLocalHttpServer(
                             val buf = ByteArray(32 * 1024)
                             while (remaining > 0L) {
                                 val n = rawIn.read(buf, 0, minOf(buf.size.toLong(), remaining).toInt())
-                                if (n <= 0) break
+                                if (n <= 0) {
+                                    complete = false
+                                    break
+                                }
                                 fos.write(buf, 0, n)
                                 remaining -= n
                             }
+                            if (remaining != 0L) complete = false
                         } else {
                             val buf = ByteArray(32 * 1024)
                             while (true) {
@@ -257,6 +272,13 @@ class DistroLocalHttpServer(
                                 fos.write(buf, 0, n)
                             }
                         }
+                    }
+                    if (!complete || (contentLength >= 0L && tmp.length() != contentLength)) {
+                        tmp.delete()
+                        val resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        out.write(resp.toByteArray(Charsets.ISO_8859_1))
+                        out.flush()
+                        return
                     }
                     if (tmp.length() > 0L) {
                         if (target.exists()) target.delete()

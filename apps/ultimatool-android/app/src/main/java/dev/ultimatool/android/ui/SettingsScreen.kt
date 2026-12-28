@@ -104,6 +104,8 @@ fun SettingsScreen(
     settings: AppSettings,
     daemons: List<DaemonTarget>,
     adapterAuth: AdapterAuthStatus?,
+    installingProviderId: String? = null,
+    cliProvisioningStatus: String? = null,
     rustBridgeStatus: RustBridgeStatus = RustBridgeStatus(),
     rustAuthorizedAdapters: List<RustAuthorizedAdapter> = emptyList(),
     rustHooks: List<RustHookItem> = emptyList(),
@@ -222,6 +224,8 @@ fun SettingsScreen(
                 SettingsTab.PROVIDER -> ProviderTab(
                     settings = settings,
                     adapterAuth = adapterAuth,
+                    installingProviderId = installingProviderId,
+                    cliProvisioningStatus = cliProvisioningStatus,
                     rustAuthorizedAdapters = rustAuthorizedAdapters,
                     onRefreshAdapterAuth = onRefreshAdapterAuth,
                     onRunInTerminal = onRunInTerminal,
@@ -259,6 +263,8 @@ fun SettingsScreen(
 private fun ProviderTab(
     settings: AppSettings,
     adapterAuth: AdapterAuthStatus?,
+    installingProviderId: String?,
+    cliProvisioningStatus: String?,
     rustAuthorizedAdapters: List<RustAuthorizedAdapter>,
     onRefreshAdapterAuth: () -> Unit,
     onRunInTerminal: (String) -> Unit,
@@ -335,6 +341,8 @@ private fun ProviderTab(
                         accountSummary = it.accountSummary
                     )
                 }
+            val isInstallingThis = installingProviderId == settings.providerKind.id ||
+                (cliProvisioningStatus != null && auth?.installed != true)
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -355,17 +363,27 @@ private fun ProviderTab(
                         fontWeight = FontWeight.SemiBold
                     )
                     val pillText = when {
+                        auth?.signedIn == true -> "Signed in"
+                        auth?.installed == true -> "Installed"
+                        isInstallingThis -> "Installing…"
                         auth == null || auth.checking -> "Checking…"
-                        auth.signedIn -> "Signed in"
-                        auth.installed -> "Installed"
                         else -> "Not installed"
                     }
                     val pillColor = when {
                         auth?.signedIn == true -> UltimatoolColors.EmeraldOk
                         auth?.installed == true -> UltimatoolColors.IndigoSoft
+                        isInstallingThis -> UltimatoolColors.IndigoAccent
                         else -> MaterialTheme.colorScheme.onSurfaceVariant
                     }
                     StatusPill(text = pillText, dotColor = pillColor)
+                }
+                if (isInstallingThis && !cliProvisioningStatus.isNullOrBlank()) {
+                    Text(
+                        text = cliProvisioningStatus,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        color = MaterialTheme.colorScheme.primary
+                    )
                 }
                 if (auth?.signedIn == true) {
                     auth.accountSummary?.let { acct ->
@@ -389,7 +407,7 @@ private fun ProviderTab(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (auth?.installed != true) {
+                    if (auth?.installed != true && !isInstallingThis) {
                         settings.providerKind.installCommand?.let { cmd ->
                             OutlinedButton(
                                 onClick = { onRunInTerminal(cmd) },

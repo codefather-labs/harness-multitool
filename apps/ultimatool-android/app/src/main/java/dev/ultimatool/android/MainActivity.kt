@@ -160,10 +160,13 @@ class MainActivity : ComponentActivity() {
     private val chatDraftFlow = MutableStateFlow("")
     private val mobileClientId = "android-${Build.MODEL.replace(" ", "_")}"
     private val daemonEventSeqs = ConcurrentHashMap<String, Long>()
+    private val lastProvisionedDistroLock = Any()
     private var lastProvisionedDistro: String? = null
     private var initialDebianAutoTriggered = false
     private val linuxBootInitStarted = java.util.concurrent.atomic.AtomicBoolean(false)
     private val cliProvisioningInProgress = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val cliProvisioningProviderIdFlow = MutableStateFlow<String?>(null)
+    private val cliProvisioningStatusFlow = MutableStateFlow<String?>(null)
 
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -228,13 +231,17 @@ class MainActivity : ComponentActivity() {
                 if (updated.status == "running") {
                     if (linuxBootInitStarted.compareAndSet(false, true)) {
                         lifecycleScope.launch(Dispatchers.IO) {
+                            cliProvisioningStatusFlow.value = "Restoring persisted workspace & CLIs…"
                             workspaceSync.restoreWorkspace()
+                            ensureLocalPathsReady()
                             refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                             if (updated.distroId == "debian") {
                                 bootRustBackendInDebian()
+                                provisionProviderClis(updated.distroId)
+                            } else {
+                                cliProvisioningStatusFlow.value = null
                             }
                             provisionBasePackages(updated.distroId)
-                            provisionProviderClis(updated.distroId)
                             refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                         }
                     }
@@ -381,6 +388,8 @@ class MainActivity : ComponentActivity() {
             val localState by localEngine.state.collectAsState()
             val localSessions by localSessionsFlow.collectAsState()
             val adapterAuth by adapterAuthFlow.collectAsState()
+            val cliProvisioningProviderId by cliProvisioningProviderIdFlow.collectAsState()
+            val cliProvisioningStatus by cliProvisioningStatusFlow.collectAsState()
             val rustStatus by rustBridgeStatusFlow.collectAsState()
             val rustMessages by rustMessagesFlow.collectAsState()
             val rustRunning by rustRunningFlow.collectAsState()
@@ -661,6 +670,8 @@ class MainActivity : ComponentActivity() {
                                         settings = settings,
                                         daemons = daemons,
                                         adapterAuth = adapterAuth,
+                                        installingProviderId = cliProvisioningProviderId,
+                                        cliProvisioningStatus = cliProvisioningStatus,
                                         rustBridgeStatus = rustStatus,
                                         rustAuthorizedAdapters = rustAuthorizedAdapters,
                                         rustHooks = rustHooks,
@@ -1002,31 +1013,7 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private suspend fun provisionBasePackages(distroId: String) {
-        if (lastProvisionedDistro == distroId) return
-        lastProvisionedDistro = distroId
-        val checkCmd = if (distroId == "debian") {
-            "command -v bash >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && " +
-                "command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && " +
-                "command -v node >/dev/null 2>&1 && command -v npm >/dev/null 2>&1"
-        } else {
-            "command -v bash >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && " +
-                "command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1"
-        }
-        val alreadyReady = linuxBridge.exec(checkCmd, timeoutMs = 8_000L).isSuccess
-        if (!alreadyReady) {
-            downloadNoticeFlow.value = "Installing base packages…"
-            val installCmd = if (distroId == "debian") {
-                "export DEBIAN_FRONTEND=noninteractive; " +
-                    "sudo apt-get update -qq && " +
-                    "sudo apt-get install -y -qq --no-install-recommends " +
-                    "bash curl wget git ca-certificates python3 nodejs npm jq unzip >/dev/null 2>&1 || true"
-            } else {
-                "apk add --no-cache bash curl wget git ca-certificates python3 jq unzip >/dev/null 2>&1 || true"
-            }
-            linuxBridge.exec(installCmd, timeoutMs = 180_000L)
-        }
-        // Ensure ~/.local/bin (agy, claude, codex, opencode, gemini, multitool), ~/.local/lib (npm prefix) and ~/workspace exist and are in PATH
+    private suspend fun ensureLocalPathsReady() {
         linuxBridge.exec(
             "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/.local/lib\" \"\$HOME/workspace\" && " +
                 "(grep -q '\\.local/bin' \"\$HOME/.bashrc\" 2>/dev/null || " +
@@ -1035,28 +1022,110 @@ class MainActivity : ComponentActivity() {
                 "printf '%s\\n' 'export NPM_CONFIG_PREFIX=\"\$HOME/.local\"' >> \"\$HOME/.bashrc\")",
             timeoutMs = 10_000L
         )
+    }
+
+    private suspend fun linkBundledNodeIfPresent() {
+        // agy's installer bundles modern node/npm into ~/.local/share/node/v*/bin — symlink them into ~/.local/bin
+        // so claude, codex, opencode, and gemini install cleanly without waiting for slow apt-get nodejs/npm.
+        linuxBridge.exec(
+            "for d in \"\$HOME/.local/share/node\"/*/bin; do " +
+                "if [ -x \"\$d/node\" ] && [ -x \"\$d/npm\" ]; then " +
+                "ln -sf \"\$d/node\" \"\$HOME/.local/bin/node\"; " +
+                "ln -sf \"\$d/npm\" \"\$HOME/.local/bin/npm\"; " +
+                "[ -x \"\$d/npx\" ] && ln -sf \"\$d/npx\" \"\$HOME/.local/bin/npx\"; " +
+                "break; fi; done",
+            timeoutMs = 6_000L
+        )
+    }
+
+    private suspend fun provisionBasePackages(distroId: String) {
+        synchronized(lastProvisionedDistroLock) {
+            if (lastProvisionedDistro == distroId) return
+            lastProvisionedDistro = distroId
+        }
+        val checkCmd = "export PATH=\"\$HOME/.local/bin:\$PATH\"; " +
+            "command -v bash >/dev/null 2>&1 && command -v curl >/dev/null 2>&1 && " +
+            "command -v git >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1 && " +
+            "command -v jq >/dev/null 2>&1"
+        val alreadyReady = linuxBridge.exec(checkCmd, timeoutMs = 8_000L).isSuccess
+        if (!alreadyReady) {
+            downloadNoticeFlow.value = "Installing base packages…"
+            val installCmd = if (distroId == "debian") {
+                "export DEBIAN_FRONTEND=noninteractive; " +
+                    "sudo apt-get update -qq && " +
+                    "sudo apt-get install -y -qq --no-install-recommends " +
+                    "bash curl wget git ca-certificates python3 jq unzip >/dev/null 2>&1 || true"
+            } else {
+                "apk add --no-cache bash curl wget git ca-certificates python3 jq unzip >/dev/null 2>&1 || true"
+            }
+            linuxBridge.exec(installCmd, timeoutMs = 180_000L)
+        }
+        ensureLocalPathsReady()
         downloadNoticeFlow.value = null
     }
 
     private suspend fun provisionProviderClis(distroId: String) {
         if (distroId != "debian") return
-        val providers = ProviderKind.LINUX_DELEGATES.filter { !it.cliBinary.isNullOrBlank() && !it.installCommand.isNullOrBlank() }
+        val providers = ProviderKind.LINUX_DELEGATES.filter {
+            !it.cliBinary.isNullOrBlank() && !it.installCommand.isNullOrBlank()
+        }
         var installedAny = false
-        for (provider in providers) {
+        var npmReady = false
+        linkBundledNodeIfPresent()
+        for ((idx, provider) in providers.withIndex()) {
             val bin = provider.cliBinary ?: continue
             val installCmd = provider.installCommand ?: continue
             val exists = linuxBridge.exec(
                 "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v $bin >/dev/null 2>&1",
                 timeoutMs = 6_000L
             ).isSuccess
-            if (exists) continue
-            downloadNoticeFlow.value = "Installing ${provider.label}…"
+            if (exists) {
+                if (provider == ProviderKind.AGY) {
+                    linkBundledNodeIfPresent()
+                }
+                continue
+            }
+            val stepLabel = "Installing ${provider.label} (${idx + 1}/${providers.size})…"
+            cliProvisioningProviderIdFlow.value = provider.id
+            cliProvisioningStatusFlow.value = stepLabel
+            downloadNoticeFlow.value = stepLabel
             cliProvisioningInProgress.set(true)
             try {
-                linuxBridge.exec(
-                    "export PATH=\"\$HOME/.local/bin:\$PATH\" NPM_CONFIG_PREFIX=\"\$HOME/.local\"; $installCmd >/dev/null 2>&1 || true",
-                    timeoutMs = 240_000L
-                )
+                // Ensure npm is available before running npm-based provider installs
+                if (installCmd.contains("npm ") && !npmReady) {
+                    linkBundledNodeIfPresent()
+                    npmReady = linuxBridge.exec(
+                        "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v npm >/dev/null 2>&1",
+                        timeoutMs = 6_000L
+                    ).isSuccess
+                    if (!npmReady) {
+                        cliProvisioningStatusFlow.value = "Installing Node.js v22 runtime for ${provider.label}…"
+                        downloadNoticeFlow.value = "Installing Node.js v22…"
+                        npmReady = workspaceSync.ensureNodeRuntimeInstalled()
+                    }
+                    if (!npmReady) {
+                        cliProvisioningStatusFlow.value = "Installing Node.js & npm via apt for ${provider.label}…"
+                        linuxBridge.exec(
+                            "export DEBIAN_FRONTEND=noninteractive; " +
+                                "sudo apt-get update -qq >> /tmp/cli-install.log 2>&1 && " +
+                                "sudo apt-get install -y -qq --no-install-recommends nodejs npm >> /tmp/cli-install.log 2>&1 || true",
+                            timeoutMs = 240_000L
+                        )
+                        npmReady = linuxBridge.exec(
+                            "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v npm >/dev/null 2>&1",
+                            timeoutMs = 6_000L
+                        ).isSuccess
+                    }
+                }
+                val runCmd =
+                    "export PATH=\"\$HOME/.local/bin:\$PATH\" NPM_CONFIG_PREFIX=\"\$HOME/.local\"; " +
+                        "printf '\\n=== [%s] ===\\n' '${provider.id}' >> /tmp/cli-install.log; " +
+                        "($installCmd) >> /tmp/cli-install.log 2>&1 || " +
+                        "(sleep 2 && ($installCmd) >> /tmp/cli-install.log 2>&1) || true"
+                linuxBridge.exec(runCmd, timeoutMs = 240_000L)
+                if (provider == ProviderKind.AGY) {
+                    linkBundledNodeIfPresent()
+                }
             } finally {
                 cliProvisioningInProgress.set(false)
             }
@@ -1064,16 +1133,23 @@ class MainActivity : ComponentActivity() {
                 "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v $bin >/dev/null 2>&1",
                 timeoutMs = 6_000L
             ).isSuccess
+            android.util.Log.i("UltimatoolCli", "provision ${provider.id} bin=$bin installed=$nowExists")
             if (nowExists) {
                 installedAny = true
-                workspaceSync.saveHomeBinaries()
+                if (provider == ProviderKind.AGY) {
+                    // Persist immediately after agy + bundled node so even an early restart keeps them
+                    workspaceSync.saveHomeBinaries()
+                }
                 if (provider == settingsStore.settings.value.providerKind) {
                     refreshAdapterAuthStatus(provider)
                 }
             }
         }
+        cliProvisioningProviderIdFlow.value = null
+        cliProvisioningStatusFlow.value = null
         downloadNoticeFlow.value = null
         if (installedAny) {
+            workspaceSync.saveHomeBinaries()
             refreshRustBackendState()
         }
     }
