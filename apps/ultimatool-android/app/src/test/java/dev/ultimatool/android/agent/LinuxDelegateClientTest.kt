@@ -107,4 +107,21 @@ class LinuxDelegateClientTest {
         assertEquals("planned", r2.thinking)
         assertEquals(1, linuxCalls)
     }
+
+    @Test
+    fun probeAdapterAuthPreservesInstalledWhenLoginStatusFails() = runTest {
+        val fakeLinux = object : LinuxCommandExecutor {
+            override suspend fun exec(command: String, timeoutMs: Long): LinuxExecResult {
+                return when {
+                    command.contains("command -v ") -> LinuxExecResult("0", "/home/user/.local/bin/agy\n", "", 0)
+                    command.contains("agy login --status") -> LinuxExecResult("1", "", "timed out", -1, error = "timeout")
+                    else -> LinuxExecResult("2", "", "", 0)
+                }
+            }
+        }
+        val client = LinuxDelegateClient(fakeLinux)
+        val status = client.probeAdapterAuth(ProviderKind.AGY)
+        assertTrue("installed must stay true even if login --status times out", status.installed)
+        assertFalse(status.signedIn)
+    }
 }

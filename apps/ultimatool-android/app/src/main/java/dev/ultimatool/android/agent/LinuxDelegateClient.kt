@@ -22,8 +22,9 @@ class LinuxDelegateClient(
 ) : LlmClient {
     suspend fun isAdapterInstalled(kind: ProviderKind): Boolean {
         val bin = kind.cliBinary ?: return false
+        val qBin = LinuxToolExecutor.shellQuote(bin)
         val res = linux.exec(
-            "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v ${LinuxToolExecutor.shellQuote(bin)}",
+            "export PATH=\"\$HOME/.local/bin:\$PATH\"; [ -x \"\$HOME/.local/bin/\"$qBin ] && printf '%s\\n' \"\$HOME/.local/bin/\"$qBin || command -v $qBin",
             timeoutMs = 5_000L
         )
         return res.isSuccess && res.stdout.isNotBlank()
@@ -39,15 +40,16 @@ class LinuxDelegateClient(
             ProviderKind.AGY -> {
                 val statusRes = linux.exec(
                     "export PATH=\"\$HOME/.local/bin:\$PATH\"; agy login --status 2>&1",
-                    timeoutMs = 10_000L
+                    timeoutMs = 18_000L
                 )
                 val parsed = parseAgyLoginStatus(statusRes.isSuccess, statusRes.stdout + "\n" + statusRes.stderr)
+                    .copy(installed = true)
                 val quota = if (parsed.signedIn) {
                     val uRes = linux.exec(
                         "export PATH=\"\$HOME/.local/bin:\$PATH\"; agy usage 2>&1",
                         timeoutMs = 12_000L
                     )
-                    parseAgyUsageSummary(uRes.stdout)
+                    if (uRes.isSuccess) parseAgyUsageSummary(uRes.stdout) else null
                 } else {
                     null
                 }

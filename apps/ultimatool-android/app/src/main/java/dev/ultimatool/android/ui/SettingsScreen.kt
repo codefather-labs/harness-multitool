@@ -339,15 +339,22 @@ private fun ProviderTab(
                 it.id.equals(settings.providerKind.id, ignoreCase = true) ||
                     (settings.providerKind == ProviderKind.CLAUDE_CODE && it.id.contains("claude", ignoreCase = true))
             }
-            val auth = adapterAuth?.takeIf { it.providerId == settings.providerKind.id }
-                ?: rustMatch?.let {
-                    AdapterAuthStatus(
-                        providerId = settings.providerKind.id,
-                        installed = true,
-                        signedIn = it.signedIn,
-                        accountSummary = it.accountSummary
-                    )
-                }
+            val directAuth = adapterAuth?.takeIf { it.providerId == settings.providerKind.id }
+            val auth = when {
+                directAuth != null && rustMatch != null -> directAuth.copy(
+                    installed = directAuth.installed || rustMatch.signedIn || rustMatch.models.isNotEmpty(),
+                    signedIn = directAuth.signedIn || rustMatch.signedIn,
+                    accountSummary = directAuth.accountSummary ?: rustMatch.accountSummary
+                )
+                directAuth != null -> directAuth
+                rustMatch != null -> AdapterAuthStatus(
+                    providerId = settings.providerKind.id,
+                    installed = rustMatch.signedIn || rustMatch.models.isNotEmpty(),
+                    signedIn = rustMatch.signedIn,
+                    accountSummary = rustMatch.accountSummary
+                )
+                else -> null
+            }
             val isInstallingThis = installingProviderId == settings.providerKind.id ||
                 (cliProvisioningStatus != null && auth?.installed != true)
             Column(

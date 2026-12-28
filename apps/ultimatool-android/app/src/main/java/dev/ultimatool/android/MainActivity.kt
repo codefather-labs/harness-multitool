@@ -1740,15 +1740,40 @@ class MainActivity : ComponentActivity() {
             adapterAuthFlow.value = null
             return
         }
-        adapterAuthFlow.value = AdapterAuthStatus(providerId = kind.id, checking = true)
+        val prev = adapterAuthFlow.value?.takeIf { it.providerId == kind.id }
+        adapterAuthFlow.value = (prev ?: AdapterAuthStatus(providerId = kind.id)).copy(checking = true)
         lifecycleScope.launch(Dispatchers.IO) {
+            // Fast binary existence check first (<200ms) so slow `agy login --status` / `agy usage`
+            // timeouts inside Wasm NEVER falsely revert an installed CLI to "Not installed".
+            val fastInstalled = runCatching {
+                kotlinx.coroutines.withTimeoutOrNull(6_000L) {
+                    delegateClient.isAdapterInstalled(kind)
+                }
+            }.getOrNull() ?: (prev?.installed == true)
+
+            if (fastInstalled) {
+                adapterAuthFlow.value = (prev ?: AdapterAuthStatus(providerId = kind.id))
+                    .copy(installed = true, checking = true)
+            }
+
             val probed = runCatching {
-                kotlinx.coroutines.withTimeoutOrNull(12_000L) {
+                kotlinx.coroutines.withTimeoutOrNull(35_000L) {
                     delegateClient.probeAdapterAuth(kind)
                 }
-            }.getOrNull() ?: AdapterAuthStatus(providerId = kind.id, installed = false, signedIn = false)
-            adapterAuthFlow.value = probed
-            if ((probed.installed || probed.signedIn) && settingsStore.settings.value.autoSyncWorkspace) {
+            }.getOrNull() ?: AdapterAuthStatus(
+                providerId = kind.id,
+                installed = fastInstalled,
+                signedIn = prev?.signedIn == true,
+                accountSummary = prev?.accountSummary,
+                quotaSummary = prev?.quotaSummary,
+                checking = false
+            )
+            val merged = probed.copy(
+                installed = probed.installed || fastInstalled,
+                checking = false
+            )
+            adapterAuthFlow.value = merged
+            if ((merged.installed || merged.signedIn) && settingsStore.settings.value.autoSyncWorkspace) {
                 persistNow()
             }
         }
