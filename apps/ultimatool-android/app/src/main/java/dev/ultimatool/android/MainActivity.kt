@@ -72,6 +72,9 @@ import dev.ultimatool.android.agent.ToolCallRequest
 import dev.ultimatool.android.agent.UiChatMessage
 import kotlinx.coroutines.CompletableDeferred
 import dev.ultimatool.android.agent.WorkspaceSyncManager
+import dev.ultimatool.android.agent.MapPreviewData
+import dev.ultimatool.android.agent.RustChatEventProcessor
+import dev.ultimatool.android.agent.RustPendingAsk
 import dev.ultimatool.android.harness.LocalJournalEntry
 import org.json.JSONObject
 import dev.ultimatool.android.daemon.DaemonHubRepository
@@ -106,12 +109,14 @@ import dev.ultimatool.android.voice.VoiceInputController
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 private enum class AppTab(val label: String) {
     CHATS("Chats"),
@@ -150,13 +155,19 @@ class MainActivity : ComponentActivity() {
     private val rustRunningFlow = MutableStateFlow(false)
     private val rustStatusTextFlow = MutableStateFlow("")
     private val rustPendingApprovalFlow = MutableStateFlow<PendingToolApproval?>(null)
+    private val rustPendingAskFlow = MutableStateFlow<RustPendingAsk?>(null)
     private val rustSessionIdFlow = MutableStateFlow<String?>(null)
     private val rustAuthorizedAdaptersFlow = MutableStateFlow<List<RustAuthorizedAdapter>>(emptyList())
     private val rustHooksFlow = MutableStateFlow<List<RustHookItem>>(emptyList())
     private val rustProtocolsFlow = MutableStateFlow<List<String>>(emptyList())
     private val rustJournalFlow = MutableStateFlow<List<LocalJournalEntry>>(emptyList())
     private val rustGraphFlow = MutableStateFlow(RustGraphSummary(emptyList(), emptyList()))
+    private val rustMapPreviewsFlow = MutableStateFlow<Map<Long, MapPreviewData>>(emptyMap())
+    private val rustActivePlanFlow = MutableStateFlow<MapPreviewData?>(null)
     private var rustEventSeq = 0L
+    private val rustTabIdCounter = AtomicLong(1L)
+    @Volatile private var activeRustTabId: Long = 1L
+    private var rustPollJob: Job? = null
     private val chatDraftFlow = MutableStateFlow("")
     private val mobileClientId = "android-${Build.MODEL.replace(" ", "_")}"
     private val daemonEventSeqs = ConcurrentHashMap<String, Long>()
@@ -399,12 +410,15 @@ class MainActivity : ComponentActivity() {
             val rustRunning by rustRunningFlow.collectAsState()
             val rustStatusText by rustStatusTextFlow.collectAsState()
             val rustPendingApproval by rustPendingApprovalFlow.collectAsState()
+            val rustPendingAsk by rustPendingAskFlow.collectAsState()
             val rustSessionId by rustSessionIdFlow.collectAsState()
             val rustAuthorizedAdapters by rustAuthorizedAdaptersFlow.collectAsState()
             val rustHooks by rustHooksFlow.collectAsState()
             val rustProtocols by rustProtocolsFlow.collectAsState()
             val rustJournal by rustJournalFlow.collectAsState()
             val rustGraph by rustGraphFlow.collectAsState()
+            val rustMapPreviews by rustMapPreviewsFlow.collectAsState()
+            val rustActivePlan by rustActivePlanFlow.collectAsState()
             val daemons by daemonHub.daemons.collectAsState()
             val activeDaemonId by daemonHub.activeDaemonId.collectAsState()
             val voiceState by voiceController.state.collectAsState()
@@ -427,27 +441,46 @@ class MainActivity : ComponentActivity() {
                             linuxDistroLabel = if (linuxState.distroId == "debian") "Debian 13" else "Alpine 7.3",
                             linuxStatus = linuxState.status,
                             localSessions = localSessions,
-                            activeLocalSessionId = localState.sessionId,
+                            activeLocalSessionId = rustSessionId ?: localState.sessionId,
                             daemons = daemons,
                             activeRemoteKey = activeRemote?.let { "${it.first.id}:${it.second.id}" },
                             darkTheme = settings.darkTheme,
                             onNewLocalChat = {
                                 remoteSessionFlow.value = null
+                                rustPollJob?.cancel()
+                                rustPollJob = null
+                                rustRunningFlow.value = false
+                                rustStatusTextFlow.value = ""
+                                rustPendingApprovalFlow.value = null
+                                rustPendingAskFlow.value = null
+                                rustActivePlanFlow.value = null
                                 rustSessionIdFlow.value = null
                                 rustMessagesFlow.value = emptyList()
-                                localEngine.newSession()
-                                localSessionsFlow.value = localEngine.listSessions()
+                                activeRustTabId = rustTabIdCounter.incrementAndGet()
+                                if (!rustStatus.isReady) {
+                                    localEngine.newSession()
+                                    localSessionsFlow.value = localEngine.listSessions()
+                                }
                                 activeTab = AppTab.CHATS
                                 uiScope.launch { drawerState.close() }
                             },
                             onSelectLocalSession = { sessionId ->
                                 remoteSessionFlow.value = null
+                                rustPollJob?.cancel()
+                                rustPollJob = null
+                                rustRunningFlow.value = false
+                                rustStatusTextFlow.value = ""
+                                rustPendingApprovalFlow.value = null
+                                rustPendingAskFlow.value = null
                                 if (rustStatus.isReady) {
+                                    val newTab = rustTabIdCounter.incrementAndGet()
+                                    activeRustTabId = newTab
                                     rustSessionIdFlow.value = sessionId
                                     lifecycleScope.launch(Dispatchers.IO) {
-                                        rustBridge.chatAttach(1L, sessionId)
+                                        rustBridge.chatAttach(newTab, sessionId)
                                         rustBridge.projectSessionMessages(sessionId).onSuccess { msgs ->
                                             rustMessagesFlow.value = msgs
+                                            preloadMapPreviews(msgs)
                                         }
                                     }
                                 } else {
@@ -603,7 +636,7 @@ class MainActivity : ComponentActivity() {
                                             else -> localState.running
                                         },
                                         statusText = if (useRustLocal) rustStatusText else localState.statusText,
-                                        provisioningStatus = if (remotePair == null) (cliProvisioningStatus ?: downloadNotice) else null,
+                                        provisioningStatus = if (remotePair == null) cliProvisioningStatus else null,
                                         remoteClosedHostName = if (remotePair != null && !remoteSessionOpen) remotePair.first.name else null,
                                         onOpenRemoteSession = if (remotePair != null && !remoteSessionOpen) {
                                             { triggerOpenRemote(remotePair.first, remotePair.second) }
@@ -615,20 +648,43 @@ class MainActivity : ComponentActivity() {
                                             useRustLocal -> rustPendingApproval
                                             else -> localState.pendingApproval
                                         },
+                                        pendingAsk = if (useRustLocal) rustPendingAsk else null,
+                                        activePlan = if (useRustLocal) rustActivePlan else null,
+                                        mapPreviews = if (useRustLocal) rustMapPreviews else emptyMap(),
                                         voiceState = voiceState,
                                         onDraftChange = { chatDraftFlow.value = it },
                                         onOpenDrawer = { uiScope.launch { drawerState.open() } },
                                         onToggleTheme = { settingsStore.update { it.copy(darkTheme = !it.darkTheme) } },
                                         onOpenSettings = { activeTab = AppTab.SETTINGS },
-                                        onSendText = { text -> handleSendMessage(text) },
+                                        onOpenWorkspace = { activeTab = AppTab.WORKSPACE },
+                                        onDismissActivePlan = { rustActivePlanFlow.value = null },
+                                        onSendText = { text ->
+                                            if (text.trim() == "/clear") {
+                                                rustMessagesFlow.value = emptyList()
+                                            } else {
+                                                handleSendMessage(text)
+                                            }
+                                        },
+                                        onStopRun = if (useRustLocal) {
+                                            { handleStopRustChat() }
+                                        } else {
+                                            null
+                                        },
                                         onResolveApproval = { allow ->
                                             if (useRustLocal) {
                                                 rustPendingApprovalFlow.value = null
                                                 lifecycleScope.launch(Dispatchers.IO) {
-                                                    rustBridge.chatAnswer(1L, if (allow) "once" else "deny")
+                                                    rustBridge.chatAnswer(activeRustTabId, if (allow) "once" else "deny")
                                                 }
                                             } else {
                                                 localEngine.resolveApproval(allow)
+                                            }
+                                        },
+                                        onAnswerAsk = { answer ->
+                                            val askTab = rustPendingAskFlow.value?.tabId ?: activeRustTabId
+                                            rustPendingAskFlow.value = null
+                                            lifecycleScope.launch(Dispatchers.IO) {
+                                                rustBridge.chatAnswer(askTab, answer)
                                             }
                                         },
                                         onVoiceHoldStart = { startVoiceHold() },
@@ -1274,100 +1330,120 @@ class MainActivity : ComponentActivity() {
         ProviderKind.CUSTOM_OPENAI -> "openai"
     }
 
-    private fun handleSendViaRustBridge(text: String, settings: dev.ultimatool.android.ui.AppSettings) {
-        rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(role = "user", content = text)
-        rustRunningFlow.value = true
-        rustStatusTextFlow.value = "Rust daemon (${settings.providerKind.id})…"
+    private fun handleStopRustChat() {
+        val tab = activeRustTabId
+        rustPollJob?.cancel()
+        rustPollJob = null
+        rustRunningFlow.value = false
+        rustStatusTextFlow.value = ""
+        rustPendingApprovalFlow.value = null
+        rustPendingAskFlow.value = null
         lifecycleScope.launch(Dispatchers.IO) {
+            runCatching { rustBridge.chatStop(tab) }
+            runCatching { LinuxAgentForegroundService.stop(this@MainActivity) }
+        }
+    }
+
+    private fun preloadMapPreviews(msgs: List<UiChatMessage>) {
+        val mapIds = msgs.mapNotNull { it.mapId }.distinct()
+        if (mapIds.isEmpty()) return
+        lifecycleScope.launch(Dispatchers.IO) {
+            val updated = rustMapPreviewsFlow.value.toMutableMap()
+            for (mid in mapIds) {
+                rustBridge.projectMapPreview(mid).onSuccess { preview ->
+                    updated[mid] = preview
+                    if (preview.kind == "flowchart") {
+                        rustActivePlanFlow.value = preview
+                    }
+                }
+            }
+            rustMapPreviewsFlow.value = updated
+        }
+    }
+
+    private fun handleSendViaRustBridge(text: String, settings: dev.ultimatool.android.ui.AppSettings) {
+        val tabId = activeRustTabId
+        val initialWithUser = rustMessagesFlow.value + UiChatMessage(role = "user", content = text)
+        rustMessagesFlow.value = initialWithUser
+        rustRunningFlow.value = true
+        rustPendingApprovalFlow.value = null
+        rustPendingAskFlow.value = null
+        rustStatusTextFlow.value = "Rust daemon (${settings.providerKind.id})…"
+        rustPollJob?.cancel()
+        rustPollJob = lifecycleScope.launch(Dispatchers.IO) {
             runCatching { LinuxAgentForegroundService.start(this@MainActivity, "Ultimatool Rust daemon active") }
             try {
+                // Advance event cursor to current head before dispatching if uninitialized
+                if (rustEventSeq == 0L) {
+                    rustBridge.chatPollEvents(0L).onSuccess { head ->
+                        rustEventSeq = head.latestSeq
+                    }
+                }
                 val sendRes = rustBridge.chatSend(
-                    tabId = 1L,
+                    tabId = tabId,
                     text = text,
                     sessionId = rustSessionIdFlow.value,
                     adapter = mapProviderToRustAdapter(settings.providerKind),
-                    model = settings.model
+                    model = settings.model,
+                    mode = settings.pipelineMode.id.takeIf { it != "normal" }
                 )
                 if (sendRes.isFailure) {
                     val err = sendRes.exceptionOrNull()?.message ?: "Rust bridge error"
                     rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(
-                        role = "assistant",
+                        role = "callback",
+                        inboundKind = "error",
+                        meta = "ERROR",
                         content = "Rust backend error: $err",
                         isError = true
                     )
-                    rustRunningFlow.value = false
-                    rustStatusTextFlow.value = ""
                     return@launch
                 }
                 sendRes.getOrNull()?.optString("session_id", "")?.takeIf { it.isNotBlank() }?.let {
                     rustSessionIdFlow.value = it
                 }
-                val streamText = StringBuilder()
-                val streamThinking = StringBuilder()
-                var finished = false
-                repeat(240) {
-                    if (finished) return@repeat
-                    delay(500)
-                    val poll = rustBridge.chatPollEvents(rustEventSeq).getOrNull() ?: return@repeat
+
+                val reducer = RustChatEventProcessor(tabId = tabId, initialMessages = initialWithUser)
+                var lastMapIdLoaded: Long? = null
+                var idleTicks = 0
+                while (isActive && !reducer.finished && idleTicks < 360) {
+                    delay(450)
+                    val poll = rustBridge.chatPollEvents(rustEventSeq).getOrNull()
+                    if (poll == null) {
+                        idleTicks++
+                        continue
+                    }
                     rustEventSeq = poll.latestSeq
+                    if (poll.events.isEmpty()) {
+                        idleTicks++
+                        continue
+                    }
+                    idleTicks = 0
+                    var changed = false
                     for (ev in poll.events) {
-                        val kind = ev.optString("kind", ev.optString("type", ""))
-                        when (kind) {
-                            "text_delta", "assistant_delta", "assistant" -> {
-                                val chunk = ev.optString("text", ev.optString("content", ""))
-                                if (chunk.isNotEmpty()) {
-                                    streamText.append(chunk)
-                                    upsertStreamingRustAssistant(streamText.toString(), streamThinking.toString())
-                                }
-                            }
-                            "thinking_delta", "thinking" -> {
-                                val chunk = ev.optString("text", ev.optString("content", ""))
-                                if (chunk.isNotEmpty()) {
-                                    streamThinking.append(chunk)
-                                    rustStatusTextFlow.value = "Thinking…"
-                                    upsertStreamingRustAssistant(streamText.toString(), streamThinking.toString())
-                                }
-                            }
-                            "tool_call", "tool_start", "tool" -> {
-                                val tName = ev.optString("tool_name", ev.optString("name", ev.optString("label", "tool")))
-                                val tDetail = ev.optString("output", ev.optString("input", ""))
-                                rustStatusTextFlow.value = "Running $tName…"
-                                rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(
-                                    role = "tool",
-                                    content = tDetail.ifBlank { "Executing $tName…" },
-                                    toolName = tName
-                                )
-                            }
-                            "ask", "permission" -> {
-                                val toolName = ev.optString("tool", ev.optString("label", "tool"))
-                                val preview = ev.optString("detail", ev.optString("text", ""))
-                                rustPendingApprovalFlow.value = PendingToolApproval(
-                                    call = ToolCallRequest(
-                                        id = "rust-ask-${System.currentTimeMillis()}",
-                                        name = toolName,
-                                        arguments = JSONObject().put("detail", preview)
-                                    ),
-                                    deferred = CompletableDeferred()
-                                )
-                            }
-                            "error" -> {
-                                val msg = ev.optString("text", ev.optString("error", "Unknown error"))
-                                rustMessagesFlow.value = rustMessagesFlow.value + UiChatMessage(
-                                    role = "assistant",
-                                    content = msg,
-                                    isError = true
-                                )
-                                finished = true
-                            }
-                            "done", "turn_finished", "idle" -> {
-                                finished = true
-                            }
+                        if (reducer.apply(ev)) {
+                            changed = true
+                        }
+                    }
+                    if (changed) {
+                        val nextMsgs = reducer.messages()
+                        rustMessagesFlow.value = nextMsgs
+                        if (reducer.statusText.isNotBlank()) {
+                            rustStatusTextFlow.value = reducer.statusText
+                        }
+                        rustPendingAskFlow.value = reducer.pendingAsk
+                        val activeMid = reducer.activeMapId
+                        if (activeMid != null && activeMid != lastMapIdLoaded) {
+                            lastMapIdLoaded = activeMid
+                            preloadMapPreviews(nextMsgs)
                         }
                     }
                 }
                 rustSessionIdFlow.value?.let { sid ->
                     rustBridge.projectSessionMessages(sid).onSuccess { msgs ->
-                        if (msgs.isNotEmpty()) rustMessagesFlow.value = msgs
+                        if (msgs.isNotEmpty()) {
+                            rustMessagesFlow.value = msgs
+                            preloadMapPreviews(msgs)
+                        }
                     }
                 }
                 refreshRustBackendState()
@@ -1375,20 +1451,13 @@ class MainActivity : ComponentActivity() {
                     workspaceSync.saveWorkspace()
                 }
             } finally {
-                rustRunningFlow.value = false
-                rustStatusTextFlow.value = ""
+                if (activeRustTabId == tabId) {
+                    rustRunningFlow.value = false
+                    rustStatusTextFlow.value = ""
+                    rustPendingAskFlow.value = null
+                }
                 runCatching { LinuxAgentForegroundService.stop(this@MainActivity) }
             }
-        }
-    }
-
-    private fun upsertStreamingRustAssistant(text: String, thinking: String) {
-        val current = rustMessagesFlow.value
-        val last = current.lastOrNull()
-        rustMessagesFlow.value = if (last != null && last.role == "assistant" && !last.isError) {
-            current.dropLast(1) + last.copy(content = text, thinking = thinking)
-        } else {
-            current + UiChatMessage(role = "assistant", content = text, thinking = thinking)
         }
     }
 

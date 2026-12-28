@@ -50,6 +50,296 @@ data class RustGraphSummary(
     val flowchartSteps: List<FlowchartStep>
 )
 
+data class MapPreviewNode(
+    val id: Long,
+    val kind: String,
+    val text: String,
+    val state: String,
+    val active: Boolean = false
+)
+
+data class MapPreviewData(
+    val id: Long,
+    val kind: String, // "flowchart" | "mindmap"
+    val title: String,
+    val rootId: Long?,
+    val state: String,
+    val nodes: List<MapPreviewNode>
+)
+
+/**
+ * Stateful reducer that applies normalized `desktop-bridge` events (`chat_poll_events`)
+ * into Android's `UiChatMessage` list with full parity to Desktop Ultimatool's `App.tsx`.
+ */
+class RustChatEventProcessor(
+    private val tabId: Long,
+    initialMessages: List<UiChatMessage> = emptyList()
+) {
+    private val items = initialMessages.toMutableList()
+    private val streamText = StringBuilder()
+    private val streamThinking = StringBuilder()
+    private var streamingMsgId: String? = null
+
+    var statusText: String = ""
+        private set
+    var pendingAsk: RustPendingAsk? = null
+        private set
+    var finished: Boolean = false
+        private set
+    var activeMapId: Long? = null
+        private set
+
+    fun messages(): List<UiChatMessage> = items.toList()
+    fun liveThinking(): String = streamThinking.toString()
+
+    fun apply(ev: JSONObject): Boolean {
+        val evTab = ev.optLong("tab", 0L)
+        if (evTab != 0L && evTab != tabId) return false
+
+        val kind = ev.optString("kind", ev.optString("type", "")).trim()
+        if (kind.isEmpty()) return false
+
+        when (kind) {
+            "turn_started" -> {
+                val prov = ev.optString("provider", "").trim()
+                val model = ev.optString("model", "").trim()
+                statusText = listOf(prov, model).filter { it.isNotEmpty() }.joinToString(" · ")
+                    .ifBlank { "Running…" }
+            }
+            "text", "text_delta", "assistant_delta", "assistant" -> {
+                val chunk = ev.optString("text", ev.optString("content", ""))
+                if (chunk.isNotEmpty()) {
+                    streamText.append(chunk)
+                    statusText = "Typing…"
+                    upsertStreamingAssistant()
+                }
+            }
+            "thinking", "thinking_delta" -> {
+                val chunk = ev.optString("text", ev.optString("content", ""))
+                if (chunk.isNotEmpty()) {
+                    streamThinking.append(chunk)
+                    statusText = "Thinking…"
+                    upsertStreamingAssistant()
+                }
+            }
+            "tool_call", "tool_start", "tool" -> {
+                flushStreamingAssistant()
+                val callId = ev.optString("id", "").ifBlank { "tc-${System.nanoTime()}" }
+                val name = ev.optString("name", ev.optString("tool_name", ev.optString("label", "tool")))
+                val summary = ev.optString("summary", "")
+                val input = ev.optString("input", "").ifBlank { null }
+                val mapTab = ev.optString("map_tab", "").ifBlank { null }
+                val mapId = if (ev.has("map_id") && !ev.isNull("map_id")) ev.optLong("map_id", 0L).takeIf { it > 0L } else null
+                if (mapId != null && mapTab == "flowcharts") {
+                    activeMapId = mapId
+                }
+                statusText = "Running $name…"
+                val existingIdx = items.indexOfLast { it.role == "tool" && it.toolCallId == callId }
+                if (existingIdx >= 0) {
+                    val prev = items[existingIdx]
+                    items[existingIdx] = prev.copy(
+                        toolName = name,
+                        content = summary.ifBlank { prev.content },
+                        toolInput = input ?: prev.toolInput,
+                        mapTab = mapTab ?: prev.mapTab,
+                        mapId = mapId ?: prev.mapId
+                    )
+                } else {
+                    items.add(
+                        UiChatMessage(
+                            id = "t-$callId",
+                            role = "tool",
+                            content = summary,
+                            toolName = name,
+                            toolCallId = callId,
+                            toolInput = input,
+                            toolStatus = "running",
+                            meta = name,
+                            mapTab = mapTab,
+                            mapId = mapId
+                        )
+                    )
+                }
+            }
+            "tool_decision" -> {
+                val callId = ev.optString("id", "")
+                val allowed = ev.optBoolean("allowed", true)
+                val by = ev.optString("by", "").ifBlank { null }
+                val reason = ev.optString("reason", "").ifBlank { null }
+                val idx = items.indexOfLast { it.role == "tool" && (callId.isNotEmpty() && it.toolCallId == callId) }
+                    .takeIf { it >= 0 } ?: items.indexOfLast { it.role == "tool" && it.toolStatus == "running" }
+                if (idx >= 0) {
+                    val prev = items[idx]
+                    items[idx] = prev.copy(
+                        decidedBy = by ?: prev.decidedBy,
+                        toolStatus = if (!allowed) "denied" else prev.toolStatus,
+                        toolOutput = if (!allowed && reason != null) reason else prev.toolOutput,
+                        isError = !allowed || prev.isError
+                    )
+                }
+            }
+            "tool_result" -> {
+                val callId = ev.optString("id", "")
+                val isErr = ev.optBoolean("is_error", false)
+                val output = ev.optString("output", "").ifBlank { null }
+                val idx = items.indexOfLast { it.role == "tool" && (callId.isNotEmpty() && it.toolCallId == callId) }
+                    .takeIf { it >= 0 } ?: items.indexOfLast { it.role == "tool" && it.toolStatus == "running" }
+                if (idx >= 0) {
+                    val prev = items[idx]
+                    items[idx] = prev.copy(
+                        toolStatus = if (prev.toolStatus == "denied") "denied" else if (isErr) "error" else "done",
+                        toolOutput = output ?: prev.toolOutput,
+                        isError = isErr || prev.isError
+                    )
+                } else {
+                    items.add(
+                        UiChatMessage(
+                            role = "tool",
+                            content = "",
+                            toolName = "tool",
+                            toolCallId = callId.ifBlank { null },
+                            toolStatus = if (isErr) "error" else "done",
+                            toolOutput = output,
+                            isError = isErr
+                        )
+                    )
+                }
+            }
+            "hook" -> {
+                flushStreamingAssistant()
+                val hookName = ev.optString("hook", ev.optString("label", "hook"))
+                val point = ev.optString("point", "").ifBlank { null }
+                val outcome = ev.optString("outcome", "reminder")
+                val body = ev.optString("text", "")
+                items.add(
+                    UiChatMessage(
+                        role = "hook",
+                        content = body,
+                        meta = hookName,
+                        hookPoint = point,
+                        hookOutcome = outcome,
+                        isError = outcome == "blocked" || outcome == "failed"
+                    )
+                )
+            }
+            "inbound" -> {
+                flushStreamingAssistant()
+                val inKind = ev.optString("inbound_kind", "callback")
+                val label = ev.optString("label", inKind)
+                val body = ev.optString("text", "")
+                if (body.isNotBlank()) {
+                    items.add(
+                        UiChatMessage(
+                            role = "callback",
+                            content = body,
+                            inboundKind = inKind,
+                            meta = label,
+                            isError = inKind == "error"
+                        )
+                    )
+                }
+            }
+            "turn_prompt" -> {
+                val turn = ev.optLong("turn", 0L)
+                val prov = ev.optString("provider", "")
+                val model = ev.optString("model", "")
+                val sysTok = ev.optLong("system_tokens", 0L)
+                val toolsCount = ev.optLong("tools_count", 0L)
+                val msgsCount = ev.optLong("messages_count", 0L)
+                items.add(
+                    UiChatMessage(
+                        role = "turn_prompt",
+                        content = "Turn #$turn · $sysTok sys tok · $toolsCount tools · $msgsCount msgs",
+                        meta = listOf(prov, model).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "RAW" },
+                        rawPromptJson = ev.toString(2)
+                    )
+                )
+            }
+            "ask", "permission" -> {
+                val toolName = ev.optString("tool", ev.optString("label", ev.optString("name", "tool")))
+                val summary = ev.optString("summary", ev.optString("detail", ev.optString("text", "")))
+                pendingAsk = RustPendingAsk(tabId = tabId, toolName = toolName, summary = summary)
+                statusText = "Waiting for approval…"
+            }
+            "ask_withdrawn" -> {
+                pendingAsk = null
+            }
+            "task_state" -> {
+                val to = ev.optString("to", "").lowercase()
+                if (to == "running" || to == "verifying") {
+                    if (statusText.isBlank()) statusText = if (to == "verifying") "Verifying…" else "Running…"
+                }
+            }
+            "error" -> {
+                flushStreamingAssistant()
+                val msg = ev.optString("message", ev.optString("text", ev.optString("error", "Unknown error")))
+                items.add(
+                    UiChatMessage(
+                        role = "callback",
+                        content = msg,
+                        inboundKind = "error",
+                        meta = "ERROR",
+                        isError = true
+                    )
+                )
+                pendingAsk = null
+                finished = true
+            }
+            "turn_finished", "done", "idle" -> {
+                val usageSummary = formatUsageSummary(ev.optJSONObject("usage"), ev.optLong("cost_micro_usd", 0L))
+                flushStreamingAssistant(usageSummary)
+                pendingAsk = null
+                finished = true
+            }
+            else -> return false
+        }
+        return true
+    }
+
+    private fun upsertStreamingAssistant() {
+        val text = streamText.toString()
+        val thinking = streamThinking.toString()
+        val id = streamingMsgId
+        if (id != null) {
+            val idx = items.indexOfLast { it.id == id }
+            if (idx >= 0) {
+                items[idx] = items[idx].copy(content = text, thinking = thinking)
+                return
+            }
+        }
+        val created = UiChatMessage(role = "assistant", content = text, thinking = thinking)
+        streamingMsgId = created.id
+        items.add(created)
+    }
+
+    private fun flushStreamingAssistant(usageSummary: String? = null) {
+        val id = streamingMsgId
+        if (id != null && !usageSummary.isNullOrBlank()) {
+            val idx = items.indexOfLast { it.id == id }
+            if (idx >= 0) {
+                items[idx] = items[idx].copy(usageSummary = usageSummary)
+            }
+        }
+        streamingMsgId = null
+        streamText.clear()
+        streamThinking.clear()
+    }
+
+    private fun formatUsageSummary(usage: JSONObject?, costMicroUsd: Long): String? {
+        val parts = mutableListOf<String>()
+        if (usage != null) {
+            val inp = usage.optLong("input_tokens", 0L)
+            val out = usage.optLong("output_tokens", 0L)
+            if (inp > 0L || out > 0L) parts.add("${inp}in / ${out}out tok")
+        }
+        if (costMicroUsd > 0L) {
+            val usd = costMicroUsd / 1_000_000.0
+            parts.add(String.format(java.util.Locale.US, "$%.4f", usd))
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" · ")
+    }
+}
+
 /**
  * Thin Kotlin RPC client talking to the exact same Rust backend (`multitool bridge serve`,
  * backed by `harness-desktop-bridge`, `harness-session`, `harness-backend-agy`, `harness-daemon`)
@@ -329,12 +619,23 @@ class RustBridgeClient(
     suspend fun chatPollEvents(afterSeq: Long): Result<RustChatPollResult> =
         call("chat_poll_events", JSONObject().put("after_seq", afterSeq), timeoutMs = 10_000L).map { data ->
             val arr = data.optJSONArray("events") ?: JSONArray()
+            var maxSeq = afterSeq
             val list = buildList {
                 for (i in 0 until arr.length()) {
-                    arr.optJSONObject(i)?.let { add(it) }
+                    val item = arr.optJSONObject(i) ?: continue
+                    val itemSeq = item.optLong("seq", 0L)
+                    if (itemSeq > maxSeq) maxSeq = itemSeq
+                    // `desktop-bridge` wraps every item as `{ "seq": N, "event": { "kind": ... } }`
+                    val inner = item.optJSONObject("event") ?: item
+                    add(inner)
                 }
             }
-            val latest = data.optLong("latest_seq", afterSeq).coerceAtLeast(afterSeq)
+            val serverSeq = when {
+                data.has("last_seq") -> data.optLong("last_seq", afterSeq)
+                data.has("latest_seq") -> data.optLong("latest_seq", afterSeq)
+                else -> afterSeq
+            }
+            val latest = maxOf(afterSeq, maxSeq, serverSeq)
             RustChatPollResult(latestSeq = latest, events = list)
         }
 
@@ -404,24 +705,80 @@ class RustBridgeClient(
             buildList {
                 for (i in 0 until arr.length()) {
                     val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id", "").ifBlank { "m-$i" }
                     val role = o.optString("role", o.optString("kind", "assistant"))
-                    val content = o.optString("text", o.optString("content", ""))
+                    val content = o.optString("content", o.optString("text", ""))
                     val thinking = o.optString("thinking", "")
-                    val toolName = o.optString("tool_name", o.optString("label", "")).ifBlank { null }
-                    val isError = o.optBoolean("is_error", false)
-                    if (content.isNotBlank() || thinking.isNotBlank() || toolName != null) {
+                    val label = o.optString("label", o.optString("tool_name", "")).ifBlank { null }
+                    val callId = o.optString("call_id", "").ifBlank { null }
+                    val input = o.optString("input", "").ifBlank { null }
+                    val output = o.optString("output", "").ifBlank { null }
+                    val status = o.optString("status", "done").ifBlank { "done" }
+                    val decidedBy = o.optString("decided_by", "").ifBlank { null }
+                    val point = o.optString("point", "").ifBlank { null }
+                    val outcome = o.optString("outcome", "").ifBlank { null }
+                    val kind = o.optString("kind", "").ifBlank { null }
+                    val mapTab = o.optString("map_tab", "").ifBlank { null }
+                    val mapId = if (o.has("map_id") && !o.isNull("map_id")) o.optLong("map_id", 0L).takeIf { it > 0L } else null
+                    val atMs = o.optLong("at_ms", System.currentTimeMillis()).takeIf { it > 0L } ?: System.currentTimeMillis()
+                    val isError = o.optBoolean("is_error", false) ||
+                        status == "error" || status == "denied" ||
+                        outcome == "blocked" || outcome == "failed" ||
+                        kind == "error"
+                    if (content.isNotBlank() || thinking.isNotBlank() || label != null || input != null || output != null) {
                         add(
                             UiChatMessage(
+                                id = id,
                                 role = role,
                                 content = content,
                                 thinking = thinking,
-                                toolName = toolName,
-                                isError = isError
+                                toolName = if (role == "tool") (label ?: "tool") else null,
+                                toolInput = input,
+                                toolCallId = callId,
+                                toolStatus = status,
+                                toolOutput = output,
+                                decidedBy = decidedBy,
+                                hookPoint = point,
+                                hookOutcome = outcome,
+                                inboundKind = if (role == "callback") (kind ?: "callback") else null,
+                                meta = label,
+                                mapTab = mapTab,
+                                mapId = mapId,
+                                rawPromptJson = if (role == "turn_prompt") o.toString(2) else null,
+                                isError = isError,
+                                timestampMs = atMs
                             )
                         )
                     }
                 }
             }
+        }
+
+    suspend fun projectMapPreview(mapId: Long): Result<MapPreviewData> =
+        call("project_map_preview", JSONObject().put("map_id", mapId), timeoutMs = 10_000L).map { data ->
+            val nodesArr = data.optJSONArray("nodes") ?: JSONArray()
+            val nodes = buildList {
+                for (i in 0 until nodesArr.length()) {
+                    val n = nodesArr.optJSONObject(i) ?: continue
+                    add(
+                        MapPreviewNode(
+                            id = n.optLong("id", i.toLong()),
+                            kind = n.optString("kind", "note"),
+                            text = n.optString("text", ""),
+                            state = n.optString("state", "open"),
+                            active = n.optBoolean("active", false)
+                        )
+                    )
+                }
+            }
+            MapPreviewData(
+                id = data.optLong("id", mapId),
+                kind = data.optString("kind", "flowchart"),
+                title = data.optString("title", "Map #$mapId"),
+                rootId = if (data.has("root") && !data.isNull("root")) data.optLong("root") else null,
+                state = data.optString("state", "open"),
+                nodes = nodes
+            )
         }
 
     suspend fun journalBrowse(

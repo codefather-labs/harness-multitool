@@ -17,13 +17,33 @@ enum class ToolApprovalPolicy {
 
 data class UiChatMessage(
     val id: String = UUID.randomUUID().toString(),
-    val role: String, // "user" | "assistant" | "tool" | "system"
+    val role: String, // "user" | "assistant" | "tool" | "hook" | "callback" | "turn_prompt" | "system"
     val content: String,
     val thinking: String = "",
     val toolName: String? = null,
     val toolInput: String? = null,
+    val toolCallId: String? = null,
+    val toolStatus: String = "done", // "running" | "done" | "error" | "denied"
+    val toolOutput: String? = null,
+    val decidedBy: String? = null,
+    val hookPoint: String? = null,
+    val hookOutcome: String? = null,
+    val inboundKind: String? = null,
+    val meta: String? = null,
+    val mapTab: String? = null, // "flowcharts" | "mindmaps"
+    val mapId: Long? = null,
+    val rawPromptJson: String? = null,
+    val usageSummary: String? = null,
     val isError: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
+)
+
+data class RustPendingAsk(
+    val tabId: Long,
+    val toolName: String,
+    val summary: String,
+    val isPlanOrProtocol: Boolean = toolName.contains("plan_exit", ignoreCase = true) ||
+        toolName.contains("protocol", ignoreCase = true)
 )
 
 data class PendingToolApproval(

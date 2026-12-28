@@ -21,6 +21,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -42,6 +43,7 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Security
+import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -71,7 +73,9 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.ultimatool.android.agent.MapPreviewData
 import dev.ultimatool.android.agent.PendingToolApproval
+import dev.ultimatool.android.agent.RustPendingAsk
 import dev.ultimatool.android.agent.UiChatMessage
 import dev.ultimatool.android.harness.HarnessPipelineMode
 import dev.ultimatool.android.voice.VoiceInputState
@@ -92,21 +96,35 @@ fun ChatScreen(
     remoteClosedHostName: String? = null,
     onOpenRemoteSession: (() -> Unit)? = null,
     pendingApproval: PendingToolApproval?,
+    pendingAsk: RustPendingAsk? = null,
+    activePlan: MapPreviewData? = null,
+    mapPreviews: Map<Long, MapPreviewData> = emptyMap(),
     voiceState: VoiceInputState,
     onDraftChange: (String) -> Unit,
     onOpenDrawer: () -> Unit,
     onToggleTheme: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenWorkspace: () -> Unit = {},
+    onDismissActivePlan: () -> Unit = {},
     onSendText: (String) -> Unit,
+    onStopRun: (() -> Unit)? = null,
     onResolveApproval: (Boolean) -> Unit,
+    onAnswerAsk: ((String) -> Unit)? = null,
     onVoiceHoldStart: () -> Unit,
     onVoiceHoldRelease: () -> Unit
 ) {
     val listState = rememberLazyListState()
+    val clipboard = LocalClipboardManager.current
+    var rawMode by remember { mutableStateOf(false) }
+    var selectedMsgIds by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.lastIndex)
+    val visibleMessages = remember(messages, rawMode) {
+        if (rawMode) messages else messages.filter { it.role != "turn_prompt" }
+    }
+
+    LaunchedEffect(visibleMessages.size) {
+        if (visibleMessages.isNotEmpty()) {
+            listState.animateScrollToItem(visibleMessages.lastIndex)
         }
     }
 
@@ -157,13 +175,44 @@ fun ChatScreen(
                     )
                 }
             }
-            IconButton(onClick = onToggleTheme, modifier = Modifier.size(36.dp)) {
-                Icon(
-                    if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                    contentDescription = "Toggle Theme",
-                    modifier = Modifier.size(19.dp)
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(
+                    text = "RAW",
+                    fontSize = 10.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    color = if (rawMode) Color(0xFFF59E0B) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(
+                            if (rawMode) Color(0xFFF59E0B).copy(alpha = 0.16f)
+                            else MaterialTheme.colorScheme.surfaceVariant
+                        )
+                        .border(
+                            0.8.dp,
+                            if (rawMode) Color(0xFFF59E0B) else MaterialTheme.colorScheme.outline,
+                            RoundedCornerShape(6.dp)
+                        )
+                        .clickable { rawMode = !rawMode }
+                        .padding(horizontal = 7.dp, vertical = 4.dp)
                 )
+                IconButton(onClick = onToggleTheme, modifier = Modifier.size(36.dp)) {
+                    Icon(
+                        if (darkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                        contentDescription = "Toggle Theme",
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
             }
+        }
+
+        // Pinned Plan / Debug Pipeline Bar (port of PinnedPlanBar.tsx)
+        if (activePlan != null) {
+            DesktopPinnedPlanBar(
+                plan = activePlan,
+                onOpenFullCanvas = onOpenWorkspace,
+                onDismiss = onDismissActivePlan
+            )
         }
 
         // Engineering Chat Stream
@@ -209,14 +258,40 @@ fun ChatScreen(
                     }
                 }
             }
-            items(messages, key = { it.id }) { msg ->
+            items(visibleMessages, key = { it.id }) { msg ->
+                val isSelected = msg.id in selectedMsgIds
                 when (msg.role) {
                     "user" -> UserPromptCard(msg)
-                    "tool" -> ToolCallCardV2(msg)
+                    "tool" -> DesktopToolCallCard(
+                        msg = msg,
+                        mapPreview = msg.mapId?.let { mapPreviews[it] },
+                        onCopyText = { txt -> clipboard.setText(AnnotatedString(txt)) },
+                        onOpenWorkspace = onOpenWorkspace
+                    )
+                    "hook" -> DesktopHookCard(msg)
+                    "callback" -> DesktopCallbackCard(msg)
+                    "turn_prompt" -> DesktopTurnPromptCard(
+                        msg = msg,
+                        onCopy = { txt -> clipboard.setText(AnnotatedString(txt)) }
+                    )
                     "system" -> StripedEventRow(msg)
-                    else -> AssistantStreamItem(msg)
+                    else -> AssistantStreamItem(
+                        msg = msg,
+                        liveThinking = running && msg.id == visibleMessages.lastOrNull()?.id && msg.content.isBlank(),
+                        selected = isSelected,
+                        onCopy = { txt -> clipboard.setText(AnnotatedString(txt)) },
+                        onExportMd = { txt -> clipboard.setText(AnnotatedString(txt)) },
+                        onToggleSelect = {
+                            selectedMsgIds = if (isSelected) selectedMsgIds - msg.id else selectedMsgIds + msg.id
+                        }
+                    )
                 }
             }
+        }
+
+        // Desktop-parity Pending Ask Card (Plan/Protocol Approval or Tool Permission)
+        if (pendingAsk != null && onAnswerAsk != null) {
+            DesktopPendingAskCard(ask = pendingAsk, onAnswer = onAnswerAsk)
         }
 
         // Closed remote conversation banner with green/red indicator & "Open on <PC>" button (CON-254)
@@ -346,6 +421,26 @@ fun ChatScreen(
 
         val inputLocked = !provisioningStatus.isNullOrBlank()
 
+        // Slash command autocomplete popup when typing `/` (port of ChatComposer.tsx)
+        if (!inputLocked && draftText.startsWith("/") && !draftText.contains(" ")) {
+            SlashCommandPopup(
+                query = draftText,
+                onSelect = { item ->
+                    when (item.cmd) {
+                        "/settings" -> {
+                            onDraftChange("")
+                            onOpenSettings()
+                        }
+                        "/workspace" -> {
+                            onDraftChange("")
+                            onOpenWorkspace()
+                        }
+                        else -> onDraftChange("${item.cmd} ")
+                    }
+                }
+            )
+        }
+
         // Adapter / Linux setup spinner banner ("бублик загрузки") locking chat input while installing
         if (inputLocked) {
             Row(
@@ -387,6 +482,7 @@ fun ChatScreen(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .imePadding()
                 .padding(horizontal = 12.dp, vertical = 8.dp)
                 .clip(RoundedCornerShape(16.dp))
                 .background(
@@ -454,7 +550,23 @@ fun ChatScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    if (!inputLocked && draftText.isNotBlank() && !voiceState.listening) {
+                    if (running && onStopRun != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(UltimatoolColors.RoseError)
+                                .clickable(onClick = onStopRun),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.Stop,
+                                contentDescription = "Stop",
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    } else if (!inputLocked && draftText.isNotBlank() && !voiceState.listening) {
                         Box(
                             modifier = Modifier
                                 .size(38.dp)
@@ -583,35 +695,29 @@ private fun UserPromptCard(msg: UiChatMessage) {
 }
 
 @Composable
-private fun AssistantStreamItem(msg: UiChatMessage) {
+private fun AssistantStreamItem(
+    msg: UiChatMessage,
+    liveThinking: Boolean = false,
+    selected: Boolean = false,
+    onCopy: (String) -> Unit = {},
+    onExportMd: (String) -> Unit = {},
+    onToggleSelect: () -> Unit = {}
+) {
     val clipboard = LocalClipboardManager.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 2.dp),
+            .then(
+                if (selected) Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .border(1.dp, UltimatoolColors.EmeraldOk.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+                    .padding(6.dp)
+                else Modifier.padding(horizontal = 2.dp)
+            ),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
         if (msg.thinking.isNotBlank()) {
-            var showThinking by remember { mutableStateOf(false) }
-            Text(
-                text = if (showThinking) "▾ Thought process" else "▸ Thought process",
-                fontSize = 12.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.clickable { showThinking = !showThinking }
-            )
-            if (showThinking) {
-                Text(
-                    text = msg.thinking,
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(MaterialTheme.colorScheme.surface)
-                        .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
-                        .padding(10.dp)
-                )
-            }
+            DesktopThinkingBlock(thinking = msg.thinking, live = liveThinking)
         }
 
         if (msg.content.contains("```")) {
@@ -671,6 +777,16 @@ private fun AssistantStreamItem(msg: UiChatMessage) {
                 fontSize = 14.sp,
                 lineHeight = 20.sp,
                 color = if (msg.isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
+            )
+        }
+        if (msg.content.isNotBlank()) {
+            DesktopMessageActionBar(
+                text = msg.content,
+                selected = selected,
+                usageSummary = msg.usageSummary,
+                onCopy = onCopy,
+                onExportMd = onExportMd,
+                onToggleSelect = onToggleSelect
             )
         }
     }

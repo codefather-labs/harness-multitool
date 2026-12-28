@@ -73,4 +73,106 @@ class RustBridgeClientTest {
         val protos = client.protocolsList().getOrThrow()
         assertEquals(listOf("plan-pipeline"), protos)
     }
+
+    @Test
+    fun unwrapsDesktopBridgeSeqEventEnvelopesAndReducesFullStream() = runTest {
+        val fakeLinux = object : LinuxCommandExecutor {
+            override suspend fun exec(command: String, timeoutMs: Long): LinuxExecResult {
+                val b64 = Regex("printf %s '([^']+)'").find(command)?.groupValues?.get(1).orEmpty()
+                val reqJson = String(java.util.Base64.getDecoder().decode(b64), Charsets.UTF_8)
+                val op = org.json.JSONObject(reqJson).optString("op")
+                val resp = when (op) {
+                    "chat_poll_events" -> """{
+                        "ok":true,
+                        "data":{
+                            "last_seq":14,
+                            "events":[
+                                {"seq":10,"event":{"kind":"turn_started","tab":2,"provider":"agy","model":"gemini-4-neon-medium"}},
+                                {"seq":11,"event":{"kind":"thinking","tab":2,"text":"Checking workspace..."}},
+                                {"seq":12,"event":{"kind":"tool_call","tab":2,"id":"call-1","name":"run_command","summary":"ls -la","input":"{\"cmd\":\"ls -la\"}","map_tab":"flowcharts","map_id":366}},
+                                {"seq":13,"event":{"kind":"tool_decision","tab":2,"id":"call-1","allowed":true,"by":"policy"}},
+                                {"seq":14,"event":{"kind":"tool_result","tab":2,"id":"call-1","is_error":false,"output":"total 42"}}
+                            ]
+                        }
+                    }"""
+                    "project_map_preview" -> """{
+                        "ok":true,
+                        "data":{
+                            "id":366,
+                            "kind":"flowchart",
+                            "title":"Plan #366",
+                            "root":2589,
+                            "state":"open",
+                            "nodes":[
+                                {"id":2590,"kind":"start","text":"Start","state":"done"},
+                                {"id":2591,"kind":"process","text":"Fix bridge","state":"open","active":true}
+                            ]
+                        }
+                    }"""
+                    "project_session_messages" -> """{
+                        "ok":true,
+                        "data":{
+                            "messages":[
+                                {"id":"u-1","role":"user","content":"привет"},
+                                {"id":"t-1","call_id":"call-1","role":"tool","label":"run_command","content":"ls -la","input":"{}","output":"ok","status":"done","decided_by":"policy","map_tab":"flowcharts","map_id":366},
+                                {"id":"h-1","role":"hook","label":"strict-tdd","point":"Stop","outcome":"reminder","content":"Run tests"},
+                                {"id":"cb-1","role":"callback","kind":"pipeline","label":"pipeline:plan","content":"Task 1"},
+                                {"id":"a-1","role":"assistant","content":"Привет! Всё работает.","thinking":"Thought briefly"}
+                            ]
+                        }
+                    }"""
+                    else -> """{"ok":true,"data":{}}"""
+                }
+                return LinuxExecResult("1", resp, "", 0)
+            }
+        }
+
+        val client = RustBridgeClient(fakeLinux)
+        val poll = client.chatPollEvents(9).getOrThrow()
+        assertEquals(14L, poll.latestSeq)
+        assertEquals(5, poll.events.size)
+        assertEquals("turn_started", poll.events[0].optString("kind"))
+
+        val reducer = RustChatEventProcessor(tabId = 2L)
+        for (ev in poll.events) {
+            assertTrue(reducer.apply(ev))
+        }
+        // Apply text + hook + inbound + turn_finished
+        reducer.apply(org.json.JSONObject("""{"kind":"hook","tab":2,"hook":"docs-mirror","point":"Stop","outcome":"reminder","text":"All synced"}"""))
+        reducer.apply(org.json.JSONObject("""{"kind":"inbound","tab":2,"inbound_kind":"monitor","label":"monitor:ci","text":"CI green"}"""))
+        reducer.apply(org.json.JSONObject("""{"kind":"text","tab":2,"text":"Привет! Всё работает."}"""))
+        reducer.apply(org.json.JSONObject("""{"kind":"turn_finished","tab":2,"usage":{"input_tokens":120,"output_tokens":45},"cost_micro_usd":1500}"""))
+
+        assertTrue(reducer.finished)
+        assertEquals(366L, reducer.activeMapId)
+        val msgs = reducer.messages()
+        val toolMsg = msgs.first { it.role == "tool" }
+        assertEquals("run_command", toolMsg.toolName)
+        assertEquals("done", toolMsg.toolStatus)
+        assertEquals("policy", toolMsg.decidedBy)
+        assertEquals("total 42", toolMsg.toolOutput)
+        assertEquals(366L, toolMsg.mapId)
+
+        val hookMsg = msgs.first { it.role == "hook" }
+        assertEquals("docs-mirror", hookMsg.meta)
+        assertEquals("Stop", hookMsg.hookPoint)
+
+        val cbMsg = msgs.first { it.role == "callback" }
+        assertEquals("monitor", cbMsg.inboundKind)
+        assertEquals("CI green", cbMsg.content)
+
+        val assistantMsg = msgs.last { it.role == "assistant" }
+        assertEquals("Привет! Всё работает.", assistantMsg.content)
+        assertEquals("120in / 45out tok · $0.0015", assistantMsg.usageSummary)
+
+        val preview = client.projectMapPreview(366L).getOrThrow()
+        assertEquals("flowchart", preview.kind)
+        assertEquals(2, preview.nodes.size)
+
+        val sessionMsgs = client.projectSessionMessages("s-1").getOrThrow()
+        assertEquals(5, sessionMsgs.size)
+        assertEquals("tool", sessionMsgs[1].role)
+        assertEquals("hook", sessionMsgs[2].role)
+        assertEquals("callback", sessionMsgs[3].role)
+    }
 }
