@@ -81,22 +81,24 @@ class WorkspaceSyncManager(
     )
 
     /**
-     * Streams `~/.local/bin` (including `agy`, `multitool`) and `~/.local/share/harness-multitool`
+     * Streams `~/.local/bin`, `~/.local/lib` (global npm provider CLIs: claude, codex, opencode, gemini),
+     * `~/.local/share/antigravity-cli`, `~/.local/share/opencode`, and `~/.local/share/harness-multitool`
      * directly over Android loopback HTTP (`/persist/home-bins.tar.gz`) with zero base64 or JS heap limits.
      */
     suspend fun saveHomeBinaries(): Boolean {
         val baseUrl = persistBaseUrlProvider() ?: return false
         val url = "$baseUrl/persist/home-bins.tar.gz"
         val cmd = """
-            if [ -d "${'$'}HOME/.local/bin" ] || [ -d "${'$'}HOME/.local/share/harness-multitool" ]; then
+            if [ -d "${'$'}HOME/.local/bin" ] || [ -d "${'$'}HOME/.local/lib" ] || [ -d "${'$'}HOME/.local/share/harness-multitool" ]; then
               tar -czf - \
                 --exclude='*.log' \
+                --exclude='*/.cache/*' \
                 -C "${'$'}HOME" \
-                ${'$'}(for d in .local/bin .local/share/harness-multitool .local/share/antigravity-cli; do [ -e "${'$'}HOME/${'$'}d" ] && printf '%s ' "${'$'}d"; done) \
+                ${'$'}(for d in .local/bin .local/lib .local/share/harness-multitool .local/share/antigravity-cli .local/share/opencode; do [ -e "${'$'}HOME/${'$'}d" ] && printf '%s ' "${'$'}d"; done) \
                 2>/dev/null | curl -fsS -X PUT -H 'Expect:' --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null
             fi
         """.trimIndent().replace("\n", " ")
-        return linux.exec(cmd, timeoutMs = 60_000L).isSuccess
+        return linux.exec(cmd, timeoutMs = 120_000L).isSuccess
     }
 
     suspend fun restoreHomeBinaries(): Boolean {
@@ -104,8 +106,8 @@ class WorkspaceSyncManager(
         val target = File(persistDir, "home-bins.tar.gz")
         if (!target.isFile || target.length() == 0L) return false
         val url = "$baseUrl/persist/home-bins.tar.gz"
-        val cmd = "mkdir -p \"\$HOME/.local/bin\" && curl -fsS ${LinuxToolExecutor.shellQuote(url)} | tar -xzf - -C \"\$HOME\" 2>/dev/null || true"
-        return linux.exec(cmd, timeoutMs = 60_000L).isSuccess
+        val cmd = "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/.local/lib\" && curl -fsS ${LinuxToolExecutor.shellQuote(url)} | tar -xzf - -C \"\$HOME\" 2>/dev/null || true"
+        return linux.exec(cmd, timeoutMs = 120_000L).isSuccess
     }
 
     private suspend fun saveViaHttpOrBase64(

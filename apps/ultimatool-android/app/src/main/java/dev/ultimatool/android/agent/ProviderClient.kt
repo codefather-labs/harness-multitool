@@ -47,8 +47,8 @@ enum class ProviderKind(
         defaultModel = "claude-sonnet-4-5",
         isLinuxDelegate = true,
         cliBinary = "claude",
-        installCommand = "npm i -g @anthropic-ai/claude-code",
-        loginCommand = "claude login"
+        installCommand = "export NPM_CONFIG_PREFIX=\"\$HOME/.local\" PATH=\"\$HOME/.local/bin:\$PATH\" && npm i -g --no-audit --no-fund @anthropic-ai/claude-code",
+        loginCommand = "export PATH=\"\$HOME/.local/bin:\$PATH\" && claude login"
     ),
     CODEX(
         id = "codex",
@@ -57,8 +57,8 @@ enum class ProviderKind(
         defaultModel = "o4-mini",
         isLinuxDelegate = true,
         cliBinary = "codex",
-        installCommand = "npm i -g @openai/codex",
-        loginCommand = "codex login"
+        installCommand = "export NPM_CONFIG_PREFIX=\"\$HOME/.local\" PATH=\"\$HOME/.local/bin:\$PATH\" && npm i -g --no-audit --no-fund @openai/codex",
+        loginCommand = "export PATH=\"\$HOME/.local/bin:\$PATH\" && codex login"
     ),
     OPENCODE(
         id = "opencode",
@@ -67,8 +67,8 @@ enum class ProviderKind(
         defaultModel = "default",
         isLinuxDelegate = true,
         cliBinary = "opencode",
-        installCommand = "npm i -g opencode-ai",
-        loginCommand = "opencode auth login"
+        installCommand = "export NPM_CONFIG_PREFIX=\"\$HOME/.local\" PATH=\"\$HOME/.local/bin:\$PATH\" && npm i -g --no-audit --no-fund opencode-ai",
+        loginCommand = "export PATH=\"\$HOME/.local/bin:\$PATH\" && opencode auth login"
     ),
     GEMINI_CLI(
         id = "gemini-cli",
@@ -77,8 +77,8 @@ enum class ProviderKind(
         defaultModel = "gemini-2.5-pro",
         isLinuxDelegate = true,
         cliBinary = "gemini",
-        installCommand = "npm i -g @google/gemini-cli",
-        loginCommand = "gemini"
+        installCommand = "export NPM_CONFIG_PREFIX=\"\$HOME/.local\" PATH=\"\$HOME/.local/bin:\$PATH\" && npm i -g --no-audit --no-fund @google/gemini-cli",
+        loginCommand = "export PATH=\"\$HOME/.local/bin:\$PATH\" && gemini"
     );
 
     companion object {

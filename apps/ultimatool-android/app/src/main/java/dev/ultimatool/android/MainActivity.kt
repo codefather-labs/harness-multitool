@@ -232,6 +232,7 @@ class MainActivity : ComponentActivity() {
                                 bootRustBackendInDebian()
                             }
                             provisionBasePackages(updated.distroId)
+                            provisionProviderClis(updated.distroId)
                             refreshAdapterAuthStatus(settingsStore.settings.value.providerKind)
                         }
                     }
@@ -1023,14 +1024,48 @@ class MainActivity : ComponentActivity() {
             }
             linuxBridge.exec(installCmd, timeoutMs = 180_000L)
         }
-        // Ensure ~/.local/bin (agy, multitool, user CLIs) and ~/workspace exist and are in PATH
+        // Ensure ~/.local/bin (agy, claude, codex, opencode, gemini, multitool), ~/.local/lib (npm prefix) and ~/workspace exist and are in PATH
         linuxBridge.exec(
-            "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/workspace\" && " +
-                "grep -q '\\.local/bin' \"\$HOME/.bashrc\" 2>/dev/null || " +
-                "printf '%s\\n' 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> \"\$HOME/.bashrc\"",
+            "mkdir -p \"\$HOME/.local/bin\" \"\$HOME/.local/lib\" \"\$HOME/workspace\" && " +
+                "(grep -q '\\.local/bin' \"\$HOME/.bashrc\" 2>/dev/null || " +
+                "printf '%s\\n' 'export PATH=\"\$HOME/.local/bin:\$PATH\"' >> \"\$HOME/.bashrc\") && " +
+                "(grep -q 'NPM_CONFIG_PREFIX' \"\$HOME/.bashrc\" 2>/dev/null || " +
+                "printf '%s\\n' 'export NPM_CONFIG_PREFIX=\"\$HOME/.local\"' >> \"\$HOME/.bashrc\")",
             timeoutMs = 10_000L
         )
         downloadNoticeFlow.value = null
+    }
+
+    private suspend fun provisionProviderClis(distroId: String) {
+        if (distroId != "debian") return
+        val providers = ProviderKind.LINUX_DELEGATES.filter { !it.cliBinary.isNullOrBlank() && !it.installCommand.isNullOrBlank() }
+        var installedAny = false
+        for (provider in providers) {
+            val bin = provider.cliBinary ?: continue
+            val installCmd = provider.installCommand ?: continue
+            val exists = linuxBridge.exec(
+                "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v $bin >/dev/null 2>&1",
+                timeoutMs = 6_000L
+            ).isSuccess
+            if (exists) continue
+            downloadNoticeFlow.value = "Installing ${provider.label}…"
+            linuxBridge.exec(
+                "export PATH=\"\$HOME/.local/bin:\$PATH\" NPM_CONFIG_PREFIX=\"\$HOME/.local\"; $installCmd >/dev/null 2>&1 || true",
+                timeoutMs = 240_000L
+            )
+            val nowExists = linuxBridge.exec(
+                "export PATH=\"\$HOME/.local/bin:\$PATH\"; command -v $bin >/dev/null 2>&1",
+                timeoutMs = 6_000L
+            ).isSuccess
+            if (nowExists) {
+                installedAny = true
+                workspaceSync.saveHomeBinaries()
+            }
+        }
+        downloadNoticeFlow.value = null
+        if (installedAny) {
+            refreshRustBackendState()
+        }
     }
 
     private fun runCommandInTerminalEnsuringDistro(cmd: String) {
