@@ -29,7 +29,7 @@ data class AppSettings(
     val zeroTrustOnDanger: ZeroTrustOnDanger = ZeroTrustOnDanger.ESCALATE,
     val reviewerModel: String = "",
     // CORE: Memory & Router
-    val autoCompactTokenLimit: Int = 32_000,
+    val autoCompactTokenLimit: Int = 0, // 0 = Auto (model's native context window)
     val autoSyncWorkspace: Boolean = true,
     val routerRuleSummary: String = "default -> active provider",
     // INTERFACE: Frontend, Callbacks, Telegram, Voice, Mobile QR
@@ -104,7 +104,7 @@ class SettingsStore(
                 zeroTrustMode = ZeroTrustMode.fromId(obj.optString("zeroTrustMode", "human")),
                 zeroTrustOnDanger = ZeroTrustOnDanger.fromId(obj.optString("zeroTrustOnDanger", "escalate")),
                 reviewerModel = obj.optString("reviewerModel", ""),
-                autoCompactTokenLimit = obj.optInt("autoCompactTokenLimit", 32_000),
+                autoCompactTokenLimit = obj.optInt("autoCompactTokenLimit", 0),
                 autoSyncWorkspace = obj.optBoolean("autoSyncWorkspace", true),
                 routerRuleSummary = obj.optString("routerRuleSummary", defaults.routerRuleSummary),
                 darkTheme = obj.optBoolean("darkTheme", true),

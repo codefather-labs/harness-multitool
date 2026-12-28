@@ -93,7 +93,7 @@ class WorkspaceSyncManager(
                 --exclude='*.log' \
                 -C "${'$'}HOME" \
                 ${'$'}(for d in .local/bin .local/share/harness-multitool .local/share/antigravity-cli; do [ -e "${'$'}HOME/${'$'}d" ] && printf '%s ' "${'$'}d"; done) \
-                2>/dev/null | curl -fsS -X PUT --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null
+                2>/dev/null | curl -fsS -X PUT -H 'Expect:' --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null
             fi
         """.trimIndent().replace("\n", " ")
         return linux.exec(cmd, timeoutMs = 60_000L).isSuccess
@@ -117,7 +117,7 @@ class WorkspaceSyncManager(
         val baseUrl = persistBaseUrlProvider()
         if (!baseUrl.isNullOrBlank()) {
             val url = "$baseUrl/persist/$archiveName"
-            val httpCmd = "($tarCommand) | curl -fsS -X PUT --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null"
+            val httpCmd = "($tarCommand) | curl -fsS -X PUT -H 'Expect:' --data-binary @- ${LinuxToolExecutor.shellQuote(url)} >/dev/null"
             if (linux.exec(httpCmd, timeoutMs = timeoutMs).isSuccess) {
                 return true
             }

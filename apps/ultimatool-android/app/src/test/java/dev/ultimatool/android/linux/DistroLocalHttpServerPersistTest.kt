@@ -35,6 +35,25 @@ class DistroLocalHttpServerPersistTest {
             getConn.disconnect()
 
             assertArrayEquals(payload, downloaded)
+
+            // Also verify chunked streaming PUT (used by `tar | curl -X PUT --data-binary @-`)
+            val chunkedPayload = "chunked-tar-stream-abcde-1234567890".toByteArray(Charsets.UTF_8)
+            val chunkConn = (URL(server.persistUrl("home-bins.tar.gz")).openConnection() as HttpURLConnection).apply {
+                requestMethod = "PUT"
+                doOutput = true
+                setChunkedStreamingMode(8)
+            }
+            chunkConn.outputStream.use { it.write(chunkedPayload) }
+            assertEquals(200, chunkConn.responseCode)
+            chunkConn.disconnect()
+
+            val getChunk = (URL(server.persistUrl("home-bins.tar.gz")).openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+            }
+            assertEquals(200, getChunk.responseCode)
+            val downloadedChunked = getChunk.inputStream.use { it.readBytes() }
+            getChunk.disconnect()
+            assertArrayEquals(chunkedPayload, downloadedChunked)
         } finally {
             server.stop()
         }

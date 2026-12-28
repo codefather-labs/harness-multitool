@@ -2,7 +2,7 @@ package dev.ultimatool.android.linux
 
 enum class ExtraKey(val label: String, val sequence: String? = null, val isModifier: Boolean = false) {
     // Row 1: core editing & control
-    ENTER("↵", "\r"),
+    ENTER("ENTER", "\r"),
     BACKSPACE("⌫", "\u007F"),
     SPACE("SPC", " "),
     CTRL_C("^C", "\u0003"),

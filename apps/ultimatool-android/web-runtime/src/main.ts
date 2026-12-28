@@ -30,12 +30,18 @@ function createRealSdk(): UnkernelSdk {
 }
 
 export async function mountTerminalApp(container: HTMLElement): Promise<UnkernelController> {
+  const host = typeof window !== "undefined" ? (window.UltimatoolAndroid ?? window.LinuxBoxAndroid) : undefined;
   const term = new Terminal({
     cursorBlink: true,
     cursorStyle: "block",
     fontFamily: "ui-monospace, 'JetBrains Mono', Menlo, Consolas, monospace",
     fontSize: 13,
     lineHeight: 1.25,
+    linkHandler: {
+      activate(_ev, uri) {
+        host?.onTerminalUrl?.(uri);
+      }
+    },
     theme: {
       background: "#0b0d12",
       foreground: "#e2e8f0",
@@ -63,7 +69,6 @@ export async function mountTerminalApp(container: HTMLElement): Promise<Unkernel
   term.open(container);
   fitAddon.fit();
 
-  const host = typeof window !== "undefined" ? (window.UltimatoolAndroid ?? window.LinuxBoxAndroid) : undefined;
   const decoder = new TextDecoder();
   let recentOutput = "";
   let toolkitNotified = false;

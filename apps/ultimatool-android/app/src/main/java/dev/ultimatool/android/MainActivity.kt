@@ -324,6 +324,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
             webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    if (uri.host == "appassets.androidplatform.net") return false
+                    openExternalUrl(uri.toString())
+                    return true
+                }
+
                 override fun shouldInterceptRequest(
                     view: WebView?,
                     request: WebResourceRequest?
@@ -1266,15 +1276,23 @@ class MainActivity : ComponentActivity() {
             val probed = runCatching { delegateClient.probeAdapterAuth(kind) }
                 .getOrElse { AdapterAuthStatus(providerId = kind.id, installed = false, signedIn = false) }
             adapterAuthFlow.value = probed
+            if ((probed.installed || probed.signedIn) && settingsStore.settings.value.autoSyncWorkspace) {
+                runCatching { workspaceSync.saveWorkspace() }
+            }
         }
     }
 
     private fun startAutoWorkspaceSaveLoop() {
         lifecycleScope.launch(Dispatchers.IO) {
+            var tick = 0
             while (isActive) {
-                delay(45_000)
+                delay(10_000)
                 if (linuxStateFlow.value.status == "running" && settingsStore.settings.value.autoSyncWorkspace) {
-                    runCatching { workspaceSync.saveWorkspace() }
+                    runCatching { workspaceSync.saveAuthConfigs() }
+                    tick++
+                    if (tick % 2 == 0) {
+                        runCatching { workspaceSync.saveWorkspace() }
+                    }
                 }
             }
         }

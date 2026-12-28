@@ -554,7 +554,14 @@ private fun MemoryTab(
             modifier = Modifier.horizontalScroll(rememberScrollState()),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
-            listOf(16_000 to "16k", 32_000 to "32k", 64_000 to "64k", 128_000 to "128k").forEach { (limit, label) ->
+            listOf(
+                0 to "Auto",
+                64_000 to "64k",
+                128_000 to "128k",
+                256_000 to "256k",
+                512_000 to "512k",
+                1_000_000 to "1M"
+            ).forEach { (limit, label) ->
                 FilterChip(
                     selected = settings.autoCompactTokenLimit == limit,
                     onClick = { onUpdate { it.copy(autoCompactTokenLimit = limit) } },

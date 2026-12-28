@@ -266,7 +266,7 @@ fun TerminalExtraKeysBar(
             .padding(vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(4.dp)
     ) {
-        // Row 1: INPUT/PASTE dialog trigger + Enter, Backspace, Space, ^C, ^D, ESC, TAB
+        // Row 1: PASTE (direct clipboard paste) + ENTER, Backspace, Space, ^C, ^D, ESC, TAB + INPUT modal
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -275,7 +275,7 @@ fun TerminalExtraKeysBar(
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             Text(
-                text = "PASTE / INPUT",
+                text = "PASTE",
                 fontSize = 11.5.sp,
                 fontFamily = FontFamily.Monospace,
                 fontWeight = FontWeight.SemiBold,
@@ -284,8 +284,13 @@ fun TerminalExtraKeysBar(
                     .clip(RoundedCornerShape(6.dp))
                     .background(MaterialTheme.colorScheme.primary)
                     .clickable {
-                        inputDraft = readClipboard()
-                        showInputDialog = true
+                        val clip = readClipboard()
+                        if (clip.isNotEmpty()) {
+                            onSendSequence(clip)
+                        } else {
+                            inputDraft = ""
+                            showInputDialog = true
+                        }
                     }
                     .padding(horizontal = 10.dp, vertical = 6.dp)
             )
@@ -296,6 +301,22 @@ fun TerminalExtraKeysBar(
                     onClick = { handleKeyClick(key) }
                 )
             }
+            Text(
+                text = "INPUT",
+                fontSize = 11.5.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Medium,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+                    .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(6.dp))
+                    .clickable {
+                        inputDraft = readClipboard()
+                        showInputDialog = true
+                    }
+                    .padding(horizontal = 10.dp, vertical = 6.dp)
+            )
         }
 
         // Row 2: Arrows, Home/End, CTRL/ALT, and shell symbols

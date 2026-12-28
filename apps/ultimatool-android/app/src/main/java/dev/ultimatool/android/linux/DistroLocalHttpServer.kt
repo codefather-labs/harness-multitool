@@ -204,6 +204,10 @@ class DistroLocalHttpServer(
         val target = File(persistDir, safeName)
         when (method.uppercase()) {
             "PUT", "POST" -> {
+                if (headers["expect"]?.contains("100-continue", ignoreCase = true) == true) {
+                    out.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
+                    out.flush()
+                }
                 val contentLength = headers["content-length"]?.toLongOrNull() ?: -1L
                 val isChunked = headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true
                 val tmp = File(persistDir, "$safeName.tmp")
