@@ -112,7 +112,6 @@ fun SettingsScreen(
     rustHooks: List<RustHookItem> = emptyList(),
     rustProtocols: List<RustProtocolItem> = emptyList(),
     onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit = { _, _, _ -> },
-    onBindProtocol: (name: String) -> Unit = {},
     onRefreshAdapterAuth: () -> Unit,
     onOpenDrawer: () -> Unit,
     onOpenDaemonsHub: () -> Unit,
@@ -250,8 +249,7 @@ fun SettingsScreen(
                 SettingsTab.PROTOCOLS -> ProtocolsTab(
                     rustHooks = rustHooks,
                     rustProtocols = rustProtocols,
-                    onToggleRustHook = onToggleRustHook,
-                    onBindProtocol = onBindProtocol
+                    onToggleRustHook = onToggleRustHook
                 )
                 SettingsTab.JOURNAL -> JournalSettingsTab(settings, onUpdate)
                 SettingsTab.CHATS -> ChatsSettingsTab(settings, onUpdate)
@@ -950,8 +948,7 @@ private fun BehaviourTab(
 private fun ProtocolsTab(
     rustHooks: List<RustHookItem>,
     rustProtocols: List<RustProtocolItem>,
-    onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit,
-    onBindProtocol: (name: String) -> Unit
+    onToggleRustHook: (name: String, scope: String, enabled: Boolean) -> Unit
 ) {
     SettingsCard(title = "PROTOCOL HOOKS (${rustHooks.size})") {
         Text(
@@ -961,7 +958,7 @@ private fun ProtocolsTab(
         )
         if (rustHooks.isEmpty()) {
             Text(
-                "No protocol hooks attached yet. Bind a protocol below or propose one in chat with /protocol <name>.",
+                "No protocol hooks attached yet. Ask the agent in chat to apply a protocol or use /protocol <name>.",
                 fontSize = 12.sp,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -1041,9 +1038,7 @@ private fun ProtocolsTab(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(end = 8.dp),
+                        modifier = Modifier.fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         Row(
@@ -1076,12 +1071,6 @@ private fun ProtocolsTab(
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                    }
-                    OutlinedButton(
-                        onClick = { onBindProtocol(p.name) },
-                        shape = RoundedCornerShape(8.dp)
-                    ) {
-                        Text("Bind", fontSize = 11.5.sp)
                     }
                 }
             }

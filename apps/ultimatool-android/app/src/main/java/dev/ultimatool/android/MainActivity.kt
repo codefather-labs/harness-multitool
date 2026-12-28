@@ -801,10 +801,6 @@ class MainActivity : ComponentActivity() {
                                                 rustBridge.hooksList().onSuccess { rustHooksFlow.value = it }
                                             }
                                         },
-                                        onBindProtocol = { protoName ->
-                                            activeTab = AppTab.CHATS
-                                            handleSendMessage("/protocol $protoName")
-                                        },
                                         onRefreshAdapterAuth = {
                                             lifecycleScope.launch(Dispatchers.IO) {
                                                 if (rustStatus.isReady) {
