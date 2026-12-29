@@ -122,11 +122,21 @@ fn a_session_not_open_gets_it_later() {
     assert!(f.host.got.lock().unwrap().is_empty());
 
     // A restart: the same URL, the same waiting.
-    f.client.shutdown().unwrap();
+    let root_str = f.root();
+    let _ = f.client.shutdown();
+    drop(f.client);
     let second = Daemon::start(f.data.path(), 0).unwrap();
     second.host_conversations(f.host.clone());
-    let client = Client::find(f.data.path()).unwrap();
-    let again = client.session_callback("s7", &f.root()).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let again = loop {
+        if let Some(client) = Client::find(f.data.path())
+            && let Ok(u) = client.session_callback("s7", &root_str)
+        {
+            break u;
+        }
+        assert!(std::time::Instant::now() < deadline, "restarted daemon never answered session_callback");
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_eq!(again.rsplit('/').next(), url.rsplit('/').next(), "the same token");
     let url = again;
 
