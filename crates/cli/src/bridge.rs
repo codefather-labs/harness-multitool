@@ -356,6 +356,7 @@ fn handle_connection(
     stream.write_all(header.as_bytes())?;
     stream.write_all(&body_bytes)?;
     stream.flush()?;
+    let _ = stream.shutdown(std::net::Shutdown::Write);
     Ok(())
 }
 
@@ -372,11 +373,30 @@ mod tests {
         );
         s.write_all(req.as_bytes()).unwrap();
         s.flush().unwrap();
-        let mut resp = String::new();
-        s.read_to_string(&mut resp).unwrap();
-        let (head, body_part) = resp.split_once("\r\n\r\n").expect("http framing");
-        let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
-        let json: Value = serde_json::from_str(body_part).expect("json body");
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut reader = BufReader::new(s);
+        let mut status_line = String::new();
+        reader.read_line(&mut status_line).expect("http status line");
+        let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let mut content_length: usize = 0;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("http header line");
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+                && let Ok(len) = v.trim().parse::<usize>()
+            {
+                content_length = len;
+            }
+        }
+        let mut body_buf = vec![0u8; content_length];
+        if content_length > 0 {
+            reader.read_exact(&mut body_buf).expect("http body");
+        }
+        let json: Value = serde_json::from_slice(&body_buf).expect("json body");
         (status, json)
     }
 

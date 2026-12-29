@@ -870,10 +870,10 @@ fn the_harness_is_run_from_telegram() {
     assert_eq!(buttons, ["o:0", "o:1"], "the open one first, as the one open most lately");
     // The closed one: a window in its own root, resuming it.
     fake.lock().unwrap().updates.push(tap(3, 42, -100, "o:1"));
-    // With no desktop on Linux (a CI runner), or on macOS, no window can open, and the chat is told
-    // why; on Windows CON-228 opens a new console window (journal#1578, journal#2490).
-    let desktop = cfg!(windows) || (cfg!(target_os = "linux") && harness_daemon::terminal::graphical_session());
-    let why = if cfg!(target_os = "linux") { "no graphical session is open" } else { "works on Linux and Windows only" };
+    // With no desktop on Linux (a CI runner), no window can open, and the chat is told why; on
+    // Windows (CON-228, journal#1578, journal#2490) and macOS a new terminal window opens.
+    let desktop = cfg!(windows) || cfg!(target_os = "macos") || (cfg!(target_os = "linux") && harness_daemon::terminal::graphical_session());
+    let why = if cfg!(target_os = "linux") { "no graphical session is open" } else { "works on Linux, Windows, and macOS" };
     if desktop {
         until("the window was asked for", || std::fs::read_to_string(&record).is_ok_and(|t| t.contains("--resume")));
         let asked = std::fs::read_to_string(&record).unwrap();

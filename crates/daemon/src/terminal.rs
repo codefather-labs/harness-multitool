@@ -91,7 +91,17 @@ pub fn open(configured: Option<&str>, root: &str, args: &[&str]) -> Result<Strin
     command.extend(args.iter().map(|a| a.to_string()));
     #[cfg(target_os = "macos")]
     {
-        let _ = configured;
+        if let Some(words) = configured.map(|s| s.split_whitespace().map(str::to_string).collect::<Vec<_>>()).filter(|w| !w.is_empty()) {
+            let mut line = words;
+            line.extend(command);
+            let mut spawn = std::process::Command::new(&line[0]);
+            spawn.args(&line[1..]).current_dir(root).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+            let mut child = spawn.spawn().map_err(|e| format!("{}: {e}", line[0]))?;
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            return Ok(line[0].clone());
+        }
         let quoted: Vec<String> = command.iter().map(|a| format!("'{}'", a.replace('\'', "'\\''"))).collect();
         let script = format!("tell application \"Terminal\" to do script \"{}\"", quoted.join(" ").replace('\\', "\\\\").replace('"', "\\\""));
         let mut spawn = std::process::Command::new("osascript");
