@@ -879,7 +879,11 @@ fn the_harness_is_run_from_telegram() {
         let asked = std::fs::read_to_string(&record).unwrap();
         let lines: Vec<&str> = asked.lines().collect();
         assert!(lines.ends_with(&["--dir", root2.as_str(), "--resume", "s2"]), "{asked}");
-        assert_eq!(lines[0], root2, "started in the conversation's own folder");
+        assert_eq!(
+            std::fs::canonicalize(lines[0]).unwrap(),
+            std::fs::canonicalize(&root2).unwrap(),
+            "started in the conversation's own folder"
+        );
         until("told", || said(&fake).iter().any(|t| t.contains("Opening beta in a new window")));
     } else {
         until("told there is no desktop", || said(&fake).iter().any(|t| t.contains("Could not open beta:") && t.contains(why)));
