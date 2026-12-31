@@ -256,6 +256,10 @@ fn local(at_ms: u64) -> String {
 pub(crate) struct Channel {
     config: Config,
     agent: ureq::Agent,
+    /// Dedicated HTTP client for file downloads & uploads: longer global timeout (10 min) so
+    /// 10-20 MB Telegram videos or multi-hundred-MB local/Hub proxy transfers never hit the 35 s
+    /// `getUpdates` poll timeout.
+    transfer_agent: ureq::Agent,
     kept: Kept,
     reply_to: Option<Key>,
     delivered: u64,
@@ -335,9 +339,18 @@ impl Channel {
             .timeout_global(Some(timeout))
             .build()
             .into();
+        let transfer_agent: ureq::Agent = ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .ip_family(ureq::config::IpFamily::Ipv4Only)
+            .timeout_connect(Some(Duration::from_secs(15)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build()
+            .into();
         Channel {
             config,
             agent,
+            transfer_agent,
             kept: Kept::default(),
             reply_to: None,
             delivered: 0,
@@ -465,6 +478,7 @@ impl Channel {
         if let Some(server) = &self.server {
             return Requester {
                 agent: self.agent.clone(),
+                transfer_agent: self.transfer_agent.clone(),
                 base_url: server.base_url.clone(),
                 token: self.config.token.clone(),
                 local: true,
@@ -474,6 +488,7 @@ impl Channel {
         if let Some(proxy_url) = self.peer_mesh.as_ref().and_then(|m| m.bot_api_proxy_url()) {
             return Requester {
                 agent: self.agent.clone(),
+                transfer_agent: self.transfer_agent.clone(),
                 base_url: proxy_url,
                 token: self.config.token.clone(),
                 local: true,
@@ -482,6 +497,7 @@ impl Channel {
         }
         Requester {
             agent: self.agent.clone(),
+            transfer_agent: self.transfer_agent.clone(),
             base_url: self.config.base_url.trim_end_matches('/').to_string(),
             token: self.config.token.clone(),
             local: false,
@@ -501,6 +517,7 @@ impl Channel {
     fn cloud(&self) -> Requester {
         Requester {
             agent: self.agent.clone(),
+            transfer_agent: self.transfer_agent.clone(),
             base_url: self.config.base_url.trim_end_matches('/').to_string(),
             token: self.config.token.clone(),
             local: false,
@@ -512,6 +529,7 @@ impl Channel {
 #[derive(Clone)]
 struct Requester {
     agent: ureq::Agent,
+    transfer_agent: ureq::Agent,
     base_url: String,
     token: Secret,
     /// A local Bot API server in its local mode (CON-207): files are paths on this machine, or
@@ -567,7 +585,7 @@ impl Requester {
         let name = path.file_name().map_or("file".to_string(), |n| n.to_string_lossy().replace(['"', '\r', '\n'], "_"));
         let (boundary, body) = multipart(fields, field, &name, &bytes);
         let url = self.method_url(method);
-        let mut req = self.agent.post(&url).header("content-type", &format!("multipart/form-data; boundary={boundary}"));
+        let mut req = self.transfer_agent.post(&url).header("content-type", &format!("multipart/form-data; boundary={boundary}"));
         if let Some(bearer) = &self.hub_proxy_bearer {
             req = req.header("authorization", &format!("Bearer {bearer}"));
         }
@@ -638,7 +656,7 @@ impl Requester {
         if let Some(bearer) = &self.hub_proxy_bearer {
             let url = format!("{}/file?path={}", self.base_url.trim_end_matches('/'), percent_encode_query(&path));
             let mut response = self
-                .agent
+                .transfer_agent
                 .get(&url)
                 .header("authorization", &format!("Bearer {bearer}"))
                 .call()
@@ -659,7 +677,7 @@ impl Requester {
             return Ok(bytes);
         }
         let url = format!("{}/file/bot{}/{path}", self.base_url, self.token.expose());
-        let mut response = self.agent.get(&url).call().map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
+        let mut response = self.transfer_agent.get(&url).call().map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
         if !response.status().is_success() {
             return Err(format!("fetching the file: Telegram answered {}", response.status().as_u16()));
         }
@@ -668,13 +686,33 @@ impl Requester {
 
     /// A file a message has, by its id, put at `to` without being held in memory (CON-207): moved
     /// from a local server's folder, streamed from Master Hub's `/bot-api/file` proxy, or streamed
-    /// from the cloud server. Answers its size.
+    /// from the cloud server. Retries transient timeouts/network errors up to 3 times. Answers its size.
     fn fetch_to(&self, id: &str, to: &Path) -> Result<u64, String> {
+        let mut last_err = String::new();
+        for attempt in 0..3u32 {
+            match self.fetch_to_once(id, to) {
+                Ok(size) => return Ok(size),
+                Err(err) => {
+                    let transient = err.contains("reaching Telegram:")
+                        || err.contains("fetching the file:")
+                        || err.contains("timeout");
+                    last_err = err;
+                    if !transient || attempt == 2 {
+                        return Err(last_err);
+                    }
+                    std::thread::sleep(Duration::from_millis(500 * u64::from(attempt + 1)));
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    fn fetch_to_once(&self, id: &str, to: &Path) -> Result<u64, String> {
         let path = self.file_path(id)?;
         if let Some(bearer) = &self.hub_proxy_bearer {
             let url = format!("{}/file?path={}", self.base_url.trim_end_matches('/'), percent_encode_query(&path));
             let mut response = self
-                .agent
+                .transfer_agent
                 .get(&url)
                 .header("authorization", &format!("Bearer {bearer}"))
                 .call()
@@ -698,7 +736,7 @@ impl Requester {
             return std::fs::metadata(to).map(|m| m.len()).map_err(|e| e.to_string());
         }
         let url = format!("{}/file/bot{}/{path}", self.base_url, self.token.expose());
-        let mut response = self.agent.get(&url).call().map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
+        let mut response = self.transfer_agent.get(&url).call().map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
         if !response.status().is_success() {
             return Err(format!("fetching the file: Telegram answered {}", response.status().as_u16()));
         }
