@@ -462,9 +462,30 @@ impl Channel {
     }
 
     fn request(&self) -> Requester {
-        match &self.server {
-            Some(server) => Requester { agent: self.agent.clone(), base_url: server.base_url.clone(), token: self.config.token.clone(), local: true },
-            None => Requester { agent: self.agent.clone(), base_url: self.config.base_url.trim_end_matches('/').to_string(), token: self.config.token.clone(), local: false },
+        if let Some(server) = &self.server {
+            return Requester {
+                agent: self.agent.clone(),
+                base_url: server.base_url.clone(),
+                token: self.config.token.clone(),
+                local: true,
+                hub_proxy_bearer: None,
+            };
+        }
+        if let Some(proxy_url) = self.peer_mesh.as_ref().and_then(|m| m.bot_api_proxy_url()) {
+            return Requester {
+                agent: self.agent.clone(),
+                base_url: proxy_url,
+                token: self.config.token.clone(),
+                local: true,
+                hub_proxy_bearer: Some(crate::telegram_hub::hub_auth_token(self.config.token.expose())),
+            };
+        }
+        Requester {
+            agent: self.agent.clone(),
+            base_url: self.config.base_url.trim_end_matches('/').to_string(),
+            token: self.config.token.clone(),
+            local: false,
+            hub_proxy_bearer: None,
         }
     }
 
@@ -478,7 +499,13 @@ impl Channel {
 
     /// The cloud server's address, whichever server is polled.
     fn cloud(&self) -> Requester {
-        Requester { agent: self.agent.clone(), base_url: self.config.base_url.trim_end_matches('/').to_string(), token: self.config.token.clone(), local: false }
+        Requester {
+            agent: self.agent.clone(),
+            base_url: self.config.base_url.trim_end_matches('/').to_string(),
+            token: self.config.token.clone(),
+            local: false,
+            hub_proxy_bearer: None,
+        }
     }
 }
 
@@ -487,8 +514,22 @@ struct Requester {
     agent: ureq::Agent,
     base_url: String,
     token: Secret,
-    /// A local Bot API server in its local mode (CON-207): files are paths on this machine.
+    /// A local Bot API server in its local mode (CON-207): files are paths on this machine, or
+    /// streamed via Master Hub's `/bot-api/...` proxy when `hub_proxy_bearer` is set.
     local: bool,
+    /// Authenticated Master Hub Bot API proxy bearer token (CON-207 + CON-239).
+    hub_proxy_bearer: Option<String>,
+}
+
+fn percent_encode_query(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() * 2);
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => out.push(b as char),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 impl Requester {
@@ -497,10 +538,22 @@ impl Requester {
         text.replace(self.token.expose(), "<token>")
     }
 
+    fn method_url(&self, method: &str) -> String {
+        if self.hub_proxy_bearer.is_some() {
+            format!("{}/{method}", self.base_url.trim_end_matches('/'))
+        } else {
+            format!("{}/bot{}/{method}", self.base_url, self.token.expose())
+        }
+    }
+
     fn call(&self, method: &str, body: &Value) -> Answer {
-        let url = format!("{}/bot{}/{method}", self.base_url, self.token.expose());
+        let url = self.method_url(method);
         // Without this the real Bot API does not read the body at all.
-        let response = self.agent.post(&url).header("content-type", "application/json").send(body.to_string());
+        let mut req = self.agent.post(&url).header("content-type", "application/json");
+        if let Some(bearer) = &self.hub_proxy_bearer {
+            req = req.header("authorization", &format!("Bearer {bearer}"));
+        }
+        let response = req.send(body.to_string());
         self.answer(response)
     }
 
@@ -513,8 +566,12 @@ impl Requester {
         };
         let name = path.file_name().map_or("file".to_string(), |n| n.to_string_lossy().replace(['"', '\r', '\n'], "_"));
         let (boundary, body) = multipart(fields, field, &name, &bytes);
-        let url = format!("{}/bot{}/{method}", self.base_url, self.token.expose());
-        let response = self.agent.post(&url).header("content-type", &format!("multipart/form-data; boundary={boundary}")).send(&body[..]);
+        let url = self.method_url(method);
+        let mut req = self.agent.post(&url).header("content-type", &format!("multipart/form-data; boundary={boundary}"));
+        if let Some(bearer) = &self.hub_proxy_bearer {
+            req = req.header("authorization", &format!("Bearer {bearer}"));
+        }
+        let response = req.send(&body[..]);
         self.answer(response)
     }
 
@@ -578,6 +635,24 @@ impl Requester {
 
     fn fetch_file_once(&self, id: &str) -> Result<Vec<u8>, String> {
         let path = self.file_path(id)?;
+        if let Some(bearer) = &self.hub_proxy_bearer {
+            let url = format!("{}/file?path={}", self.base_url.trim_end_matches('/'), percent_encode_query(&path));
+            let mut response = self
+                .agent
+                .get(&url)
+                .header("authorization", &format!("Bearer {bearer}"))
+                .call()
+                .map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
+            if !response.status().is_success() {
+                return Err(format!("fetching the file: Telegram hub answered {}", response.status().as_u16()));
+            }
+            return response
+                .body_mut()
+                .with_config()
+                .limit(crate::bot_server::MAX_LOCAL_DOCUMENT)
+                .read_to_vec()
+                .map_err(|e| self.clean(&format!("fetching the file: {e}")));
+        }
         if self.local {
             let bytes = std::fs::read(&path).map_err(|e| format!("reading the file the server got: {e}"))?;
             let _ = std::fs::remove_file(&path);
@@ -592,9 +667,28 @@ impl Requester {
     }
 
     /// A file a message has, by its id, put at `to` without being held in memory (CON-207): moved
-    /// from a local server's folder, else streamed from the cloud server. Answers its size.
+    /// from a local server's folder, streamed from Master Hub's `/bot-api/file` proxy, or streamed
+    /// from the cloud server. Answers its size.
     fn fetch_to(&self, id: &str, to: &Path) -> Result<u64, String> {
         let path = self.file_path(id)?;
+        if let Some(bearer) = &self.hub_proxy_bearer {
+            let url = format!("{}/file?path={}", self.base_url.trim_end_matches('/'), percent_encode_query(&path));
+            let mut response = self
+                .agent
+                .get(&url)
+                .header("authorization", &format!("Bearer {bearer}"))
+                .call()
+                .map_err(|e| self.clean(&format!("fetching the file: {e}")))?;
+            if !response.status().is_success() {
+                return Err(format!("fetching the file: Telegram hub answered {}", response.status().as_u16()));
+            }
+            let mut file = std::fs::File::create(to).map_err(|e| format!("creating {}: {e}", to.display()))?;
+            let mut reader = response.body_mut().with_config().limit(crate::bot_server::MAX_LOCAL_DOCUMENT).reader();
+            return std::io::copy(&mut reader, &mut file).map_err(|e| {
+                let _ = std::fs::remove_file(to);
+                self.clean(&format!("fetching the file: {e}"))
+            });
+        }
         if self.local {
             if std::fs::rename(&path, to).is_err() {
                 // Another file system: copied, then the server's copy goes.
@@ -931,12 +1025,14 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                         deliver_agent.clone(),
                         || current() && !daemon.channels_stopped.load(Ordering::Relaxed),
                         move || {
-                            say_done(&daemon_idle, &req_idle, started);
-                            release_held(&daemon_idle, &req_idle);
+                            let req = daemon_idle.telegram.lock().expect("telegram").as_ref().map(Channel::request).unwrap_or_else(|| req_idle.clone());
+                            say_done(&daemon_idle, &req, started);
+                            release_held(&daemon_idle, &req);
                         },
                         move |update| {
                             if let Some(id) = update["update_id"].as_i64() {
-                                let _ = take(&daemon_upd, &req_upd, &update, id, &allowed_upd);
+                                let req = daemon_upd.telegram.lock().expect("telegram").as_ref().map(Channel::request).unwrap_or_else(|| req_upd.clone());
+                                let _ = take(&daemon_upd, &req, &update, id, &allowed_upd);
                             }
                         },
                         move |err| {
@@ -973,6 +1069,16 @@ pub(crate) fn run(daemon: Arc<Daemon>, generation: u64) {
                         deliver_agent.clone(),
                     ) {
                         Ok(server) => {
+                            let upstream = daemon.telegram.lock().expect("telegram").as_ref().and_then(|c| {
+                                let running = c.server.as_ref()?;
+                                let local_cfg = c.config.local_server.as_ref()?;
+                                Some(crate::telegram_hub::BotApiUpstream {
+                                    base_url: running.base_url.clone(),
+                                    work_dir: local_cfg.dir.join("work"),
+                                    bot_token: c.config.token.clone(),
+                                })
+                            });
+                            server.set_bot_api_upstream(upstream);
                             let server = Arc::new(server);
                             daemon.with_channel(|c| {
                                 c.hub = Some(server.clone());
@@ -1215,10 +1321,30 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
     if shared.is_none() || is_bound {
         daemon.with_channel(|c| c.reply_to = Some(key));
     }
-    // A picture or a file, with its caption: fetched and kept, the agent told where (CON-160).
+    // A picture, video, audio or file, with its caption: fetched and kept, the agent told where (CON-160).
     let photo = message["photo"].as_array().and_then(|sizes| sizes.last()).and_then(|p| p["file_id"].as_str());
-    let document = message["document"]["file_id"].as_str();
-    if photo.is_some() || document.is_some() {
+    let media_specs: [(&str, &str, &str); 5] = [
+        ("video", "video.mp4", "video/mp4"),
+        ("video_note", "video_note.mp4", "video/mp4"),
+        ("animation", "animation.mp4", "video/mp4"),
+        ("audio", "audio.mp3", "audio/mpeg"),
+        ("document", "file", "document"),
+    ];
+    let mut media_files: Vec<(&str, &str, &str, Option<u64>)> = Vec::new();
+    for (field, default_name, default_kind) in media_specs {
+        let item = &message[field];
+        if let Some(file_id) = item["file_id"].as_str() {
+            // Telegram mirrors `animation` into `document` on the same message; avoid fetching twice.
+            if media_files.iter().any(|(seen_id, _, _, _)| *seen_id == file_id) {
+                continue;
+            }
+            let name = item["file_name"].as_str().unwrap_or(default_name);
+            let kind = item["mime_type"].as_str().unwrap_or(default_kind);
+            let size = item["file_size"].as_u64();
+            media_files.push((file_id, name, kind, size));
+        }
+    }
+    if photo.is_some() || !media_files.is_empty() {
         if shared.is_some() && !is_bound {
             daemon.with_channel(|c| c.ignored += 1);
             return true;
@@ -1227,11 +1353,9 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
         if let Some(file) = photo {
             lines.push(receive(daemon, requester, id, file, "photo.jpg", "photo"));
         }
-        if let Some(file) = document {
-            let name = message["document"]["file_name"].as_str().unwrap_or("file");
-            let kind = message["document"]["mime_type"].as_str().unwrap_or("document");
+        for (file, name, kind, file_size) in media_files {
             // Telegram's cloud server gives a bot 20 MB at most; a local one has no limit (CON-207).
-            if !requester.local && message["document"]["file_size"].as_u64().is_some_and(|size| size > MAX_FILE) {
+            if !requester.local && file_size.is_some_and(|size| size > MAX_FILE) {
                 say(daemon, requester, key, &format!("{name} is over {} MB: Telegram's cloud Bot API gives a bot no bigger file. A local Bot API server lifts the limit: `multitool telegram server setup` (docs/telegram.md, 'Big files').", MAX_FILE / (1024 * 1024)), None);
                 lines.push(format!("attached: {name} could not be fetched: over Telegram's cloud limit of {} MB", MAX_FILE / (1024 * 1024)));
             } else {
@@ -1248,7 +1372,7 @@ fn take(daemon: &Arc<Daemon>, requester: &Requester, update: &Value, id: i64, al
         }
         match message["voice"]["file_id"].as_str() {
             Some(file) => voice(daemon, requester, key, id, file),
-            None => say(daemon, requester, key, "Only text, voice, pictures and files reach an agent here.", None),
+            None => say(daemon, requester, key, "Only text, voice, pictures, videos and files reach an agent here.", None),
         }
         return true;
     };
@@ -2542,8 +2666,8 @@ pub(crate) fn send(daemon: &Daemon, text: &str, files: &[PathBuf], session: Opti
         {
             fields.push(("caption", caption.clone()));
         }
-        if requester.local {
-            // A local server reads the file itself, by its path: nothing is held in memory.
+        if requester.local && requester.hub_proxy_bearer.is_none() {
+            // A local server on this machine reads the file itself, by its path: nothing is held in memory.
             let mut body: serde_json::Map<String, Value> = fields.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
             let absolute = std::fs::canonicalize(path).map_err(|e| format!("{}: {e}", path.display()))?;
             body.insert(field.to_string(), json!(format!("file://{}", absolute.display())));

@@ -191,6 +191,29 @@ fn with_node(mut agents: Vec<Value>, node: &str) -> Vec<Value> {
     agents
 }
 
+/// Local Bot API server upstream served by Master Hub over `/bot-api/...` (CON-207 + CON-239).
+#[derive(Clone)]
+pub struct BotApiUpstream {
+    pub base_url: String,
+    pub work_dir: PathBuf,
+    pub bot_token: Secret,
+}
+
+/// Converts a Hub WebSocket URL (`ws://host:port/telegram/hub`) into its authenticated Bot API
+/// reverse-proxy base URL (`http://host:port/bot-api`).
+pub fn ws_to_bot_api_proxy_url(ws_url: &str) -> Option<String> {
+    let (scheme, rest) = if let Some(r) = ws_url.strip_prefix("ws://") {
+        ("http://", r)
+    } else {
+        ("https://", ws_url.strip_prefix("wss://")?)
+    };
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{scheme}{authority}/bot-api"))
+}
+
 struct PeerConn {
     id: u64,
     node: Option<String>,
@@ -215,6 +238,8 @@ struct HubShared {
     pending_rpc: PendingRpc,
     /// Maps `req_id` -> origin `peer_id` for Slave A -> Master -> Slave B forwarding.
     forward_rpc: Mutex<HashMap<String, u64>>,
+    /// Master's local Bot API server upstream, when CON-207 local mode is active.
+    bot_api_upstream: Mutex<Option<BotApiUpstream>>,
     deliver: DeliverFn,
     list_agents: ListAgentsFn,
 }
@@ -268,11 +293,13 @@ impl HubShared {
         if let Some(dir) = &self.data_dir {
             save_topology(dir, &topo);
         }
+        let bot_api_proxy = self.bot_api_upstream.lock().expect("bot_api_upstream").is_some();
         let frame = json!({
             "type": "mesh_topology",
             "epoch": topo.epoch,
             "master": topo.master,
             "peers": topo.peers,
+            "bot_api_proxy": bot_api_proxy,
         })
         .to_string();
         self.broadcast_raw(frame);
@@ -313,6 +340,18 @@ impl HubShared {
                 self.broadcast_mesh_agents();
                 if topo_changed {
                     self.rebuild_and_broadcast_topology();
+                } else {
+                    let topo = self.topology.lock().expect("hub topology").clone();
+                    let bot_api_proxy = self.bot_api_upstream.lock().expect("bot_api_upstream").is_some();
+                    let frame = json!({
+                        "type": "mesh_topology",
+                        "epoch": topo.epoch,
+                        "master": topo.master,
+                        "peers": topo.peers,
+                        "bot_api_proxy": bot_api_proxy,
+                    })
+                    .to_string();
+                    let _ = self.send_to_peer_id(peer_id, frame);
                 }
             }
             Some("step_down") => {
@@ -473,6 +512,7 @@ impl HubServer {
             remote_known: Mutex::new(BTreeMap::new()),
             pending_rpc: Arc::new(Mutex::new(HashMap::new())),
             forward_rpc: Mutex::new(HashMap::new()),
+            bot_api_upstream: Mutex::new(None),
             deliver,
             list_agents,
         });
@@ -517,6 +557,13 @@ impl HubServer {
         });
 
         Ok(Self { addr, shared })
+    }
+
+    /// Enables or clears the Master's authenticated `/bot-api/...` reverse proxy to its local
+    /// Bot API server (CON-207 + CON-239), broadcasting the updated capability to all Slaves.
+    pub fn set_bot_api_upstream(&self, upstream: Option<BotApiUpstream>) {
+        *self.shared.bot_api_upstream.lock().expect("bot_api_upstream") = upstream;
+        self.shared.rebuild_and_broadcast_topology();
     }
 
     pub fn port(&self) -> u16 {
@@ -630,6 +677,140 @@ fn respond_http(mut stream: &TcpStream, status: &str, body: &str) -> std::io::Re
     )
 }
 
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(val) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(val);
+                i += 3;
+                continue;
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn handle_bot_api_proxy(
+    mut stream: TcpStream,
+    method: &str,
+    path: &str,
+    query: &str,
+    header: &dyn Fn(&str) -> Option<String>,
+    upstream: &BotApiUpstream,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(300)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(300)));
+
+    if method == "GET" && path == "/bot-api/file" {
+        let requested = query
+            .split('&')
+            .find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == "path").map(|(_, v)| percent_decode(v)))
+            .unwrap_or_default();
+        if requested.is_empty() {
+            return respond_http(&stream, "400 Bad Request", "missing path query parameter\n");
+        }
+        let Ok(canon_work) = std::fs::canonicalize(&upstream.work_dir) else {
+            return respond_http(&stream, "500 Internal Server Error", "Master Bot API work dir missing\n");
+        };
+        let Ok(canon_file) = std::fs::canonicalize(&requested) else {
+            return respond_http(&stream, "404 Not Found", "file not found\n");
+        };
+        if !canon_file.starts_with(&canon_work) || !canon_file.is_file() {
+            return respond_http(&stream, "403 Forbidden", "path outside Bot API work directory\n");
+        }
+        let Ok(mut file) = std::fs::File::open(&canon_file) else {
+            return respond_http(&stream, "404 Not Found", "could not open file\n");
+        };
+        let Ok(meta) = file.metadata() else {
+            return respond_http(&stream, "500 Internal Server Error", "could not stat file\n");
+        };
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/octet-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            meta.len()
+        )?;
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            stream.write_all(&buf[..n])?;
+        }
+        stream.flush()?;
+        return Ok(());
+    }
+
+    let bot_method = path.strip_prefix("/bot-api/").unwrap_or_default();
+    if bot_method.is_empty() || bot_method.contains('/') || bot_method.contains("..") {
+        return respond_http(&stream, "400 Bad Request", "invalid Bot API method\n");
+    }
+    let upstream_url = format!(
+        "{}/bot{}/{bot_method}",
+        upstream.base_url.trim_end_matches('/'),
+        upstream.bot_token.expose()
+    );
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .ip_family(ureq::config::IpFamily::Ipv4Only)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build()
+        .into();
+
+    let response = match method {
+        "POST" => {
+            let content_len: u64 = header("content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+            let mut req = agent.post(&upstream_url);
+            if let Some(ct) = header("content-type") {
+                req = req.header("content-type", &ct);
+            }
+            if content_len > 0 {
+                let mut limited = (&mut stream).take(content_len);
+                req.send(ureq::SendBody::from_reader(&mut limited))
+            } else {
+                req.send_empty()
+            }
+        }
+        "GET" => agent.get(&upstream_url).call(),
+        _ => return respond_http(&stream, "405 Method Not Allowed", "only GET and POST are supported\n"),
+    };
+
+    let mut resp = match response {
+        Ok(r) => r,
+        Err(e) => {
+            let msg = format!("upstream Bot API error: {}", e.to_string().replace(upstream.bot_token.expose(), "<token>"));
+            return respond_http(&stream, "502 Bad Gateway", &msg);
+        }
+    };
+    let status_code = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("OK");
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+    let body = resp.body_mut().with_config().limit(16 * 1024 * 1024).read_to_vec().unwrap_or_default();
+    write!(
+        stream,
+        "HTTP/1.1 {status_code} {reason}\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )?;
+    stream.write_all(&body)?;
+    stream.flush()
+}
+
 fn serve_peer(mut stream: TcpStream, expected_token: &str, shared: Arc<HubShared>, peer_id: u64) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     stream.set_read_timeout(Some(Duration::from_secs(10)))?;
@@ -648,8 +829,21 @@ fn serve_peer(mut stream: TcpStream, expected_token: &str, shared: Arc<HubShared
             .skip(1)
             .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
     };
-    let path = request.split_whitespace().nth(1).unwrap_or_default().split('?').next().unwrap_or_default();
-    if !request.starts_with("GET ") || path != PATH {
+    let mut parts = request.split_whitespace();
+    let method = parts.next().unwrap_or_default();
+    let raw_target = parts.next().unwrap_or_default();
+    let (path, query) = raw_target.split_once('?').unwrap_or((raw_target, ""));
+    if path.starts_with("/bot-api/") {
+        let bearer = header("authorization").and_then(|v| v.strip_prefix("Bearer ").map(|t| t.trim().to_string())).unwrap_or_default();
+        if !eq_const_time(bearer.as_bytes(), expected_token.as_bytes()) {
+            return respond_http(&stream, "401 Unauthorized", "invalid Telegram hub bearer token\n");
+        }
+        let Some(upstream) = shared.bot_api_upstream.lock().expect("bot_api_upstream").clone() else {
+            return respond_http(&stream, "503 Service Unavailable", "local Bot API server is not active on Master\n");
+        };
+        return handle_bot_api_proxy(stream, method, path, query, &header, &upstream);
+    }
+    if method != "GET" || path != PATH {
         return respond_http(&stream, "404 Not Found", "Telegram hub WebSocket is at /telegram/hub\n");
     }
     let Some(ws_key) = header("sec-websocket-key") else {
@@ -745,6 +939,7 @@ pub struct PeerMesh {
     local_node: String,
     remote_agents: Mutex<BTreeMap<String, Vec<Value>>>,
     topology: Mutex<MeshTopology>,
+    bot_api_proxy: Mutex<Option<String>>,
     outgoing: Mutex<Option<SyncSender<String>>>,
     pending_rpc: PendingRpc,
 }
@@ -755,9 +950,18 @@ impl PeerMesh {
             local_node,
             remote_agents: Mutex::new(BTreeMap::new()),
             topology: Mutex::new(MeshTopology::default()),
+            bot_api_proxy: Mutex::new(None),
             outgoing: Mutex::new(None),
             pending_rpc: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    pub fn bot_api_proxy_url(&self) -> Option<String> {
+        self.bot_api_proxy.lock().expect("peer bot_api_proxy").clone()
+    }
+
+    pub fn set_bot_api_proxy_url(&self, url: Option<String>) {
+        *self.bot_api_proxy.lock().expect("peer bot_api_proxy") = url;
     }
 
     pub fn topology(&self) -> MeshTopology {
@@ -812,6 +1016,7 @@ impl PeerMesh {
 
     fn set_disconnected(&self) {
         *self.outgoing.lock().expect("peer outgoing") = None;
+        *self.bot_api_proxy.lock().expect("peer bot_api_proxy") = None;
         self.remote_agents.lock().expect("peer remote agents").clear();
         for (_, tx) in self.pending_rpc.lock().expect("peer pending rpc").drain() {
             let _ = tx.try_send(Err("Master hub connection lost".to_string()));
@@ -1031,6 +1236,12 @@ pub fn run_peer_loop_with_failover(
                                 sort_failover_peers(&mut peers);
                                 let topo = MeshTopology { epoch, master, peers };
                                 mesh.set_topology(topo.clone());
+                                let proxy_url = if msg["bot_api_proxy"].as_bool() == Some(true) {
+                                    ws_to_bot_api_proxy_url(url)
+                                } else {
+                                    None
+                                };
+                                mesh.set_bot_api_proxy_url(proxy_url);
                                 if let Some(dir) = &failover.data_dir {
                                     save_topology(dir, &topo);
                                 }

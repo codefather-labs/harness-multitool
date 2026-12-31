@@ -77,12 +77,60 @@ fn run(command: &mut Command, what: &str) -> Result<()> {
     Ok(())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DOCKER_IMAGE: &str = "aiogram/telegram-bot-api:latest";
+
+#[cfg(target_os = "linux")]
+fn docker_available() -> bool {
+    Command::new("docker").arg("info").stdout(Stdio::null()).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn sh_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn docker_wrapper_script(home: &Path) -> String {
+    let mount = sh_single_quote(&format!("{0}:{0}", home.display()));
+    format!(
+        "#!/bin/sh\nset -eu\nexec docker run --rm --init --network=host \\\n  -u \"$(id -u):$(id -g)\" \\\n  -v {mount} \\\n  -e TELEGRAM_API_ID \\\n  -e TELEGRAM_API_HASH \\\n  --entrypoint telegram-bot-api \\\n  {DOCKER_IMAGE} \"$@\"\n"
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn build_via_docker(home: &Path, binary: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(binary.parent().unwrap_or(home))?;
+    run(Command::new("docker").args(["pull", DOCKER_IMAGE]), "docker pull")?;
+    std::fs::write(binary, docker_wrapper_script(home))?;
+    std::fs::set_permissions(binary, std::fs::Permissions::from_mode(0o755))?;
+    let out = Command::new(binary).arg("--help").output().map_err(|e| anyhow!("verifying {}: {e}", binary.display()))?;
+    let help = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    if !out.status.success() || !help.contains("--local") || !help.contains("--http-ip-address") {
+        let _ = std::fs::remove_file(binary);
+        bail!("Docker telegram-bot-api verification failed (--help did not list --local/--http-ip-address)");
+    }
+    Ok(())
+}
+
 pub fn build() -> Result<()> {
     let found = |p: &str| on_path(p);
     let all = needs(&found, &header);
     let missing: Vec<&Need> = all.iter().filter(|n| !n.found).collect();
     if !missing.is_empty() {
         let names: Vec<&str> = missing.iter().map(|n| n.what).collect();
+        #[cfg(target_os = "linux")]
+        if docker_available() {
+            let data = config::data_dir()?;
+            let home = bot_server::home(&data);
+            let binary = bot_server::binary(&data);
+            println!("Native build deps missing ({}); installing Docker-backed server ({DOCKER_IMAGE}) …", names.join(", "));
+            build_via_docker(&home, &binary)?;
+            println!("Built (Docker): {}", binary.display());
+            println!("Next: `multitool telegram server setup` with your api_id and api_hash from https://my.telegram.org.");
+            return Ok(());
+        }
         bail!("the build needs {}. Install {} with:\n  {}\nthen run `multitool telegram server build` again.", names.join(", "), if names.len() == 1 { "it" } else { "them" }, install_command(&missing, &found, cfg!(target_os = "macos")));
     }
     let data = config::data_dir()?;
@@ -202,5 +250,16 @@ mod tests {
         assert!(!valid_id("12a") && !valid_id(""));
         assert!(valid_hash("0123456789abcdef0123456789ABCDEF"));
         assert!(!valid_hash("0123") && !valid_hash("g123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn docker_wrapper_preserves_env_only_credentials_and_host_paths() {
+        let script = docker_wrapper_script(Path::new("/home/u/.local/share/harness-multitool/telegram-bot-api"));
+        assert!(script.contains("--network=host"));
+        assert!(script.contains("-e TELEGRAM_API_ID"));
+        assert!(script.contains("-e TELEGRAM_API_HASH"));
+        assert!(!script.contains("TELEGRAM_API_HASH="));
+        assert!(script.contains("/home/u/.local/share/harness-multitool/telegram-bot-api:/home/u/.local/share/harness-multitool/telegram-bot-api"));
+        assert!(script.contains("--entrypoint telegram-bot-api"));
     }
 }

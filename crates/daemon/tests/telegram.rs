@@ -598,9 +598,9 @@ fn a_voice_note_that_cannot_be_heard_is_said_so() {
     let w = voice_world(Some(Arc::new(|_: &[u8]| Ok("  ".to_string()))), vec![voice_note(1, 42, 7)]);
     until("no words", || said(&w.fake).iter().any(|t| t.contains("no words")));
 
-    // A sticker is none of what reaches an agent (pictures and files do since CON-160).
+    // A sticker is none of what reaches an agent (pictures, videos and files do since CON-160).
     let w = voice_world(None, vec![json!({"update_id": 2, "message": {"message_id": 2, "from": {"id": 42}, "chat": {"id": 7}, "sticker": {"file_id": "s"}}})]);
-    until("a sticker", || said(&w.fake).iter().any(|t| t.contains("Only text, voice, pictures and files")));
+    until("a sticker", || said(&w.fake).iter().any(|t| t.contains("Only text, voice, pictures, videos and files")));
 }
 
 /// It is the user's to set up: they read this in the chat and the window, and the agent gets nothing.
@@ -703,6 +703,66 @@ fn a_picture_the_user_sends_reaches_the_agent_as_a_file() {
     assert!(path.starts_with(&w.data.path().join("telegram").join("files").to_string_lossy().to_string()), "{path}");
     until("the stranger is counted", || status(&w)["ignored"] == 1);
     assert_eq!(fake.lock().unwrap().files_asked, 1, "the stranger's picture was never fetched");
+}
+
+/// CON-160 / CON-207 amended (journal#3274): video, video_note, animation (deduped against its
+/// mirrored document), and audio attachments reach the agent as files; >20 MB videos on cloud are
+/// cleanly refused with the local Bot API server hint.
+#[test]
+fn video_video_note_animation_and_audio_reach_the_agent() {
+    let (url, fake) = fake_api();
+    let video = json!({
+        "update_id": 1,
+        "message": {
+            "message_id": 1, "from": {"id": 42}, "chat": {"id": -100}, "message_thread_id": 7,
+            "caption": "screen recording",
+            "video": {"file_id": "vid1", "file_name": "bug.mp4", "mime_type": "video/mp4", "file_size": 1024}
+        }
+    });
+    let video_note = json!({
+        "update_id": 2,
+        "message": {
+            "message_id": 2, "from": {"id": 42}, "chat": {"id": -100}, "message_thread_id": 7,
+            "video_note": {"file_id": "vnote1", "file_size": 512}
+        }
+    });
+    let animation = json!({
+        "update_id": 3,
+        "message": {
+            "message_id": 3, "from": {"id": 42}, "chat": {"id": -100}, "message_thread_id": 7,
+            "animation": {"file_id": "gif1", "file_name": "clip.mp4", "mime_type": "video/mp4", "file_size": 256},
+            "document": {"file_id": "gif1", "file_name": "clip.mp4", "mime_type": "video/mp4", "file_size": 256}
+        }
+    });
+    let audio = json!({
+        "update_id": 4,
+        "message": {
+            "message_id": 4, "from": {"id": 42}, "chat": {"id": -100}, "message_thread_id": 7,
+            "audio": {"file_id": "aud1", "file_name": "track.mp3", "mime_type": "audio/mpeg", "file_size": 128}
+        }
+    });
+    let huge_video = json!({
+        "update_id": 5,
+        "message": {
+            "message_id": 5, "from": {"id": 42}, "chat": {"id": -100}, "message_thread_id": 7,
+            "video": {"file_id": "huge1", "file_name": "Screen_Recording.mp4", "mime_type": "video/mp4", "file_size": 145 * 1024 * 1024}
+        }
+    });
+    fake.lock().unwrap().updates = vec![video, video_note, animation, audio, huge_video];
+    let w = world(config(&url, &[42]));
+    let mut got = Vec::new();
+    until("all five media updates reach the window", || {
+        got = notifications(&w.client.poll(&w.window, 0).unwrap());
+        got.len() >= 5
+    });
+    assert!(got[0].1.starts_with("screen recording\nattached: ") && got[0].1.contains("bug.mp4") && got[0].1.contains("video/mp4"), "{}", got[0].1);
+    assert!(got[1].1.starts_with("attached: ") && got[1].1.contains("video_note.mp4"), "{}", got[1].1);
+    assert_eq!(got[2].1.matches("attached: ").count(), 1, "animation mirrored into document must not be fetched twice: {}", got[2].1);
+    assert!(got[2].1.contains("clip.mp4"), "{}", got[2].1);
+    assert!(got[3].1.contains("track.mp3") && got[3].1.contains("audio/mpeg"), "{}", got[3].1);
+    assert!(got[4].1.contains("could not be fetched: over Telegram's cloud limit of 20 MB"), "{}", got[4].1);
+    until("huge video refusal sent to chat", || said(&fake).iter().any(|t| t.contains("Screen_Recording.mp4 is over 20 MB")));
+    assert_eq!(fake.lock().unwrap().files_asked, 4, "4 fetched, 0 duplicate animation, 0 huge cloud fetch");
 }
 
 /// CON-161 (journal#1140), CON-163 (journal#1178): a delegate's plan goes to the user with
