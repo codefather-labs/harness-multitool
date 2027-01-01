@@ -532,6 +532,15 @@ fn command(w: &mut Workspace, cmd: &str) {
                 w.view_mut().transcript.push(Item::Tips { label: "STEP DEBUG".into(), lines: vec!["Only a live session has a step-debug mode.".into()] });
             }
         }
+        "research" => {
+            let on = arg.trim() != "off";
+            if w.live {
+                let tab = w.tabs[w.active].id;
+                w.outbox.push(Outgoing::Research { tab, on });
+            } else {
+                w.view_mut().transcript.push(Item::Tips { label: "RESEARCH PIPELINE".into(), lines: vec!["Only a live session has a research pipeline mode.".into()] });
+            }
+        }
         "plan" => {
             let on = arg.trim() != "off";
             if w.live {

@@ -2248,6 +2248,24 @@ fn normalize_daemon_event(payload: Value) -> Vec<Value> {
                     "label": entry["label"].as_str().unwrap_or("notice"),
                     "text": entry["text"].as_str().unwrap_or_default(),
                 })],
+                "research_mode" => vec![json!({
+                    "kind": "research_mode",
+                    "tab": tab,
+                    "on": entry["on"].as_bool().unwrap_or(false),
+                    "by": entry["by"].as_str().unwrap_or_default(),
+                })],
+                "plan_mode" => vec![json!({
+                    "kind": "plan_mode",
+                    "tab": tab,
+                    "on": entry["on"].as_bool().unwrap_or(false),
+                    "by": entry["by"].as_str().unwrap_or_default(),
+                })],
+                "step_debug" => vec![json!({
+                    "kind": "step_debug",
+                    "tab": tab,
+                    "on": entry["on"].as_bool().unwrap_or(false),
+                    "by": entry["by"].as_str().unwrap_or_default(),
+                })],
                 "task_state" => vec![json!({
                     "kind": "task_state",
                     "tab": tab,
@@ -2282,7 +2300,7 @@ fn normalize_daemon_event(payload: Value) -> Vec<Value> {
             }));
             out
         }
-        "user_message" | "turn_started" | "text" | "text_delta" | "thinking" | "thinking_delta" | "tool_call" | "tool" | "ask" | "ask_withdrawn" | "error" | "turn_finished" | "done" | "progress" => {
+        "user_message" | "turn_started" | "text" | "text_delta" | "thinking" | "thinking_delta" | "tool_call" | "tool" | "ask" | "ask_withdrawn" | "error" | "turn_finished" | "done" | "progress" | "research_mode" | "plan_mode" | "step_debug" => {
             vec![payload]
         }
         _ => Vec::new(),
@@ -2742,6 +2760,12 @@ pub fn chat_send(ctx: &BridgeContext, req: ChatSendRequest) -> Result<Value, Str
     {
         let prev = state.tab_modes.lock().expect("tab_modes").get(&tab).cloned();
         if prev.as_deref() != Some(desired_mode) {
+            let _ = client.conversation_op(&json!({
+                "window": state.window,
+                "op": "research",
+                "tab": tab,
+                "on": desired_mode == "research",
+            }));
             let _ = client.conversation_op(&json!({
                 "window": state.window,
                 "op": "plan",
@@ -5995,7 +6019,7 @@ mod tests {
                             Ok(json!({"ok": true}))
                         }
                     }
-                    "choose" | "plan" | "step_debug" | "stop" | "answer" => Ok(json!({"ok": true})),
+                    "choose" | "research" | "plan" | "step_debug" | "stop" | "answer" => Ok(json!({"ok": true})),
                     "session_of" => Ok(json!({"session": "owned-sess-1"})),
                     "prompt" => {
                         let text = op["text"].as_str().unwrap_or_default();

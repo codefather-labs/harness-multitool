@@ -1662,20 +1662,78 @@ export function Workspace({
               </div>
             ))}
 
+          {activeChat && activeChat.mode !== "chat" && (
+            <div
+              className={`pipeline-mode-strip mode-${activeChat.mode}`}
+              data-testid="pipeline-mode-strip"
+              data-mode={activeChat.mode}
+            >
+              <div className="pipeline-mode-left">
+                <span className="pipeline-mode-dot" />
+                <span className="pipeline-mode-label">
+                  {activeChat.mode === "research"
+                    ? "RESEARCH PIPELINE"
+                    : activeChat.mode === "plan"
+                    ? "PLANNING PIPELINE"
+                    : "DEBUG PIPELINE"}
+                </span>
+                <span className="pipeline-mode-hint">
+                  {activeChat.mode === "research"
+                    ? "Strict read-only · findings auto-tagged #research · zero code or planning"
+                    : activeChat.mode === "plan"
+                    ? "Planning only · journal todos, maps & plan-chain flowchart"
+                    : "Step-by-step execution, tests, callbacks & verification"}
+                </span>
+              </div>
+              <div className="pipeline-mode-stepper" aria-label="Pipeline stages">
+                {(["research", "plan", "debug"] as const).map((st, idx) => {
+                  const order = { chat: 0, research: 1, plan: 2, debug: 3 }[activeChat.mode];
+                  const stNum = idx + 1;
+                  const cls = order === stNum ? `current stage-${st}` : order > stNum ? "done" : "";
+                  const label = st === "research" ? "1. Research" : st === "plan" ? "2. Plan" : "3. Debug";
+                  return (
+                    <span key={st} style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <span className={`pipeline-stage-pill ${cls}`}>{label}</span>
+                      {idx < 2 && <span style={{ opacity: 0.45 }}>→</span>}
+                    </span>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {activeChat?.pendingAsk && (() => {
-            const isPlanOrProtocol = /plan_exit|protocol/i.test(activeChat.pendingAsk.toolName);
+            const isResearchExit = /research_exit/i.test(activeChat.pendingAsk.toolName);
+            const isPlanOrProtocol = !isResearchExit && /plan_exit|protocol/i.test(activeChat.pendingAsk.toolName);
             return (
               <div
                 className="chat-column ask-card"
-                data-testid="pending-ask-card"
+                data-testid={isResearchExit ? "research-exit-card" : "pending-ask-card"}
                 style={{
-                  borderColor: isPlanOrProtocol ? "var(--accent-indigo)" : "var(--accent-amber-border)",
+                  borderColor: isResearchExit
+                    ? "#38bdf8"
+                    : isPlanOrProtocol
+                    ? "var(--accent-indigo)"
+                    : "var(--accent-amber-border)",
                   boxShadow: "0 -6px 20px rgba(0, 0, 0, 0.22)",
                 }}
               >
                 <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 700, fontSize: 13 }}>
-                  <Shield size={14} color={isPlanOrProtocol ? "var(--accent-indigo-bright)" : "var(--accent-amber)"} />
-                  {isPlanOrProtocol ? "Plan / Protocol Approval:" : "Approval Required:"}{" "}
+                  <Shield
+                    size={14}
+                    color={
+                      isResearchExit
+                        ? "#38bdf8"
+                        : isPlanOrProtocol
+                        ? "var(--accent-indigo-bright)"
+                        : "var(--accent-amber)"
+                    }
+                  />
+                  {isResearchExit
+                    ? "Research Pipeline Complete:"
+                    : isPlanOrProtocol
+                    ? "Plan / Protocol Approval:"
+                    : "Approval Required:"}{" "}
                   <span className="mono">{activeChat.pendingAsk.toolName}</span>
                 </div>
                 <div
@@ -1684,14 +1742,38 @@ export function Workspace({
                     fontSize: 12,
                     color: "var(--text-secondary)",
                     whiteSpace: "pre-wrap",
-                    maxHeight: 96,
+                    maxHeight: 112,
                     overflowY: "auto",
                   }}
                 >
                   {activeChat.pendingAsk.summary}
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  {isPlanOrProtocol ? (
+                  {isResearchExit ? (
+                    <>
+                      <button
+                        type="button"
+                        className="primary"
+                        onClick={() => onAnswerAsk(activeChat.id, "always")}
+                      >
+                        <Check size={13} /> Approve &amp; Start Planning
+                      </button>
+                      <button
+                        type="button"
+                        className="emerald"
+                        onClick={() => onAnswerAsk(activeChat.id, "once")}
+                      >
+                        Finish Research Only
+                      </button>
+                      <button
+                        type="button"
+                        className="danger"
+                        onClick={() => onAnswerAsk(activeChat.id, "deny")}
+                      >
+                        Keep Researching
+                      </button>
+                    </>
+                  ) : isPlanOrProtocol ? (
                     <>
                       <button
                         type="button"

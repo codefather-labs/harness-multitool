@@ -292,6 +292,16 @@ impl Feed {
                 }
                 v.transcript.push(Item::Inbound(Inbound { kind: InboundKind::Protocol { state: state.clone() }, from: title.clone(), time, text }));
             }
+            Event::ResearchMode { on, by } => {
+                v.research_on = *on;
+                show_mode(v);
+                let line = if *on {
+                    format!("Research Pipeline is on ({by}): STRICT RESEARCH-ONLY — read, ask_user, journal findings (auto-tagged `research`), and update mind maps/flowcharts. Zero planning, debugging, or code edits. /research off or mode__research_exit ends it.")
+                } else {
+                    format!("Research Pipeline is off ({by}).")
+                };
+                v.transcript.push(Item::Tips { label: "RESEARCH PIPELINE".into(), lines: vec![line] });
+            }
             Event::PlanMode { on, by } => {
                 v.plan_on = *on;
                 show_mode(v);
@@ -681,8 +691,9 @@ pub fn permission(tab: u64, call: &LogCall, capabilities: &[Capability], workdir
             Capability::Memory => "write to memory".to_string(),
         })
         .collect();
-    // A plan waiting for approval reads as one, not as a tool (CON-163).
+    // A plan or research exit waiting for approval reads as one, not as a tool (CON-163, CON-256).
     let plan = call.name.ends_with("plan_exit");
+    let research = call.name.ends_with("research_exit");
     // A protocol to take into work, or its result to accept (CON-223): it reads as one.
     let protocol = call.name.ends_with("mode__protocol");
     let protocol_done = call.name.ends_with("mode__protocol_done");
@@ -691,6 +702,8 @@ pub fn permission(tab: u64, call: &LogCall, capabilities: &[Capability], workdir
         tool: call.name.clone(),
         summary: if plan {
             "The agent asks you to approve its plan: approve leaves plan mode and starts the work, deny keeps planning. It is asked on Telegram too; the first answer decides.".to_string()
+        } else if research {
+            "Research Pipeline complete: Always = Start Planning Pipeline based on research, Allow once = Finish Research Only, Deny = Keep Researching. Asked on Telegram too; first answer decides.".to_string()
         } else if protocol {
             "Take this protocol into work? It is asked on Telegram too.".to_string()
         } else if protocol_done {
@@ -887,6 +900,9 @@ pub fn show_mode(v: &mut SessionView) {
         Some("master") => modes.push("orchestrate"),
         Some("slave") => modes.push("slave"),
         _ => {}
+    }
+    if v.research_on {
+        modes.push("research pipeline");
     }
     if v.plan_on {
         modes.push("planning pipeline");
@@ -1131,6 +1147,10 @@ mod activity_tests {
         let mut f = Feed::new(|_| String::new(), 1000);
         let mut v = SessionView::default();
         let mode = |v: &SessionView| v.status.fields.iter().find(|(k, _)| k == "MODE").map(|(_, value)| value.clone()).unwrap_or_default();
+        f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::ResearchMode { on: true, by: "agent".into() } });
+        assert_eq!(mode(&v), "research pipeline");
+        f.apply(&mut v, &LogEntry { seq: 2, at_ms: 0, event: Event::ResearchMode { on: false, by: "user".into() } });
+        assert_eq!(mode(&v), "normal");
         let pipeline = |on: bool, by: &str, flowchart: Option<u64>| LogEntry { seq: 1, at_ms: 0, event: Event::PipelineMode { on, by: by.into(), flowchart, exit_at_end: false, verifier: None } };
         f.apply(&mut v, &LogEntry { seq: 1, at_ms: 0, event: Event::PlanMode { on: true, by: "agent".into() } });
         f.apply(&mut v, &pipeline(true, "agent", None));

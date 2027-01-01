@@ -208,6 +208,8 @@ pub enum Event {
     },
     /// The agent's name in this session, and who gave it: `user` or `agent`.
     AgentName { name: String, by: String },
+    /// Research Pipeline mode on or off (CON-256), and who did it: `user` or `agent`.
+    ResearchMode { on: bool, by: String },
     /// Plan mode on or off, and who did it: `user` or `agent`.
     PlanMode { on: bool, by: String },
     /// Step-debug mode on or off (IF-0.5), and who did it.

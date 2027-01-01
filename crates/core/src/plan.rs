@@ -8,6 +8,8 @@ use harness_api::{BoxFuture, Capability, Hook, HookPoint, ToolCall};
 
 pub const ENTER_TOOL: &str = "mode__plan_enter";
 pub const EXIT_TOOL: &str = "mode__plan_exit";
+pub const RESEARCH_ENTER_TOOL: &str = "mode__research_enter";
+pub const RESEARCH_EXIT_TOOL: &str = "mode__research_exit";
 
 /// Commands that only read, when they stand alone with no operators.
 const READ_ONLY: [&str; 29] = [
@@ -46,6 +48,65 @@ pub fn read_only_command(command: &str) -> bool {
         _ => READ_ONLY.contains(&program),
     };
     known && !words.iter().any(|w| REFUSED_OPTIONS.iter().any(|o| w.starts_with(o)))
+}
+
+/// Why research mode refuses this, if it does (CON-256).
+/// Research Pipeline is strictly read-only: NO file writes (not even docs/) and NO mutating shell
+/// commands. Only reading, searching, web/docs inspection, memory/maps, and `ask_user` are allowed.
+pub fn research_refusal(capabilities: &[Capability]) -> Option<String> {
+    capabilities.iter().find_map(|c| match c {
+        Capability::ReadPath(_) | Capability::Host(_) | Capability::Memory => None,
+        Capability::WritePath(path) => Some(format!(
+            "research pipeline: STRICT RESEARCH-ONLY mode — no file writes or code implementation allowed ({path}). Record findings with journal_add (auto-tagged `research`) and mindmap/flowchart, then call mode__research_exit."
+        )),
+        Capability::Command(command) if read_only_command(command) => None,
+        Capability::Command(command) => Some(format!(
+            "research pipeline: STRICT RESEARCH-ONLY mode — only single read-only commands may run, not {command:?}. Record findings with journal_add and maps, then call mode__research_exit."
+        )),
+    })
+}
+
+/// Ensures `"research"` is present in `journal_add`'s `tags` array (deduplicated, CON-256).
+pub fn inject_research_tag(input: &mut serde_json::Value) {
+    let Some(obj) = input.as_object_mut() else { return };
+    let tags = obj.entry("tags").or_insert_with(|| serde_json::json!([]));
+    if let Some(arr) = tags.as_array_mut() {
+        let has = arr
+            .iter()
+            .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("research")));
+        if !has {
+            arr.push(serde_json::Value::String("research".to_string()));
+        }
+    }
+}
+
+/// Hard exit gate for Research Pipeline (CON-256, ported from `llm-dashboard` INV-5):
+/// exiting Research Pipeline requires at least one `journal_add` finding AND at least one
+/// mind map or flowchart created or updated during the research session.
+pub fn research_lacks<'a>(calls: impl IntoIterator<Item = (&'a str, &'a serde_json::Value)>) -> Option<String> {
+    let (mut journal, mut map) = (false, false);
+    for (raw_name, _) in calls {
+        match bare_tool_name(raw_name) {
+            "journal_add" => journal = true,
+            "mindmap_new" | "mindmap_add" | "flowchart_new" | "flowchart_add" | "map_edit" | "map_link" => map = true,
+            _ => {}
+        }
+    }
+    let mut missing = Vec::new();
+    if !journal {
+        missing.push("at least one journal_add entry (findings are auto-tagged `research`)");
+    }
+    if !map {
+        missing.push("at least one mind map or flowchart (mindmap_new/mindmap_add or flowchart_new/flowchart_add)");
+    }
+    if missing.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "Research Pipeline exit blocked: record your research in the knowledge graph first — missing {}. Then call mode__research_exit again.",
+            missing.join(" and ")
+        ))
+    }
 }
 
 /// Why plan mode refuses this, if it does.
@@ -784,5 +845,34 @@ mod tests {
         assert_eq!(plan_unlinked(unlinked_calls.into_iter(), &serde_json::json!({})), None);
 
         assert!(crate::engine::closes_task("mcp_harness_journal_close", &serde_json::json!({"id": 42}), Some(42)));
+    }
+
+    /// CON-256: Research Pipeline enforces strict read-only refusal (even docs/ cannot be written),
+    /// auto-tags `journal_add` with `"research"` deduplicated, and requires findings + map on exit.
+    #[test]
+    fn research_pipeline_gate_auto_tag_and_exit_checks() {
+        // 1. Read-only refusal: ReadPath, Host, Memory, and read-only commands pass; ANY WritePath or mutating command is blocked.
+        assert!(research_refusal(&[Capability::ReadPath("/p/src/main.rs".into())]).is_none());
+        assert!(research_refusal(&[Capability::Host("api.example.com".into())]).is_none());
+        assert!(research_refusal(&[Capability::Memory]).is_none());
+        assert!(research_refusal(&[Capability::Command("git log -5".into())]).is_none());
+        assert!(research_refusal(&[Capability::WritePath("/p/docs/plan.md".into())]).is_some(), "even docs/ writes are blocked in Research Pipeline");
+        assert!(research_refusal(&[Capability::WritePath("/p/src/lib.rs".into())]).is_some());
+        assert!(research_refusal(&[Capability::Command("cargo build".into())]).is_some());
+
+        // 2. Auto-tag `"research"` on `journal_add`, deduplicated.
+        let mut input = serde_json::json!({"body": "API limit is 100 req/min", "category": "finding", "tags": ["api"]});
+        inject_research_tag(&mut input);
+        assert_eq!(input["tags"], serde_json::json!(["api", "research"]));
+        inject_research_tag(&mut input);
+        assert_eq!(input["tags"], serde_json::json!(["api", "research"]), "must not duplicate research tag");
+
+        // 3. Exit gate requires both journal_add and mindmap/flowchart.
+        let empty = serde_json::json!({});
+        assert!(research_lacks(std::iter::empty()).is_some());
+        assert!(research_lacks([("journal_add", &empty)]).is_some());
+        assert!(research_lacks([("mindmap_add", &empty)]).is_some());
+        assert!(research_lacks([("mcp_harness_journal_add", &empty), ("mcp_harness_mindmap_add", &empty)]).is_none());
+        assert!(research_lacks([("journal_add", &empty), ("flowchart_new", &empty)]).is_none());
     }
 }

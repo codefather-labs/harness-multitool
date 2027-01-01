@@ -92,6 +92,9 @@ pub struct SessionState {
     pub step_debug: bool,
     /// Pipeline mode (CON-226 as amended): with plan mode, Plan + Pipeline; with debug, Debug + Pipeline.
     pub pipeline: bool,
+    /// Research Pipeline mode (CON-256): strict read-only investigation + auto-tag `research`.
+    #[serde(default)]
+    pub research_mode: bool,
     /// Plan mode (ADR 0016).
     pub plan_mode: bool,
     /// The protocol this conversation is bound to (CON-223), from its approval until its result is
@@ -243,6 +246,7 @@ impl SessionState {
                 self.orchestra_master.clone_from(master);
                 self.orchestra_task = *task;
             }
+            Event::ResearchMode { on, .. } => self.research_mode = *on,
             Event::PlanMode { on, .. } => self.plan_mode = *on,
             Event::StepDebug { on, .. } => self.step_debug = *on,
             Event::PipelineMode { on, .. } => self.pipeline = *on,

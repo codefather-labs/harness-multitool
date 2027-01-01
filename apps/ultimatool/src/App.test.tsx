@@ -2224,4 +2224,114 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     expect(composer.value).toContain("map#378");
     expect(searchCalls.length).toBeGreaterThanOrEqual(1);
   });
+
+  it("supports Research Pipeline mode (/research, PipelineModeStrip 3-stage stepper, and 3-choice ResearchExitCard, CON-256)", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const answers: string[] = [];
+    let pollCount = 0;
+    let attachedTab = 1;
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+        case "inspect_project":
+          return {
+            root: "/work/demo",
+            name: "demo",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: true,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_sessions":
+          return {
+            connected: true,
+            sessions: [
+              { id: "s-res", title: "Research Chat", adapter: "Antigravity", model: "gemini-4-neon-medium", live: true, running: false, last_ms: 1798000000000, size_bytes: 512 },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            session_id: "s-res",
+            messages: [{ id: "m1", role: "assistant", content: "Research API limits", at_ms: Date.now() }],
+            activity: { running: false, phase: "idle" },
+            truncated: false,
+          };
+        case "authorized_models":
+          return { connected: true, adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium"] }] };
+        case "chat_attach":
+          attachedTab = Number(args?.tabId ?? 1);
+          return { ok: true, mode: "shared", attached: true, session_id: "s-res", tab_id: attachedTab };
+        case "session_control_op":
+          return { ok: true };
+        case "chat_answer":
+          answers.push(String(args?.answer ?? ""));
+          return { ok: true };
+        case "chat_poll_events": {
+          pollCount += 1;
+          if (pollCount === 1) {
+            return {
+              last_seq: 2,
+              events: [
+                { seq: 1, event: { kind: "research_mode", tab: attachedTab, on: true, by: "agent" } },
+                {
+                  seq: 2,
+                  event: {
+                    kind: "ask",
+                    tab: attachedTab,
+                    call: {
+                      id: "research-ask-1",
+                      name: "mode__research_exit",
+                      input: { summary: "Rate limit is 100 req/min; sandbox available." },
+                    },
+                  },
+                },
+              ],
+            };
+          }
+          return { last_seq: 2, events: [] };
+        }
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+    await screen.findAllByText("demo");
+    const resBtn = await screen.findAllByRole("button", { name: /Research Chat/i });
+    fireEvent.click(resBtn[0]);
+    await screen.findByText("Research API limits");
+
+    // Trigger /research slash command -> activates Research Pipeline and renders PipelineModeStrip
+    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "/research" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+
+    const strip = await screen.findByTestId("pipeline-mode-strip");
+    expect(strip).toHaveAttribute("data-mode", "research");
+    expect(within(strip).getByText("RESEARCH PIPELINE")).toBeInTheDocument();
+    expect(within(strip).getByText("1. Research")).toBeInTheDocument();
+    expect(within(strip).getByText("2. Plan")).toBeInTheDocument();
+    expect(within(strip).getByText("3. Debug")).toBeInTheDocument();
+
+    // Wait for ResearchExitCard from polled research_exit ask
+    const card = await screen.findByTestId("research-exit-card");
+    expect(within(card).getByText(/Rate limit is 100 req\/min/i)).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /Finish Research Only/i })).toBeInTheDocument();
+    expect(within(card).getByRole("button", { name: /Keep Researching/i })).toBeInTheDocument();
+
+    // Click "Approve & Start Planning" -> sends chat_answer("always")
+    fireEvent.click(within(card).getByRole("button", { name: /Approve & Start Planning/i }));
+    await waitFor(() => {
+      expect(answers).toContain("always");
+    });
+  });
 });

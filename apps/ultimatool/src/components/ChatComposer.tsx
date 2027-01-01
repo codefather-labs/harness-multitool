@@ -41,6 +41,7 @@ export interface SlashCommandDef {
 }
 
 export const SLASH_COMMANDS: SlashCommandDef[] = [
+  { cmd: "/research", usage: "/research [off]", description: "Toggle Research Pipeline mode (strict read-only investigation)" },
   { cmd: "/plan", usage: "/plan [off]", description: "Toggle Planning Pipeline mode" },
   { cmd: "/stepdebug", usage: "/stepdebug [off]", description: "Toggle step-debug mode" },
   { cmd: "/protocol", usage: "/protocol <name|file|link|off>", description: "Propose or stop a behavioral protocol" },

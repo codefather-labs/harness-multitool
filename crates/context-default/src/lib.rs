@@ -231,6 +231,9 @@ impl JournalAware {
         if let Some(name) = &state.agent_name {
             system.push_str(&format!("\n\nYou go by the name {name} in this session."));
         }
+        if state.research_mode {
+            system.push_str(&tiered_rules(dir, tier, "research_rules"));
+        }
         if state.plan_mode {
             system.push_str(&tiered_rules(dir, tier, "plan_rules"));
         }

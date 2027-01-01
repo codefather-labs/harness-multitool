@@ -1845,8 +1845,11 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
     // a tool permission prompt ('perm:', CON-163 amended) uses y/a/n.
     if let Some((kind, rest)) = data.split_once(':').filter(|(kind, _)| ASK_KINDS.contains(kind)) {
         let (action, session) = match rest.split_once(':') {
-            Some((a @ ("y" | "n" | "a" | "r"), session))
-                if kind == "plan" || (kind == "perm" && matches!(a, "y" | "n" | "a")) || matches!(a, "y" | "n") =>
+            Some((a @ ("y" | "n" | "a" | "r" | "p" | "f"), session))
+                if (kind == "plan" && matches!(a, "y" | "n" | "a" | "r"))
+                    || (kind == "research" && matches!(a, "p" | "f" | "n"))
+                    || (kind == "perm" && matches!(a, "y" | "n" | "a"))
+                    || matches!(a, "y" | "n") =>
             {
                 (a, session)
             }
@@ -1874,6 +1877,7 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
         let outcome = daemon.conversations().ok_or("no conversations are hosted here".to_string()).and_then(|host| match (kind, action) {
             ("plan", "a") => host.approve_plan_always(session),
             ("plan", _) => host.approve_plan(session, action == "y"),
+            ("research", a) => host.approve_research(session, a),
             ("perm", a) => host.approve_permission(session, a),
             _ => host.approve_protocol(session, kind == "protodone", action == "y"),
         });
@@ -1885,6 +1889,9 @@ fn button(daemon: &Arc<Daemon>, requester: &Requester, query: &Value, allowed: &
                 requester,
                 &plan,
                 match (kind, action) {
+                    ("research", "p") => "📋 Переход к планированию (Telegram)",
+                    ("research", "f") => "✅ Исследование завершено (Telegram)",
+                    ("research", _) => "✏️ Отправлено на доработку (Telegram)",
                     ("perm", "a") => "🔓 Разрешено всегда в Telegram",
                     ("perm", "y") => "✅ Разрешено в Telegram",
                     ("perm", _) => "✖️ Отклонено в Telegram",
@@ -2558,7 +2565,7 @@ fn send_word(daemon: &Daemon, requester: &Requester, key: Key, text: &str, keybo
 
 /// What a press decides, by the prefix of its buttons: a plan (CON-161), a protocol to take into
 /// work or its result to accept (CON-223), or a tool permission prompt (CON-163 amended).
-const ASK_KINDS: [&str; 4] = ["plan", "proto", "protodone", "perm"];
+const ASK_KINDS: [&str; 5] = ["plan", "research", "proto", "protodone", "perm"];
 
 /// Where a kind's message is kept: a plan by its session, as before; the others by kind too.
 fn ask_key(kind: &str, session: &str) -> String {
@@ -2581,17 +2588,25 @@ pub(crate) fn ask(daemon: &Daemon, kind: &str, session: &str, title: &str, plan:
     let key = target.ok_or("no chat to send the plan to yet")?;
     let plan: String = plan.chars().take(3500).collect();
     let (text, yes_label, no_label) = match kind {
+        "research" => (format!("🔬 Исследование агента {title} завершено:\n\n{plan}"), "📋 Перейти к планированию", "✏️ Доработать"),
         "proto" => (format!("📜 Протокол для агента {title} ждёт одобрения:\n\n{plan}"), "✅ Взять в работу", "✖️ Не надо"),
         "protodone" => (format!("📜 Результат протокола у агента {title}:\n\n{plan}"), "✅ Принять", "✏️ Не всё"),
         "perm" => (format!("🔐 Агент {title} запрашивает разрешение:\n\n{plan}"), "✅ Разрешить", "✖️ Отклонить"),
         _ => (format!("📋 План агента {title} ждёт одобрения:\n\n{plan}"), "✅ Одобрить", "✏️ Изменить"),
     };
-    let (yes, no) = (format!("{kind}:y:{session}"), format!("{kind}:n:{session}"));
+    let (yes, no) = if kind == "research" {
+        (format!("research:p:{session}"), format!("research:n:{session}"))
+    } else {
+        (format!("{kind}:y:{session}"), format!("{kind}:n:{session}"))
+    };
     if yes.len() > 64 {
         say(daemon, &requester, key, &format!("{text}\n\n(Кнопок нет: у этой сессии слишком длинный id. Ответь словами.)"), None);
         return Ok(());
     }
-    let keyboard = if kind == "plan" {
+    let keyboard = if kind == "research" {
+        let finish = format!("research:f:{session}");
+        json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}], [{"text": "✅ Завершить исследование", "callback_data": finish}, {"text": no_label, "callback_data": no}]]})
+    } else if kind == "plan" {
         let always = format!("plan:a:{session}");
         json!({"inline_keyboard": [[{"text": yes_label, "callback_data": yes}, {"text": "✅ Always", "callback_data": always}, {"text": no_label, "callback_data": no}]]})
     } else if kind == "perm" {
@@ -2629,6 +2644,8 @@ pub(crate) fn ask_done(daemon: &Daemon, kind: &str, session: &str, approved: boo
     };
     let Some(plan) = plan else { return Ok(()) };
     let label = match (kind, approved) {
+        ("research", true) => "✅ Исследование подтверждено в терминале",
+        ("research", false) => "✏️ Исследование отправлено на доработку в терминале",
         ("perm", true) => "✅ Разрешено в терминале",
         ("perm", false) => "✖️ Отклонено в терминале",
         (_, true) => "✅ Одобрено в терминале",

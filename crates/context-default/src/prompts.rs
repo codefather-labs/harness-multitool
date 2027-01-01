@@ -11,9 +11,10 @@ use harness_api::PromptLoad;
 
 pub const MANIFEST: &str = include_str!("../../../assets/prompts/manifest.toml");
 
-pub const KEYS: [&str; 14] = [
+pub const KEYS: [&str; 15] = [
     "base",
     "agent_rules",
+    "research_rules",
     "plan_rules",
     "debug_rules",
     "master_rules",
@@ -75,6 +76,10 @@ pub fn bundled(tier: PromptLoad, key: &str) -> &'static str {
         (PromptLoad::Strong, "agent_rules") => include_str!("../../../assets/prompts/strong/agent_rules.md"),
         (PromptLoad::Medium, "agent_rules") => include_str!("../../../assets/prompts/medium/agent_rules.md"),
         (PromptLoad::Weak, "agent_rules") => include_str!("../../../assets/prompts/weak/agent_rules.md"),
+
+        (PromptLoad::Strong, "research_rules") => include_str!("../../../assets/prompts/strong/research_rules.md"),
+        (PromptLoad::Medium, "research_rules") => include_str!("../../../assets/prompts/medium/research_rules.md"),
+        (PromptLoad::Weak, "research_rules") => include_str!("../../../assets/prompts/weak/research_rules.md"),
 
         (PromptLoad::Strong, "plan_rules") => include_str!("../../../assets/prompts/strong/plan_rules.md"),
         (PromptLoad::Medium, "plan_rules") => include_str!("../../../assets/prompts/medium/plan_rules.md"),

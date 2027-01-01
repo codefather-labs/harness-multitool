@@ -23,6 +23,8 @@ use crate::registry::Parts;
 /// The tool the engine answers itself: the mode is its own state.
 const DEBUG_MODE_TOOL: &str = "mode__debug";
 /// Said when Planning Pipeline comes on (CON-226 amended, journal#2581, journal#2586).
+pub const RESEARCH_PIPELINE_ON: &str = "RESEARCH PIPELINE is on — NOTHING EXCEPT RESEARCH. Strict mindset: ONLY research, fact-gathering, and journaling findings — zero planning, zero debugging, zero code or file edits (all writes and mutating commands are blocked). Ask clarifying questions immediately with ask_user; record every important finding and nuance with journal_add (auto-tagged `research`) and update a mind map or flowchart linked in the graph. When research is complete, call mode__research_exit so the user can choose in the confirmation dialog (TUI, Ultimatool & Telegram) whether to enter Planning Pipeline or finish research-only.";
+
 pub const PLAN_AND_PIPELINE_ON: &str = "Planning Pipeline is on. Follow its rules: plan tasks as journal todos with verification contracts and planned callbacks (do not build callbacks yet), proactively offer the user an optional terminal Verifier-Subagent Gate node (CON-244: verification protocol + optional criteria) when appropriate, draw the plan's flowchart chain (start -> one node per todo in order with refs = [that todo] -> end), and pass its id in mode__plan_exit's flowchart (with optional `verifier` if opted in). Approved, the harness switches to Debug Pipeline and gives you the tasks one by one.";
 /// Said when a Planning Pipeline exit names no chart (CON-226 amended).
 pub const PIPELINE_CHART_NEEDED: &str = "Planning Pipeline requires the plan's chart in flowchart: a chain from a start node through one node per todo of the plan, in order, each with refs = [that todo], to an end node.";
@@ -57,6 +59,7 @@ pub type Inbox = Arc<std::sync::Mutex<std::collections::VecDeque<harness_api::Pe
 /// A mode changed from outside a run that is going on (journal#603).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModeChange {
+    Research(bool),
     Plan(bool),
     StepDebug(bool),
     /// A protocol's state changed (CON-223): proposed, approved, shown done, accepted, stopped.
@@ -151,6 +154,16 @@ pub fn tool_tokens(specs: &[ToolSpec]) -> u64 {
 
 pub fn own_tool_specs() -> Vec<ToolSpec> {
     vec![
+        ToolSpec {
+            name: plan::RESEARCH_ENTER_TOOL.into(),
+            description: "HARNESS MODE (pipeline by design), not a utility. Enter Research Pipeline (CON-256) for pure investigation, fact-gathering, API/code/architecture analysis, and knowledge-graph journaling. Enforces strict Research-only mindset: zero planning, zero debugging, zero file writes or code implementation. Every journal_add is auto-tagged `research`. Lasts until mode__research_exit, where a confirmation dialog (TUI, Ultimatool & Telegram) lets the user choose whether to proceed to Planning Pipeline or finish research-only.".into(),
+            schema: serde_json::json!({"type": "object", "properties": {"goal": {"type": "string", "description": "What is being researched."}, "topic": {"type": "string", "description": "Optional subject, service, or subsystem name."}}}),
+        },
+        ToolSpec {
+            name: plan::RESEARCH_EXIT_TOOL.into(),
+            description: "HARNESS MODE (pipeline by design), not a utility. Finish Research Pipeline (CON-256) after recording findings in the journal (auto-tagged `research`) and updating a mind map or flowchart. Shows an interactive confirmation dialog to the user in TUI, Ultimatool, and Telegram asking whether to proceed to Planning Pipeline based on the research, finish as research-only, or keep researching.".into(),
+            schema: serde_json::json!({"type": "object", "properties": {"summary": {"type": "string", "description": "Concise self-contained summary of research findings and conclusions."}, "findings": {"type": "array", "items": {"type": "integer"}, "description": "Optional list of journal #id findings produced during research."}, "map": {"type": "integer", "description": "Optional mind map or flowchart #id capturing the research."}}, "required": ["summary"]}),
+        },
         ToolSpec {
             name: plan::ENTER_TOOL.into(),
             description: "HARNESS MODE (pipeline by design), not a utility. Enter Planning Pipeline before building an app, a prototype, a feature or a fix, or any change that is not trivial, even if nobody said plan and even if the result was asked for directly. In Planning Pipeline you read, search, fetch, run single read-only commands, write under docs/, and record the plan in the journal and maps (including each task's verification contract, planned callbacks, and the plan flowchart chain); everything else is refused. Lasts until the user approves mode__plan_exit, which switches to Debug Pipeline automatically.".into(),
@@ -644,7 +657,15 @@ impl Engine {
             }
         }
         // A small model believes a tool's description over the system prompt.
-        if self.state.borrow().plan_mode {
+        if self.state.borrow().research_mode {
+            for spec in &mut specs {
+                match spec.name.as_str() {
+                    "edit" | "write_file" => spec.description = format!("RESEARCH PIPELINE: STRICT READ-ONLY — no files may be written or edited until mode__research_exit. {}", spec.description),
+                    "shell" => spec.description = format!("RESEARCH PIPELINE: only single read-only commands may run (ls, cat, grep, git log...); nothing can be modified until mode__research_exit. {}", spec.description),
+                    _ => {}
+                }
+            }
+        } else if self.state.borrow().plan_mode {
             for spec in &mut specs {
                 match spec.name.as_str() {
                     "edit" | "write_file" => spec.description = format!("PLAN MODE: only paths under docs/ can be written until the user approves mode__plan_exit; anything else is refused and nothing is created. {}", spec.description),
@@ -720,6 +741,7 @@ impl Engine {
 
     async fn set_mode(&self, change: ModeChange) {
         match change {
+            ModeChange::Research(on) => self.set_research_mode(on, "user").await,
             ModeChange::Plan(on) => self.set_plan_mode(on, "user").await,
             ModeChange::StepDebug(on) => self.set_step_debug(on, "user").await,
             ModeChange::Protocol(change) => self.set_protocol(change).await,
@@ -784,6 +806,14 @@ impl Engine {
     }
 
     /// Switches plan mode (ADR 0016). `by` is who did it, for the log.
+    pub async fn set_research_mode(&self, on: bool, by: &str) {
+        if self.state.borrow().research_mode == on {
+            return;
+        }
+        self.emit(Event::ResearchMode { on, by: by.to_string() });
+        let _ = self.flush().await;
+    }
+
     pub async fn set_plan_mode(&self, on: bool, by: &str) {
         if self.state.borrow().plan_mode == on {
             return;
@@ -1441,6 +1471,76 @@ impl Engine {
         }
     }
 
+    /// What this research session lacks since entering Research Pipeline (CON-256).
+    fn research_lacks(&self) -> Option<String> {
+        let state = self.state.borrow();
+        let calls: Vec<(&str, &serde_json::Value)> = state
+            .messages
+            .iter()
+            .flat_map(|m| &m.content)
+            .filter_map(|c| match c {
+                Content::ToolUse { name, input, .. } => Some((name.as_str(), input)),
+                _ => None,
+            })
+            .collect();
+        let from = calls.iter().rposition(|(name, _)| *name == plan::RESEARCH_ENTER_TOOL).unwrap_or(0);
+        plan::research_lacks(calls[from..].iter().copied())
+    }
+
+    async fn research_tool(&self, call: &ToolCall) {
+        self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
+        let result = |output: String, is_error: bool| self.emit(Event::ToolResult { id: call.id.clone(), output, is_error });
+        if call.name == plan::RESEARCH_ENTER_TOOL {
+            {
+                let state = self.state.borrow();
+                if state.plan_mode {
+                    return result("Planning Pipeline is active: finish or leave plan mode before entering Research Pipeline.".into(), true);
+                }
+                if state.step_debug || state.pipeline {
+                    return result("Debug Pipeline is active: finish or leave debug mode before entering Research Pipeline.".into(), true);
+                }
+            }
+            self.set_research_mode(true, "agent").await;
+            return result(RESEARCH_PIPELINE_ON.into(), false);
+        }
+        if !self.state.borrow().research_mode {
+            return result("research mode is not on".into(), true);
+        }
+        if call.input["summary"].as_str().is_none_or(|s| s.trim().is_empty()) {
+            return result("summary is required: concise summary of research findings to show the user".into(), true);
+        }
+        if let Some(lacks) = self.research_lacks() {
+            return result(lacks, true);
+        }
+        let answer = self
+            .frontend
+            .ask(
+                call,
+                &[Capability::Command(
+                    "research complete: choose Planning Pipeline (Always), Finish Research Only (Once), or Keep Researching (Deny)".into(),
+                )],
+            )
+            .await;
+        match answer {
+            Answer::Deny => {
+                self.emit(Event::ToolDecision { id: call.id.clone(), allowed: false, by: DecidedBy::User, reason: Some("keep researching".into()) });
+                result("User chose to keep researching. Research Pipeline stays active: refine or expand your findings.".into(), true);
+            }
+            Answer::AlwaysAllow => {
+                self.emit(Event::ToolDecision { id: call.id.clone(), allowed: true, by: DecidedBy::User, reason: Some("proceed to planning pipeline".into()) });
+                self.set_research_mode(false, "user").await;
+                self.set_plan_mode(true, "user").await;
+                self.set_pipeline(PipelineChange { on: true, by: "user".into(), ..Default::default() }).await;
+                result(format!("Research approved! Transitioned directly into Planning Pipeline based on your research. {PLAN_AND_PIPELINE_ON}"), false);
+            }
+            Answer::AllowOnce => {
+                self.emit(Event::ToolDecision { id: call.id.clone(), allowed: true, by: DecidedBy::User, reason: Some("finish research only".into()) });
+                self.set_research_mode(false, "user").await;
+                result("Research Pipeline finished as research-only. Normal chat mode is restored.".into(), false);
+            }
+        }
+    }
+
     /// What this plan lacks, of the calls since plan mode was entered (CON-117).
     /// And whether it is tied to what the project knows (CON-227 S5).
     fn plan_lacks(&self, exit: &serde_json::Value) -> Option<String> {
@@ -1787,7 +1887,19 @@ impl Engine {
     /// One tool call through hooks and `Policy` (INV-3). Whatever happens, the model gets a
     /// result for it.
     async fn tool_call(&self, call: &ToolCall) {
+        if call.name == plan::RESEARCH_ENTER_TOOL || call.name == plan::RESEARCH_EXIT_TOOL {
+            return self.research_tool(call).await;
+        }
         if call.name == plan::ENTER_TOOL || call.name == plan::EXIT_TOOL {
+            if self.state.borrow().research_mode {
+                self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
+                self.emit(Event::ToolResult {
+                    id: call.id.clone(),
+                    output: "You are in Research Pipeline (STRICT RESEARCH-ONLY): finish research and call mode__research_exit first so the user can choose whether to enter Planning Pipeline.".into(),
+                    is_error: true,
+                });
+                return;
+            }
             return self.plan_tool(call).await;
         }
         if call.name == ASK_TOOL {
@@ -1824,6 +1936,7 @@ impl Engine {
         if call.name == DEBUG_MODE_TOOL {
             self.emit(Event::ToolRequested { call: call.clone(), capabilities: vec![] });
             let (output, is_error) = match call.input["on"].as_bool() {
+                Some(true) if self.state.borrow().research_mode => ("You are in Research Pipeline (STRICT RESEARCH-ONLY): finish research and call mode__research_exit first.".to_string(), true),
                 Some(true) if self.state.borrow().plan_mode => ("You are in Planning Pipeline: Debug Pipeline comes after the user approves the plan. Finish the plan, then call mode__plan_exit.".to_string(), true),
                 Some(false) if self.state.borrow().pipeline && !self.state.borrow().plan_mode => (PIPELINE_KEEPS_DEBUG.to_string(), true),
                 Some(on) => {
@@ -1840,7 +1953,10 @@ impl Engine {
         let effective_name = resolved_name.unwrap_or_else(|| call.name.clone());
         let settled = tool.as_ref().map(|t| {
             let schema = t.spec().schema;
-            let cleaned = strip_null_unknown_arguments(&schema, &without_empty_optionals(&schema, &call.input));
+            let mut cleaned = strip_null_unknown_arguments(&schema, &without_empty_optionals(&schema, &call.input));
+            if self.state.borrow().research_mode && plan::bare_tool_name(&effective_name) == "journal_add" {
+                plan::inject_research_tag(&mut cleaned);
+            }
             ToolCall { name: effective_name.clone(), input: cleaned, ..call.clone() }
         });
         let call = settled.as_ref().unwrap_or(call);
@@ -1885,6 +2001,8 @@ impl Engine {
                 Some("closing the window ends every agent: ask your orchestrator to close your session with agent_send".to_string())
             } else if self.state.borrow().plan_mode {
                 Some("plan mode is on: finish or leave plan mode before closing the session".to_string())
+            } else if self.state.borrow().research_mode {
+                Some("research mode is on: finish or leave research mode before closing the session".to_string())
             } else {
                 None
             };
@@ -1893,6 +2011,13 @@ impl Engine {
                 self.emit(Event::ToolResult { id: call.id.clone(), output: reason, is_error: true });
                 return;
             }
+        }
+        if self.state.borrow().research_mode
+            && let Some(reason) = plan::research_refusal(&capabilities)
+        {
+            self.emit(Event::ToolDecision { id: call.id.clone(), allowed: false, by: DecidedBy::Mode, reason: Some(reason.clone()) });
+            self.emit(Event::ToolResult { id: call.id.clone(), output: reason, is_error: true });
+            return;
         }
         if self.state.borrow().plan_mode
             && let Some(reason) = plan::refusal(&capabilities, &self.root)

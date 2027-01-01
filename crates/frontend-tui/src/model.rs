@@ -254,6 +254,8 @@ pub enum Outgoing {
     Unqueue { tab: u64, text: String },
     /// `/nick`: name the agent.
     Nick { tab: u64, name: String },
+    /// `/research`: Research Pipeline mode on or off (CON-256).
+    Research { tab: u64, on: bool },
     /// `/plan`: plan mode on or off.
     Plan { tab: u64, on: bool },
     /// `/protocol <name|file|link>`: a protocol proposed for its card; `/protocol off` (None) stops
@@ -812,6 +814,8 @@ pub struct SessionView {
     pub generating: bool,
     /// The name above the agent's messages; ASSISTANT until it has one.
     pub agent_name: Option<String>,
+    /// Research Pipeline mode is on (CON-256).
+    pub research_on: bool,
     /// Plan mode is on.
     pub plan_on: bool,
     /// Debug mode is on.

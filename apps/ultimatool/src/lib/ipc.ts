@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type AdapterKind = "Antigravity" | "Claude Code" | "Codex" | "OpenCode" | "Ollama";
-export type ActiveMode = "chat" | "plan" | "debug";
+export type ActiveMode = "chat" | "research" | "plan" | "debug";
 export type HookScope = "session" | "project" | "global";
 export type HookEventKind =
   | "on-start"

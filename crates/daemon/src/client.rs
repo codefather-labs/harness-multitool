@@ -625,6 +625,11 @@ impl Client {
     }
 
     /// Sends to the operator; `from`, a window and its tab, answers where that session is bound.
+    /// Sends a Research Pipeline completion confirmation card to Telegram with 3 inline buttons (CON-256).
+    pub fn telegram_research(&self, session: &str, title: &str, summary: &str) -> Result<(), String> {
+        self.telegram_ask("research", session, title, summary)
+    }
+
     /// A plan for the user to approve on Telegram with buttons (CON-161).
     pub fn telegram_plan(&self, session: &str, title: &str, plan: &str) -> Result<(), String> {
         self.request("POST", "/telegram/plan", "", &json!({"session": session, "title": title, "plan": plan}).to_string()).map(|_| ())

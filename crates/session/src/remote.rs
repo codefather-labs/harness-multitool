@@ -175,6 +175,8 @@ struct Window {
     asking: HashMap<u64, Value>,
     /// Delegates' plans waiting for approval, by tab (CON-163): answered here or on Telegram.
     plan_asks: HashMap<u64, PlanAsk>,
+    /// Delegates' Research Pipeline exits waiting for user choice, by tab (CON-256): answered here or on Telegram.
+    research_asks: HashMap<u64, ResearchAsk>,
     /// Protocols waiting for the person (CON-223), by tab: to take into work, or their result to
     /// accept. Answered here or on Telegram, the first answer deciding.
     protocol_asks: HashMap<u64, ProtocolAsk>,
@@ -260,6 +262,7 @@ impl Window {
             }
             "nick" => self.sessions.nick(tab, text()),
             "step_debug" => self.sessions.step_debug(tab, on),
+            "research" => self.sessions.research(tab, on),
             "plan" => self.sessions.plan(tab, on),
             "inbound" => self.sessions.inbound(tab, op["label"].as_str().unwrap_or_default().to_string(), text()),
             "answer" => {
@@ -309,6 +312,18 @@ struct PlanAsk {
     call_id: String,
     /// The plan shown, for the team feed once it is approved (CON-225 T4).
     plan: String,
+}
+
+/// A delegate's Research Pipeline exit shown in the window & Telegram as a 3-choice card (CON-256).
+#[derive(Clone)]
+struct ResearchAsk {
+    session: String,
+    call_id: String,
+    summary: String,
+}
+
+fn is_research_ask(asked: &Value) -> bool {
+    asked["call"]["name"].as_str().is_some_and(|name| name.ends_with("research_exit"))
 }
 
 /// A protocol shown to the person as a card (CON-223): `done` asks to accept its result, else to take
@@ -468,6 +483,9 @@ struct Orchestra {
     on: std::collections::HashSet<String>,
     /// Slave to master.
     slaves: HashMap<String, String>,
+    /// Conversations of a delegate in Research Pipeline mode (CON-256).
+    #[serde(default)]
+    researching: std::collections::HashSet<String>,
     /// Conversations of a delegate in plan mode.
     #[serde(default)]
     planning: std::collections::HashSet<String>,
@@ -597,7 +615,72 @@ impl DaemonHost {
         let session = window.sessions.session_of(tab).ok_or("this tab has no conversation yet")?.to_string();
         let data = self.data_dir.to_string_lossy().into_owned();
         match name {
+            "mode__research_enter" => {
+                let when = {
+                    let mut orchestra = self.orchestra.lock().expect("orchestra");
+                    if orchestra.planning.contains(&session) {
+                        return Err("Planning Pipeline is active: finish or leave plan mode before entering Research Pipeline.".to_string());
+                    }
+                    if orchestra.pipeline.contains_key(&session) {
+                        return Err("Debug/Plan Pipeline is active: finish or stop it before entering Research Pipeline.".to_string());
+                    }
+                    let slave = orchestra.slaves.contains_key(&session);
+                    orchestra.researching.insert(session.clone());
+                    self.save_orchestra(&orchestra);
+                    if slave { "Research Pipeline is on." } else { "Research Pipeline is on, and takes hold immediately." }
+                };
+                window.sessions.research(tab, true);
+                let rules = harness_context_default::tiered_rules(Some(&self.data_dir), window.settings.prompt_load, "research_rules");
+                Ok(json!({"text": format!("{when} {}{rules}", harness_core::engine::RESEARCH_PIPELINE_ON)}))
+            }
+            "mode__research_exit" => {
+                if !self.orchestra.lock().expect("orchestra").researching.contains(&session) {
+                    return Err("research mode is not on".to_string());
+                }
+                let summary = op["summary"].as_str().map(str::trim).unwrap_or_default();
+                if summary.is_empty() {
+                    return Err("summary is required: concise summary of research findings to show the user".to_string());
+                }
+                let mut log = crate::read_log(&data, &window.root, &session);
+                let seen = log.last().map_or(0, |entry| entry.seq);
+                log.extend(window.said.get(&tab).into_iter().flatten().filter_map(|said| harness_api::event::from_line(said["line"].as_str()?).ok()).filter(|entry| entry.seq > seen));
+                let entered = log.iter().rposition(|entry| matches!(&entry.event, harness_api::Event::ToolRequested { call, .. } if call.name.ends_with("research_enter"))).unwrap_or(0);
+                let calls = log[entered..].iter().filter_map(|entry| {
+                    if let harness_api::Event::ToolRequested { call, .. } = &entry.event {
+                        Some((call.name.as_str(), &call.input))
+                    } else {
+                        None
+                    }
+                });
+                if let Some(lacks) = harness_core::plan::research_lacks(calls) {
+                    return Err(lacks);
+                }
+                let slave = self.orchestra.lock().expect("orchestra").slaves.contains_key(&session);
+                let title = self.name_of(window, &session);
+                if !slave && !window.research_asks.contains_key(&tab) {
+                    let id = self.next_ask.fetch_add(1, Ordering::SeqCst);
+                    let call_id = format!("research-ask-{id}");
+                    let call = harness_api::ToolCall {
+                        id: call_id.clone(),
+                        name: "mode__research_exit".to_string(),
+                        input: json!({"summary": summary, "findings": op["findings"], "map": op["map"]}),
+                    };
+                    let capabilities = vec![harness_api::Capability::Command(
+                        "research complete: choose Planning Pipeline (Always), Finish Research Only (Once), or Keep Researching (Deny)".into(),
+                    )];
+                    window.say(json!({"kind": "ask", "tab": tab, "call": call, "capabilities": capabilities}));
+                    window.research_asks.insert(tab, ResearchAsk { session: session.clone(), call_id, summary: summary.to_string() });
+                }
+                let sent = !slave && harness_daemon::client::Client::find(&self.data_dir).is_some_and(|client| client.telegram_research(&session, &title, summary).is_ok());
+                Err(format!(
+                    "Research exit confirmation dialog shown in the user's window{}. Present your research summary and end your turn to wait for the user's choice (Start Planning Pipeline, Finish Research Only, or Keep Researching).",
+                    if sent { " and on their Telegram" } else { "" }
+                ))
+            }
             "mode__plan_enter" => {
+                if self.orchestra.lock().expect("orchestra").researching.contains(&session) {
+                    return Err("You are in Research Pipeline (STRICT RESEARCH-ONLY): finish research and call mode__research_exit first so the user can choose whether to enter Planning Pipeline.".to_string());
+                }
                 let when = {
                     let mut orchestra = self.orchestra.lock().expect("orchestra");
                     let slave = orchestra.slaves.contains_key(&session);
@@ -726,6 +809,9 @@ impl DaemonHost {
             }
             _ => {
                 let on = op["on"] != false;
+                if on && self.orchestra.lock().expect("orchestra").researching.contains(&session) {
+                    return Err("You are in Research Pipeline (STRICT RESEARCH-ONLY): finish research and call mode__research_exit first.".to_string());
+                }
                 if on && self.orchestra.lock().expect("orchestra").planning.contains(&session) {
                     return Err("You are in Planning Pipeline: Debug Pipeline comes after the user approves the plan.".to_string());
                 }
@@ -900,6 +986,7 @@ impl DaemonHost {
                     orchestra.slaves.remove(&slave);
                     orchestra.tasks.remove(&slave);
                     orchestra.planning.remove(&slave);
+                    orchestra.researching.remove(&slave);
                     self.save_orchestra(&orchestra);
                 }
                 for window in windows.values_mut().filter(|w| w.reachable()) {
@@ -987,6 +1074,7 @@ impl DaemonHost {
                 orchestra.slaves.remove(slave);
                 orchestra.tasks.remove(slave);
                 orchestra.planning.remove(slave);
+                orchestra.researching.remove(slave);
             }
             if !gone.is_empty() {
                 self.save_orchestra(&orchestra);
@@ -1080,6 +1168,79 @@ impl DaemonHost {
         } else {
             window.sessions.prompt(tab, text);
         }
+    }
+
+    /// Applies the user's Research Pipeline exit choice (CON-256):
+    /// `"p"` -> exit Research & auto-enter existing CON-226 Planning Pipeline based on research;
+    /// `"f"` -> finish research-only and return to normal chat;
+    /// `"n"` -> keep researching.
+    fn decide_research(&self, window: &mut Window, tab: u64, session: &str, decision: &str, from_telegram: bool, _summary: &str) {
+        let where_from = if from_telegram { "Telegram" } else { "the window" };
+        let text = match decision {
+            "p" => {
+                {
+                    let mut orchestra = self.orchestra.lock().expect("orchestra");
+                    orchestra.researching.remove(session);
+                    orchestra.planning.insert(session.to_string());
+                    orchestra.pipeline.insert(session.to_string(), PipelinePlan::default());
+                    self.save_orchestra(&orchestra);
+                }
+                window.sessions.research(tab, false);
+                window.sessions.plan(tab, true);
+                window.sessions.pipeline(tab, harness_core::PipelineChange { on: true, by: "user".into(), ..Default::default() });
+                let rules = harness_context_default::tiered_rules(Some(&self.data_dir), window.settings.prompt_load, "plan_rules");
+                format!(
+                    "📋 Research approved in {where_from}: user chose to proceed to Planning Pipeline based on your research findings. {}{rules}",
+                    harness_core::engine::PLAN_AND_PIPELINE_ON
+                )
+            }
+            "f" => {
+                {
+                    let mut orchestra = self.orchestra.lock().expect("orchestra");
+                    orchestra.researching.remove(session);
+                    self.save_orchestra(&orchestra);
+                }
+                window.sessions.research(tab, false);
+                format!("✅ Research Pipeline finished as research-only in {where_from}. Normal chat mode is restored.")
+            }
+            _ => format!("✏️ User requested to keep researching in {where_from}. Research Pipeline stays on: ask what to deepen or refine."),
+        };
+        if from_telegram {
+            window.sessions.inbound(tab, "telegram_message".to_string(), text);
+        } else {
+            window.sessions.prompt(tab, text);
+        }
+    }
+
+    fn approve_research_inner(&self, session: &str, decision: &str) -> Result<String, String> {
+        let mut windows = self.windows.lock().expect("windows");
+        let window = windows.values_mut().find(|w| w.sessions.open().iter().any(|(_, s)| s == session)).ok_or("that session is not open any more")?;
+        let tab = window.sessions.open().into_iter().find(|(_, s)| s == session).map(|(tab, _)| tab).ok_or("that session is not open any more")?;
+        let approved = decision != "n";
+        if let Some(ask) = window.research_asks.get(&tab).filter(|ask| ask.session == session).cloned() {
+            window.research_asks.remove(&tab);
+            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": ask.call_id, "approved": approved}));
+            self.decide_research(window, tab, session, decision, true, &ask.summary);
+        } else if let Some(asked) = window.asking.get(&tab).filter(|asked| is_research_ask(asked)).cloned() {
+            window.asking.remove(&tab);
+            let ans = match decision {
+                "p" => Answer::AlwaysAllow,
+                "f" => Answer::AllowOnce,
+                _ => Answer::Deny,
+            };
+            window.sessions.answer(tab, ans);
+            window.say(json!({"kind": "ask_withdrawn", "tab": tab, "call_id": asked["call"]["id"], "approved": approved}));
+        } else if self.orchestra.lock().expect("orchestra").researching.contains(session) {
+            self.decide_research(window, tab, session, decision, true, "");
+        } else {
+            return Err("уже решено: исследование больше не ждёт подтверждения".to_string());
+        }
+        self.wake.notify_all();
+        Ok(match decision {
+            "p" => "📋 Переход к Planning Pipeline на основании исследования.".to_string(),
+            "f" => "✅ Исследование завершено (без планирования).".to_string(),
+            _ => "✏️ Исследование продолжено — агент уточнит детали.".to_string(),
+        })
     }
 
     fn approve_plan_inner(&self, session: &str, yes: bool, always: bool) -> Result<String, String> {
@@ -1648,6 +1809,19 @@ impl DaemonHost {
                                         }
                                     });
                                 }
+                            } else if call.name.ends_with("research_exit")
+                                && let Some(session) = window.sessions.session_of(*tab).map(str::to_string)
+                            {
+                                let (data, title, summary) = (
+                                    self.data_dir.clone(),
+                                    self.name_of(window, &session),
+                                    call.input["summary"].as_str().unwrap_or_default().to_string(),
+                                );
+                                std::thread::spawn(move || {
+                                    if let Some(client) = harness_daemon::client::Client::find(&data) {
+                                        let _ = client.telegram_research(&session, &title, &summary);
+                                    }
+                                });
                             } else if let Some(session) = window.sessions.session_of(*tab).map(str::to_string) {
                                 // Regular tool permission prompts (CON-163 amended): forward to Telegram
                                 // with Allow / Always / Deny buttons so Ollama & own-loop sessions can be approved remotely.
@@ -2247,7 +2421,7 @@ impl DaemonHost {
             None => {
                 let sessions = Sessions::new(factory, root.clone()).with_data_dir(&self.data_dir.to_string_lossy());
                 let next = self.ended_seq.lock().expect("ended seq").remove(id).unwrap_or(0);
-                windows.insert(id.to_string(), Window { sessions, root, events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), mirrors: HashMap::new(), mirroring: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
+                windows.insert(id.to_string(), Window { sessions, root, events: VecDeque::new(), next, reload, notes, choices, default: default.clone(), settings: for_window.clone(), slave_asks: Default::default(), program_asks: Vec::new(), program_allowed: Default::default(), polled: Instant::now(), closed: false, asking: HashMap::new(), plan_asks: HashMap::new(), research_asks: HashMap::new(), protocol_asks: HashMap::new(), handed: HashMap::new(), following: HashMap::new(), mirrors: HashMap::new(), mirroring: HashMap::new(), said: HashMap::new(), stopped_starting: false, environment: None, on_loss: Leave::default(), leave: None, leave_done: false, in_tool: Default::default(), stop_on_result: Default::default() });
             }
         }
         if let Some(window) = windows.get_mut(id) {
@@ -2397,6 +2571,10 @@ impl ConversationHost for DaemonHost {
             _ => "✖️ Отклонено в Telegram.",
         }
         .to_string())
+    }
+
+    fn approve_research(&self, session: &str, decision: &str) -> Result<String, String> {
+        self.approve_research_inner(session, decision)
     }
 
     fn approve_plan(&self, session: &str, yes: bool) -> Result<String, String> {
@@ -2646,6 +2824,9 @@ impl ConversationHost for DaemonHost {
                 if orchestra.planning.contains(session) {
                     return Err("plan mode is on: finish or leave plan mode before closing the session".to_string());
                 }
+                if orchestra.researching.contains(session) {
+                    return Err("research mode is on: finish or leave research mode before closing the session".to_string());
+                }
             }
             if window.closed && window.leave == Some(Leave::Keep) {
                 window.leave = Some(Leave::FinishWork);
@@ -2660,6 +2841,9 @@ impl ConversationHost for DaemonHost {
             let client = harness_daemon::client::Client::find(&self.data_dir).ok_or("the daemon is not running")?;
             return match name {
                 "monitor_start" => {
+                    if self.orchestra.lock().expect("orchestra").researching.contains(&session) {
+                        return Err("Research Pipeline is on (STRICT RESEARCH-ONLY): starting a monitor runs a shell command and is blocked until research exits.".to_string());
+                    }
                     if self.orchestra.lock().expect("orchestra").planning.contains(&session) {
                         return Err("Planning Pipeline is on: starting a monitor runs a shell command and comes after the plan is approved.".to_string());
                     }
@@ -2748,7 +2932,14 @@ impl ConversationHost for DaemonHost {
             self.wake.notify_all();
             return reply;
         }
-        if matches!(name, "mode__plan_enter" | "mode__plan_exit" | "mode__debug") {
+        if name == "research_active" {
+            let researching = window
+                .sessions
+                .session_of(tab)
+                .is_some_and(|session| self.orchestra.lock().expect("orchestra").researching.contains(session));
+            return Ok(json!({"researching": researching}));
+        }
+        if matches!(name, "mode__research_enter" | "mode__research_exit" | "mode__plan_enter" | "mode__plan_exit" | "mode__debug") {
             let reply = self.delegate_mode_op(window, tab, name, op);
             self.wake.notify_all();
             return reply;
@@ -2860,6 +3051,26 @@ impl ConversationHost for DaemonHost {
             return self.on_mirrored(&mut windows, id, tab, name, op);
         }
         let window = windows.get_mut(id).ok_or("this window is not open here")?;
+        // Sync user-triggered /research [off] with orchestra.researching so MCP delegates see
+        // research_active, auto-tag `research`, and enforce mode guards immediately (CON-256).
+        if name == "research" {
+            let on = op["on"].as_bool().unwrap_or(false);
+            if let Some(session) = window.sessions.session_of(tab).map(str::to_string) {
+                let mut orchestra = self.orchestra.lock().expect("orchestra");
+                if on {
+                    orchestra.researching.insert(session);
+                } else {
+                    orchestra.researching.remove(&session);
+                }
+                self.save_orchestra(&orchestra);
+            }
+            if !on {
+                window.research_asks.remove(&tab);
+            }
+            window.sessions.research(tab, on);
+            self.wake.notify_all();
+            return Ok(json!({"ok": true}));
+        }
         // The answer to a protocol's card (CON-223): it decides here, and Telegram's message follows.
         if name == "answer"
             && let Some(ask) = window.protocol_asks.remove(&tab)
@@ -2874,6 +3085,40 @@ impl ConversationHost for DaemonHost {
             });
             self.wake.notify_all();
             return Ok(json!({"ok": true}));
+        }
+        // The answer to a Research Pipeline exit card (CON-256): AlwaysAllow -> Plan ("p"),
+        // AllowOnce -> Finish Research Only ("f"), Deny -> Keep Researching ("n").
+        if name == "answer"
+            && let Some(ask) = window.research_asks.remove(&tab)
+        {
+            let ans = answer_from_json(&op["answer"]);
+            let decision = match ans {
+                Answer::AlwaysAllow => "p",
+                Answer::AllowOnce => "f",
+                Answer::Deny => "n",
+            };
+            self.decide_research(window, tab, &ask.session, decision, false, &ask.summary);
+            let (data, session, approved) = (self.data_dir.clone(), ask.session.clone(), decision != "n");
+            std::thread::spawn(move || {
+                if let Some(client) = harness_daemon::client::Client::find(&data) {
+                    let _ = client.telegram_ask_done("research", &session, approved);
+                }
+            });
+            self.wake.notify_all();
+            return Ok(json!({"ok": true}));
+        }
+        if name == "answer"
+            && window.asking.get(&tab).is_some_and(is_research_ask)
+            && let Some(session) = window.sessions.session_of(tab).map(str::to_string)
+        {
+            let ans = answer_from_json(&op["answer"]);
+            let approved = !matches!(ans, Answer::Deny);
+            let (data, sid) = (self.data_dir.clone(), session);
+            std::thread::spawn(move || {
+                if let Some(client) = harness_daemon::client::Client::find(&data) {
+                    let _ = client.telegram_ask_done("research", &sid, approved);
+                }
+            });
         }
         // The answer to a plan's card (CON-163, journal#1240): it decides here, and Telegram's message follows.
         if name == "answer"
@@ -3501,6 +3746,15 @@ impl SessionLink {
                 op["op"] = json!("mode__protocol");
                 op["tab"] = json!(tab);
                 r.op(&op).map(|reply| reply["text"].as_str().unwrap_or_default().to_string())
+            }
+        }
+    }
+
+    pub fn research(&mut self, tab: u64, on: bool) {
+        match self {
+            SessionLink::Local(s) => s.research(tab, on),
+            SessionLink::Remote(r) => {
+                r.call("research", tab, json!({"on": on}));
             }
         }
     }

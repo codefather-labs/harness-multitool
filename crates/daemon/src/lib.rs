@@ -169,6 +169,11 @@ pub trait ConversationHost: Send + Sync {
     fn notify(&self, _session: &str, _label: &str, _text: &str) -> bool {
         false
     }
+    /// The user's answer to a Research Pipeline exit confirmation dialog (CON-256):
+    /// `decision` is `"p"` (proceed to Planning Pipeline), `"f"` (finish research-only), or `"n"` (revise/keep researching).
+    fn approve_research(&self, _session: &str, _decision: &str) -> Result<String, String> {
+        Err("no conversations are hosted here".to_string())
+    }
     /// The user's answer to a plan sent to them on Telegram (CON-161): approved, the session leaves
     /// plan mode and its agent is told; not, it is told to ask what to change. What the chat is told.
     fn approve_plan(&self, _session: &str, _yes: bool) -> Result<String, String> {

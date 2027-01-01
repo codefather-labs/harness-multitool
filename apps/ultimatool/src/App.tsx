@@ -917,12 +917,27 @@ function MainApp() {
             } else if (kind === "ask") {
               const call = (event.call as Record<string, unknown>) ?? {};
               const toolName = String(call.name ?? "Approval required");
-              const inputStr = call.input ? JSON.stringify(call.input).slice(0, 220) : "";
+              const callInput = (call.input as Record<string, unknown>) ?? {};
+              const isResearchAsk = /research_exit/i.test(toolName);
+              const inputStr = isResearchAsk && typeof callInput.summary === "string" && callInput.summary.trim()
+                ? callInput.summary.trim()
+                : call.input
+                ? JSON.stringify(call.input).slice(0, 220)
+                : "";
               updated.pendingAsk = {
                 callId: String(call.id ?? `ask-${Date.now()}`),
                 toolName,
                 summary: inputStr || "Agent requests your approval to proceed.",
               };
+            } else if (kind === "research_mode") {
+              const on = Boolean(event.on);
+              updated.mode = on ? "research" : updated.mode === "research" ? "chat" : updated.mode;
+            } else if (kind === "plan_mode") {
+              const on = Boolean(event.on);
+              updated.mode = on ? "plan" : updated.mode === "plan" ? "chat" : updated.mode;
+            } else if (kind === "step_debug") {
+              const on = Boolean(event.on);
+              updated.mode = on ? "debug" : updated.mode === "debug" ? "chat" : updated.mode;
             } else if (kind === "ask_withdrawn") {
               updated.pendingAsk = undefined;
             } else if (kind === "error") {
@@ -1122,6 +1137,21 @@ function MainApp() {
     }
     if (cmd === "/dashboard") {
       setView("updates");
+      return true;
+    }
+    if (cmd === "/research") {
+      const on = arg.toLowerCase() !== "off";
+      setChats((prev) => prev.map((c) => (c.id === chatId ? { ...c, mode: on ? "research" : "chat" } : c)));
+      if (dataDir) {
+        await sendSessionControl(ctx, target.tabId, "research", { on });
+      }
+      appendSystemCard(
+        chatId,
+        "Research Pipeline",
+        on
+          ? "Research Pipeline enabled (STRICT RESEARCH-ONLY — findings are auto-tagged `research`)."
+          : "Research Pipeline disabled."
+      );
       return true;
     }
     if (cmd === "/plan") {

@@ -3698,10 +3698,10 @@ impl Live {
         // at once and said so; a typed message goes back to the composer. Nothing waits for later.
         let down = self.sessions.client().is_some_and(|c| !c.current());
         for out in std::mem::take(&mut w.outbox) {
-            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Plan { .. } | Outgoing::Protocol { .. } | Outgoing::Monitors { .. } | Outgoing::MobileQr { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
+            let to_daemon = matches!(out, Outgoing::Prompt { .. } | Outgoing::Task { .. } | Outgoing::Answer { .. } | Outgoing::Stop { .. } | Outgoing::Research { .. } | Outgoing::Plan { .. } | Outgoing::Protocol { .. } | Outgoing::Monitors { .. } | Outgoing::MobileQr { .. } | Outgoing::StepDebug { .. } | Outgoing::Nick { .. } | Outgoing::Unqueue { .. } | Outgoing::ProfileUse { .. });
             // CON-144: only a conversation being moved is held; what is sent into it is refused.
             let into = match &out {
-                Outgoing::Prompt { tab, .. } | Outgoing::Task { tab, .. } | Outgoing::Answer { tab, .. } | Outgoing::Plan { tab, .. } => Some(*tab),
+                Outgoing::Prompt { tab, .. } | Outgoing::Task { tab, .. } | Outgoing::Answer { tab, .. } | Outgoing::Research { tab, .. } | Outgoing::Plan { tab, .. } => Some(*tab),
                 _ => None,
             };
             if let Some(m) = into.and_then(|tab| w.moving.iter().find(|m| m.tab == tab)).cloned() {
@@ -4166,6 +4166,7 @@ impl Live {
                         a.ollama_url = url.clone();
                     });
                 }
+                Outgoing::Research { tab, on } => self.sessions.research(tab, on),
                 Outgoing::Plan { tab, on } => self.sessions.plan(tab, on),
                 Outgoing::Protocol { tab, name } => {
                     let said = self.sessions.protocol(tab, name.as_deref()).unwrap_or_else(|why| format!("No protocol: {why}"));

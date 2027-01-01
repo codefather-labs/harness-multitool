@@ -41,6 +41,11 @@ scope = "own_loop"
 description = "Harness tools vs modes, search synonym expansion (CON-227), plan-first discipline"
 
 [[modules]]
+key = "research_rules"
+scope = "mode:research"
+description = "Research Pipeline strict read-only mindset augmentation, immediate ask_user, live journaling with auto-tag research, and exit confirmation dialog (CON-256)"
+
+[[modules]]
 key = "plan_rules"
 scope = "mode:plan"
 description = "Plan mode constraints, knowledge graph updates (CON-196/CON-227), mind map & flowchart, Plan + Pipeline (CON-226)"

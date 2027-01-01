@@ -404,7 +404,20 @@ fn answer(message: &Value, tools: &[Rc<dyn Tool>], serving: &Serving) -> Option<
             let Some(tool) = tools.iter().find(|t| t.spec().name.strip_prefix(MODE_PREFIX).unwrap_or(&t.spec().name) == name) else {
                 return Some(json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32602, "message": format!("no tool {name}")}}));
             };
-            let input = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
+            let mut input = if params["arguments"].is_object() { params["arguments"].clone() } else { json!({}) };
+            // CON-256: While a session is in Research Pipeline, automatically attach the `research` tag
+            // (deduplicated) to every `journal_add` entry so research findings are trivially filterable.
+            if name == "journal_add" {
+                let researching = serving.window.as_ref().is_some_and(|(window, tab)| {
+                    Client::find(&serving.data_dir)
+                        .and_then(|client| client.conversation_op(&json!({"window": window, "op": "research_active", "tab": tab})).ok())
+                        .and_then(|v| v["researching"].as_bool())
+                        .unwrap_or(false)
+                });
+                if researching {
+                    harness_core::plan::inject_research_tag(&mut input);
+                }
+            }
             // What the program itself sends is its own to shape.
             // An agent's task is its master's to close (CON-109). A daemon that cannot say refuses nothing here.
             if name == "journal_close" || name == "journal_abandon" {

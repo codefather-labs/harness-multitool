@@ -1585,6 +1585,7 @@ enum Input {
     /// Something is in the inbox; if a run took it already, nothing is left to do.
     Next,
     Task { text: String, protocol: Protocol },
+    Research(bool),
     Plan(bool),
     StepDebug(bool),
     /// A protocol's state (CON-223).
@@ -2046,6 +2047,17 @@ impl Sessions {
         }
     }
 
+    /// The user switches Research Pipeline mode (CON-256). Takes effect when the running turn ends.
+    pub fn research(&mut self, tab: u64, on: bool) {
+        if !self.handles.contains_key(&tab) {
+            self.start(tab, None);
+        }
+        if let Some(handle) = self.handles.get(&tab) {
+            self.modes.entry(tab).or_default().lock().expect("modes").push_back(harness_core::ModeChange::Research(on));
+            let _ = handle.prompts.send(Input::Research(on));
+        }
+    }
+
     /// The user switches plan mode. It takes effect when the running turn, if any, has ended.
     pub fn plan(&mut self, tab: u64, on: bool) {
         if !self.handles.contains_key(&tab) {
@@ -2216,6 +2228,11 @@ impl Sessions {
                         continue;
                     }
                 };
+                if let Input::Research(on) = input {
+                    modes.lock().expect("modes").retain(|change| !matches!(change, harness_core::ModeChange::Research(_)));
+                    pollster::block_on(engine.set_research_mode(on, "user"));
+                    continue;
+                }
                 if let Input::Plan(on) = input {
                     // Between runs this is the last word on plan mode: what a run left unread of it
                     // is older. Other modes' changes queued with it stay theirs (CON-226 as amended).
@@ -2279,7 +2296,7 @@ impl Sessions {
                     continue;
                 }
                 let end = match input {
-                    Input::Plan(_) | Input::StepDebug(_) | Input::Protocol(_) | Input::Pipeline(_) | Input::Nick(_) | Input::Notice { .. } | Input::Remind { .. } | Input::Role { .. } => unreachable!("handled above"),
+                    Input::Research(_) | Input::Plan(_) | Input::StepDebug(_) | Input::Protocol(_) | Input::Pipeline(_) | Input::Nick(_) | Input::Notice { .. } | Input::Remind { .. } | Input::Role { .. } => unreachable!("handled above"),
                     Input::Next => {
                         let next = {
                             let mut inbox = inbox.lock().expect("inbox");
@@ -2422,7 +2439,7 @@ mod every_tool {
         let modes: Vec<&ToolSpec> = specs.iter().filter(|s| s.name.starts_with("mode__")).collect();
         let mut names: Vec<&str> = modes.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["mode__agent_answer", "mode__agent_close", "mode__agent_models", "mode__agent_read", "mode__agent_spawn", "mode__debug", "mode__orchestrate", "mode__permission_ask", "mode__plan_enter", "mode__plan_exit", "mode__protocol", "mode__protocol_done", "mode__room_close", "mode__room_open"]);
+        assert_eq!(names, ["mode__agent_answer", "mode__agent_close", "mode__agent_models", "mode__agent_read", "mode__agent_spawn", "mode__debug", "mode__orchestrate", "mode__permission_ask", "mode__plan_enter", "mode__plan_exit", "mode__protocol", "mode__protocol_done", "mode__research_enter", "mode__research_exit", "mode__room_close", "mode__room_open"]);
         assert!(modes.iter().all(|s| s.description.starts_with("HARNESS MODE")), "an agent sees it is no utility");
         for old in ["plan_enter", "plan_exit", "debug_mode"] {
             assert!(!specs.iter().any(|s| s.name == old), "{old} is under mode__ now");
