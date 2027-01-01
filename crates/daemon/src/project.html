@@ -734,6 +734,23 @@ window.addEventListener("message", (ev) => {
     try { localStorage.setItem("mt-theme", msg.theme); } catch (e) {}
     themeFrames(msg.theme);
     try { updates.wake(); graph.wake(); } catch (e) {}
+  } else if (msg.type === "ultimatool:focus") {
+    const kind = String(msg.kind || "");
+    const id = Number(msg.id || 0);
+    const nodeId = msg.nodeId != null ? Number(msg.nodeId) : undefined;
+    if (kind === "journal" && id > 0) {
+      showTab("journal");
+      openEntry(id);
+    } else if (kind === "mindmap" && id > 0) {
+      showTab("mindmaps");
+      openMap(id, nodeId);
+    } else if (kind === "flowchart" && id > 0) {
+      showTab("flowcharts");
+      openFlowView(id);
+    } else if (kind === "graph") {
+      showTab("updates");
+      try { updates.resize(); updates.wake(); } catch (e) {}
+    }
   } else if (msg.type === "ultimatool:visible") {
     if (msg.visible) {
       if (tab === "updates") { try { updates.resize(); updates.wake(); } catch (e) {} }

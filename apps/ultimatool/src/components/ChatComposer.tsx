@@ -178,6 +178,26 @@ export const ChatComposer = memo(function ChatComposer({
   };
 
   useEffect(() => {
+    const onInsertRef = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ text?: string }>).detail;
+      const token = detail?.text?.trim();
+      if (!token) return;
+      setDraftsByChat((prev) => {
+        const cur = prev[draftKey] ?? "";
+        const sep = cur.length > 0 && !/\s$/.test(cur) ? " " : "";
+        const next = `${cur}${sep}${token} `;
+        const updated = { ...prev, [draftKey]: next };
+        latestDraftsRef.current = updated;
+        persistDraftsNow(updated);
+        return updated;
+      });
+      setTimeout(() => textareaRef.current?.focus(), 0);
+    };
+    window.addEventListener("ultimatool:insert-ref", onInsertRef);
+    return () => window.removeEventListener("ultimatool:insert-ref", onInsertRef);
+  }, [draftKey]);
+
+  useEffect(() => {
     // Flush any pending debounced draft write when switching chats.
     if (saveTimerRef.current) {
       clearTimeout(saveTimerRef.current);

@@ -214,7 +214,7 @@ pub fn journal_browse(
             Call::JournalSearch { query: q.to_string(), also: Vec::new() },
         )
         .ok()
-        .and_then(|v| v.as_array().cloned())
+        .and_then(|v| v["entries"].as_array().cloned().or_else(|| v.as_array().cloned()))
         .unwrap_or_default();
         if let Some(f) = flag.map(str::trim).filter(|s| !s.is_empty()) {
             entries.retain(|e| {
@@ -340,6 +340,433 @@ pub fn graph_snapshot(ctx: &BridgeContext, map_id: Option<u64>, query: Option<&s
         "maps": maps,
         "active_map": active_map,
         "journal_hits": journal_hits,
+    })
+}
+
+/// Unified Project Knowledge Graph search across Journal entries, Mind Maps, Flowcharts,
+/// map node texts/refs, and linked graph neighbors for Harness Ultimatool's top search bar
+/// (CON-248 amended, journal#3322).
+pub fn project_graph_search(
+    ctx: &BridgeContext,
+    query: Option<&str>,
+    scope: Option<&str>,
+    limit: usize,
+) -> Value {
+    let started = std::time::Instant::now();
+    let q = query.unwrap_or("").trim();
+    let q_lower = q.to_lowercase();
+    let scope_norm = scope.unwrap_or("all").trim().to_lowercase();
+    let cap = limit.clamp(1, 50);
+
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return json!({
+            "connected": false,
+            "elapsed_ms": started.elapsed().as_millis() as u64,
+            "query": q,
+            "scope": scope_norm,
+            "counts": { "graph": 0, "journal": 0, "mindmaps": 0, "flowcharts": 0 },
+            "journal": [],
+            "mindmaps": [],
+            "flowcharts": [],
+            "graph_nodes": [],
+        });
+    };
+
+    let direct_id: Option<u64> = q.strip_prefix('#').unwrap_or(q).parse::<u64>().ok();
+
+    fn extract_refs(text: &str, self_id: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'#' {
+                let start = i + 1;
+                let mut end = start;
+                while end < bytes.len() && bytes[end].is_ascii_digit() {
+                    end += 1;
+                }
+                if end > start
+                    && let Ok(n) = text[start..end].parse::<u64>()
+                    && n > 0
+                    && n != self_id
+                    && !out.contains(&n)
+                {
+                    out.push(n);
+                }
+                i = end;
+            } else {
+                i += 1;
+            }
+        }
+        out.truncate(12);
+        out
+    }
+
+    fn make_snippet(body: &str, q_lower: &str) -> String {
+        let compact = body.replace('\r', "");
+        if q_lower.is_empty() {
+            let line = compact.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            return line.chars().take(160).collect();
+        }
+        let lower = compact.to_lowercase();
+        if let Some(pos) = lower.find(q_lower) {
+            // Find char-safe window around match.
+            let mut start = pos.saturating_sub(48);
+            while start > 0 && !compact.is_char_boundary(start) {
+                start -= 1;
+            }
+            let mut end = (pos + q_lower.len() + 96).min(compact.len());
+            while end < compact.len() && !compact.is_char_boundary(end) {
+                end += 1;
+            }
+            let mut s = compact[start..end].replace('\n', " ").trim().to_string();
+            if start > 0 {
+                s = format!("…{s}");
+            }
+            if end < compact.len() {
+                s.push('…');
+            }
+            s
+        } else {
+            let line = compact.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+            line.chars().take(160).collect()
+        }
+    }
+
+    fn normalize_journal(raw: &Value, q_lower: &str) -> Option<Value> {
+        let id = raw["id"].as_u64()?;
+        let body = raw["body"].as_str().unwrap_or("");
+        let title: String = body
+            .lines()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .chars()
+            .take(120)
+            .collect();
+        let flags: Vec<String> = raw["flags"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|f| f.as_str().or_else(|| f["flag"].as_str()).map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tags: Vec<String> = raw["tags"]
+            .as_array()
+            .map(|arr| arr.iter().filter_map(|t| t.as_str().map(String::from)).collect())
+            .unwrap_or_default();
+        let mut linked: Vec<Value> = raw["linked"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|l| {
+                        let lid = l["id"].as_u64()?;
+                        Some(json!({
+                            "id": lid,
+                            "title": l["title"].as_str().unwrap_or(""),
+                            "via": l["via"].as_str().unwrap_or("cites"),
+                        }))
+                    })
+                    .take(8)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if linked.is_empty() {
+            for r in extract_refs(body, id) {
+                linked.push(json!({ "id": r, "title": format!("journal#{r}"), "via": "cites" }));
+            }
+        }
+        let open = raw["open"].as_bool().unwrap_or(false);
+        Some(json!({
+            "id": id,
+            "category": raw["category"].as_str().unwrap_or("note"),
+            "title": if title.is_empty() { format!("Entry #{id}") } else { title },
+            "snippet": make_snippet(body, q_lower),
+            "body": body.chars().take(1200).collect::<String>(),
+            "flags": flags,
+            "tags": tags,
+            "open": open,
+            "created": raw["created"].as_str().unwrap_or(""),
+            "links_count": linked.len(),
+            "linked": linked,
+        }))
+    }
+
+    // 1. Journal search (empty -> recent list; #id -> direct get + text search).
+    let mut journal_hits: Vec<Value> = Vec::new();
+    let mut seen_journal: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let mut search_linked_neighbors: Vec<Value> = Vec::new();
+
+    if let Some(id) = direct_id
+        && let Ok(entry) = memory_call(&client, &ctx.root, Call::JournalGet { id })
+        && let Some(norm) = normalize_journal(&entry, &q_lower)
+    {
+        seen_journal.insert(id);
+        journal_hits.push(norm);
+    }
+
+    if q.is_empty() {
+        if let Ok(v) = memory_call(
+            &client,
+            &ctx.root,
+            Call::More {
+                more: harness_api::MemoryOp::JournalList {
+                    category: None,
+                    tags: Vec::new(),
+                    flags: Vec::new(),
+                    open: None,
+                    feature: None,
+                    offset: 0,
+                    limit: cap,
+                },
+            },
+        ) {
+            for raw in v["entries"].as_array().into_iter().flatten() {
+                if let Some(norm) = normalize_journal(raw, &q_lower) {
+                    let id = norm["id"].as_u64().unwrap_or(0);
+                    if seen_journal.insert(id) {
+                        journal_hits.push(norm);
+                    }
+                }
+            }
+        }
+    } else if let Ok(v) = memory_call(
+        &client,
+        &ctx.root,
+        Call::JournalSearch { query: q.to_string(), also: Vec::new() },
+    ) {
+        let entries_arr = v["entries"].as_array().or_else(|| v.as_array());
+        for raw in entries_arr.into_iter().flatten() {
+            if let Some(norm) = normalize_journal(raw, &q_lower) {
+                let id = norm["id"].as_u64().unwrap_or(0);
+                if seen_journal.insert(id) {
+                    journal_hits.push(norm);
+                }
+            }
+        }
+        if let Some(linked) = v["linked"].as_array() {
+            search_linked_neighbors = linked.iter().take(12).cloned().collect();
+        }
+    }
+
+    // 2. Maps (Mind Maps & Flowcharts) + Graph Nodes search.
+    let raw_maps = memory_call(&client, &ctx.root, Call::MapList)
+        .ok()
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+
+    let mut map_entries: Vec<(u64, String)> = raw_maps
+        .iter()
+        .filter_map(|m| {
+            if let Some(arr) = m.as_array() {
+                let id = arr.first()?.as_u64()?;
+                let title = arr.get(1).and_then(Value::as_str).unwrap_or("").to_string();
+                Some((id, title))
+            } else {
+                let id = m["id"].as_u64()?;
+                let title = m["title"].as_str().unwrap_or("").to_string();
+                Some((id, title))
+            }
+        })
+        .collect();
+    // Newest maps first.
+    map_entries.sort_by_key(|b| std::cmp::Reverse(b.0));
+
+    let mut to_inspect: Vec<u64> = Vec::new();
+    let mut inspect_seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+
+    if q.is_empty() {
+        for (id, _) in map_entries.iter().take(24) {
+            if inspect_seen.insert(*id) {
+                to_inspect.push(*id);
+            }
+        }
+    } else {
+        // First: all direct ID or title matches across the entire project.
+        for (id, title) in &map_entries {
+            if direct_id == Some(*id) || title.to_lowercase().contains(&q_lower) {
+                if inspect_seen.insert(*id) {
+                    to_inspect.push(*id);
+                }
+                if to_inspect.len() >= 30 {
+                    break;
+                }
+            }
+        }
+        // Second: also inspect recent maps for node-text and journal-ref matches.
+        for (id, _) in map_entries.iter().take(40) {
+            if inspect_seen.insert(*id) {
+                to_inspect.push(*id);
+            }
+            if to_inspect.len() >= 55 {
+                break;
+            }
+        }
+    }
+
+    let mut mindmaps: Vec<Value> = Vec::new();
+    let mut flowcharts: Vec<Value> = Vec::new();
+    let mut graph_nodes: Vec<Value> = Vec::new();
+
+    for map_id in to_inspect {
+        let Ok(val) = memory_call(&client, &ctx.root, Call::MapRead { map: map_id }) else {
+            continue;
+        };
+        if !val.is_object() {
+            continue;
+        }
+        let kind = val["kind"].as_str().unwrap_or("mindmap");
+        let title = val["title"].as_str().unwrap_or("");
+        let root = val["root"].as_u64().unwrap_or(0);
+        let direction = val["direction"].as_str().unwrap_or("");
+        let closed = val["closed"].as_bool().unwrap_or(false);
+        let nodes = val["nodes"].as_array().cloned().unwrap_or_default();
+        let edges = val["edges"].as_array().cloned().unwrap_or_default();
+
+        let title_matches = q.is_empty()
+            || direct_id == Some(map_id)
+            || title.to_lowercase().contains(&q_lower);
+
+        let mut matched_node_id: Option<u64> = None;
+        let mut matched_snippet: String = String::new();
+        let mut all_refs: Vec<u64> = Vec::new();
+
+        for n in &nodes {
+            let nid = n["id"].as_u64().unwrap_or(0);
+            let ntext = n["text"].as_str().unwrap_or("");
+            let nkind = n["kind"].as_str().unwrap_or("note");
+            let nstate = n["state"].as_str().unwrap_or("open");
+            let nrefs: Vec<u64> = n["refs"]
+                .as_array()
+                .map(|arr| arr.iter().filter_map(Value::as_u64).collect())
+                .unwrap_or_default();
+            for &r in &nrefs {
+                if !all_refs.contains(&r) {
+                    all_refs.push(r);
+                }
+            }
+            let node_matches = if q.is_empty() {
+                false
+            } else {
+                direct_id == Some(nid)
+                    || ntext.to_lowercase().contains(&q_lower)
+                    || direct_id.is_some_and(|did| nrefs.contains(&did))
+                    || nrefs.iter().any(|r| seen_journal.contains(r))
+            };
+            if node_matches {
+                if matched_node_id.is_none() {
+                    matched_node_id = Some(nid);
+                    matched_snippet = ntext.chars().take(120).collect();
+                }
+                if graph_nodes.len() < cap * 2 {
+                    graph_nodes.push(json!({
+                        "id": nid,
+                        "map_id": map_id,
+                        "map_kind": kind,
+                        "map_title": title,
+                        "kind": nkind,
+                        "state": nstate,
+                        "text": ntext,
+                        "refs": nrefs,
+                    }));
+                }
+            }
+        }
+
+        if title_matches || matched_node_id.is_some() {
+            all_refs.truncate(12);
+            let compact_nodes: Vec<Value> = nodes
+                .iter()
+                .take(24)
+                .map(|n| {
+                    json!({
+                        "id": n["id"].as_u64().unwrap_or(0),
+                        "kind": n["kind"].as_str().unwrap_or("note"),
+                        "text": n["text"].as_str().unwrap_or(""),
+                        "state": n["state"].as_str().unwrap_or("open"),
+                        "parent": n["parent"].as_u64(),
+                        "refs": n["refs"].as_array().cloned().unwrap_or_default(),
+                    })
+                })
+                .collect();
+            let compact_edges: Vec<Value> = edges
+                .iter()
+                .take(36)
+                .map(|e| {
+                    json!({
+                        "from": e["from"].as_u64().unwrap_or(0),
+                        "to": e["to"].as_u64().unwrap_or(0),
+                        "label": e["label"].as_str().unwrap_or(""),
+                    })
+                })
+                .collect();
+
+            let hit = json!({
+                "id": map_id,
+                "kind": kind,
+                "title": title,
+                "direction": direction,
+                "closed": closed,
+                "root": root,
+                "nodes_count": nodes.len(),
+                "matched_node_id": matched_node_id,
+                "matched_snippet": matched_snippet,
+                "refs": all_refs,
+                "nodes": compact_nodes,
+                "edges": compact_edges,
+            });
+            if kind == "flowchart" {
+                flowcharts.push(hit);
+            } else {
+                mindmaps.push(hit);
+            }
+        }
+    }
+
+    // Include linked journal neighbors in graph_nodes when present and not already shown.
+    for ln in search_linked_neighbors {
+        if graph_nodes.len() >= cap * 2 {
+            break;
+        }
+        if let Some(lid) = ln["id"].as_u64()
+            && !seen_journal.contains(&lid)
+        {
+            graph_nodes.push(json!({
+                "id": lid,
+                "map_id": Value::Null,
+                "map_kind": "journal",
+                "map_title": ln["via"].as_str().unwrap_or("linked"),
+                "kind": "journal_link",
+                "state": "open",
+                "text": ln["title"].as_str().unwrap_or(""),
+                "refs": [lid],
+            }));
+        }
+    }
+
+    let counts = json!({
+        "graph": graph_nodes.len(),
+        "journal": journal_hits.len(),
+        "mindmaps": mindmaps.len(),
+        "flowcharts": flowcharts.len(),
+    });
+
+    journal_hits.truncate(cap);
+    mindmaps.truncate(cap);
+    flowcharts.truncate(cap);
+    graph_nodes.truncate(cap);
+
+    json!({
+        "connected": true,
+        "elapsed_ms": started.elapsed().as_millis() as u64,
+        "query": q,
+        "scope": scope_norm,
+        "counts": counts,
+        "journal": journal_hits,
+        "mindmaps": mindmaps,
+        "flowcharts": flowcharts,
+        "graph_nodes": graph_nodes,
     })
 }
 
@@ -6726,5 +7153,173 @@ permissions = "ask"
             })
             .collect();
         assert_eq!(rebound_tabs, vec![0, 1, 2]);
+    }
+
+    #[test]
+    fn project_graph_search_finds_journal_mindmaps_flowcharts_and_graph_nodes() {
+        use harness_api::{JournalEntry, MapKind, NewMapNode};
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-search");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        let root_s = root.to_string_lossy().into_owned();
+
+        let daemon = harness_daemon::Daemon::start(&data_dir, 0).unwrap();
+        let client = Client::find(&data_dir).unwrap();
+
+        // Add two journal entries (one citing the other).
+        let j1 = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::JournalAdd {
+                    entry: JournalEntry {
+                        category: "specification".into(),
+                        body: "CON-248 Unified Graph Search architecture".into(),
+                        tags: vec!["ultimatool".into(), "search".into()],
+                        flags: vec!["specification".into()],
+                        salience: Some("high".into()),
+                        feature: None,
+                        proofs: vec![],
+                        blocked_by: None,
+                    },
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+        let j2 = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::JournalAdd {
+                    entry: JournalEntry {
+                        category: "decision".into(),
+                        body: format!("Nano Banana split-pane overlay citing journal#{j1}"),
+                        tags: vec!["design".into()],
+                        flags: vec![],
+                        salience: Some("medium".into()),
+                        feature: None,
+                        proofs: vec![],
+                        blocked_by: None,
+                    },
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+        // Create a mindmap with a node referencing j1.
+        let mm_id = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapNew {
+                    title: "Ultimatool Search Mindmap".into(),
+                    kind: MapKind::MindMap,
+                    direction: None,
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let _ = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapAdd {
+                    map: mm_id,
+                    node: NewMapNode {
+                        parent: None,
+                        kind: "decision".into(),
+                        text: "Split-pane SVG preview for CON-248".into(),
+                        after: None,
+                        label: String::new(),
+                        refs: vec![j1],
+                    },
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap();
+
+        // Create a flowchart with a node referencing j2.
+        let fc_id = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapNew {
+                    title: "Search Pipeline Flowchart".into(),
+                    kind: MapKind::Flowchart,
+                    direction: Some("right".into()),
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let _ = client
+            .memory(&Request {
+                root: root_s.clone(),
+                owner: "ult".into(),
+                call: Call::MapAdd {
+                    map: fc_id,
+                    node: NewMapNode {
+                        parent: None,
+                        kind: "process".into(),
+                        text: "Execute project_graph_search IPC".into(),
+                        after: None,
+                        label: String::new(),
+                        refs: vec![j2],
+                    },
+                },
+                window: None,
+                tab: None,
+            })
+            .unwrap();
+
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+
+        // 1. Empty query returns recent journal entries, mindmaps, and flowcharts.
+        let empty = project_graph_search(&ctx, Some(""), Some("all"), 20);
+        assert_eq!(empty["connected"], true, "{empty}");
+        assert!(empty["journal"].as_array().unwrap().len() >= 2, "{empty}");
+        assert_eq!(empty["mindmaps"].as_array().unwrap().len(), 1, "{empty}");
+        assert_eq!(empty["flowcharts"].as_array().unwrap().len(), 1, "{empty}");
+
+        // 2. Keyword query matches journal, mindmap node text, and graph_nodes.
+        let kw = project_graph_search(&ctx, Some("CON-248"), Some("all"), 20);
+        assert_eq!(kw["connected"], true, "{kw}");
+        assert!(kw["journal"].as_array().unwrap().iter().any(|e| e["id"].as_u64() == Some(j1)), "{kw}");
+        assert!(kw["mindmaps"].as_array().unwrap().iter().any(|m| m["id"].as_u64() == Some(mm_id)), "{kw}");
+        assert!(!kw["graph_nodes"].as_array().unwrap().is_empty(), "{kw}");
+
+        // 3. Direct #id query finds the exact journal entry AND the map node referencing it.
+        let by_id = project_graph_search(&ctx, Some(&format!("#{j1}")), Some("all"), 20);
+        assert!(by_id["journal"].as_array().unwrap().iter().any(|e| e["id"].as_u64() == Some(j1)), "{by_id}");
+        assert!(by_id["mindmaps"].as_array().unwrap().iter().any(|m| m["id"].as_u64() == Some(mm_id)), "{by_id}");
+
+        // 4. Keyword matching flowchart node text returns the flowchart with nodes preview.
+        let fc_kw = project_graph_search(&ctx, Some("project_graph_search"), Some("flowcharts"), 20);
+        let fcs = fc_kw["flowcharts"].as_array().unwrap();
+        assert_eq!(fcs.len(), 1, "{fc_kw}");
+        assert_eq!(fcs[0]["id"].as_u64(), Some(fc_id));
+        assert!(fcs[0]["nodes"].as_array().unwrap().len() >= 2, "{fc_kw}");
+
+        drop(daemon);
     }
 }

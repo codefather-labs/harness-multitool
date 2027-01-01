@@ -114,7 +114,7 @@ import {
 import { UltimatoolLogo } from "./components/UltimatoolLogo";
 import { Workspace } from "./components/Workspace";
 import { SettingsCenter, SETTINGS_SECTIONS, type SettingsSection } from "./components/SettingsCenter";
-import { CommandPalette } from "./components/CommandPalette";
+import { CommandPalette, type DashboardFocusKind } from "./components/CommandPalette";
 import { Notifications } from "./components/Notifications";
 import { ChatEditModal, LeaveModal, RoomsModal, SlaveLogModal, SpawnSlaveModal } from "./components/Overlays";
 import { SlaveWindow, type SlaveWindowParams } from "./components/SlaveWindow";
@@ -262,6 +262,7 @@ function MainApp() {
   const [slaveLogState, setSlaveLogState] = useState<{ nick: string; log: string; loading: boolean } | null>(null);
   const spawnedSlaveWindowsRef = useRef<Set<string>>(new Set());
   const dashFrameRef = useRef<HTMLIFrameElement | null>(null);
+  const pendingFocusRef = useRef<{ kind: DashboardFocusKind; id: number; nodeId?: number } | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const activeProject = projects.find((p) => p.root === activeProjectRoot) ?? null;
@@ -1432,6 +1433,27 @@ function MainApp() {
     return () => clearTimeout(timer);
   }, [activeProject, dashboardUrl, dashboardMounted]);
 
+  const handleFocusDashboard = (kind: DashboardFocusKind, id: number, nodeId?: number) => {
+    const targetTab: DashboardTab =
+      kind === "journal" ? "journal" : kind === "mindmap" ? "mindmaps" : kind === "flowchart" ? "flowcharts" : "updates";
+    pendingFocusRef.current = { kind, id, nodeId };
+    if (!dashboardMounted) {
+      setInitialDashTab(targetTab);
+      setDashboardMounted(true);
+    }
+    setView(targetTab);
+    const win = dashFrameRef.current?.contentWindow;
+    if (win) {
+      win.postMessage({ type: "ultimatool:focus", kind, id, nodeId }, "*");
+      pendingFocusRef.current = null;
+    }
+  };
+
+  const handleInsertRef = (refText: string) => {
+    setView("chat");
+    window.dispatchEvent(new CustomEvent("ultimatool:insert-ref", { detail: { text: refText } }));
+  };
+
   useEffect(() => {
     if (isDashboardTab(view) && !dashboardMounted) {
       setInitialDashTab(view);
@@ -1715,7 +1737,7 @@ function MainApp() {
         >
           <span style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
             <Search size={12.5} />
-            <span>Search chats, maps, settings…</span>
+            <span>Search graph, journal, maps, chats…</span>
           </span>
           <span className="kbd-hint">⌘K</span>
         </button>
@@ -1961,6 +1983,11 @@ function MainApp() {
                 if (isDashboardTab(view)) {
                   win.postMessage({ type: "ultimatool:tab", tab: view }, "*");
                 }
+                if (pendingFocusRef.current) {
+                  const p = pendingFocusRef.current;
+                  pendingFocusRef.current = null;
+                  win.postMessage({ type: "ultimatool:focus", kind: p.kind, id: p.id, nodeId: p.nodeId }, "*");
+                }
               }}
               style={{
                 flex: 1,
@@ -2192,8 +2219,11 @@ function MainApp() {
         open={paletteOpen}
         chats={chats}
         resolvedTheme={resolved}
+        bridgeCtx={dataDir && activeProject ? { data_dir: dataDir, root: activeProject.root } : null}
         onClose={() => setPaletteOpen(false)}
         onNavigate={(next) => setView(next)}
+        onFocusDashboard={handleFocusDashboard}
+        onInsertRef={handleInsertRef}
         onOpenSettingsSection={(sec) => {
           setSettingsSection(sec);
           setView("settings");

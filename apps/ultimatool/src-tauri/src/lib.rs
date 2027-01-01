@@ -83,6 +83,24 @@ async fn graph_snapshot(
 }
 
 #[tauri::command]
+async fn project_graph_search(
+    ctx: BridgeContext,
+    query: Option<String>,
+    scope: Option<String>,
+    limit: Option<usize>,
+) -> Result<Value, String> {
+    blocking(move || {
+        harness_desktop_bridge::project_graph_search(
+            &ctx,
+            query.as_deref(),
+            scope.as_deref(),
+            limit.unwrap_or(20),
+        )
+    })
+    .await
+}
+
+#[tauri::command]
 async fn project_map_preview(ctx: BridgeContext, map_id: u64) -> Result<Value, String> {
     blocking(move || harness_desktop_bridge::project_map_preview(&ctx, map_id)).await
 }
@@ -722,6 +740,7 @@ pub fn run() {
             journal_delete_entry,
             journal_add_todo,
             graph_snapshot,
+            project_graph_search,
             project_map_preview,
             hooks_list,
             hooks_create,

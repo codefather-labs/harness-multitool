@@ -2058,4 +2058,170 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.click(screen.getByTestId("exit-edit-mode-btn"));
     await screen.findByLabelText("Message composer");
   });
+
+  it("supports unified top-bar Project Knowledge Graph search across journal, mind maps, flowcharts, and Insert #ref", async () => {
+    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {};
+    const searchCalls: Array<{ query?: string; scope?: string }> = [];
+
+    invokeMock.mockImplementation(async (cmd: string, args?: Record<string, unknown>) => {
+      switch (cmd) {
+        case "default_data_dir":
+          return "/home/dev/.local/share/harness-multitool";
+        case "daemon_status":
+          return { connected: true, address: "127.0.0.1:40725" };
+        case "pick_project_folder":
+          return {
+            root: "/work/demo",
+            name: "demo",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: true,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "inspect_project":
+          return {
+            root: "/work/demo",
+            name: "demo",
+            exists: true,
+            has_harness: true,
+            has_journal: true,
+            has_maps: true,
+            has_hooks: false,
+            has_protocols: false,
+          };
+        case "project_sessions":
+          return {
+            connected: true,
+            sessions: [
+              { id: "s1", title: "Graph Search Chat", adapter: "Antigravity", model: "gemini-4-neon-medium", live: true, running: false, last_ms: 1798000000000, size_bytes: 512 },
+            ],
+          };
+        case "project_session_messages":
+          return {
+            connected: true,
+            messages: [{ id: "m1", role: "user", text: "Hello", time: "10:00" }],
+            activity: { running: false, phase: "idle" },
+            truncated: false,
+          };
+        case "project_dashboard_url":
+          return { connected: true, url: "http://127.0.0.1:40725/p/demo" };
+        case "project_graph_search": {
+          searchCalls.push({ query: String(args?.query ?? ""), scope: String(args?.scope ?? "all") });
+          return {
+            connected: true,
+            elapsed_ms: 8,
+            query: String(args?.query ?? ""),
+            scope: String(args?.scope ?? "all"),
+            counts: { graph: 1, journal: 1, mindmaps: 1, flowcharts: 1 },
+            journal: [
+              {
+                id: 3322,
+                category: "specification",
+                title: "Ultimatool Top Search Bar — Unified Graph Search",
+                snippet: "Search across project graph, journal, mind maps, and flowcharts",
+                body: "Specification for CON-248 unified top-bar graph search referencing journal#2873.",
+                flags: ["specification", "verified"],
+                tags: ["ultimatool", "search"],
+                open: false,
+                created: "2027-01-02T00:00:00Z",
+                links_count: 1,
+                linked: [{ id: 2873, title: "CON-248", via: "cites" }],
+              },
+            ],
+            mindmaps: [
+              {
+                id: 378,
+                kind: "mindmap",
+                title: "Ultimatool Unified Project Graph Search",
+                closed: false,
+                root: 2666,
+                nodes_count: 5,
+                matched_node_id: 2668,
+                matched_snippet: "Nano Banana split-pane overlay",
+                refs: [3322],
+                nodes: [
+                  { id: 2666, kind: "topic", text: "Graph Search", state: "open", parent: null, refs: [] },
+                  { id: 2668, kind: "decision", text: "Split-pane UI", state: "done", parent: 2666, refs: [3322] },
+                ],
+                edges: [],
+              },
+            ],
+            flowcharts: [
+              {
+                id: 379,
+                kind: "flowchart",
+                title: "Ultimatool Unified Graph Search Plan Chain",
+                direction: "right",
+                closed: false,
+                root: 2667,
+                nodes_count: 4,
+                matched_node_id: 2673,
+                matched_snippet: "Backend project_graph_search IPC",
+                refs: [3323, 3324],
+                nodes: [
+                  { id: 2672, kind: "start", text: "Start", state: "done", parent: 2667, refs: [] },
+                  { id: 2673, kind: "process", text: "Backend IPC", state: "done", parent: 2667, refs: [3323] },
+                ],
+                edges: [{ from: 2672, to: 2673, label: "" }],
+              },
+            ],
+            graph_nodes: [
+              {
+                id: 2668,
+                map_id: 378,
+                map_kind: "mindmap",
+                map_title: "Ultimatool Unified Project Graph Search",
+                kind: "decision",
+                state: "open",
+                text: "Split-pane UI",
+                refs: [3322],
+              },
+            ],
+          };
+        }
+        case "authorized_models":
+          return { connected: true, adapters: [{ adapter: "agy", models: ["gemini-4-neon-medium"] }] };
+        case "chat_attach":
+          return { ok: true, mode: "shared", attached: false, session_id: "s1" };
+        case "chat_poll_events":
+          return { last_seq: 0, events: [] };
+        default:
+          return null;
+      }
+    });
+
+    render(<App />);
+    await screen.findByText(/^Connected$/i);
+    fireEvent.click(screen.getAllByRole("button", { name: /^Open Project$/i })[0]);
+    await screen.findAllByText("demo");
+
+    // Open top-bar unified search
+    fireEvent.click(screen.getByRole("button", { name: /open command palette/i }));
+    const dialog = await screen.findByRole("dialog", { name: /command palette/i });
+    const searchInput = within(dialog).getByLabelText(/search commands, chats, maps, settings/i);
+    fireEvent.change(searchInput, { target: { value: "CON-248" } });
+
+    // Wait for grouped results from Journal, Mind Maps, Flowcharts, and Graph Nodes
+    await within(dialog).findAllByText(/Ultimatool Top Search Bar — Unified Graph Search/i);
+    expect(within(dialog).getByText("JOURNAL")).toBeInTheDocument();
+    expect(within(dialog).getByText("MIND MAPS")).toBeInTheDocument();
+    expect(within(dialog).getByText("FLOWCHARTS")).toBeInTheDocument();
+    expect(within(dialog).getByText("GRAPH NODES")).toBeInTheDocument();
+    expect(within(dialog).getByRole("img", { name: /Journal #3322 graph preview/i })).toBeInTheDocument();
+
+    // Filter to Mind Maps scope and verify Mind Map SVG preview + Insert #ref
+    fireEvent.click(within(dialog).getByRole("tab", { name: /Mind Maps/i }));
+    await within(dialog).findByRole("img", { name: /Mind map #378 preview/i });
+
+    // Insert #378 into the chat composer
+    fireEvent.click(within(dialog).getByRole("button", { name: /Insert #378/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole("dialog", { name: /command palette/i })).toBeNull();
+    });
+    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+    expect(composer.value).toContain("map#378");
+    expect(searchCalls.length).toBeGreaterThanOrEqual(1);
+  });
 });

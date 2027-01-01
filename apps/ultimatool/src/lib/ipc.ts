@@ -1382,6 +1382,129 @@ export async function fetchProjectActivePlan(
   };
 }
 
+export type GraphSearchScope = "all" | "graph" | "journal" | "mindmaps" | "flowcharts" | "chats" | "settings";
+
+export interface GraphSearchLinkedRef {
+  id: number;
+  title: string;
+  via: string;
+}
+
+export interface GraphSearchJournalHit {
+  id: number;
+  category: string;
+  title: string;
+  snippet: string;
+  body: string;
+  flags: string[];
+  tags: string[];
+  open: boolean;
+  created: string;
+  links_count: number;
+  linked: GraphSearchLinkedRef[];
+}
+
+export interface GraphSearchMapNode {
+  id: number;
+  kind: string;
+  text: string;
+  state: "open" | "done" | "dropped";
+  parent?: number | null;
+  refs: number[];
+}
+
+export interface GraphSearchMapEdge {
+  from: number;
+  to: number;
+  label?: string;
+}
+
+export interface GraphSearchMapHit {
+  id: number;
+  kind: "mindmap" | "flowchart";
+  title: string;
+  direction?: string;
+  closed: boolean;
+  root: number;
+  nodes_count: number;
+  matched_node_id?: number | null;
+  matched_snippet?: string;
+  refs: number[];
+  nodes: GraphSearchMapNode[];
+  edges: GraphSearchMapEdge[];
+}
+
+export interface GraphSearchNodeHit {
+  id: number;
+  map_id: number | null;
+  map_kind: "mindmap" | "flowchart" | "journal";
+  map_title: string;
+  kind: string;
+  state: string;
+  text: string;
+  refs: number[];
+}
+
+export interface GraphSearchResult {
+  connected: boolean;
+  elapsed_ms: number;
+  query: string;
+  scope: string;
+  counts: {
+    graph: number;
+    journal: number;
+    mindmaps: number;
+    flowcharts: number;
+  };
+  journal: GraphSearchJournalHit[];
+  mindmaps: GraphSearchMapHit[];
+  flowcharts: GraphSearchMapHit[];
+  graph_nodes: GraphSearchNodeHit[];
+}
+
+export async function searchProjectGraph(
+  ctx: BridgeContext,
+  query: string,
+  scope: GraphSearchScope = "all",
+  limit = 20
+): Promise<GraphSearchResult> {
+  const raw = await invokeBridge<Partial<GraphSearchResult>>("project_graph_search", {
+    ctx,
+    query,
+    scope,
+    limit,
+  });
+  if (!raw || raw.connected !== true) {
+    return {
+      connected: false,
+      elapsed_ms: Number(raw?.elapsed_ms ?? 0),
+      query,
+      scope,
+      counts: { graph: 0, journal: 0, mindmaps: 0, flowcharts: 0 },
+      journal: [],
+      mindmaps: [],
+      flowcharts: [],
+      graph_nodes: [],
+    };
+  }
+  return {
+    connected: true,
+    elapsed_ms: Number(raw.elapsed_ms ?? 0),
+    query: String(raw.query ?? query),
+    scope: String(raw.scope ?? scope),
+    counts: {
+      graph: Number(raw.counts?.graph ?? 0),
+      journal: Number(raw.counts?.journal ?? 0),
+      mindmaps: Number(raw.counts?.mindmaps ?? 0),
+      flowcharts: Number(raw.counts?.flowcharts ?? 0),
+    },
+    journal: Array.isArray(raw.journal) ? raw.journal : [],
+    mindmaps: Array.isArray(raw.mindmaps) ? raw.mindmaps : [],
+    flowcharts: Array.isArray(raw.flowcharts) ? raw.flowcharts : [],
+    graph_nodes: Array.isArray(raw.graph_nodes) ? raw.graph_nodes : [],
+  };
+}
+
 export async function fetchProjectMapPreview(
   ctx: BridgeContext,
   mapId: number
