@@ -92,6 +92,30 @@ jobs:
           tauriScript: npx --yes @tauri-apps/cli@2
           args: ${{ matrix.args }}
           uploadPlainBinary: false
+      - name: Sign & verify macOS .app and rebuild .dmg
+        if: matrix.platform == 'macos-15'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          app=""
+          for candidate in \
+            "apps/ultimatool/src-tauri/target/aarch64-apple-darwin/release/bundle/macos/"*.app \
+            "apps/ultimatool/src-tauri/target/release/bundle/macos/"*.app; do
+            app="$candidate"
+            break
+          done
+          dmg=""
+          for candidate in \
+            "apps/ultimatool/src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/"*.dmg \
+            "apps/ultimatool/src-tauri/target/release/bundle/dmg/"*.dmg; do
+            dmg="$candidate"
+            break
+          done
+          if [ -z "$app" ] || [ -z "$dmg" ]; then
+            echo "error: expected macOS .app and .dmg bundles, found app='$app' dmg='$dmg'" >&2
+            exit 1
+          fi
+          bash scripts/sign-macos-dmg.sh "$app" "$dmg"
       - name: Collect desktop installers
         shell: bash
         run: |

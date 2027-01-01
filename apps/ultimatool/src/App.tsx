@@ -702,6 +702,7 @@ function MainApp() {
       },
     ]);
     setTimeout(() => {
+      if (typeof window === "undefined") return;
       setToasts((prev) => prev.filter((t) => t.id !== toastId));
     }, 3500);
   };
