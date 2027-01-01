@@ -54,7 +54,7 @@ export function MobileQrSettings({ dataDir }: { dataDir?: string }) {
       return;
     }
     let cancelled = false;
-    QRCode.toString(effectiveUri, { type: "svg", margin: 2, width: 220 })
+    QRCode.toString(effectiveUri, { type: "svg", margin: 1, width: 196 })
       .then((svg) => {
         if (!cancelled) setSvgMarkup(svg);
       })
@@ -92,8 +92,8 @@ export function MobileQrSettings({ dataDir }: { dataDir?: string }) {
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
-      <div className="settings-card">
-        <div className="settings-card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+      <div className="card" style={{ padding: 18 }}>
+        <div className="settings-card-header" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <QrCode size={16} />
             <strong>Mobile QR Pairing (Android Ultimatool)</strong>
@@ -118,9 +118,12 @@ export function MobileQrSettings({ dataDir }: { dataDir?: string }) {
             style={{
               width: 224,
               height: 224,
+              boxSizing: "border-box",
+              overflow: "hidden",
+              flexShrink: 0,
               background: "#ffffff",
               borderRadius: 12,
-              padding: 8,
+              padding: 10,
               display: "flex",
               alignItems: "center",
               justifyContent: "center",
@@ -131,7 +134,7 @@ export function MobileQrSettings({ dataDir }: { dataDir?: string }) {
               <div
                 aria-label="Daemon Pairing QR Code"
                 dangerouslySetInnerHTML={{ __html: svgMarkup }}
-                style={{ width: "100%", height: "100%" }}
+                style={{ width: 196, height: 196, maxWidth: "100%", maxHeight: "100%", display: "flex", alignItems: "center", justifyContent: "center", lineHeight: 0 }}
               />
             ) : (
               <span style={{ color: "#64748b", fontSize: 12 }}>
@@ -168,7 +171,7 @@ export function MobileQrSettings({ dataDir }: { dataDir?: string }) {
         </div>
       </div>
 
-      <div className="settings-card">
+      <div className="card" style={{ padding: 18 }}>
         <div className="settings-card-header" style={{ display: "flex", alignItems: "center", gap: 8 }}>
           <Globe size={16} />
           <strong>Built-In ngrok Public Tunnel (Worldwide Access)</strong>

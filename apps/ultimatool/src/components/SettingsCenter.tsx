@@ -866,23 +866,72 @@ export function SettingsCenter({
                         </div>
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
                           <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Reviewer Provider (optional)</span>
-                          <input
-                            aria-label="Reviewer Provider"
-                            placeholder="session default"
-                            value={reviewerProviderDraft}
-                            onChange={(e) => setReviewerProviderDraft(e.target.value)}
-                            style={{ width: 200 }}
-                          />
+                          {(() => {
+                            const reviewerProviders = Array.from(
+                              new Set([
+                                ...authorizedAdapters.map((a) => a.adapter),
+                                "agy",
+                                "claude-code",
+                                "codex",
+                                "opencode",
+                                "ollama",
+                                "chatgpt",
+                                "anthropic",
+                                "openai",
+                                reviewerProviderDraft,
+                              ].filter(Boolean))
+                            );
+                            const reviewerProviderOpts = [
+                              { value: "", label: "Session default" },
+                              ...reviewerProviders.map((p) => ({ value: p, label: `${p} (${providerToAdapterKind(p)})` })),
+                            ];
+                            return (
+                              <SelectMenu
+                                ariaLabel="Reviewer Provider"
+                                value={reviewerProviderDraft}
+                                options={reviewerProviderOpts}
+                                minWidth={220}
+                                onChange={(nextProvider) => {
+                                  setReviewerProviderDraft(nextProvider);
+                                  if (!nextProvider) {
+                                    setReviewerModelDraft("");
+                                  } else {
+                                    const entry = authorizedAdapters.find((a) => a.adapter === nextProvider);
+                                    const nextModel = entry?.models?.[0] || ADAPTER_MODELS[providerToAdapterKind(nextProvider)];
+                                    setReviewerModelDraft(nextModel);
+                                  }
+                                }}
+                              />
+                            );
+                          })()}
                         </div>
                         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
                           <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Reviewer Model (optional)</span>
-                          <input
-                            aria-label="Reviewer Model"
-                            placeholder="provider default"
-                            value={reviewerModelDraft}
-                            onChange={(e) => setReviewerModelDraft(e.target.value)}
-                            style={{ width: 200 }}
-                          />
+                          {(() => {
+                            const targetProvider = reviewerProviderDraft || settings?.provider?.provider || "agy";
+                            const entry = authorizedAdapters.find((a) => a.adapter === targetProvider);
+                            const fallbackModel = ADAPTER_MODELS[providerToAdapterKind(targetProvider)];
+                            const knownModels = Array.from(
+                              new Set([
+                                reviewerModelDraft,
+                                ...(entry?.models ?? []),
+                                fallbackModel,
+                              ].filter(Boolean))
+                            );
+                            const reviewerModelOpts = [
+                              { value: "", label: "Provider default" },
+                              ...knownModels.map((m) => ({ value: m, label: m })),
+                            ];
+                            return (
+                              <SelectMenu
+                                ariaLabel="Reviewer Model"
+                                value={reviewerModelDraft}
+                                options={reviewerModelOpts}
+                                minWidth={220}
+                                onChange={setReviewerModelDraft}
+                              />
+                            );
+                          })()}
                         </div>
                       </>
                     )}
@@ -1038,7 +1087,7 @@ export function SettingsCenter({
               {/* Interactive Router Rules Editor (journal#2974) */}
               <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 10 }}>
                 <strong style={{ fontSize: 13.5 }}>Task Routing Rules</strong>
-                <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
                   <input
                     aria-label="Router rule pattern"
                     placeholder="pattern (e.g. code-review)"
@@ -1046,20 +1095,59 @@ export function SettingsCenter({
                     onChange={(e) => setRulePattern(e.target.value)}
                     style={{ flex: 1, minWidth: 130 }}
                   />
-                  <input
-                    aria-label="Router rule provider"
-                    placeholder="provider"
-                    value={ruleProvider}
-                    onChange={(e) => setRuleProvider(e.target.value)}
-                    style={{ width: 110 }}
-                  />
-                  <input
-                    aria-label="Router rule model"
-                    placeholder="model"
-                    value={ruleModel}
-                    onChange={(e) => setRuleModel(e.target.value)}
-                    style={{ width: 150 }}
-                  />
+                  {(() => {
+                    const knownProviders = Array.from(
+                      new Set([
+                        ruleProvider,
+                        ...authorizedAdapters.map((a) => a.adapter),
+                        "agy",
+                        "claude-code",
+                        "codex",
+                        "opencode",
+                        "ollama",
+                        "chatgpt",
+                        "anthropic",
+                        "openai",
+                      ].filter(Boolean))
+                    );
+                    const providerOpts = knownProviders.map((p) => ({
+                      value: p,
+                      label: `${p} (${providerToAdapterKind(p)})`,
+                    }));
+                    const activeEntry = authorizedAdapters.find((a) => a.adapter === ruleProvider);
+                    const fallbackModel = ADAPTER_MODELS[providerToAdapterKind(ruleProvider || "agy")];
+                    const knownModels = Array.from(
+                      new Set([
+                        ruleModel,
+                        ...(activeEntry?.models ?? []),
+                        fallbackModel,
+                      ].filter(Boolean))
+                    );
+                    const modelOpts = knownModels.map((m) => ({ value: m, label: m }));
+                    return (
+                      <>
+                        <SelectMenu
+                          ariaLabel="Router rule provider"
+                          value={ruleProvider || "agy"}
+                          options={providerOpts}
+                          minWidth={150}
+                          onChange={(nextProvider) => {
+                            setRuleProvider(nextProvider);
+                            const entry = authorizedAdapters.find((a) => a.adapter === nextProvider);
+                            const nextModel = entry?.models?.[0] || ADAPTER_MODELS[providerToAdapterKind(nextProvider)];
+                            setRuleModel(nextModel);
+                          }}
+                        />
+                        <SelectMenu
+                          ariaLabel="Router rule model"
+                          value={ruleModel || fallbackModel}
+                          options={modelOpts}
+                          minWidth={190}
+                          onChange={setRuleModel}
+                        />
+                      </>
+                    );
+                  })()}
                   <button
                     type="button"
                     className="primary"
@@ -1375,17 +1463,55 @@ export function SettingsCenter({
                       { value: "deepgram", label: "Deepgram" },
                     ]}
                     minWidth={220}
-                    onChange={setVoiceProviderDraft}
+                    onChange={(nextProvider) => {
+                      setVoiceProviderDraft(nextProvider);
+                      const defaultsByProvider: Record<string, string> = {
+                        whisper: "base",
+                        openai: "whisper-1",
+                        deepgram: "nova-3",
+                      };
+                      setVoiceModelDraft(defaultsByProvider[nextProvider] ?? "base");
+                    }}
                   />
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                   <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Model</span>
-                  <input
-                    aria-label="Voice Model"
-                    value={voiceModelDraft}
-                    onChange={(e) => setVoiceModelDraft(e.target.value)}
-                    style={{ width: 220 }}
-                  />
+                  {(() => {
+                    const modelsByProvider: Record<string, Array<{ value: string; label: string }>> = {
+                      whisper: [
+                        { value: "tiny", label: "tiny (116 MB)" },
+                        { value: "base", label: "base (208 MB)" },
+                        { value: "small", label: "small (639 MB)" },
+                        { value: "medium", label: "medium (1.9 GB)" },
+                        { value: "parakeet-v3", label: "parakeet-v3 (487 MB)" },
+                      ],
+                      openai: [
+                        { value: "whisper-1", label: "whisper-1" },
+                        { value: "gpt-4o-transcribe", label: "gpt-4o-transcribe" },
+                        { value: "gpt-4o-mini-transcribe", label: "gpt-4o-mini-transcribe" },
+                      ],
+                      deepgram: [
+                        { value: "nova-3", label: "nova-3" },
+                        { value: "nova-2", label: "nova-2" },
+                        { value: "enhanced", label: "enhanced" },
+                        { value: "base", label: "base" },
+                      ],
+                    };
+                    const baseOpts = modelsByProvider[voiceProviderDraft] ?? modelsByProvider.whisper;
+                    const voiceModelOpts =
+                      voiceModelDraft && !baseOpts.some((o) => o.value === voiceModelDraft)
+                        ? [{ value: voiceModelDraft, label: voiceModelDraft }, ...baseOpts]
+                        : baseOpts;
+                    return (
+                      <SelectMenu
+                        ariaLabel="Voice Model"
+                        value={voiceModelDraft || baseOpts[0].value}
+                        options={voiceModelOpts}
+                        minWidth={220}
+                        onChange={setVoiceModelDraft}
+                      />
+                    );
+                  })()}
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
                   <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Input Device</span>
