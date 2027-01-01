@@ -4625,6 +4625,14 @@ impl Live {
                         Ok(()) => {
                             self.previous_adapter = previous;
                             self.apply_to_tab(w, tab, &provider, &model);
+                            // Rebind every other open tab (or queue `rebind_after` if busy) so updated
+                            // permission policy (`permissions = "skip"` / `delegate_skip`, hooks, prompt
+                            // load) applies across all open tabs while each keeps its own model choice (journal#3285).
+                            for t in &w.tabs {
+                                if t.id != tab && (t.view.generating || !self.sessions.rebind(t.id)) {
+                                    self.rebind_after.insert(t.id);
+                                }
+                            }
                             // The settings open next time as they were saved.
                             w.auth = Some(self.auth_page(w.auth.take()));
                             let model = if model.is_empty() { "its own default model".to_string() } else { model.clone() };
@@ -4749,10 +4757,18 @@ impl Live {
                         c.session.zero_trust.reviewer_provider = (!reviewer_provider.trim().is_empty()).then(|| reviewer_provider.trim().to_string());
                         c.session.zero_trust.reviewer_model = (!reviewer_model.trim().is_empty()).then(|| reviewer_model.trim().to_string());
                         c.session.plan_first = (!plan_first.trim().is_empty()).then(|| plan_first.trim().to_string());
-                        config::save(&c)
+                        config::save(&c)?;
+                        self.rebuild_factory(c.session)
                     });
                     let status = match res {
-                        Ok(_) => format!("Saved: Zero Trust = {zero_trust_mode} ({zero_trust_on_danger}), plan_first = {plan_first}."),
+                        Ok(_) => {
+                            for t in &w.tabs {
+                                if t.view.generating || !self.sessions.rebind(t.id) {
+                                    self.rebind_after.insert(t.id);
+                                }
+                            }
+                            format!("Saved: Zero Trust = {zero_trust_mode} ({zero_trust_on_danger}), plan_first = {plan_first}.")
+                        }
                         Err(e) => format!("Not saved: {e:#}"),
                     };
                     let page = self.policy_page(status);

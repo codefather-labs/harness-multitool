@@ -1532,6 +1532,23 @@ fn config_candidates() -> Vec<PathBuf> {
     {
         out.push(PathBuf::from(explicit));
     }
+    // Primary profile store shared with `multitool` CLI (CON-120, ADR 0026).
+    if let Ok(multitool_home) = std::env::var("MULTITOOL_HOME")
+        && !multitool_home.trim().is_empty()
+    {
+        out.push(PathBuf::from(multitool_home).join("profiles/default/profile.toml"));
+    }
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        out.push(PathBuf::from(&home).join(".harness/profiles/default/profile.toml"));
+    }
+    #[cfg(target_os = "windows")]
+    if let Ok(profile) = std::env::var("USERPROFILE")
+        && !profile.trim().is_empty()
+    {
+        out.push(PathBuf::from(profile).join(".harness/profiles/default/profile.toml"));
+    }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.trim().is_empty()
     {
@@ -1559,47 +1576,84 @@ fn config_candidates() -> Vec<PathBuf> {
     out
 }
 
-/// Loads the user's real `harness_session::Settings` from `config.toml` when present, falling back
-/// cleanly to `Settings::default()`.
-fn load_user_settings() -> harness_session::Settings {
-    let mut settings = harness_session::Settings::default();
-    for path in config_candidates() {
-        let Ok(raw) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(val) = toml::from_str::<Value>(&raw) else {
-            continue;
-        };
-        let src = val.get("session").unwrap_or(&val);
-        if let Some(p) = src.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            settings.provider = p.to_string();
-        }
-        if let Some(m) = src.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-            settings.model = m.to_string();
-        }
-        if let Some(mt) = src.get("max_tokens").and_then(Value::as_u64) {
-            settings.max_tokens = mt as u32;
-        }
-        if let Some(obj) = val.get("providers").or_else(|| src.get("providers")).and_then(Value::as_object) {
+/// Parses `harness_session::Settings` from a `profile.toml` / `config.toml` document, preserving
+/// every field (`delegate_skip`, `zero_trust`, `prompt_load`, `hooks_off`, `plan_first`, etc.)
+/// and giving `[session.*]` tables precedence over legacy top-level `[providers]`/`[auth]`/`[mcp_servers]`
+/// (CON-190 amended, journal#3285).
+fn load_user_settings_from_toml(raw: &str) -> Option<harness_session::Settings> {
+    let val = toml::from_str::<Value>(raw).ok()?;
+    let src = val.get("session").unwrap_or(&val);
+    let mut settings = serde_json::from_value::<harness_session::Settings>(src.clone())
+        .unwrap_or_else(|_| {
+            let mut fallback = harness_session::Settings::default();
+            if let Some(p) = src.get("provider").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                fallback.provider = p.to_string();
+            }
+            if let Some(m) = src.get("model").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                fallback.model = m.to_string();
+            }
+            if let Some(mt) = src.get("max_tokens").and_then(Value::as_u64) {
+                fallback.max_tokens = mt as u32;
+            }
+            if let Some(skip) = src.get("delegate_skip").and_then(Value::as_bool) {
+                fallback.delegate_skip = skip;
+            }
+            if let Some(zt) = src.get("zero_trust").and_then(|v| serde_json::from_value(v.clone()).ok()) {
+                fallback.zero_trust = zt;
+            }
+            if let Some(obj) = src.get("providers").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    fallback.providers.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(obj) = src.get("auth").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    fallback.auth.insert(k.clone(), v.clone());
+                }
+            }
+            if let Some(obj) = src.get("mcp_servers").and_then(Value::as_object) {
+                for (k, v) in obj {
+                    fallback.mcp_servers.insert(k.clone(), v.clone());
+                }
+            }
+            fallback
+        });
+
+    // Merge legacy top-level `[providers]`, `[auth]`, `[mcp_servers]` underneath `[session.*]` so
+    // explicit `[session.providers.ollama].permissions = "skip"` is never shadowed by top-level tables.
+    if val.get("session").is_some() {
+        if let Some(obj) = val.get("providers").and_then(Value::as_object) {
             for (k, v) in obj {
-                settings.providers.insert(k.clone(), v.clone());
+                match settings.providers.get_mut(k) {
+                    Some(Value::Object(existing)) => {
+                        if let Some(top_map) = v.as_object() {
+                            for (fk, fv) in top_map {
+                                existing.entry(fk.clone()).or_insert_with(|| fv.clone());
+                            }
+                        }
+                    }
+                    None => {
+                        settings.providers.insert(k.clone(), v.clone());
+                    }
+                    _ => {}
+                }
             }
         }
-        if let Some(obj) = val.get("auth").or_else(|| src.get("auth")).and_then(Value::as_object) {
+        if let Some(obj) = val.get("auth").and_then(Value::as_object) {
             for (k, v) in obj {
-                settings.auth.insert(k.clone(), v.clone());
+                settings.auth.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
-        if let Some(obj) = val.get("mcp_servers").or_else(|| src.get("mcp_servers")).and_then(Value::as_object) {
+        if let Some(obj) = val.get("mcp_servers").and_then(Value::as_object) {
             for (k, v) in obj {
-                settings.mcp_servers.insert(k.clone(), v.clone());
+                settings.mcp_servers.entry(k.clone()).or_insert_with(|| v.clone());
             }
         }
-        break;
     }
+
     // Seed standard native delegate adapters so `authorized_models` & `choose` discover every
     // installed delegate (`agy`, `claude-code`, `codex`, `opencode`, `ollama`) while preserving
-    // any explicit overrides from the user's `config.toml` (CON-247).
+    // any explicit overrides from the user's config (CON-247).
     for (name, kind) in [
         ("agy", "agy"),
         ("claude-code", "claude-code"),
@@ -1607,12 +1661,29 @@ fn load_user_settings() -> harness_session::Settings {
         ("opencode", "opencode"),
         ("ollama", "ollama"),
     ] {
-        settings
+        let entry = settings
             .providers
             .entry(name.to_string())
             .or_insert_with(|| json!({ "kind": kind }));
+        if let Some(obj) = entry.as_object_mut() {
+            obj.entry("kind".to_string()).or_insert_with(|| json!(kind));
+        }
     }
-    settings
+    Some(settings)
+}
+
+/// Loads the user's real `harness_session::Settings` from `profile.toml` / `config.toml` when
+/// present, falling back cleanly to `Settings::default()`.
+fn load_user_settings() -> harness_session::Settings {
+    for path in config_candidates() {
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            continue;
+        };
+        if let Some(settings) = load_user_settings_from_toml(&raw) {
+            return settings;
+        }
+    }
+    load_user_settings_from_toml("").unwrap_or_default()
 }
 
 /// Normalizes raw `multitool-daemon` conversation subscription payloads into flat desktop events
@@ -2578,6 +2649,7 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
     }
     if let Some(skip) = patch.delegate_skip {
         target.insert("delegate_skip".to_string(), toml::Value::Boolean(skip));
+        let perm_val = toml::Value::String(if skip { "skip" } else { "ask" }.to_string());
         let sync_provider = if active_provider.is_empty() {
             "ollama".to_string()
         } else {
@@ -2591,19 +2663,23 @@ pub fn save_settings_defaults_at(path: &Path, patch: &SettingsDefaultsPatch) -> 
                 .entry(sync_provider)
                 .or_insert_with(|| toml::Value::Table(toml::Table::new()));
             if let toml::Value::Table(obj) = p_tbl {
-                obj.insert(
-                    "permissions".to_string(),
-                    toml::Value::String(if skip { "skip" } else { "ask" }.to_string()),
-                );
+                obj.insert("permissions".to_string(), perm_val.clone());
             }
-            if touch_ollama
-                && active_provider != "ollama"
-                && let Some(toml::Value::Table(ot)) = pt.get_mut("ollama")
-            {
-                ot.insert(
-                    "permissions".to_string(),
-                    toml::Value::String(if skip { "skip" } else { "ask" }.to_string()),
-                );
+            // Always keep `[providers.ollama]` and any existing own-loop provider rows in sync
+            // when `delegate_skip` is toggled so per-tab Ollama chats never remain stuck on a
+            // stale `permissions = "ask"` when another provider is the global default (journal#3285).
+            let ollama_tbl = pt
+                .entry("ollama".to_string())
+                .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+            if let toml::Value::Table(ot) = ollama_tbl {
+                ot.entry("kind".to_string())
+                    .or_insert_with(|| toml::Value::String("ollama".to_string()));
+                ot.insert("permissions".to_string(), perm_val.clone());
+            }
+            for own in ["local", "openai", "anthropic", "chatgpt"] {
+                if let Some(toml::Value::Table(obj)) = pt.get_mut(own) {
+                    obj.insert("permissions".to_string(), perm_val.clone());
+                }
             }
         }
     }
@@ -2676,10 +2752,63 @@ fn active_config_path() -> Result<PathBuf, String> {
         .ok_or_else(|| "could not resolve config.toml path".to_string())
 }
 
-/// Persists Settings defaults into the active `config.toml` and returns the refreshed snapshot.
+/// Pushes `settings` (`op: "open"`) and rebinds all tracked tabs (`op: "rebind"`) on every live
+/// desktop window for `ctx.data_dir` so policy/permission/provider changes take effect immediately
+/// without restarting Ultimatool (journal#3285).
+fn reconfigure_desktop_windows_with_settings(ctx: &BridgeContext, settings: &harness_session::Settings) {
+    let Some(client) = Client::find(&ctx.data_dir) else {
+        return;
+    };
+    let windows: Vec<(PathBuf, Arc<DesktopWindowState>)> = {
+        let guard = desktop_windows().lock().expect("desktop windows");
+        guard
+            .iter()
+            .filter(|((data_dir, _), _)| data_dir == &ctx.data_dir)
+            .map(|((_, root), state)| (root.clone(), state.clone()))
+            .collect()
+    };
+    if windows.is_empty() {
+        return;
+    }
+    let env = harness_session::this_environment();
+    for (root, state) in windows {
+        let root_s = root.to_string_lossy().into_owned();
+        let _ = client.conversation_op(&json!({
+            "window": state.window,
+            "op": "open",
+            "root": root_s,
+            "settings": settings,
+            "env": env,
+        }));
+        let mut tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        tabs.insert(0);
+        if let Ok(ts) = state.tab_sessions.lock() {
+            tabs.extend(ts.keys().copied());
+        }
+        if let Ok(tc) = state.tab_choices.lock() {
+            tabs.extend(tc.keys().copied());
+        }
+        for tab in tabs {
+            let _ = client.conversation_op(&json!({
+                "window": state.window,
+                "op": "rebind",
+                "tab": tab,
+            }));
+        }
+    }
+}
+
+fn reconfigure_desktop_windows(ctx: &BridgeContext) {
+    let settings = load_user_settings();
+    reconfigure_desktop_windows_with_settings(ctx, &settings);
+}
+
+/// Persists Settings defaults into the active `profile.toml` / `config.toml`, reconfigures open
+/// daemon windows so updated policy/permissions take effect live, and returns the refreshed snapshot.
 pub fn save_settings_defaults(ctx: &BridgeContext, patch: SettingsDefaultsPatch) -> Result<Value, String> {
     let target_path = active_config_path()?;
     save_settings_defaults_at(&target_path, &patch)?;
+    reconfigure_desktop_windows(ctx);
     Ok(settings_snapshot(ctx))
 }
 
@@ -6370,5 +6499,187 @@ mod tests {
             .lock()
             .expect("desktop windows")
             .remove(&(data_dir, root));
+    }
+
+    #[test]
+    fn load_user_settings_from_toml_preserves_delegate_skip_zero_trust_and_session_providers() {
+        let raw = r#"
+[providers.ollama]
+kind = "ollama"
+base_url = "http://127.0.0.1:11434"
+
+[session]
+provider = "ollama"
+model = "qwen2.5-coder:32b"
+delegate_skip = true
+prompt_load = "weak"
+hooks_off = ["mode-guide"]
+
+[session.providers.ollama]
+permissions = "skip"
+"#;
+        let settings = load_user_settings_from_toml(raw).expect("parsed settings");
+        assert_eq!(settings.provider, "ollama");
+        assert_eq!(settings.model, "qwen2.5-coder:32b");
+        assert!(settings.delegate_skip, "delegate_skip must be loaded");
+        assert_eq!(settings.providers["ollama"]["permissions"], "skip");
+        assert_eq!(settings.providers["ollama"]["base_url"], "http://127.0.0.1:11434");
+        assert_eq!(settings.providers["ollama"]["kind"], "ollama");
+        assert!(settings.skip_permissions(), "Ollama skip_permissions must be true");
+        assert_eq!(settings.hooks_off, vec!["mode-guide".to_string()]);
+
+        // Zero Trust loaded from `[session.zero_trust]` overrides `delegate_skip`.
+        let raw_zt = r#"
+[session]
+provider = "ollama"
+delegate_skip = true
+
+[session.zero_trust]
+mode = "human"
+on_danger = "deny"
+"#;
+        let zt_settings = load_user_settings_from_toml(raw_zt).expect("parsed zt settings");
+        assert!(zt_settings.zero_trust.is_active());
+        assert!(!zt_settings.skip_permissions(), "Zero Trust must override delegate_skip");
+
+        // Primary `~/.harness/profiles/default/profile.toml` appears before legacy config paths.
+        let candidates = config_candidates();
+        if let Some(profile_idx) = candidates
+            .iter()
+            .position(|p| p.to_string_lossy().ends_with(".harness/profiles/default/profile.toml"))
+            && let Some(legacy_idx) = candidates
+                .iter()
+                .position(|p| p.to_string_lossy().contains("harness-multitool"))
+        {
+            assert!(
+                profile_idx < legacy_idx,
+                "~/.harness/profiles/default/profile.toml must precede legacy harness-multitool config paths"
+            );
+        }
+    }
+
+    #[test]
+    fn save_settings_defaults_at_syncs_ollama_permissions_when_another_provider_is_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("profile.toml");
+        std::fs::write(
+            &cfg,
+            r#"[session]
+provider = "agy"
+model = "gemini-4-neon-medium"
+
+[session.providers.ollama]
+kind = "ollama"
+permissions = "ask"
+"#,
+        )
+        .unwrap();
+
+        save_settings_defaults_at(
+            &cfg,
+            &SettingsDefaultsPatch {
+                delegate_skip: Some(true),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let raw = std::fs::read_to_string(&cfg).unwrap();
+        let mut loaded = load_user_settings_from_toml(&raw).expect("loaded");
+        assert!(loaded.delegate_skip);
+        assert_eq!(loaded.providers["agy"]["permissions"], "skip");
+        assert_eq!(loaded.providers["ollama"]["permissions"], "skip");
+        loaded.provider = "ollama".to_string();
+        assert!(loaded.skip_permissions(), "per-tab Ollama chat must skip permissions after global toggle");
+    }
+
+    #[test]
+    fn reconfigure_desktop_windows_pushes_open_and_rebind_with_skip_permissions() {
+        struct RecordingHost {
+            ops: Mutex<Vec<(String, Value)>>,
+        }
+        impl harness_daemon::ConversationHost for RecordingHost {
+            fn op(&self, window: &str, op: &Value) -> Result<Value, String> {
+                self.ops.lock().unwrap().push((window.to_string(), op.clone()));
+                Ok(json!({ "ok": true }))
+            }
+            fn events(&self, _window: &str, _after: u64, _wait: std::time::Duration) -> Vec<Value> {
+                Vec::new()
+            }
+            fn stats(&self) -> Value {
+                json!({})
+            }
+            fn close(&self, _only_if_idle: bool) -> bool {
+                true
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-reconf");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+
+        let daemon = harness_daemon::Daemon::start(&data_dir, 0).unwrap();
+        let host = Arc::new(RecordingHost { ops: Mutex::new(Vec::new()) });
+        daemon.host_conversations(host.clone());
+
+        let client = Client::find(&data_dir).expect("daemon client");
+        let mut sessions = HashMap::new();
+        sessions.insert(1, "sess-ollama-1".to_string());
+        let mut choices = HashMap::new();
+        choices.insert(2, ("ollama".to_string(), "qwen2.5-coder:32b".to_string()));
+        let state = Arc::new(DesktopWindowState {
+            window: "test-reconf-win".to_string(),
+            _client: client,
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            next_seq: Arc::new(AtomicU64::new(1)),
+            tab_sessions: Mutex::new(sessions),
+            tab_choices: Mutex::new(choices),
+            tab_modes: Mutex::new(HashMap::new()),
+        });
+        desktop_windows()
+            .lock()
+            .expect("desktop windows")
+            .insert((data_dir.clone(), root.clone()), state);
+
+        let ctx = BridgeContext {
+            data_dir: data_dir.clone(),
+            root: root.clone(),
+            session_id: None,
+        };
+        let mut settings = harness_session::Settings {
+            provider: "ollama".to_string(),
+            model: "qwen2.5-coder:32b".to_string(),
+            delegate_skip: true,
+            ..Default::default()
+        };
+        settings
+            .providers
+            .insert("ollama".to_string(), json!({ "kind": "ollama", "permissions": "skip" }));
+
+        reconfigure_desktop_windows_with_settings(&ctx, &settings);
+
+        desktop_windows()
+            .lock()
+            .expect("desktop windows")
+            .remove(&(data_dir, root));
+
+        let ops = host.ops.lock().unwrap();
+        assert_eq!(ops.len(), 4, "expected 1 open + 3 rebind ops (tabs 0, 1, 2), got: {ops:?}");
+        assert_eq!(ops[0].0, "test-reconf-win");
+        assert_eq!(ops[0].1["op"], "open");
+        let sent_settings: harness_session::Settings =
+            serde_json::from_value(ops[0].1["settings"].clone()).expect("sent settings");
+        assert!(sent_settings.skip_permissions(), "daemon must receive skip_permissions == true");
+
+        let rebound_tabs: Vec<u64> = ops[1..]
+            .iter()
+            .map(|(_, op)| {
+                assert_eq!(op["op"], "rebind");
+                op["tab"].as_u64().unwrap()
+            })
+            .collect();
+        assert_eq!(rebound_tabs, vec![0, 1, 2]);
     }
 }

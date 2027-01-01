@@ -2212,7 +2212,7 @@ fn permission(f: &mut Frame, area: Rect, p: &PermissionView, t: &Theme, out: &mu
         out.hits.push(Hit { rect: br, target: Target::Choice(i) });
     }
     y += 3;
-    text(f, x, y, iw, vec![Span::styled(if p.locked { "One moment: keys that were meant for the composer cannot answer this." } else { "Always allow creates a persistent rule for this command pattern." }, Style::default().fg(t.text_muted).add_modifier(Modifier::ITALIC))], bg);
+    text(f, x, y, iw, vec![Span::styled(if p.locked { "One moment: keys that were meant for the composer cannot answer this." } else { "Always allow auto-approves all tool calls for this session." }, Style::default().fg(t.text_muted).add_modifier(Modifier::ITALIC))], bg);
     hints(
         f,
         Rect::new(inner.x, y + 2, inner.width, 1),

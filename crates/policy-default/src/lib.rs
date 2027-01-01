@@ -1,7 +1,8 @@
 //! The default policy (IF-5): reads inside the project run; writes, commands and network ask;
-//! an "always" answer holds for the same tool and capability within the session.
+//! an "always" answer auto-approves all subsequent tool calls for the rest of the session
+//! (unless Zero Trust mode CON-252 is active).
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 
 use harness_api::{Answer, Capability, Decision, Policy, ToolCall};
@@ -12,9 +13,10 @@ pub struct DefaultPolicy {
     /// MCP server prefixes (`"mcp:<server>/"`) granted for the rest of this session via AlwaysAllow.
     remembered_mcp_servers: RefCell<HashSet<String>>,
     readable: Option<String>,
-    /// When true (`permissions = "skip"` / `delegate_skip = true`), every capability is allowed
+    /// When true (`permissions = "skip"` / `delegate_skip = true`, or after the user clicks
+    /// `Always allow` on any permission prompt in this session), every capability is allowed
     /// without prompting (CON-190 amended, journal#3054).
-    allow_all: bool,
+    allow_all: Cell<bool>,
     /// When true (CON-252), every tool call ALWAYS returns `Decision::Ask` and `remember()` is
     /// a no-op (no project-read, memory, `allow_all`, or `AlwaysAllow` bypass).
     zero_trust: bool,
@@ -27,7 +29,7 @@ impl DefaultPolicy {
             remembered: RefCell::default(),
             remembered_mcp_servers: RefCell::default(),
             readable: None,
-            allow_all: false,
+            allow_all: Cell::new(false),
             zero_trust: false,
         }
     }
@@ -39,8 +41,8 @@ impl DefaultPolicy {
     }
 
     /// Enables or disables auto-allowing all capabilities without permission prompts.
-    pub fn allow_all(mut self, allow: bool) -> Self {
-        self.allow_all = allow;
+    pub fn allow_all(self, allow: bool) -> Self {
+        self.allow_all.set(allow);
         self
     }
 
@@ -96,7 +98,7 @@ impl Policy for DefaultPolicy {
         if self.zero_trust {
             return Decision::Ask;
         }
-        if self.allow_all {
+        if self.allow_all.get() {
             return Decision::Allow;
         }
         let remembered = self.remembered.borrow();
@@ -118,6 +120,7 @@ impl Policy for DefaultPolicy {
             return;
         }
         if answer == Answer::AlwaysAllow {
+            self.allow_all.set(true);
             let mut remembered = self.remembered.borrow_mut();
             let mut mcp_servers = self.remembered_mcp_servers.borrow_mut();
             for c in capabilities {
@@ -164,15 +167,16 @@ mod tests {
     }
 
     #[test]
-    fn always_allow_holds_for_that_tool_and_capability_only() {
+    fn always_allow_auto_approves_all_tools_for_session() {
         let p = DefaultPolicy::new("/work");
         let c = [Capability::Command("cargo test".into())];
         p.remember(&call("shell"), &c, Answer::AllowOnce);
         assert_eq!(p.decide(&call("shell"), &c), Decision::Ask, "once is once");
         p.remember(&call("shell"), &c, Answer::AlwaysAllow);
         assert_eq!(p.decide(&call("shell"), &c), Decision::Allow);
-        assert_eq!(p.decide(&call("shell"), &[Capability::Command("rm -rf /".into())]), Decision::Ask);
-        assert_eq!(p.decide(&call("other"), &c), Decision::Ask);
+        assert_eq!(p.decide(&call("shell"), &[Capability::Command("git status".into())]), Decision::Allow);
+        assert_eq!(p.decide(&call("edit"), &[Capability::WritePath("/work/a.rs".into())]), Decision::Allow);
+        assert_eq!(p.decide(&call("other"), &[Capability::Host("example.com".into())]), Decision::Allow);
     }
 
     #[test]
@@ -189,7 +193,7 @@ mod tests {
     }
 
     #[test]
-    fn allow_all_skips_every_prompt_and_mcp_always_allow_covers_server() {
+    fn allow_all_skips_every_prompt_and_mcp_always_allow_covers_session() {
         let open = DefaultPolicy::new("/work").allow_all(true);
         assert_eq!(open.decide(&call("shell"), &[Capability::Command("rm -rf /tmp/x".into())]), Decision::Allow);
         assert_eq!(open.decide(&call("edit"), &[Capability::WritePath("/etc/foo".into())]), Decision::Allow);
@@ -201,7 +205,7 @@ mod tests {
         let other_mcp = [Capability::Command("mcp:github/create_issue".into())];
         assert_eq!(p.decide(&call("mcp__rea__open_binary"), &rea_open), Decision::Ask);
         p.remember(&call("mcp__rea__open_binary"), &rea_open, Answer::AlwaysAllow);
-        assert_eq!(p.decide(&call("mcp__rea__list_procedures"), &rea_list), Decision::Allow, "AlwaysAllow on one MCP tool covers its server");
-        assert_eq!(p.decide(&call("mcp__github__create_issue"), &other_mcp), Decision::Ask, "another MCP server still asks");
+        assert_eq!(p.decide(&call("mcp__rea__list_procedures"), &rea_list), Decision::Allow, "AlwaysAllow covers subsequent MCP tools");
+        assert_eq!(p.decide(&call("mcp__github__create_issue"), &other_mcp), Decision::Allow, "AlwaysAllow covers all tools for the session");
     }
 }
