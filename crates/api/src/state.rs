@@ -180,10 +180,20 @@ impl SessionState {
                     _ => self.messages.push(Message { role: Role::User, content: vec![result] }),
                 }
             }
-            Event::HookRan { outcome, .. } => {
+            Event::HookRan { point, outcome, .. } => {
                 match outcome {
-                    HookOutcome::Context { lines } => self.hook_context.extend(lines.iter().cloned()),
-                    HookOutcome::Reminder { lines } | HookOutcome::Continue { lines } => self.reminders.extend(lines.iter().cloned()),
+                    HookOutcome::Context { lines }
+                        if matches!(point, crate::event::HookPointKind::SessionStart | crate::event::HookPointKind::PostCompact) =>
+                    {
+                        for line in lines {
+                            if !self.hook_context.contains(line) {
+                                self.hook_context.push(line.clone());
+                            }
+                        }
+                    }
+                    HookOutcome::Context { lines }
+                    | HookOutcome::Reminder { lines }
+                    | HookOutcome::Continue { lines } => self.reminders.extend(lines.iter().cloned()),
                     _ => {}
                 }
             }
@@ -201,6 +211,7 @@ impl SessionState {
                 self.compacted_upto = self.messages.len();
                 self.last_input_tokens = 0;
                 self.last_input_msg_count = 0;
+                self.hook_context.clear();
                 self.compacted_summary = Some(text.clone());
                 self.messages.push(Message::user(format!("[a summary of the conversation so far]\n{text}")));
             }
@@ -238,6 +249,7 @@ impl SessionState {
                 self.compacted_upto = *upto;
                 self.last_input_tokens = 0;
                 self.last_input_msg_count = 0;
+                self.hook_context.clear();
             }
             Event::TurnPrompt { .. } | Event::Error { .. } => {}
         }
@@ -422,5 +434,44 @@ mod tests {
         assert_ne!(conversation_digest(&other_role)[0], digest[0], "the role counts");
         assert!(digest.starts_with(&conversation_digest(&log[..1])), "a prefix of the log is a prefix of its digest");
         assert_eq!(digest[0], conversation_digest(&log[..1])[0], "stable: the same each time");
+    }
+
+    #[test]
+    fn per_turn_hook_context_clears_after_turn_and_session_context_clears_on_compaction() {
+        use crate::event::{HookOutcome, HookPointKind};
+        use crate::model::{StopReason, Usage};
+
+        let mut state = SessionState::default();
+        // SessionStart context persists across turns (deduplicated) until compaction.
+        state.apply(&Event::HookRan {
+            point: HookPointKind::SessionStart,
+            hook: "on-start".into(),
+            outcome: HookOutcome::Context { lines: vec!["session rule".into()] },
+            detail: None,
+        });
+        state.apply(&Event::HookRan {
+            point: HookPointKind::SessionStart,
+            hook: "on-start".into(),
+            outcome: HookOutcome::Context { lines: vec!["session rule".into()] },
+            detail: None,
+        });
+        // UserPromptSubmit Context (e.g. legacy self-check reminder) is scoped to this turn only.
+        state.apply(&Event::HookRan {
+            point: HookPointKind::UserPromptSubmit,
+            hook: "claude-user:UserPromptSubmit".into(),
+            outcome: HookOutcome::Context { lines: vec!["[self-check reminder] old hook".into()] },
+            detail: None,
+        });
+        assert_eq!(state.hook_context, vec!["session rule".to_string()]);
+        assert_eq!(state.reminders, vec!["[self-check reminder] old hook".to_string()]);
+
+        // After TurnFinished, per-turn UserPromptSubmit context is cleared and never leaks into future turns.
+        state.apply(&Event::TurnFinished { turn: 1, stop: StopReason::EndTurn, usage: Usage::default(), cost_micro_usd: None });
+        assert!(state.reminders.is_empty(), "per-turn hook context must clear on TurnFinished");
+        assert_eq!(state.hook_context, vec!["session rule".to_string()]);
+
+        // Compaction clears stale session-level hook_context so PostCompact can repopulate fresh context.
+        state.apply(&Event::Compacted { upto: 0, tokens_before: 100, tokens_after: 10 });
+        assert!(state.hook_context.is_empty(), "compaction must clear stale session hook_context");
     }
 }
