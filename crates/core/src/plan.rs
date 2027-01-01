@@ -10,9 +10,11 @@ pub const ENTER_TOOL: &str = "mode__plan_enter";
 pub const EXIT_TOOL: &str = "mode__plan_exit";
 
 /// Commands that only read, when they stand alone with no operators.
-const READ_ONLY: [&str; 17] = [
+const READ_ONLY: [&str; 29] = [
     "ls", "cat", "head", "tail", "wc", "grep", "rg", "pwd", "stat", "du", "df",
-    "file", "strings", "nm", "readelf", "objdump", "dumpbin",
+    "file", "strings", "nm", "readelf", "objdump", "dumpbin", "which",
+    // Windows cmd.exe read-only inspection commands
+    "dir", "type", "where", "findstr", "tree", "more", "ver", "whoami", "hostname", "fc", "comp",
 ];
 const READ_ONLY_GIT: [&str; 5] = ["status", "log", "diff", "show", "blame"];
 /// Options of those commands that write a file or run a program.
@@ -20,18 +22,30 @@ const REFUSED_OPTIONS: [&str; 3] = ["--output", "--pre", "--ext-diff"];
 /// Anything that could chain, redirect or substitute.
 const SHELL_OPERATORS: [char; 11] = [';', '&', '|', '<', '>', '$', '`', '\n', '\r', '(', ')'];
 
+/// Stderr-only redirections that never write to a file (`2>&1`, `2>/dev/null`, `2>nul`).
+fn is_safe_stderr_redirect(token: &str) -> bool {
+    token == "2>&1" || token == "2>/dev/null" || token.eq_ignore_ascii_case("2>nul")
+}
+
 /// One known read-only command. Unknown means no: the list fails closed.
 pub fn read_only_command(command: &str) -> bool {
-    if command.contains(SHELL_OPERATORS) {
+    if command.contains(['\n', '\r']) {
         return false;
     }
-    let mut words = command.split_whitespace();
-    let known = match words.next() {
-        Some("git") => words.next().is_some_and(|sub| READ_ONLY_GIT.contains(&sub)),
-        Some(program) => READ_ONLY.contains(&program),
-        None => false,
+    let words: Vec<&str> = command
+        .split_whitespace()
+        .filter(|w| !is_safe_stderr_redirect(w))
+        .collect();
+    if words.is_empty() || words.iter().any(|w| w.contains(SHELL_OPERATORS)) {
+        return false;
+    }
+    let first = words[0].to_ascii_lowercase();
+    let program = first.strip_suffix(".exe").unwrap_or(&first);
+    let known = match program {
+        "git" => words.get(1).is_some_and(|sub| READ_ONLY_GIT.contains(sub)),
+        _ => READ_ONLY.contains(&program),
     };
-    known && !command.split_whitespace().any(|w| REFUSED_OPTIONS.iter().any(|o| w.starts_with(o)))
+    known && !words.iter().any(|w| REFUSED_OPTIONS.iter().any(|o| w.starts_with(o)))
 }
 
 /// Why plan mode refuses this, if it does.
@@ -66,7 +80,11 @@ pub fn slave_basics(capabilities: &[Capability], root: &str) -> bool {
 /// `None` if anything else outside quotes could redirect, substitute or run in the background: it
 /// fails closed. `2>&1` and `2>/dev/null` are the redirections let through: they write nowhere new.
 fn stages(command: &str) -> Option<Vec<String>> {
-    let command = command.replace("2>&1", "").replace("2>/dev/null", "");
+    let command = command
+        .replace("2>&1", "")
+        .replace("2>/dev/null", "")
+        .replace("2>nul", "")
+        .replace("2>NUL", "");
     let (mut out, mut stage) = (Vec::new(), String::new());
     let mut chars = command.chars().peekable();
     while let Some(c) = chars.next() {
@@ -550,12 +568,31 @@ mod tests {
 
     #[test]
     fn only_single_known_reading_commands_pass() {
-        for ok in ["ls -la src", "cat a.rs", "git log -5", "git diff HEAD~1", "grep -n foo a.rs", "rg foo", "wc -l a"] {
+        for ok in [
+            "ls -la src",
+            "cat a.rs",
+            "git log -5",
+            "git diff HEAD~1",
+            "grep -n foo a.rs",
+            "rg foo",
+            "wc -l a",
+            r#"dir /b "C:\Users\madwh\Desktop\aicam\videom\app\src\main\jniLibs\arm64-v8a""#,
+            r#"dir /s /b "C:\Users\madwh\Desktop\aicam\videom\app\src\main\jniLibs" 2>nul"#,
+            r#"DIR /b "C:\Users\madwh\Desktop\aicam" 2>NUL"#,
+            r#"type "C:\Users\madwh\Desktop\aicam\README.md""#,
+            "where.exe python",
+            "findstr /n foo a.rs",
+            "tree /f src",
+            "ls -la src 2>/dev/null",
+        ] {
             assert!(read_only_command(ok), "{ok}");
         }
         for no in [
-            "", "rm -rf x", "git push", "git commit -m x", "git -c core.pager=x log", "git branch -D x", "cat a; rm b", "cat a && rm b", "cat a | sh", "cat a > b", "cat $(rm b)", "cat `rm b`", "ls\nrm b",
+            "", "rm -rf x", "del x", "git push", "git commit -m x", "git -c core.pager=x log", "git branch -D x", "cat a; rm b", "cat a && rm b", "cat a | sh", "cat a > b", "cat $(rm b)", "cat `rm b`", "ls\nrm b",
             "git log --output=a", "git diff --ext-diff", "rg --pre ./x foo", "find . -delete", "sed -i s/a/b/ c", "python3 -c x", "cargo test",
+            r#"dir /b "C:\work" > out.txt"#,
+            r#"dir /b "C:\work" 2>nul.txt"#,
+            r#"dir /b "C:\work" 2>nul && del a"#,
         ] {
             assert!(!read_only_command(no), "{no}");
         }
