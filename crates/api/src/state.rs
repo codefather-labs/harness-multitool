@@ -110,6 +110,10 @@ pub struct SessionState {
     /// Number of messages in `self.messages` when `last_input_tokens` was recorded.
     #[serde(default)]
     pub last_input_msg_count: usize,
+    /// `(provider, model)` that produced `last_input_tokens`, so switching to a different model
+    /// or adapter never inherits stale token counts from the previous adapter (journal#3309).
+    #[serde(default)]
+    pub last_input_model: Option<(String, String)>,
     /// Optional concise summary of compacted messages for own-loop sessions without a project journal.
     #[serde(default)]
     pub compacted_summary: Option<String>,
@@ -163,6 +167,7 @@ impl SessionState {
                 if real_in > 0 {
                     self.last_input_tokens = real_in;
                     self.last_input_msg_count = self.messages.len();
+                    self.last_input_model = self.turn_model.clone();
                 }
             }
             Event::OpaqueBlock { block } => self.assistant_tail().push(Content::Opaque { block: block.clone() }),
@@ -211,6 +216,7 @@ impl SessionState {
                 self.compacted_upto = self.messages.len();
                 self.last_input_tokens = 0;
                 self.last_input_msg_count = 0;
+                self.last_input_model = None;
                 self.hook_context.clear();
                 self.compacted_summary = Some(text.clone());
                 self.messages.push(Message::user(format!("[a summary of the conversation so far]\n{text}")));
@@ -249,6 +255,7 @@ impl SessionState {
                 self.compacted_upto = *upto;
                 self.last_input_tokens = 0;
                 self.last_input_msg_count = 0;
+                self.last_input_model = None;
                 self.hook_context.clear();
             }
             Event::TurnPrompt { .. } | Event::Error { .. } => {}
@@ -270,6 +277,9 @@ impl SessionState {
             for message in &mut self.messages {
                 message.content.retain(|c| !matches!(c, Content::Opaque { .. }));
             }
+            self.last_input_tokens = 0;
+            self.last_input_msg_count = 0;
+            self.last_input_model = None;
         }
         self.turn_model = Some((provider.to_string(), model.to_string()));
     }

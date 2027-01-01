@@ -621,7 +621,8 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     let delegate_session = settings.runs_delegate();
     let skip_permissions = settings.skip_permissions();
     let zero_trust_active = settings.zero_trust.is_active();
-    let context_budget = settings.compact_at_tokens.unwrap_or(settings.context_window() * 7 / 10);
+    let context_window = settings.context_window();
+    let context_budget = settings.compact_at_tokens.unwrap_or(context_window * 7 / 10);
     let sessions_dir = sessions_dir(data_dir, root);
     let (root_d, data_d) = (root.to_string(), std::path::PathBuf::from(data_dir));
     let context_data_dir = PathBuf::from(data_dir);
@@ -650,7 +651,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
                 None,
             )?))
         })
-        .context("journal-aware", move |_| Ok(Rc::new(harness_context_default::JournalAware { root: root_b.clone(), data_dir: Some(context_data_dir.clone()), prompt_load, note: note.clone(), budget_tokens: context_budget, mode_rules: !delegate_session })))
+        .context("journal-aware", move |_| Ok(Rc::new(harness_context_default::JournalAware { root: root_b.clone(), data_dir: Some(context_data_dir.clone()), prompt_load, note: note.clone(), budget_tokens: context_budget, context_window, mode_rules: !delegate_session })))
         .store("files", move |cx| Ok(Rc::new(harness_session_files::FileSessions::new(cx.platform.fs.clone(), &sessions_dir))))
         .verifier("protocol", move |cx| Ok(Rc::new(harness_verifier_protocol::ProtocolRunner::new(cx.platform.process.clone(), &root_c))));
     let map_max_nodes = settings.map_max_nodes;

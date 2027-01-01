@@ -50,6 +50,8 @@ pub struct JournalAware {
     pub note: Option<String>,
     /// Compact when the conversation is estimated above this many tokens.
     pub budget_tokens: u64,
+    /// Full context window (in tokens) of the active target model (journal#3309).
+    pub context_window: u64,
     /// The rules on how to work; a delegate has not the tools they name yet.
     pub mode_rules: bool,
 }
@@ -262,16 +264,23 @@ impl JournalAware {
 }
 
 impl ContextStrategy for JournalAware {
+    fn context_window(&self) -> u64 {
+        self.context_window
+    }
+
     fn build<'a>(&'a self, state: &'a SessionState, memory: &'a dyn Memory, fixed_tokens: u64) -> BoxFuture<'a, PluginResult<TurnContext>> {
         Box::pin(async move {
             let system = self.system(state, memory).await;
             // The whole prompt counts: the system prompt (Cyrillic/CJK-aware) and the tools as
             // well as the messages (journal#1536, CON-190 amended). Also honor the provider's real
-            // reported input tokens from the previous turn plus newly added messages.
+            // reported input tokens from the previous turn ONLY when it came from the same
+            // `(provider, model)` — switching models/adapters must never inherit stale token counts
+            // from the previous adapter (CON-80 / CON-134 amended, journal#3309).
             let fixed = estimate_str(&system) + fixed_tokens;
             let from = state.compacted_upto.min(state.messages.len());
             let est_before = fixed + estimate(&state.messages[from..]);
-            let real_before = if state.last_input_tokens > 0 {
+            let same_model = state.last_input_model == state.turn_model;
+            let real_before = if state.last_input_tokens > 0 && same_model {
                 let since = state.last_input_msg_count.clamp(from, state.messages.len());
                 state.last_input_tokens.saturating_add(estimate(&state.messages[since..]))
             } else {
@@ -440,7 +449,7 @@ mod tests {
     #[test]
     fn the_budget_counts_the_system_prompt_and_the_tools() {
         let built = |budget: u64, fixed: u64, m: &[Message]| {
-            let s = JournalAware { root: "/r".into(), note: None, budget_tokens: budget, mode_rules: true, data_dir: None, prompt_load: PromptLoad::default() };
+            let s = JournalAware { root: "/r".into(), note: None, budget_tokens: budget, context_window: budget, mode_rules: true, data_dir: None, prompt_load: PromptLoad::default() };
             let state = SessionState { messages: m.to_vec(), ..Default::default() };
             let mut f = std::pin::pin!(s.build(&state, &NoMemory, fixed));
             match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
@@ -468,7 +477,7 @@ mod tests {
             m.push(call(&format!("c{i}")));
             m.push(result(&format!("c{i}")));
         }
-        let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 500, mode_rules: true, data_dir: None, prompt_load: PromptLoad::default() };
+        let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 500, context_window: 1000, mode_rules: true, data_dir: None, prompt_load: PromptLoad::default() };
         let cut = s.next_cut(&m, 0, 0).expect("a cut");
         assert_eq!(m[cut].role, Role::Assistant);
         let kept = from_cut(&m, cut, None);
@@ -479,7 +488,7 @@ mod tests {
     #[test]
     fn real_last_input_tokens_triggers_compaction_even_when_heuristic_is_under_budget() {
         let m = vec![user("привет, проверь rea"), assistant("готово"), user("следующий шаг")];
-        let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 10_000, mode_rules: false, data_dir: None, prompt_load: PromptLoad::default() };
+        let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 10_000, context_window: 16_000, mode_rules: false, data_dir: None, prompt_load: PromptLoad::default() };
         let mut state = SessionState { messages: m.clone(), ..Default::default() };
         let ctx1 = {
             let mut f1 = std::pin::pin!(s.build(&state, &NoMemory, 0));
@@ -556,7 +565,7 @@ mod tests {
         }
 
         let build = |tier: PromptLoad| {
-            let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 100_000, mode_rules: true, data_dir: None, prompt_load: tier };
+            let s = JournalAware { root: "/r".into(), note: None, budget_tokens: 100_000, context_window: 128_000, mode_rules: true, data_dir: None, prompt_load: tier };
             let state = SessionState { plan_mode: true, ..Default::default() };
             let mut f = std::pin::pin!(s.system(&state, &ManyEntries));
             match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
@@ -581,6 +590,7 @@ mod tests {
             root: "/r".into(),
             note: Some("static-note".into()),
             budget_tokens: 100_000,
+            context_window: 128_000,
             mode_rules: false,
             data_dir: None,
             prompt_load: PromptLoad::Weak,
@@ -642,5 +652,57 @@ mod tests {
         };
         assert!(find_res("c0").contains("[folded old tool output:"), "c0 should be folded: {}", find_res("c0"));
         assert!(!find_res("c4").contains("[folded old tool output:"), "c4 in tail must stay full");
+    }
+
+    /// CON-80 / CON-134 amended (journal#3309): switching to another model or adapter must never
+    /// inherit stale `last_input_tokens` from the previous adapter/model and trigger false compaction.
+    #[test]
+    fn switching_model_or_adapter_ignores_stale_last_input_tokens() {
+        let m = vec![user("hello"), assistant("hi"), user("next step")];
+        let s = JournalAware {
+            root: "/r".into(),
+            note: None,
+            budget_tokens: 10_000,
+            context_window: 65_536,
+            mode_rules: false,
+            data_dir: None,
+            prompt_load: PromptLoad::default(),
+        };
+        let mut state = SessionState { messages: m, ..Default::default() };
+        state.apply(&Event::TurnStarted { turn: 1, provider: "agy".into(), model: "gemini-3".into() });
+        state.apply(&Event::TurnFinished {
+            turn: 1,
+            stop: StopReason::EndTurn,
+            usage: Usage { input: 50_000, output: 100, cache_read: 0, cache_write: 0 },
+            cost_micro_usd: Some(0),
+        });
+        assert_eq!(state.last_input_tokens, 50_000);
+        assert_eq!(state.last_input_model, Some(("agy".into(), "gemini-3".into())));
+
+        // Switch to Ollama (or another model): `enter_model` clears stale token counts and
+        // `JournalAware::build` uses the actual heuristic estimate instead of agy's 50k.
+        state.enter_model("ollama", "qwen3:32b");
+        assert_eq!(state.last_input_tokens, 0);
+        assert_eq!(state.last_input_model, None);
+        let ctx = {
+            let mut f = std::pin::pin!(s.build(&state, &NoMemory, 0));
+            match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(r) => r.unwrap(),
+                std::task::Poll::Pending => panic!(),
+            }
+        };
+        assert!(ctx.compacted.is_none(), "switching to ollama with small history must not compact: {:?}", ctx.compacted);
+
+        // Even if `last_input_model` differs without `enter_model` having cleared it, `build()` ignores it.
+        state.last_input_tokens = 50_000;
+        state.last_input_model = Some(("agy".into(), "gemini-3".into()));
+        let ctx2 = {
+            let mut f = std::pin::pin!(s.build(&state, &NoMemory, 0));
+            match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(r) => r.unwrap(),
+                std::task::Poll::Pending => panic!(),
+            }
+        };
+        assert!(ctx2.compacted.is_none(), "mismatched last_input_model must not trigger compaction");
     }
 }

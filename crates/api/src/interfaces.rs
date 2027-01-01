@@ -606,6 +606,13 @@ pub trait ContextStrategy {
     /// `fixed_tokens`: what the request carries besides the system prompt and the messages, the
     /// tool schemas, estimated, so a budget counts the whole prompt (journal#1536).
     fn build<'a>(&'a self, state: &'a SessionState, memory: &'a dyn Memory, fixed_tokens: u64) -> BoxFuture<'a, PluginResult<TurnContext>>;
+
+    /// Full configured context window (in tokens) of the active target model, or `0` if unknown.
+    /// Used by the engine so adapter/model switches never compact when the target window fits the
+    /// active conversation (CON-80 / CON-134 amended, journal#3309).
+    fn context_window(&self) -> u64 {
+        0
+    }
 }
 
 /// IF-9. Persists the append-only log (INV-5).

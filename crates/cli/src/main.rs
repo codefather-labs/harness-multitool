@@ -3434,9 +3434,7 @@ impl Live {
                     object.insert("context_chosen".to_string(), serde_json::json!(true));
                 }
                 (None, known) => {
-                    if object.remove("context_chosen").is_some() && known.is_none() {
-                        object.remove("context_window");
-                    }
+                    object.remove("context_chosen");
                     if let Some(window) = known {
                         object.insert("context_window".to_string(), serde_json::json!(window));
                     }

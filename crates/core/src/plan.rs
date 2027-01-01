@@ -320,11 +320,13 @@ const WHY: &str = "This changes the project and no plan has been made in this se
 
 /// The agent behaviour specification (ADR 0021), each step of it said when it is the step at hand:
 /// a small model does not carry a long system prompt through a long run (CON-66).
-const REMIND_START: &str = "Agent behaviour spec: an app, a feature, a fix or any change that is not trivial starts with mode__plan_enter, before anything is written.";
-const REMIND_PLAN: &str = concat!("Agent behaviour spec, planning: first ask the user what only they can decide, with ask_user. Then journal_add each decision, journal_add a todo with its test protocol for each work item; make ", harness_api::plan_map!(), "; and ", harness_api::plan_chart!(), "; describe it under docs/ if the project has docs/. Then mode__plan_exit.");
-const REMIND_BUILD: &str = "Agent behaviour spec, the plan is approved. Nothing you tried to write while planning exists yet: build what the plan says with edit, old_text empty to create a file; leave the user's data as it is, run it and read the result. Then call mode__debug with on true and debug it.";
-const REMIND_DEBUG: &str = "Agent behaviour spec, debug mode: run each test protocol of the plan and compare what you get with what it should show. Fix what is wrong and run it again. Journal the evidence with journal_add: what ran and what it showed. Then call mode__debug with on false.";
-const REMIND_DONE: &str = "Agent behaviour spec: a new feature or fix starts again with mode__plan_enter. Work ends with evidence in the journal, not a claim.";
+#[cfg(test)]
+const JOURNAL_KNOWLEDGE_RULE: &str = " Always inspect and record every important finding, nuance, and reusable piece of knowledge in the journal (journal_add), and link it to related graph nodes (journal#N, journal_link, or map refs) so no entry floats unlinked.";
+const REMIND_START: &str = concat!("Agent behaviour spec: an app, a feature, a fix or any change that is not trivial starts with mode__plan_enter, before anything is written.", " Always inspect and record every important finding, nuance, and reusable piece of knowledge in the journal (journal_add), and link it to related graph nodes (journal#N, journal_link, or map refs) so no entry floats unlinked.");
+const REMIND_PLAN: &str = concat!("Agent behaviour spec, planning: first ask the user what only they can decide, with ask_user. Then journal_add each decision, journal_add a todo with its test protocol for each work item; make ", harness_api::plan_map!(), "; and ", harness_api::plan_chart!(), "; describe it under docs/ if the project has docs/. Always inspect and record every important finding, nuance, and reusable piece of knowledge in the journal (journal_add), and link it to related graph nodes (journal#N, journal_link, or map refs) so no entry floats unlinked. Then mode__plan_exit.");
+const REMIND_BUILD: &str = "Agent behaviour spec, the plan is approved. Nothing you tried to write while planning exists yet: build what the plan says with edit, old_text empty to create a file; leave the user's data as it is, run it and read the result. Record any important finding or nuance in the journal (journal_add) linked to related graph nodes. Then call mode__debug with on true and debug it.";
+const REMIND_DEBUG: &str = "Agent behaviour spec, debug mode: run each test protocol of the plan and compare what you get with what it should show. Fix what is wrong and run it again. Journal the evidence and any important findings/nuances with journal_add, linked to related graph nodes (journal#N, journal_link, or map refs). Then call mode__debug with on false.";
+const REMIND_DONE: &str = "Agent behaviour spec: a new feature or fix starts again with mode__plan_enter. Work ends with evidence in the journal, not a claim; keep every important finding or nuance journaled and linked to related graph nodes.";
 
 /// Where the session is in the cycle of ADR 0021.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -555,6 +557,7 @@ mod tests {
     #[test]
     fn the_plan_rules_say_one_thing_and_scripts_are_refused() {
         assert!(REMIND_PLAN.contains(harness_api::plan_map!()) && REMIND_PLAN.contains(harness_api::plan_chart!()));
+        assert!(REMIND_START.contains(JOURNAL_KNOWLEDGE_RULE.trim()) && REMIND_PLAN.contains(JOURNAL_KNOWLEDGE_RULE.trim()));
         for edit in ["sed -i s/a/b/ f", "sed --in-place s/a/b/ f", "python3 - <<'E'\nprint(1)\nE", "cat >> f <<EOF\nx\nEOF"] {
             assert!(matches!(script_edit(edit), ScriptEdit::Refused(_)), "{edit}");
         }

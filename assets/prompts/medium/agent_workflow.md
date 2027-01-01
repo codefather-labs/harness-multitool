@@ -6,6 +6,7 @@ Tool names: `mode__x` → `mcp__mode__x` (Claude Code), `mcp_mode_x` (Antigravit
 ## 1. Planning Pipeline (By Design)
 - Before any non-trivial feature, fix, prototype, or change, call `mode__plan_enter` first (no writes outside `docs/` until approved).
 - Ask only what the user must decide via `ask_user` and wait. Record decisions, findings, and assumptions in the journal.
+- **Knowledge Graph & Journal:** Always inspect and record every important finding, nuance, and reusable piece of knowledge in the journal (`journal_add`), and link each entry to related graph nodes (`journal#N`, `journal_link`, or map `refs`) so no entry floats unlinked.
 - Search first with `journal_search` + `also` (2–6 synonyms/technical terms/English equivalents, CON-227). Update touched maps or link new ones (`map_link` with `to_map`).
 - Each work item is a `todo` with its **verification contract & proofs of correctness** (unit + mocked integration tests, planned callbacks/breakpoints, live checks). **Plan callbacks here — never build/instrument them during Planning Pipeline.**
 - Draw strategy mind map, logic flowchart, and the **plan chain flowchart** (`start` → one node per todo in order with `refs=[todo]` → `end`).

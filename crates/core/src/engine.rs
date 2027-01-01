@@ -983,14 +983,14 @@ impl Engine {
             .collect()
     }
 
-    /// Compacts active history when it exceeds the model's context budget (or when `force_cut` is
-    /// true after a token-limit rejection), targeting at most ~200k estimated tokens after a cut so
-    /// multi-step delegate tool loops do not re-bill 700k+ tokens on every step, or re-synthesizes
-    /// the active form without dropping recent text turns when `strip_blobs` or `format.oversized()`
-    /// indicates raw binary payloads bloated the external trajectory file past API byte-size limits.
+    /// Compacts active history ONLY when it strictly exceeds the target model's full context window
+    /// (e.g. moving a conversation to a smaller-window model) or when `force_cut` is true after an
+    /// explicit API token-limit rejection (CON-80 / CON-134 amended, journal#3309). Switching to
+    /// the same model or any model/adapter whose context window fits the conversation NEVER
+    /// compacts history. When `strip_blobs` or `format.oversized()` is set, re-synthesizes the
+    /// active form without dropping recent text turns so binary payloads fit API byte limits.
     async fn compact_for_delegate(&self, force_cut: bool, strip_blobs: bool, holding_prompt: bool) -> Result<bool, String> {
         const DELEGATE_POST_COMPACT_CAP: u64 = 200_000;
-        const DELEGATE_SCHEMA_OVERHEAD: u64 = 35_000;
 
         let state = self.state.borrow().clone();
         let from = state.compacted_upto.min(state.messages.len());
@@ -1001,40 +1001,39 @@ impl Engine {
             return Ok(false);
         }
         let realistic_before = Self::estimate_tokens(&state.messages[from..]);
-        let simple_before: u64 = state.messages[from..]
-            .iter()
-            .flat_map(|m| &m.content)
-            .map(|c| match c {
-                Content::Text { text } => text.len() as u64 / 4,
-                Content::ToolUse { input, name, .. } => (input.to_string().len() + name.len()) as u64 / 4,
-                Content::ToolResult { output, .. } => output.len() as u64 / 4,
-                Content::Opaque { block } => block.to_string().len() as u64 / 4,
-            })
-            .sum();
-        let schema_overhead = if realistic_before > 120_000 { DELEGATE_SCHEMA_OVERHEAD } else { 0 };
-        let extra_fixed = (realistic_before + schema_overhead).saturating_sub(simple_before);
-        let built = self.parts.context.build(&state, self.parts.memory.as_ref(), extra_fixed).await.ok();
+        let target_window = self.parts.context.context_window();
+        let exceeds_target_window = target_window > 0 && realistic_before > target_window;
+        if !force_cut && !exceeds_target_window && !strip_blobs && !disk_oversized {
+            return Ok(false);
+        }
+        let cap = if target_window > 0 {
+            (target_window * 7 / 10).clamp(1, DELEGATE_POST_COMPACT_CAP)
+        } else {
+            DELEGATE_POST_COMPACT_CAP
+        };
         let tighten_cut = |base_upto: usize| -> usize {
             let points = Self::valid_cuts(&state.messages, base_upto.max(from + 1), max_cut);
-            if Self::estimate_tokens(&state.messages[base_upto..]) <= DELEGATE_POST_COMPACT_CAP {
+            if Self::estimate_tokens(&state.messages[base_upto..]) <= cap {
                 return base_upto;
             }
             points
                 .iter()
                 .copied()
-                .find(|&i| Self::estimate_tokens(&state.messages[i..]) <= DELEGATE_POST_COMPACT_CAP)
+                .find(|&i| Self::estimate_tokens(&state.messages[i..]) <= cap)
                 .or_else(|| points.last().copied())
                 .unwrap_or(base_upto)
         };
-        let chosen = if let Some(cut) = built.and_then(|c| c.compacted) {
-            let base = if cut.upto <= max_cut {
-                cut.upto
-            } else {
-                Self::valid_cuts(&state.messages, from + 1, max_cut).last().copied().unwrap_or(max_cut)
-            };
+        let chosen = if exceeds_target_window {
+            let points = Self::valid_cuts(&state.messages, from + 1, max_cut);
+            let base = points
+                .iter()
+                .copied()
+                .find(|&i| Self::estimate_tokens(&state.messages[i..]) <= cap)
+                .or_else(|| points.last().copied())
+                .unwrap_or(max_cut);
             let upto = tighten_cut(base);
-            (upto > from || force_cut || strip_blobs || disk_oversized)
-                .then(|| (upto, cut.tokens_before.max(realistic_before), Self::estimate_tokens(&state.messages[upto..])))
+            (upto > from || strip_blobs || disk_oversized)
+                .then(|| (upto, realistic_before, Self::estimate_tokens(&state.messages[upto..])))
         } else if force_cut {
             let points = Self::valid_cuts(&state.messages, from + 1, max_cut);
             let half = if !points.is_empty() { points[points.len() / 2] } else { max_cut };
@@ -2450,5 +2449,140 @@ mod compaction_summary_tests {
         assert!(poll_ready(Box::pin(e.approve(&call, &caps))).is_ok());
         assert_eq!(fe.asked.borrow().len(), 1);
         assert!(fe.asked.borrow()[0].iter().any(|c| matches!(c, Capability::Command(s) if s.contains("SECURITY WARNING") && s.contains("destructive rm"))));
+    }
+
+    /// CON-80 / CON-134 amended (journal#3309): switching to a model/adapter whose context window
+    /// fits the active conversation must NEVER proactively compact; moving to a smaller window
+    /// (or explicit `force_cut` after API rejection) compacts cleanly.
+    #[test]
+    fn compact_for_delegate_only_compacts_when_exceeding_target_window_or_forced() {
+        use std::collections::BTreeMap;
+        use harness_api::platform::{Clock, Fs, Net, NetRequest, NetResponse, Platform, Storage};
+        use harness_api::{BoxFuture, ContextStrategy, JournalFilter, JournalRecord, MapData, MapKind, Memory, Message, NewMapNode, PluginError, PluginResult, Policy, Role, Router, SessionStore, TurnContext, Verification, Verifier, ZeroTrustConfig};
+
+        struct WindowedContext(u64);
+        impl ContextStrategy for WindowedContext {
+            fn build<'a>(&'a self, _: &'a SessionState, _: &'a dyn Memory, _: u64) -> BoxFuture<'a, PluginResult<TurnContext>> {
+                Box::pin(std::future::ready(Ok(TurnContext { system: None, messages: vec![], compacted: None })))
+            }
+            fn context_window(&self) -> u64 {
+                self.0
+            }
+        }
+        struct NoopFrontend(RefCell<Vec<Event>>);
+        impl Frontend for NoopFrontend {
+            fn on_entry(&self, entry: &LogEntry) { self.0.borrow_mut().push(entry.event.clone()); }
+            fn ask<'a>(&'a self, _: &'a ToolCall, _: &'a [Capability]) -> BoxFuture<'a, Answer> { Box::pin(std::future::ready(Answer::AllowOnce)) }
+        }
+        struct DummyRouter;
+        impl Router for DummyRouter {
+            fn route(&self, _: &Spent) -> Result<Route, String> { Err("unused".into()) }
+        }
+        struct DummyPolicy;
+        impl Policy for DummyPolicy {
+            fn decide(&self, _: &ToolCall, _: &[Capability]) -> Decision { Decision::Allow }
+            fn remember(&self, _: &ToolCall, _: &[Capability], _: Answer) {}
+        }
+        struct DummyMemory;
+        impl Memory for DummyMemory {
+            fn journal_add<'a>(&'a self, _: JournalEntry) -> BoxFuture<'a, PluginResult<JournalRecord>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+            fn journal_search<'a>(&'a self, _: &str) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn journal_list<'a>(&'a self, _: JournalFilter) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn journal_binding<'a>(&'a self, _: usize) -> BoxFuture<'a, PluginResult<Vec<JournalRecord>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn journal_get<'a>(&'a self, _: u64) -> BoxFuture<'a, PluginResult<Option<JournalRecord>>> { Box::pin(std::future::ready(Ok(None))) }
+            fn journal_close<'a>(&'a self, _: u64, _: &str) -> BoxFuture<'a, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn map_list(&self) -> BoxFuture<'_, PluginResult<Vec<(u64, String)>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn map_new(&self, _: MapKind, _: &str, _: Option<&str>) -> BoxFuture<'_, PluginResult<MapData>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+            fn map_add(&self, _: u64, _: NewMapNode) -> BoxFuture<'_, PluginResult<MapData>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+            fn map_read(&self, _: u64) -> BoxFuture<'_, PluginResult<Option<MapData>>> { Box::pin(std::future::ready(Ok(None))) }
+        }
+        struct DummyStore;
+        impl SessionStore for DummyStore {
+            fn append<'a>(&'a self, _: &'a str, _: &'a [LogEntry]) -> BoxFuture<'a, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn load<'a>(&'a self, _: &'a str) -> BoxFuture<'a, PluginResult<Vec<LogEntry>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn list<'a>(&'a self) -> BoxFuture<'a, PluginResult<Vec<String>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+        }
+        struct DummyVerifier;
+        impl Verifier for DummyVerifier {
+            fn verify<'a>(&'a self, _: &'a Protocol, _: &'a SessionState) -> BoxFuture<'a, PluginResult<Verification>> {
+                Box::pin(std::future::ready(Ok(Verification { pass: true, evidence: String::new() })))
+            }
+        }
+        struct DummyFs;
+        impl Fs for DummyFs {
+            fn read(&self, _: &str) -> BoxFuture<'_, PluginResult<Vec<u8>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+            fn write(&self, _: &str, _: &[u8]) -> BoxFuture<'_, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn append(&self, _: &str, _: &[u8]) -> BoxFuture<'_, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+            fn list(&self, _: &str) -> BoxFuture<'_, PluginResult<Vec<String>>> { Box::pin(std::future::ready(Ok(vec![]))) }
+        }
+        struct DummyNet;
+        impl Net for DummyNet {
+            fn send(&self, _: NetRequest) -> BoxFuture<'_, PluginResult<NetResponse>> { Box::pin(std::future::ready(Err(PluginError::new("unused")))) }
+        }
+        struct DummyStorage;
+        impl Storage for DummyStorage {
+            fn get(&self, _: &str) -> BoxFuture<'_, PluginResult<Option<Vec<u8>>>> { Box::pin(std::future::ready(Ok(None))) }
+            fn put(&self, _: &str, _: &[u8]) -> BoxFuture<'_, PluginResult<()>> { Box::pin(std::future::ready(Ok(()))) }
+        }
+        struct DummyClock;
+        impl Clock for DummyClock {
+            fn now_ms(&self) -> u64 { 0 }
+            fn sleep(&self, _: u64) -> BoxFuture<'_, ()> { Box::pin(std::future::ready(())) }
+        }
+
+        let make_engine = |window: u64| {
+            let fe = Rc::new(NoopFrontend(RefCell::new(vec![])));
+            let parts = Parts {
+                backend: None,
+                background: None,
+                conversations: None,
+                providers: BTreeMap::new(),
+                router: Rc::new(DummyRouter),
+                tools: BTreeMap::new(),
+                policy: Rc::new(DummyPolicy),
+                hooks: vec![],
+                repeat_guard: true,
+                zero_trust: ZeroTrustConfig::default(),
+                reviewer: None,
+                memory: Rc::new(DummyMemory),
+                context: Rc::new(WindowedContext(window)),
+                store: Rc::new(DummyStore),
+                verifier: Rc::new(DummyVerifier),
+                platform: Platform { fs: Rc::new(DummyFs), process: None, net: Rc::new(DummyNet), clock: Rc::new(DummyClock), storage: Rc::new(DummyStorage) },
+            };
+            let engine = Engine::new(parts, fe.clone(), "switch-1", "/work");
+            // Seed ~6k tokens of conversation history (6 pairs of 4000 ASCII chars each).
+            let mut st = engine.state.borrow_mut();
+            for i in 0..6 {
+                st.messages.push(Message::user(format!("ask {i}: {}", "a".repeat(2000))));
+                st.messages.push(Message { role: Role::Assistant, content: vec![Content::Text { text: format!("ans {i}: {}", "b".repeat(2000)) }] });
+            }
+            drop(st);
+            (engine, fe)
+        };
+        let poll_bool = |mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = Result<bool, String>> + '_>>| {
+            match fut.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(v) => v.unwrap(),
+                std::task::Poll::Pending => panic!("future must be ready"),
+            }
+        };
+
+        // 1. Target window (128k) fits ~6k history: NO compaction on switch!
+        let (e_big, fe_big) = make_engine(128_000);
+        assert!(!poll_bool(Box::pin(e_big.compact_for_delegate(false, false, false))));
+        assert_eq!(e_big.state.borrow().compacted_upto, 0);
+        assert!(!fe_big.0.borrow().iter().any(|ev| matches!(ev, Event::Compacted { .. })));
+
+        // 2. Target window (4k) is smaller than ~6k history: compacts cleanly to fit target window.
+        let (e_small, fe_small) = make_engine(4_000);
+        assert!(poll_bool(Box::pin(e_small.compact_for_delegate(false, false, false))));
+        assert!(e_small.state.borrow().compacted_upto > 0);
+        assert!(fe_small.0.borrow().iter().any(|ev| matches!(ev, Event::Compacted { .. })));
+
+        // 3. Explicit `force_cut = true` (reactive after API prompt_too_long) still compacts even on big window.
+        let (e_force, fe_force) = make_engine(128_000);
+        assert!(poll_bool(Box::pin(e_force.compact_for_delegate(true, false, false))));
+        assert!(e_force.state.borrow().compacted_upto > 0);
+        assert!(fe_force.0.borrow().iter().any(|ev| matches!(ev, Event::Compacted { .. })));
     }
 }
