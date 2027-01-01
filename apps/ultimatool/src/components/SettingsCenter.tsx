@@ -359,8 +359,8 @@ export function SettingsCenter({
       </aside>
 
       {/* Spacious Engineering Dot-Grid Settings Canvas */}
-      <section className="dot-canvas" style={{ flex: 1, padding: "28px 36px", overflowY: "auto" }}>
-        <div style={{ maxWidth: 740, display: "flex", flexDirection: "column", gap: 18 }}>
+      <section className="dot-canvas" style={{ flex: 1, minWidth: 0, padding: "28px 36px", overflowY: "auto" }}>
+        <div style={{ maxWidth: 740, width: "100%", minWidth: 0, display: "flex", flexDirection: "column", gap: 18 }}>
           {section === "Provider" && (() => {
             const currentProvider = settings?.provider?.provider ?? "agy";
             const currentModel = settings?.provider?.model ?? "";
@@ -405,7 +405,7 @@ export function SettingsCenter({
                 title="Provider & Models"
                 subtitle="Configure default model adapter, prompt load tier, and inspect live authorized providers."
               />
-              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 4 }}>
+              <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 4, minWidth: 0 }}>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Default Provider</span>
                   <SelectMenu
@@ -446,22 +446,33 @@ export function SettingsCenter({
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Context Window</span>
-                  <SelectMenu
-                    ariaLabel="Context Window"
-                    value={String(settings?.provider?.context_window ?? 0)}
-                    options={[
+                  {(() => {
+                    const currentCtx = settings?.provider?.context_window ?? 0;
+                    const baseCtxOptions = [
                       { value: "0", label: "Model default" },
                       { value: "32000", label: "32K tokens" },
+                      { value: "65536", label: "64K tokens (65536)" },
                       { value: "128000", label: "128K tokens" },
+                      { value: "131072", label: "128K tokens (131072)" },
                       { value: "200000", label: "200K tokens" },
                       { value: "1000000", label: "1M tokens" },
-                    ]}
-                    minWidth={230}
-                    onChange={(v) => {
-                      const n = Number(v);
-                      if (!Number.isNaN(n)) onSaveDefaults?.({ context_window: n });
-                    }}
-                  />
+                    ];
+                    const ctxOptions = baseCtxOptions.some((o) => o.value === String(currentCtx))
+                      ? baseCtxOptions
+                      : [...baseCtxOptions, { value: String(currentCtx), label: `${currentCtx.toLocaleString()} tokens` }];
+                    return (
+                      <SelectMenu
+                        ariaLabel="Context Window"
+                        value={String(currentCtx)}
+                        options={ctxOptions}
+                        minWidth={230}
+                        onChange={(v) => {
+                          const n = Number(v);
+                          if (!Number.isNaN(n)) onSaveDefaults?.({ context_window: n });
+                        }}
+                      />
+                    );
+                  })()}
                 </div>
                 <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", padding: "8px 0", borderBottom: "1px solid var(--border-subtle)", gap: 12 }}>
                   <span style={{ color: "var(--text-secondary)", fontSize: 13 }}>Delegate Own Environment</span>
@@ -507,7 +518,7 @@ export function SettingsCenter({
                       <div style={{ color: "var(--text-secondary)", fontSize: 13, fontWeight: 500 }}>
                         Harness Hooks
                       </div>
-                      <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                      <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8, minWidth: 0 }}>
                         {hooksList.map((hook) => {
                           const enabled = !hooksOff.includes(hook.id);
                           return (
@@ -518,6 +529,8 @@ export function SettingsCenter({
                                 justifyContent: "space-between",
                                 alignItems: "center",
                                 gap: 8,
+                                minWidth: 0,
+                                overflow: "hidden",
                                 padding: "6px 10px",
                                 borderRadius: 6,
                                 border: "1px solid var(--border-subtle)",
@@ -1572,7 +1585,7 @@ export function SettingsCenter({
                 style={{ padding: 18, display: "flex", flexDirection: "column", gap: 14 }}
               >
                 <strong style={{ fontSize: 13.5 }}>Add Message Hook</strong>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1.6fr", gap: 12 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "minmax(0, 1fr) minmax(0, 1.6fr)", gap: 12 }}>
                   <label style={{ display: "flex", flexDirection: "column", gap: 5, fontSize: 12, color: "var(--text-secondary)" }}>
                     <span>Hook Name</span>
                     <input
@@ -1834,7 +1847,7 @@ export function SettingsCenter({
                 style={{ padding: 18, display: "flex", flexDirection: "column", gap: 12 }}
               >
                 <strong style={{ fontSize: 13.5 }}>Create / Edit Protocol Hook</strong>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 12 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 12 }}>
                   <label style={{ display: "flex", flexDirection: "column", gap: 5 }}>
                     <span style={{ fontSize: 12, color: "var(--text-secondary)" }}>Name</span>
                     <input
@@ -1988,7 +2001,7 @@ export function SettingsCenter({
               {/* SQLite <-> Postgres Migration (CON-231 / journal#2974) */}
               <div className="card" style={{ padding: 18, display: "flex", flexDirection: "column", gap: 8 }}>
                 <strong style={{ fontSize: 13.5 }}>Migrate Journal Storage (SQLite ↔ Postgres)</strong>
-                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 }}>
+                <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: 8 }}>
                   <input aria-label="Migrate Adapter" value={migrateAdapter} onChange={(e) => setMigrateAdapter(e.target.value)} placeholder="postgres" />
                   <input aria-label="Migrate URL" value={migrateUrl} onChange={(e) => setMigrateUrl(e.target.value)} placeholder="postgres://localhost:5432" />
                   <input aria-label="Migrate Database" value={migrateDb} onChange={(e) => setMigrateDb(e.target.value)} placeholder="harness" />
