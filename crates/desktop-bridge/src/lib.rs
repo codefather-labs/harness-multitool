@@ -3499,6 +3499,17 @@ pub fn chat_edit_save(
     name: &str,
     deleted_indices: &[usize],
 ) -> Result<Value, String> {
+    chat_edit_save_with_edits(ctx, session_id, name, deleted_indices, &HashMap::new())
+}
+
+/// Saves an edited copy of a conversation applying per-card text replacements and deletions (CON-189).
+pub fn chat_edit_save_with_edits(
+    ctx: &BridgeContext,
+    session_id: &str,
+    name: &str,
+    deleted_indices: &[usize],
+    text_edits: &HashMap<usize, String>,
+) -> Result<Value, String> {
     let sdir = harness_daemon::project_dash::sessions_dir(&ctx.data_dir, &ctx.root.to_string_lossy());
     let file = sdir.join(format!("{session_id}.jsonl"));
     let raw = std::fs::read_to_string(&file).map_err(|e| format!("read {}: {e}", file.display()))?;
@@ -3511,13 +3522,14 @@ pub fn chat_edit_save(
     let last_seq = log.last().map(|e| e.seq).unwrap_or(0);
     let cards = harness_session::chat_edit::cards(&log);
     let deleted_seqs = harness_session::chat_edit::seqs_of(&cards, deleted_indices);
-    let saved = harness_session::chat_edit::save(
+    let saved = harness_session::chat_edit::save_with_edits(
         &ctx.data_dir.to_string_lossy(),
         &ctx.root.to_string_lossy(),
         session_id,
         name,
         last_seq,
         &deleted_seqs,
+        text_edits,
         deleted_indices.len(),
     )?;
     Ok(json!({
@@ -6331,6 +6343,39 @@ mod tests {
         let new_raw = std::fs::read_to_string(sdir.join(format!("{new_id}.jsonl"))).unwrap();
         assert!(new_raw.contains("Keep me"));
         assert!(!new_raw.contains("Reply 2"));
+    }
+
+    #[test]
+    fn chat_edit_save_with_edits_updates_message_text_and_deletes_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let root = dir.path().join("proj-edit-text");
+        std::fs::create_dir_all(&root).unwrap();
+        let sdir = harness_daemon::project_dash::sessions_dir(&data_dir, &root.to_string_lossy());
+        std::fs::create_dir_all(&sdir).unwrap();
+        let log = [
+            r#"{"seq":1,"at_ms":1700000001000,"event":"user_message","text":"Original prompt"}"#,
+            r#"{"seq":2,"at_ms":1700000002000,"event":"text_delta","text":"Part A "}"#,
+            r#"{"seq":3,"at_ms":1700000002500,"event":"text_delta","text":"Part B"}"#,
+            r#"{"seq":4,"at_ms":1700000003000,"event":"turn_finished","turn":1,"stop":"end_turn","usage":{"input":10,"output":5,"cache_read":0,"cache_write":0},"cost_micro_usd":1}"#,
+            r#"{"seq":5,"at_ms":1700000004000,"event":"user_message","text":"Drop me"}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(sdir.join("sess-edit-2.jsonl"), log).unwrap();
+
+        let ctx = BridgeContext { data_dir, root, session_id: Some("sess-edit-2".into()) };
+        let mut edits = HashMap::new();
+        edits.insert(0usize, "Updated prompt".to_string());
+        edits.insert(1usize, "Single clean reply".to_string());
+        let saved = chat_edit_save_with_edits(&ctx, "sess-edit-2", "My Chat", &[2], &edits).unwrap();
+        assert_eq!(saved["ok"], true);
+        let new_id = saved["session_id"].as_str().unwrap();
+        let new_raw = std::fs::read_to_string(sdir.join(format!("{new_id}.jsonl"))).unwrap();
+        assert!(new_raw.contains("Updated prompt"), "{new_raw}");
+        assert!(new_raw.contains("Single clean reply"), "{new_raw}");
+        assert!(!new_raw.contains("Part B"), "second delta must be collapsed: {new_raw}");
+        assert!(!new_raw.contains("Drop me"), "deleted card must be omitted: {new_raw}");
     }
 
     #[test]

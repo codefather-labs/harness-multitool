@@ -1887,3 +1887,64 @@ textarea:focus {
 .zen-exit-chip:hover {
   opacity: 0.95 !important;
 }
+
+/* Interactive Edit Mode & RAW Mode */
+.edit-mode-card {
+  position: relative;
+  cursor: pointer;
+  border-radius: 14px;
+  transition: box-shadow 120ms ease, border-color 120ms ease, background 120ms ease;
+}
+
+.edit-mode-card:hover {
+  box-shadow: 0 0 0 2px var(--accent-indigo);
+}
+
+.edit-mode-badge {
+  position: absolute;
+  top: 6px;
+  right: 10px;
+  z-index: 4;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--accent-indigo);
+  color: #ffffff;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+
+.edit-mode-card:hover .edit-mode-badge {
+  opacity: 1;
+}
+
+.edit-mode-bar {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--accent-indigo-border);
+  background: var(--accent-indigo-soft);
+  color: var(--text-primary);
+  font-size: 13px;
+}
+
+.raw-mode-banner {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--accent-amber);
+  background: var(--accent-amber-soft);
+  color: var(--accent-amber);
+  font-size: 12px;
+  font-weight: 500;
+}

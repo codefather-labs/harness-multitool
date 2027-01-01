@@ -376,7 +376,10 @@ function MainApp() {
         ...prev.slice(-2),
         { id: tid, kind: "system", title: "Defaults saved", text: "Updated config.toml defaults." },
       ]);
-      setTimeout(() => setToasts((prev) => prev.filter((t) => t.id !== tid)), 2500);
+      setTimeout(() => {
+        if (typeof window === "undefined") return;
+        setToasts((prev) => prev.filter((t) => t.id !== tid));
+      }, 2500);
     },
     [activeProject?.root, dataDir]
   );
@@ -1819,6 +1822,49 @@ function MainApp() {
             onUnqueueLast={handleUnqueueLast}
             zenMode={zenMode}
             onToggleZenMode={() => toggleZenMode()}
+            onUpdateMessage={(chatId, msgId, newText) => {
+              const targetChat = chats.find((c) => c.id === chatId);
+              const msgIdx = targetChat
+                ? targetChat.messages.filter((m) => m.role !== "hook" && m.kind !== "turn_prompt").findIndex((m) => m.id === msgId)
+                : -1;
+              setChats((prev) =>
+                prev.map((c) =>
+                  c.id === chatId
+                    ? {
+                        ...c,
+                        messages: c.messages.map((m) =>
+                          m.id === msgId
+                            ? m.role === "tool"
+                              ? { ...m, output: newText, text: newText }
+                              : { ...m, text: newText }
+                            : m
+                        ),
+                      }
+                    : c
+                )
+              );
+              if (targetChat?.sessionId && dataDir && msgIdx >= 0) {
+                const root = targetChat.projectRoot || activeProject?.root || ".";
+                void saveChatEdit({ data_dir: dataDir, root }, targetChat.sessionId, targetChat.title, [], { [msgIdx]: newText });
+              }
+            }}
+            onDeleteMessage={(chatId, msgId) => {
+              const targetChat = chats.find((c) => c.id === chatId);
+              const msgIdx = targetChat
+                ? targetChat.messages.filter((m) => m.role !== "hook" && m.kind !== "turn_prompt").findIndex((m) => m.id === msgId)
+                : -1;
+              setChats((prev) =>
+                prev.map((c) =>
+                  c.id === chatId
+                    ? { ...c, messages: c.messages.filter((m) => m.id !== msgId) }
+                    : c
+                )
+              );
+              if (targetChat?.sessionId && dataDir && msgIdx >= 0) {
+                const root = targetChat.projectRoot || activeProject?.root || ".";
+                void saveChatEdit({ data_dir: dataDir, root }, targetChat.sessionId, targetChat.title, [msgIdx]);
+              }
+            }}
             onOpenChatEdit={(id) => void handleOpenChatEdit(id)}
             onDumpZip={(id) => void handleDumpZip(id)}
             onOpenRooms={() => void handleOpenRooms()}

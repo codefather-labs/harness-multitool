@@ -1420,7 +1420,7 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     fireEvent.change(composer, { target: { value: "/plan" } });
     fireEvent.keyDown(composer, { key: "Enter" });
     await screen.findByText(/Planning Pipeline enabled/i);
-    expect(screen.getByTestId("plan-mode-toggle").textContent).toMatch(/Plan Mode/i);
+    expect(screen.queryByTestId("plan-mode-toggle")).toBeNull();
 
     // Submitting `/monitors` lists monitors
     fireEvent.change(composer, { target: { value: "/monitors" } });
@@ -1614,8 +1614,9 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     });
     expect(calls.some((c) => c.cmd === "set_window_fullscreen" && c.args?.fullscreen === false)).toBe(true);
 
-    // Open Orchestra Rooms (R) modal & post message
-    fireEvent.click(screen.getByRole("button", { name: /Orchestra Rooms/i }));
+    // Open Orchestra Rooms modal via /rooms & post message
+    fireEvent.change(composer, { target: { value: "/rooms" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
     const roomsModal = await screen.findByTestId("rooms-modal");
     fireEvent.change(await screen.findByLabelText("Room message"), { target: { value: "Hello room" } });
     fireEvent.click(within(roomsModal).getByRole("button", { name: /^Send$/i }));
@@ -1965,8 +1966,10 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
     render(<App />);
     await screen.findByText(/^Connected$/i);
 
-    // Toggle Orchestra mode via header pill
-    fireEvent.click(screen.getByTestId("orchestra-mode-toggle"));
+    // Toggle Orchestra mode via /orchestrate slash command (header button removed per journal#3298)
+    const composer = await screen.findByLabelText("Message composer");
+    fireEvent.change(composer, { target: { value: "/orchestrate" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
     await waitFor(() => {
       expect(calls.some((c) => c.cmd === "orchestra_toggle" && c.args?.on === true)).toBe(true);
     });
@@ -1994,5 +1997,65 @@ describe("Harness Ultimatool — Zero-Mock Classic LLM Desktop (CON-246)", () =>
       expect(calls.some((c) => c.cmd === "orchestra_close_slave" && c.args?.nick === "worker-z")).toBe(true);
       expect(calls.some((c) => c.cmd === "close_slave_window" && c.args?.nick === "worker-z")).toBe(true);
     });
+  });
+
+  it("renders clean chat header toolbar, interactive Edit Mode (hides composer, opens MessageEditorModal), and RAW Mode (journal#3298)", async () => {
+    delete (window as unknown as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__;
+    render(<App />);
+
+    // Clutter buttons must NOT exist in the chat header toolbar
+    expect(screen.queryByTestId("plan-mode-toggle")).toBeNull();
+    expect(screen.queryByTestId("orchestra-mode-toggle")).toBeNull();
+    expect(screen.queryByRole("button", { name: /Orchestra Rooms/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /Export chat ZIP/i })).toBeNull();
+    expect(screen.queryByTestId("prompts-inspector-trigger")).toBeNull();
+
+    // Clean buttons MUST exist
+    const editModeBtn = screen.getByTestId("edit-mode-toggle");
+    const rawModeBtn = screen.getByTestId("raw-mode-trigger");
+    expect(editModeBtn.textContent).toMatch(/Edit Mode/i);
+    expect(rawModeBtn.textContent).toMatch(/RAW Mode/i);
+    expect(screen.getByTestId("zen-mode-trigger")).toBeTruthy();
+
+    // Create a message in transcript history via /plan so we can edit & inspect it
+    const composer = screen.getByLabelText("Message composer") as HTMLTextAreaElement;
+    fireEvent.change(composer, { target: { value: "/plan" } });
+    fireEvent.keyDown(composer, { key: "Enter" });
+    await screen.findByText(/Planning Pipeline enabled/i);
+
+    // Toggle RAW Mode -> shows RAW Mode banner
+    fireEvent.click(rawModeBtn);
+    await screen.findByTestId("raw-mode-banner");
+
+    // Enter Edit Mode -> hides composer and shows Edit Mode bar
+    fireEvent.click(editModeBtn);
+    await screen.findByTestId("edit-mode-bar");
+    expect(screen.queryByLabelText("Message composer")).toBeNull();
+
+    // Click the message -> opens MessageEditorModal with text tools
+    const editableMsg = screen.getByText(/Planning Pipeline enabled/i).closest(".edit-mode-card") as HTMLElement;
+    expect(editableMsg).toBeTruthy();
+    fireEvent.click(editableMsg);
+    const modal = await screen.findByTestId("message-editor-modal");
+    const textarea = within(modal).getByTestId("message-editor-textarea") as HTMLTextAreaElement;
+    fireEvent.click(within(modal).getByRole("button", { name: /Trim/i }));
+    fireEvent.change(textarea, { target: { value: "Edited message text" } });
+    fireEvent.click(within(modal).getByTestId("message-editor-save"));
+
+    await screen.findByText("Edited message text");
+    expect(screen.queryByTestId("message-editor-modal")).toBeNull();
+
+    // Delete the edited message via modal
+    const updatedCard = screen.getByText("Edited message text").closest(".edit-mode-card") as HTMLElement;
+    fireEvent.click(updatedCard);
+    const modal2 = await screen.findByTestId("message-editor-modal");
+    fireEvent.click(within(modal2).getByTestId("message-editor-delete"));
+    await waitFor(() => {
+      expect(screen.queryByText("Edited message text")).toBeNull();
+    });
+
+    // Exit Edit Mode -> composer returns
+    fireEvent.click(screen.getByTestId("exit-edit-mode-btn"));
+    await screen.findByLabelText("Message composer");
   });
 });

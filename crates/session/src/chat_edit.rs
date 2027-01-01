@@ -106,6 +106,63 @@ fn is_form_link(event: &Event) -> bool {
 /// The edited copy's events: the log without the `deleted` seqs and the form links, renumbered,
 /// each compaction moved to the same message, and closed by [`Event::Edited`].
 pub fn edited(log: &[LogEntry], deleted: &HashSet<u64>, from: &str, title: &str, cards_deleted: usize) -> Vec<LogEntry> {
+    edited_with_edits(log, deleted, &HashMap::new(), &[], from, title, cards_deleted)
+}
+
+/// Like [`edited`], additionally applying per-card text replacements (`card_idx -> new_text`).
+/// Preserves INV-5 (append-only original log untouched) and drops form links so the next turn
+/// hands over cleanly with the edited transcript.
+pub fn edited_with_edits(
+    log: &[LogEntry],
+    deleted: &HashSet<u64>,
+    card_edits: &HashMap<usize, String>,
+    all_cards: &[Card],
+    from: &str,
+    title: &str,
+    cards_deleted: usize,
+) -> Vec<LogEntry> {
+    let by_seq: HashMap<u64, &LogEntry> = log.iter().map(|e| (e.seq, e)).collect();
+    let mut seq_replace: HashMap<u64, String> = HashMap::new();
+    let mut extra_deleted: HashSet<u64> = deleted.clone();
+
+    for (&card_idx, new_text) in card_edits {
+        let Some(card) = all_cards.get(card_idx) else { continue };
+        if card.seqs.iter().any(|s| deleted.contains(s)) {
+            continue;
+        }
+        match card.kind {
+            CardKind::User | CardKind::Inbound => {
+                if let Some(&seq) = card.seqs.first() {
+                    seq_replace.insert(seq, new_text.clone());
+                }
+            }
+            CardKind::Answer => {
+                let mut first_delta: Option<u64> = None;
+                for &seq in &card.seqs {
+                    if let Some(le) = by_seq.get(&seq)
+                        && matches!(le.event, Event::TextDelta { .. })
+                    {
+                        if first_delta.is_none() {
+                            first_delta = Some(seq);
+                            seq_replace.insert(seq, new_text.clone());
+                        } else {
+                            extra_deleted.insert(seq);
+                        }
+                    }
+                }
+            }
+            CardKind::Tool => {
+                for &seq in &card.seqs {
+                    if let Some(le) = by_seq.get(&seq)
+                        && matches!(le.event, Event::ToolResult { .. })
+                    {
+                        seq_replace.insert(seq, new_text.clone());
+                    }
+                }
+            }
+        }
+    }
+
     // Which event made each message of the original, to find a compaction's place again.
     let mut origin: Vec<u64> = Vec::new();
     let mut state = SessionState::default();
@@ -119,7 +176,23 @@ pub fn edited(log: &[LogEntry], deleted: &HashSet<u64>, from: &str, title: &str,
             origin.push(entry.seq);
         }
     }
-    let kept: Vec<&LogEntry> = log.iter().filter(|e| !deleted.contains(&e.seq) && !is_form_link(&e.event)).collect();
+    let kept: Vec<LogEntry> = log
+        .iter()
+        .filter(|e| !extra_deleted.contains(&e.seq) && !is_form_link(&e.event))
+        .map(|e| {
+            let mut cloned = e.clone();
+            if let Some(replacement) = seq_replace.get(&cloned.seq) {
+                match &mut cloned.event {
+                    Event::UserMessage { text }
+                    | Event::Inbound { text, .. }
+                    | Event::TextDelta { text } => *text = replacement.clone(),
+                    Event::ToolResult { output, .. } => *output = replacement.clone(),
+                    _ => {}
+                }
+            }
+            cloned
+        })
+        .collect();
     let mut out: Vec<LogEntry> = Vec::with_capacity(kept.len() + 1);
     let mut state = SessionState::default();
     // How many messages the kept events before each seq make.
@@ -129,8 +202,7 @@ pub fn edited(log: &[LogEntry], deleted: &HashSet<u64>, from: &str, title: &str,
         state.apply(&entry.event);
     }
     let messages_before = |seq: u64| made.iter().find(|(s, _)| *s >= seq).map_or(state.messages.len(), |(_, n)| *n);
-    for (i, entry) in kept.iter().enumerate() {
-        let mut entry = (*entry).clone();
+    for (i, mut entry) in kept.into_iter().enumerate() {
         if let Event::Compacted { upto, .. } = &mut entry.event
             && let Some(&at) = boundary.get(&entry.seq)
         {
@@ -156,15 +228,31 @@ pub struct Saved {
 /// '<name> (edited)'. `last_seq` is where the log stood when the editor opened: what came after
 /// it is not in the copy. The original is not touched.
 pub fn save(data_dir: &str, root: &str, session: &str, name: &str, last_seq: u64, deleted: &HashSet<u64>, cards_deleted: usize) -> Result<Saved, String> {
-    if deleted.is_empty() {
-        return Err("nothing was deleted, so there is nothing to save".to_string());
+    save_with_edits(data_dir, root, session, name, last_seq, deleted, &HashMap::new(), cards_deleted)
+}
+
+/// Like [`save`], also persisting per-card text edits (`card_idx -> new_text`).
+#[allow(clippy::too_many_arguments)]
+pub fn save_with_edits(
+    data_dir: &str,
+    root: &str,
+    session: &str,
+    name: &str,
+    last_seq: u64,
+    deleted: &HashSet<u64>,
+    card_edits: &HashMap<usize, String>,
+    cards_deleted: usize,
+) -> Result<Saved, String> {
+    if deleted.is_empty() && card_edits.is_empty() {
+        return Err("nothing was changed, so there is nothing to save".to_string());
     }
     let log: Vec<LogEntry> = crate::read_log(data_dir, root, session).into_iter().filter(|e| e.seq <= last_seq).collect();
     if log.is_empty() {
         return Err(format!("the conversation {session} has no log here"));
     }
+    let all_cards = cards(&log);
     let title = format!("{name} (edited)");
-    let events = edited(&log, deleted, session, &title, cards_deleted);
+    let events = edited_with_edits(&log, deleted, card_edits, &all_cards, session, &title, cards_deleted);
     let new = format!("edited-{}-{}", &crate::chat_archive::new_uuid()[..8], std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis()));
     let text: String = events.iter().map(|e| harness_api::event::to_line(e) + "\n").collect();
     crate::chat_archive::write(&crate::chat_archive::log_path(data_dir, root, &new), text.as_bytes())?;
@@ -329,5 +417,26 @@ mod tests {
         // Nothing deleted, nothing saved.
         assert!(save(&data_s, root, "s-1", "the code", 99, &HashSet::new(), 0).is_err());
         let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn text_edits_and_deletions_produce_valid_copy_leaving_original_untouched() {
+        let l = sample();
+        let c = cards(&l);
+        let mut edits = HashMap::new();
+        edits.insert(0usize, "the code word is BANANA".to_string());
+        edits.insert(1usize, "acknowledged BANANA".to_string());
+        edits.insert(4usize, "redacted file contents".to_string());
+        let out = edited_with_edits(&l, &seqs_of(&c, &[6]), &edits, &c, "s-1", "edited copy", 1);
+        let m = fold(&out);
+        let rendered = texts(&m);
+        assert!(rendered.iter().any(|t| t == "User:the code word is BANANA"), "{rendered:?}");
+        assert!(rendered.iter().any(|t| t == "Assistant:acknowledged BANANA"), "{rendered:?}");
+        let tool_outputs: Vec<&str> = m
+            .iter()
+            .flat_map(|msg| msg.content.iter().filter_map(|b| if let Content::ToolResult { output, .. } = b { Some(output.as_str()) } else { None }))
+            .collect();
+        assert!(tool_outputs.contains(&"redacted file contents"), "{tool_outputs:?}");
+        assert!(!out.iter().any(|e| matches!(e.event, Event::FormSynced { .. } | Event::BackendSession { .. })));
     }
 }

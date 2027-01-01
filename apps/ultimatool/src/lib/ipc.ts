@@ -952,13 +952,15 @@ export async function saveChatEdit(
   ctx: BridgeContext,
   sessionId: string,
   name: string,
-  deletedIndices: number[]
+  deletedIndices: number[],
+  textEdits?: Record<number, string>
 ): Promise<{ ok: boolean; session_id?: string; title?: string }> {
   const raw = await invokeBridge<{ ok?: boolean; session_id?: string; title?: string }>("chat_edit_save", {
     ctx,
     sessionId,
     name,
     deletedIndices,
+    textEdits: textEdits && Object.keys(textEdits).length > 0 ? textEdits : undefined,
   });
   return { ok: Boolean(raw?.ok), session_id: raw?.session_id, title: raw?.title };
 }

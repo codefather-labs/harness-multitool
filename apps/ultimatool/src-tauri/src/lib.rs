@@ -459,8 +459,13 @@ async fn chat_edit_save(
     session_id: String,
     name: String,
     deleted_indices: Vec<usize>,
+    text_edits: Option<std::collections::HashMap<usize, String>>,
 ) -> Result<Value, String> {
-    blocking(move || harness_desktop_bridge::chat_edit_save(&ctx, &session_id, &name, &deleted_indices)).await?
+    let edits = text_edits.unwrap_or_default();
+    blocking(move || {
+        harness_desktop_bridge::chat_edit_save_with_edits(&ctx, &session_id, &name, &deleted_indices, &edits)
+    })
+    .await?
 }
 
 #[tauri::command]

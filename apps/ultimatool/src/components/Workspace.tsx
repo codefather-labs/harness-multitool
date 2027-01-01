@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
 import {
   AlertCircle,
   Check,
@@ -60,6 +60,7 @@ import {
 import { ProjectInspector } from "./ProjectInspector";
 import { PinnedPlanBar } from "./PinnedPlanBar";
 import { ChatComposer } from "./ChatComposer";
+import { MessageEditorModal } from "./MessageEditorModal";
 
 interface Props {
   dataDir: string;
@@ -93,6 +94,8 @@ interface Props {
   onUnqueueLast?: (chatId: string) => string | null;
   zenMode?: boolean;
   onToggleZenMode?: () => void;
+  onUpdateMessage?: (chatId: string, msgId: string, newText: string) => void;
+  onDeleteMessage?: (chatId: string, msgId: string) => void;
   onOpenChatEdit?: (chatId: string) => void;
   onDumpZip?: (chatId: string) => void;
   onOpenRooms?: () => void;
@@ -134,19 +137,21 @@ export function Workspace({
   onAnswerAsk,
   onAdapterChange,
   onOpenDashboardTab,
-  onTogglePlanMode,
+  onTogglePlanMode: _onTogglePlanMode,
   onStopMonitor,
   onUnqueueLast,
   zenMode = false,
   onToggleZenMode,
-  onOpenChatEdit,
-  onDumpZip,
-  onOpenRooms,
+  onUpdateMessage,
+  onDeleteMessage,
+  onOpenChatEdit: _onOpenChatEdit,
+  onDumpZip: _onDumpZip,
+  onOpenRooms: _onOpenRooms,
   onTranscribeVoice,
   subagents = [],
   onAnswerSubagentPermission,
   orchestrating = false,
-  onToggleOrchestrate,
+  onToggleOrchestrate: _onToggleOrchestrate,
   onOpenSpawnSlave,
   onFocusSlaveWindow,
   onOpenSlaveLog,
@@ -164,7 +169,14 @@ export function Workspace({
   }, [activeChatId]);
   const [showInspector, setShowInspector] = useState(false);
   const [rawMode, setRawMode] = useState(false);
+  const [editMode, setEditMode] = useState(false);
+  const [editingMsg, setEditingMsg] = useState<ChatMessage | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
+  useEffect(() => {
+    setEditMode(false);
+    setEditingMsg(null);
+  }, [activeChatId]);
+
   const [editingChatId, setEditingChatId] = useState<string | null>(null);
   const [editTitleDraft, setEditTitleDraft] = useState("");
   const [selectedMsgIds, setSelectedMsgIds] = useState<Set<string>>(() => new Set());
@@ -1107,51 +1119,6 @@ export function Workspace({
                     : "Live"}
               </span>
             )}
-            {activeChat && (
-              <button
-                type="button"
-                className="pill"
-                aria-label="Toggle Plan mode"
-                data-testid="plan-mode-toggle"
-                onClick={() => onTogglePlanMode?.(activeChat.id)}
-                style={{
-                  fontSize: 11,
-                  cursor: "pointer",
-                  borderColor:
-                    activeChat.mode !== "chat" ? "var(--accent-amber-border)" : "var(--border-subtle)",
-                  color:
-                    activeChat.mode !== "chat" ? "var(--accent-amber)" : "var(--text-secondary)",
-                  background:
-                    activeChat.mode !== "chat" ? "var(--accent-amber-soft)" : "transparent",
-                }}
-                title="Toggle Planning Pipeline mode (/plan)"
-              >
-                {activeChat.mode === "plan"
-                  ? "Plan Mode"
-                  : activeChat.mode === "debug"
-                    ? "Debug Pipeline"
-                    : "Plan"}
-              </button>
-            )}
-            {activeChat && (
-              <button
-                type="button"
-                className="pill"
-                aria-label="Toggle Orchestra mode"
-                data-testid="orchestra-mode-toggle"
-                onClick={() => onToggleOrchestrate?.()}
-                style={{
-                  fontSize: 11,
-                  cursor: "pointer",
-                  borderColor: orchestrating ? "var(--accent-indigo-border)" : "var(--border-subtle)",
-                  color: orchestrating ? "var(--accent-indigo-bright)" : "var(--text-secondary)",
-                  background: orchestrating ? "var(--accent-indigo-soft)" : "transparent",
-                }}
-                title="Toggle Orchestra master mode (/orchestrate)"
-              >
-                {orchestrating ? "Orchestra ON" : "Orchestra"}
-              </button>
-            )}
             {(orchestrating || subagents.length > 0) && (
               <button
                 type="button"
@@ -1217,63 +1184,44 @@ export function Workspace({
                 )}
               </div>
             )}
-            {onOpenRooms && (
+            {activeChat && (
               <button
                 type="button"
-                aria-label="Orchestra Rooms"
-                onClick={onOpenRooms}
-                title="Orchestra Rooms (R) (/rooms)"
-                style={{ padding: "4px 8px", fontSize: 11 }}
+                aria-label="Toggle Edit Mode"
+                data-testid="edit-mode-toggle"
+                onClick={() => {
+                  setEditMode((v) => {
+                    if (v) setEditingMsg(null);
+                    return !v;
+                  });
+                }}
+                title="Toggle Edit Mode: click any message in history to edit or delete it"
+                style={{
+                  padding: "4px 9px",
+                  fontSize: 11,
+                  borderColor: editMode ? "var(--accent-indigo)" : undefined,
+                  color: editMode ? "var(--accent-indigo-bright)" : undefined,
+                  background: editMode ? "var(--accent-indigo-soft)" : undefined,
+                }}
               >
-                (R)
-              </button>
-            )}
-            {activeChat?.sessionId && onOpenChatEdit && (
-              <button
-                type="button"
-                aria-label="Edit conversation"
-                onClick={() => onOpenChatEdit(activeChat.id)}
-                title="Edit conversation turns (CON-189)"
-                style={{ padding: "4px 8px", fontSize: 11 }}
-              >
-                Edit
-              </button>
-            )}
-            {activeChat?.sessionId && onDumpZip && (
-              <button
-                type="button"
-                aria-label="Export chat ZIP"
-                onClick={() => onDumpZip(activeChat.id)}
-                title="Export conversation archive (.zip, CON-171)"
-                style={{ padding: "4px 8px", fontSize: 11 }}
-              >
-                .zip
+                <Pencil size={11} /> Edit Mode
               </button>
             )}
             <button
               type="button"
-              aria-label="Toggle RAW Prompt Mode"
+              aria-label="Toggle RAW Mode"
               data-testid="raw-mode-trigger"
               onClick={() => setRawMode((v) => !v)}
-              title="Toggle RAW Mode: inspect verbatim System Prompt, Hook Injections & Tool Payloads per turn"
+              title="Toggle RAW Mode: inspect verbatim System Prompt, Hook Injections & raw LLM payloads per turn"
               style={{
-                padding: "4px 8px",
+                padding: "4px 9px",
                 fontSize: 11,
                 borderColor: rawMode ? "var(--accent-amber)" : undefined,
                 color: rawMode ? "var(--accent-amber)" : undefined,
+                background: rawMode ? "var(--accent-amber-soft)" : undefined,
               }}
             >
-              RAW
-            </button>
-            <button
-              type="button"
-              aria-label="Open Prompts & Augmentations Inspector"
-              data-testid="prompts-inspector-trigger"
-              onClick={() => onOpenDashboardTab("prompts")}
-              title="Inspect & edit all System Prompts, Rules & Augmentations"
-              style={{ padding: "4px 8px", fontSize: 11 }}
-            >
-              Prompts
+              RAW Mode
             </button>
             {onToggleZenMode && (
               <button
@@ -1354,15 +1302,53 @@ export function Workspace({
               data-testid={zenMode ? "zen-message-stack" : undefined}
               style={{ display: "flex", flexDirection: "column", gap: 12 }}
             >
+              {rawMode && (
+                <div className="raw-mode-banner" data-testid="raw-mode-banner">
+                  <span>RAW Mode — showing verbatim System Prompt, Hook Injections &amp; raw LLM I/O payloads</span>
+                  <button
+                    type="button"
+                    onClick={() => setRawMode(false)}
+                    style={{ padding: "2px 8px", fontSize: 11 }}
+                  >
+                    Exit RAW Mode
+                  </button>
+                </div>
+              )}
               {(zenMode
                 ? activeChat.running && (activeChat.streamingText || activeChat.thinkingText)
                   ? []
                   : activeChat.messages.slice(-1)
                 : activeChat.messages
               ).map((msg) => {
+                const wrapEditable = (node: ReactNode) =>
+                  editMode ? (
+                    <div
+                      key={msg.id}
+                      className="edit-mode-card"
+                      data-testid={`edit-msg-${msg.id}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setEditingMsg(msg);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter" || e.key === " ") {
+                          e.preventDefault();
+                          setEditingMsg(msg);
+                        }
+                      }}
+                    >
+                      <span className="edit-mode-badge">Click to edit</span>
+                      {node}
+                    </div>
+                  ) : (
+                    node
+                  );
+
                 if (msg.role === "tool") {
                   const mapMeta = msg.mapId ? inlineMapMeta.get(msg.mapId) : undefined;
-                  return (
+                  return wrapEditable(
                     <ToolCallCard
                       key={msg.id}
                       msg={msg}
@@ -1379,11 +1365,11 @@ export function Workspace({
                 }
 
                 if (msg.role === "callback") {
-                  return <CallbackCard key={msg.id} msg={msg} />;
+                  return wrapEditable(<CallbackCard key={msg.id} msg={msg} />);
                 }
 
                 if (msg.role === "user") {
-                  return (
+                  return wrapEditable(
                     <div
                       key={msg.id}
                       style={{
@@ -1461,6 +1447,7 @@ export function Workspace({
                   return (
                     <details
                       key={msg.id}
+                      open
                       data-testid="raw-turn-prompt-card"
                       style={{
                         width: "100%",
@@ -1492,7 +1479,7 @@ export function Workspace({
                   );
                 }
 
-                return (
+                return wrapEditable(
                   <div key={msg.id} className={zenMode ? "zen-entry" : undefined} style={{ display: "flex", flexDirection: "column", alignItems: "flex-start" }}>
                     <div
                       className={zenMode ? "zen-editorial-card" : undefined}
@@ -1526,14 +1513,16 @@ export function Workspace({
                       {msg.role === "assistant" ? (
                         <>
                           {msg.text && <MarkdownMessage content={msg.text} />}
-                          <div className={zenMode ? "zen-hover-actions" : undefined}>
-                            <MessageActionBar
-                              text={msg.text}
-                              selected={selectedMsgIds.has(msg.id)}
-                              onToggleSelect={() => toggleSelectMsg(msg.id)}
-                              onExportMd={() => handleExportSingle(msg)}
-                            />
-                          </div>
+                          {!editMode && (
+                            <div className={zenMode ? "zen-hover-actions" : undefined}>
+                              <MessageActionBar
+                                text={msg.text}
+                                selected={selectedMsgIds.has(msg.id)}
+                                onToggleSelect={() => toggleSelectMsg(msg.id)}
+                                onExportMd={() => handleExportSingle(msg)}
+                              />
+                            </div>
+                          )}
                         </>
                       ) : (
                         <div className="mono" style={{ fontSize: 12, color: "var(--text-secondary)", whiteSpace: "pre-wrap" }}>
@@ -1773,24 +1762,61 @@ export function Workspace({
             </div>
           )}
 
-          <ChatComposer
-            activeChat={activeChat}
-            activeProject={activeProject}
-            authorizedAdapters={authorizedAdapters}
-            pendingAttachments={pendingAttachments}
-            isDragging={isDragging}
-            onAttachClick={() => void handleAttachClick()}
-            onIngestFiles={(files) => void ingestBrowserFiles(files)}
-            onRemoveAttachment={handleRemoveAttachment}
-            onOpenLightbox={setLightboxSrc}
-            onSubmitMessage={handleSubmitMessage}
-            onStopChat={onStopChat}
-            onAdapterChange={onAdapterChange}
-            onUnqueueLast={activeChat && onUnqueueLast ? () => onUnqueueLast(activeChat.id) : undefined}
-            onTranscribeVoice={onTranscribeVoice}
-          />
+          {editMode ? (
+            <div className="chat-column edit-mode-bar" data-testid="edit-mode-bar">
+              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                <Pencil size={14} color="var(--accent-indigo-bright)" />
+                <span>
+                  <strong>Edit Mode</strong> — hover and click any message in the conversation to edit or delete it.
+                </span>
+              </div>
+              <button
+                type="button"
+                className="primary"
+                data-testid="exit-edit-mode-btn"
+                onClick={() => {
+                  setEditMode(false);
+                  setEditingMsg(null);
+                }}
+              >
+                <Check size={13} /> Done Editing
+              </button>
+            </div>
+          ) : (
+            <ChatComposer
+              activeChat={activeChat}
+              activeProject={activeProject}
+              authorizedAdapters={authorizedAdapters}
+              pendingAttachments={pendingAttachments}
+              isDragging={isDragging}
+              onAttachClick={() => void handleAttachClick()}
+              onIngestFiles={(files) => void ingestBrowserFiles(files)}
+              onRemoveAttachment={handleRemoveAttachment}
+              onOpenLightbox={setLightboxSrc}
+              onSubmitMessage={handleSubmitMessage}
+              onStopChat={onStopChat}
+              onAdapterChange={onAdapterChange}
+              onUnqueueLast={activeChat && onUnqueueLast ? () => onUnqueueLast(activeChat.id) : undefined}
+              onTranscribeVoice={onTranscribeVoice}
+            />
+          )}
         </div>
       </section>
+
+      {editingMsg && activeChat && (
+        <MessageEditorModal
+          message={editingMsg}
+          onSave={(msgId, newText) => {
+            onUpdateMessage?.(activeChat.id, msgId, newText);
+            setEditingMsg(null);
+          }}
+          onDelete={(msgId) => {
+            onDeleteMessage?.(activeChat.id, msgId);
+            setEditingMsg(null);
+          }}
+          onClose={() => setEditingMsg(null)}
+        />
+      )}
 
       {/* Redesigned Utilitarian Project Inspector (hidden in Zen Mode) */}
       {showInspector && !zenMode && (
