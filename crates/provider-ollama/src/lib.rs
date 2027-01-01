@@ -254,6 +254,7 @@ impl Ollama {
     }
 
     async fn post(&self, path: &str, body: &Value) -> PluginResult<harness_api::platform::NetResponse> {
+        const MAX_ATTEMPTS: usize = 3;
         let url = format!("{}{path}", self.base_url);
         let mut headers = vec![("content-type".to_string(), "application/json".to_string())];
         if let Some(auth) = &self.auth
@@ -262,8 +263,33 @@ impl Ollama {
         {
             headers.push(("authorization".to_string(), format!("Bearer {}", key.expose())));
         }
-        let request = NetRequest { method: "POST".into(), url, headers, body: Some(body.to_string().into_bytes()) };
-        self.net.send(request).await.map_err(|e| if e.0 == TOOL_STOPPED { e } else { self.not_running(&e.0) })
+        let payload = body.to_string().into_bytes();
+        let mut last_err = None;
+        for attempt in 0..MAX_ATTEMPTS {
+            let request = NetRequest {
+                method: "POST".into(),
+                url: url.clone(),
+                headers: headers.clone(),
+                body: Some(payload.clone()),
+            };
+            match self.net.send(request).await {
+                Ok(resp) => return Ok(resp),
+                Err(e) if e.0 == TOOL_STOPPED => return Err(e),
+                Err(e) => {
+                    let retryable = attempt + 1 < MAX_ATTEMPTS
+                        && is_transient_connect_error(&e.0)
+                        && !harness_api::platform::stopping::asked();
+                    if retryable {
+                        #[cfg(not(test))]
+                        std::thread::sleep(std::time::Duration::from_millis(250 * (attempt as u64 + 1)));
+                        last_err = Some(e);
+                        continue;
+                    }
+                    return Err(self.not_running(&e.0));
+                }
+            }
+        }
+        Err(self.not_running(&last_err.map_or_else(|| "connect failed".to_string(), |e| e.0)))
     }
 
     async fn read_all(response: &mut harness_api::platform::NetResponse) -> String {
@@ -319,6 +345,25 @@ impl Ollama {
         }
         body
     }
+}
+
+/// Whether a transport-level error before receiving an HTTP response is likely transient
+/// (e.g. macOS 15+ Sequoia first-connect `No route to host (os error 65)` / Wi-Fi LAN wake,
+/// ARP resolution, or a stale pooled socket reset).
+fn is_transient_connect_error(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("no route to host")
+        || lower.contains("network is unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("ehostunreach")
+        || lower.contains("enetunreach")
+        || lower.contains("os error 65")
+        || lower.contains("os error 113")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+        || lower.contains("unexpected eof")
+        || lower.contains("timeout: connect")
+        || lower.contains("timed out")
 }
 
 /// Whether a server's address is this machine: a loopback host, or localhost.
@@ -1025,5 +1070,58 @@ mod tests {
         run(&p, &request(), None).1.unwrap();
         let body = net.sent.borrow().iter().find(|(u, _)| u.ends_with("/api/chat")).unwrap().1.clone();
         assert_eq!(body["think"], json!(false), "{body}");
+    }
+
+    #[test]
+    fn remote_ollama_retries_transient_no_route_to_host_and_succeeds() {
+        struct FlakyNet {
+            inner: Rc<Fake>,
+            fail_first_error: String,
+            failures_left: Cell<u32>,
+            attempts: Cell<u32>,
+        }
+        impl Net for FlakyNet {
+            fn send(&self, request: NetRequest) -> BoxFuture<'_, PluginResult<NetResponse>> {
+                self.attempts.set(self.attempts.get() + 1);
+                if self.failures_left.get() > 0 {
+                    self.failures_left.set(self.failures_left.get() - 1);
+                    return Box::pin(std::future::ready(Err(PluginError::new(self.fail_first_error.clone()))));
+                }
+                self.inner.send(request)
+            }
+        }
+
+        let inner = Fake::new(show(&["completion", "tools", "thinking"], 131_072), lines(RECORDED));
+        let flaky = Rc::new(FlakyNet {
+            inner: inner.clone(),
+            fail_first_error: "request to 192.168.0.102:11435: io: No route to host (os error 65)".into(),
+            failures_left: Cell::new(1),
+            attempts: Cell::new(0),
+        });
+        let p = Ollama::new("ollama", flaky.clone(), &json!({"base_url": "http://192.168.0.102:11435"}));
+        let (out, end) = run(&p, &request(), None);
+        assert!(end.is_ok(), "first transient EHOSTUNREACH must be retried transparently: {end:?}");
+        assert!(!out.is_empty());
+        // 1 failed /api/show + 1 succeeded /api/show + 1 succeeded /api/chat = 3 attempts.
+        assert_eq!(flaky.attempts.get(), 3);
+    }
+
+    #[test]
+    fn non_transient_connection_refused_fails_without_retry() {
+        struct CountingRefuse {
+            attempts: Cell<u32>,
+        }
+        impl Net for CountingRefuse {
+            fn send(&self, _request: NetRequest) -> BoxFuture<'_, PluginResult<NetResponse>> {
+                self.attempts.set(self.attempts.get() + 1);
+                Box::pin(std::future::ready(Err(PluginError::new("request to 127.0.0.1:11434: io: Connection refused"))))
+            }
+        }
+
+        let net = Rc::new(CountingRefuse { attempts: Cell::new(0) });
+        let p = Ollama::new("ollama", net.clone(), &json!({}));
+        let err = run(&p, &request(), None).1.unwrap_err().0;
+        assert!(err.contains("Connection refused"), "{err}");
+        assert_eq!(net.attempts.get(), 1, "Connection refused must not be retried");
     }
 }

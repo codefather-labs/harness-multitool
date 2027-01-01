@@ -334,21 +334,53 @@ impl Net for NativeNet {
     }
 }
 
-fn send_now(agent: &ureq::Agent, request: NetRequest) -> PluginResult<(u16, Box<dyn Read + Send>)> {
-        let mut builder = ureq::http::Request::builder().method(request.method.as_str()).uri(&request.url);
-        for (name, value) in &request.headers {
-            builder = builder.header(name, value);
+/// Whether a `ureq` transport error occurred before any bytes were sent due to a transient
+/// local-network route/wake glitch (e.g. macOS 15+ Sequoia first-connect `No route to host`
+/// `EHOSTUNREACH` / os error 65, or Linux `EHOSTUNREACH` 113 / `ENETUNREACH` 51,101).
+fn is_transient_route_error(err: &ureq::Error) -> bool {
+    if let ureq::Error::Io(io_err) = err {
+        if matches!(
+            io_err.kind(),
+            std::io::ErrorKind::HostUnreachable | std::io::ErrorKind::NetworkUnreachable
+        ) {
+            return true;
         }
+        if matches!(io_err.raw_os_error(), Some(65 | 51 | 113 | 101)) {
+            return true;
+        }
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("no route to host") || lower.contains("network is unreachable")
+}
+
+fn send_now(agent: &ureq::Agent, request: NetRequest) -> PluginResult<(u16, Box<dyn Read + Send>)> {
+        const MAX_ROUTE_RETRIES: usize = 3;
         // An error here names the host at most: headers, and so credentials, stay out of it.
         let fail = |e: String| PluginError::new(format!("request to {}: {e}", host(&request.url)));
-        let response = match request.body.clone() {
-            Some(body) => agent.run(builder.body(body).map_err(|e| fail(e.to_string()))?),
-            None => agent.run(builder.body(()).map_err(|e| fail(e.to_string()))?),
+        let mut last_err = None;
+        for attempt in 0..MAX_ROUTE_RETRIES {
+            let mut builder = ureq::http::Request::builder().method(request.method.as_str()).uri(&request.url);
+            for (name, value) in &request.headers {
+                builder = builder.header(name, value);
+            }
+            let result = match request.body.clone() {
+                Some(body) => agent.run(builder.body(body).map_err(|e| fail(e.to_string()))?),
+                None => agent.run(builder.body(()).map_err(|e| fail(e.to_string()))?),
+            };
+            match result {
+                Ok(response) => {
+                    let status = response.status().as_u16();
+                    let reader = response.into_body().into_reader();
+                    return Ok((status, Box::new(reader)));
+                }
+                Err(e) if attempt + 1 < MAX_ROUTE_RETRIES && is_transient_route_error(&e) && !harness_api::platform::stopping::asked() => {
+                    std::thread::sleep(Duration::from_millis(200 * (attempt as u64 + 1)));
+                    last_err = Some(e);
+                }
+                Err(e) => return Err(fail(e.to_string())),
+            }
         }
-        .map_err(|e| fail(e.to_string()))?;
-        let status = response.status().as_u16();
-        let reader = response.into_body().into_reader();
-        Ok((status, Box::new(reader)))
+        Err(fail(last_err.map_or_else(|| "no route to host".to_string(), |e| e.to_string())))
 }
 
 fn host(url: &str) -> &str {
