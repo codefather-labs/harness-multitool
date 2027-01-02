@@ -1885,10 +1885,11 @@ impl Engine {
         Ok((calls.into_inner(), end.stop))
     }
 
-    /// Hydrates image file paths referenced via `attached: <path> (...)` in the most recent user
-    /// messages (including Telegram photos and `read` tool results on images) into native
+    /// Hydrates image file paths returned by the `read` tool (`Content::ToolResult` containing
+    /// `attached: <path> (image, ...)`) in the most recent user/tool-result messages into native
     /// `Content::Opaque` base64 image blocks on the outgoing `ModelRequest` so vision-capable
-    /// own-loop providers (Ollama, Anthropic) see images directly without bloating persisted logs.
+    /// own-loop providers (Ollama, Anthropic) see images only when the agent explicitly reads them,
+    /// without auto-sending every attached image or bloating persisted logs.
     async fn hydrate_attached_images(&self, messages: &mut [harness_api::Message]) {
         const MAX_USER_MESSAGES: usize = 4;
         const MAX_IMAGES_PER_REQUEST: usize = 4;
@@ -1909,10 +1910,8 @@ impl Engine {
             }
             let mut paths = Vec::new();
             for block in &msg.content {
-                match block {
-                    Content::Text { text } => extract_attached_image_paths(text, &mut paths),
-                    Content::ToolResult { output, is_error: false, .. } => extract_attached_image_paths(output, &mut paths),
-                    _ => {}
+                if let Content::ToolResult { output, is_error: false, .. } = block {
+                    extract_attached_image_paths(output, &mut paths);
                 }
             }
             if paths.is_empty() {

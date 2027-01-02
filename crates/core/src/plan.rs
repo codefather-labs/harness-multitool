@@ -399,6 +399,54 @@ enum Stage {
     Done,
 }
 
+/// Built-in hook: when a user/Telegram message includes an attached image or video
+/// (`attached: <path> (photo|image|video, ...)`), augments the turn with a reminder to inspect
+/// the file directly using the `read` / `read_file` tool (binary vision support) rather than
+/// guessing or running external OCR.
+pub struct MediaReadGuide;
+
+impl MediaReadGuide {
+    fn has_attached_media(text: &str) -> bool {
+        const MEDIA_EXTS: &[&str] = &[".jpg", ".jpeg", ".png", ".webp", ".gif", ".mp4", ".mov", ".mkv", ".webm"];
+        for line in text.lines() {
+            let Some((_, rest)) = line.split_once("attached:") else { continue };
+            let trimmed = rest.trim();
+            let lower = trimmed.to_ascii_lowercase();
+            if lower.contains("(photo,") || lower.contains("(image,") || lower.contains("(video,") {
+                return true;
+            }
+            let raw = trimmed.rsplit_once(" (").map_or(trimmed, |(p, _)| p).trim().to_ascii_lowercase();
+            if MEDIA_EXTS.iter().any(|ext| raw.ends_with(ext)) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Hook for MediaReadGuide {
+    fn name(&self) -> &str {
+        "media-read-guide"
+    }
+
+    fn applies(&self, point: &HookPoint<'_>) -> bool {
+        matches!(point, HookPoint::UserPromptSubmit { .. })
+    }
+
+    fn run<'a>(&'a self, point: &'a HookPoint<'a>) -> BoxFuture<'a, HookOutcome> {
+        let outcome = match point {
+            HookPoint::UserPromptSubmit { text } if Self::has_attached_media(text) => HookOutcome::Reminder {
+                lines: vec![
+                    "An image or video file is attached above. You have the `read` / `read_file` tool with binary media support — call it on the attached file path to inspect the media directly instead of guessing or running OCR."
+                        .to_string(),
+                ],
+            },
+            _ => HookOutcome::Ok,
+        };
+        Box::pin(std::future::ready(outcome))
+    }
+}
+
 /// The built-in hook holding to ADR 0021. Whether a task needs a plan stays the model's judgment:
 /// this says the step at hand, and on a write with no plan makes sure the question is asked, once
 /// per message. It never touches a read, and it holds a run going only once per message.
@@ -874,5 +922,32 @@ mod tests {
         assert!(research_lacks([("mindmap_add", &empty)]).is_some());
         assert!(research_lacks([("mcp_harness_journal_add", &empty), ("mcp_harness_mindmap_add", &empty)]).is_none());
         assert!(research_lacks([("journal_add", &empty), ("flowchart_new", &empty)]).is_none());
+    }
+
+    #[test]
+    fn media_read_guide_reminds_only_on_attached_images_and_videos() {
+        let hook = MediaReadGuide;
+        let eval = |text: &str| {
+            let point = HookPoint::UserPromptSubmit { text };
+            let mut f = hook.run(&point);
+            match f.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
+                std::task::Poll::Ready(out) => out,
+                std::task::Poll::Pending => panic!("hook future must be ready"),
+            }
+        };
+        assert_eq!(eval("проверка связи"), HookOutcome::Ok);
+        assert_eq!(eval("attached: /tmp/notes.pdf (document, 12 KB)"), HookOutcome::Ok);
+        match eval("attached: /tmp/499613386-photo.jpg (photo, 130 KB)") {
+            HookOutcome::Reminder { lines } => {
+                assert!(lines.iter().any(|l| l.contains("read_file")), "{lines:?}");
+            }
+            other => panic!("expected reminder for photo attachment, got {other:?}"),
+        }
+        match eval("attached: /tmp/demo.mp4 (video, 2 MB)") {
+            HookOutcome::Reminder { lines } => {
+                assert!(lines.iter().any(|l| l.contains("read_file")), "{lines:?}");
+            }
+            other => panic!("expected reminder for video attachment, got {other:?}"),
+        }
     }
 }

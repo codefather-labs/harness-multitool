@@ -320,7 +320,7 @@ impl Settings {
         if self.hook_enabled("shell-hooks") {
             hooks.extend((0..self.hooks.len()).map(|i| format!("shell-{i}")));
         }
-        for name in ["docs-mirror", "mode-guide", "workflow-spec"] {
+        for name in ["docs-mirror", "mode-guide", "workflow-spec", "media-read-guide"] {
             if self.hook_enabled(name) {
                 hooks.push(name.to_string());
             }
@@ -678,6 +678,7 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
     // A delegate has none of the tools the guide speaks of.
     let plan_first = if delegate_session { harness_core::plan::PlanFirst::Off } else { harness_core::plan::PlanFirst::parse(settings.plan_first.as_deref()) };
     r.hook("mode-guide", move |_| Ok(Rc::new(harness_core::plan::ModeGuide::new(plan_first))));
+    r.hook("media-read-guide", |_| Ok(Rc::new(harness_core::plan::MediaReadGuide)));
     r.hook("workflow-spec", move |_| Ok(Rc::new(harness_core::plan::WorkflowSpec::new(&spec_path))));
     let root_m = root.to_string();
     r.hook("docs-mirror", move |cx| {
