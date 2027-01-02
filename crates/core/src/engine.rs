@@ -519,7 +519,7 @@ impl Engine {
         for (id, output) in results {
             let Some(call) = calls.iter().find(|c| c.id == id) else { continue };
             let mut failures = self.failures.borrow_mut();
-            let count = failures.entry(format!("{}\n{output}", call.name)).or_insert(0);
+            let count = failures.entry(format!("{}\n{}\n{output}", call.name, call.input)).or_insert(0);
             *count += 1;
             if *count > worst.0 {
                 worst = (*count, call.name.clone());
