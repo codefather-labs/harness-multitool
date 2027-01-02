@@ -411,7 +411,7 @@ impl Engine {
         let own = self.parts.backend.as_ref().and_then(|b| b.own_process());
         let held = self.form().is_some_and(|(format, link)| format.held_by(&link.id, own).is_some());
         if connecting && !held {
-            let on_agy = self.parts.conversations.as_ref().is_some_and(|f| f.name() == "agy");
+            let on_agy = self.parts.backend.is_some() && self.parts.conversations.as_ref().is_some_and(|f| f.name() == "agy");
             if on_agy && let Err(message) = self.compact_for_delegate(false, false, false).await {
                 failed = Some(message);
             } else if let Err(message) = self.bring_in_line() {

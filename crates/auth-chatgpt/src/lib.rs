@@ -549,7 +549,9 @@ pub fn list_ollama_models(base_url: &str, cap: u64, key: &str) -> Result<Vec<Lis
         let capabilities: Vec<String> = show["capabilities"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
         let own = show["model_info"].as_object().and_then(|info| info.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64()));
         let size = m["details"]["parameter_size"].as_str().unwrap_or_default().to_string();
-        out.push(ListedModel { id: id.to_string(), name: size, context: Some(own.map_or(cap, |own| own.min(cap))), per_million: None, capabilities });
+        // Report the model's true context_length from /api/show (e.g. 262k / 1M); `cap` is only
+        // the fallback when /api/show omits *.context_length (journal#3309).
+        out.push(ListedModel { id: id.to_string(), name: size, context: Some(own.unwrap_or(cap)), per_million: None, capabilities });
     }
     Ok(out)
 }

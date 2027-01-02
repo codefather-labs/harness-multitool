@@ -152,7 +152,8 @@ pub struct Ollama {
     name: String,
     net: Rc<dyn Net>,
     base_url: String,
-    context_window: u64,
+    /// Configured context window ceiling when explicitly set in settings; None uses model's own.
+    context_window: Option<u64>,
     /// How long Ollama keeps the model after a request: -1 while a session holds it, unless the row
     /// gives its own, which leaves the timing to Ollama (CON-190 point 11, journal#1686).
     keep_alive: Value,
@@ -196,7 +197,7 @@ impl Ollama {
             name: name.to_string(),
             net,
             base_url: base,
-            context_window: settings["context_window"].as_u64().unwrap_or(DEFAULT_CONTEXT),
+            context_window: settings["context_window"].as_u64(),
             // A server not on this machine may be shared: the harness neither holds nor unloads
             // there, and sends no keep_alive of its own (the owner's choice, journal#2326).
             keep_alive: own_keep_alive.clone().unwrap_or(if remote { Value::Null } else { json!(-1) }),
@@ -318,9 +319,15 @@ impl Ollama {
         Ok(facts)
     }
 
-    /// The window a turn runs with: the row's, never more than the model's own.
+    /// The window a turn runs with: the model's own context_length when no explicit ceiling is
+    /// configured, otherwise capped to the configured `context_window` and never above the model's own.
     pub fn num_ctx(&self, facts: &Facts) -> u64 {
-        facts.context.map_or(self.context_window, |own| own.min(self.context_window))
+        match (self.context_window, facts.context) {
+            (Some(w), Some(own)) => own.min(w),
+            (Some(w), None) => w,
+            (None, Some(own)) => own,
+            (None, None) => DEFAULT_CONTEXT,
+        }
     }
 
     /// The /api/chat request for a turn.
@@ -559,7 +566,7 @@ impl Provider for Ollama {
     }
 
     fn models(&self) -> Vec<ModelInfo> {
-        vec![ModelInfo { id: "configured".into(), context_window: self.context_window, supports_tools: true }]
+        vec![ModelInfo { id: "configured".into(), context_window: self.context_window.unwrap_or(DEFAULT_CONTEXT), supports_tools: true }]
     }
 
     fn turn<'a>(&'a self, request: &'a ModelRequest, sink: &'a mut dyn FnMut(ModelEvent) -> bool) -> BoxFuture<'a, PluginResult<TurnEnd>> {

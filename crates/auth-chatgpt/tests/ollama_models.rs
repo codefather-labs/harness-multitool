@@ -47,7 +47,7 @@ fn a_server_that_wants_a_key_lists_its_models_only_with_it() {
     assert!(wrong.contains("401"), "{wrong}");
     let listed = harness_auth_chatgpt::list_ollama_models(&format!("{url}/api"), 65_536, "secret").unwrap();
     assert_eq!(listed.len(), 1);
-    assert_eq!((listed[0].id.as_str(), listed[0].context), ("gemma4:31b", Some(65_536)), "{listed:?}");
+    assert_eq!((listed[0].id.as_str(), listed[0].context), ("gemma4:31b", Some(131_072)), "{listed:?}");
     assert!(listed[0].capabilities.iter().any(|c| c == "tools"), "/api/show was asked with the key: {listed:?}");
 }
 
