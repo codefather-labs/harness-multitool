@@ -39,7 +39,7 @@ impl Tool for Read {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "read".into(),
-            description: "Read a text file and answer with its contents. Paths are relative to the project. Use it before editing a file, and instead of cat in the shell. Outside the project it asks the user.".into(),
+            description: "Read a text or image file (png, jpg, jpeg, webp, gif) and answer with its contents. Paths are relative to the project. Use it before editing a file, and instead of cat in the shell. Outside the project it asks the user.".into(),
             schema: json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
         }
     }
@@ -54,12 +54,25 @@ impl Tool for Read {
             if let Err(e) = granted(cx, &Capability::ReadPath(path.to_string())) {
                 return e;
             }
-            match cx.platform.fs.read(&resolve(&cx.root, path)).await {
+            let resolved = resolve(&cx.root, path);
+            match cx.platform.fs.read(&resolved).await {
+                Ok(bytes) if is_image_path(&resolved) => {
+                    ToolOutput::ok(format!("attached: {resolved} (image, {} bytes)", bytes.len()))
+                }
                 Ok(bytes) => ToolOutput::ok(clip(String::from_utf8_lossy(&bytes).into_owned())),
                 Err(e) => ToolOutput::error(e.to_string()),
             }
         })
     }
+}
+
+fn is_image_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".png")
+        || lower.ends_with(".jpg")
+        || lower.ends_with(".jpeg")
+        || lower.ends_with(".webp")
+        || lower.ends_with(".gif")
 }
 
 pub struct Edit;

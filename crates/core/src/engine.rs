@@ -1840,7 +1840,7 @@ impl Engine {
             let st = self.state.borrow();
             st.hook_context.iter().chain(st.reminders.iter()).cloned().collect()
         };
-        let request = ModelRequest {
+        let mut request = ModelRequest {
             model: route.model.clone(),
             system: context.system,
             messages: in_own_names(context.messages, &tools),
@@ -1863,6 +1863,7 @@ impl Engine {
             hook_injections,
             raw_messages: request.messages.clone(),
         });
+        self.hydrate_attached_images(&mut request.messages).await;
         let calls = RefCell::new(Vec::new());
         let mut sink = |event: ModelEvent| {
             match event {
@@ -1882,6 +1883,67 @@ impl Engine {
             return Err(format!("the model stopped: {reason}"));
         }
         Ok((calls.into_inner(), end.stop))
+    }
+
+    /// Hydrates image file paths referenced via `attached: <path> (...)` in the most recent user
+    /// messages (including Telegram photos and `read` tool results on images) into native
+    /// `Content::Opaque` base64 image blocks on the outgoing `ModelRequest` so vision-capable
+    /// own-loop providers (Ollama, Anthropic) see images directly without bloating persisted logs.
+    async fn hydrate_attached_images(&self, messages: &mut [harness_api::Message]) {
+        const MAX_USER_MESSAGES: usize = 4;
+        const MAX_IMAGES_PER_REQUEST: usize = 4;
+        const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+        let mut hydrated = 0usize;
+        let mut user_seen = 0usize;
+        for msg in messages.iter_mut().rev() {
+            if msg.role != harness_api::Role::User {
+                continue;
+            }
+            user_seen += 1;
+            if user_seen > MAX_USER_MESSAGES || hydrated >= MAX_IMAGES_PER_REQUEST {
+                break;
+            }
+            if msg.content.iter().any(|c| matches!(c, Content::Opaque { .. })) {
+                continue;
+            }
+            let mut paths = Vec::new();
+            for block in &msg.content {
+                match block {
+                    Content::Text { text } => extract_attached_image_paths(text, &mut paths),
+                    Content::ToolResult { output, is_error: false, .. } => extract_attached_image_paths(output, &mut paths),
+                    _ => {}
+                }
+            }
+            if paths.is_empty() {
+                continue;
+            }
+            let mut blocks = Vec::new();
+            for raw in paths {
+                if hydrated >= MAX_IMAGES_PER_REQUEST {
+                    break;
+                }
+                let Some(media_type) = image_media_type(&raw) else { continue };
+                let resolved = resolve_attachment_path(&self.root, &raw);
+                let Ok(bytes) = self.parts.platform.fs.read(&resolved).await else { continue };
+                if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES {
+                    continue;
+                }
+                let b64 = encode_base64(&bytes);
+                blocks.push(Content::Opaque {
+                    block: serde_json::json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": media_type,
+                            "data": b64,
+                        }
+                    }),
+                });
+                hydrated += 1;
+            }
+            msg.content.extend(blocks);
+        }
     }
 
     /// One tool call through hooks and `Policy` (INV-3). Whatever happens, the model gets a
@@ -2710,4 +2772,80 @@ mod compaction_summary_tests {
         assert!(e_force.state.borrow().compacted_upto > 0);
         assert!(fe_force.0.borrow().iter().any(|ev| matches!(ev, Event::Compacted { .. })));
     }
+
+    #[test]
+    fn extract_attached_images_and_base64_encode() {
+        let mut paths = Vec::new();
+        extract_attached_image_paths(
+            "[telegram_message]: attached: /tmp/499613386-photo.jpg (photo, 130 KB)\nattached: /tmp/notes.pdf (document, 10 KB)\nattached: shot.png (image, 4 bytes)",
+            &mut paths,
+        );
+        assert_eq!(paths, vec!["/tmp/499613386-photo.jpg", "shot.png"]);
+        assert_eq!(image_media_type("/tmp/499613386-photo.jpg"), Some("image/jpeg"));
+        assert_eq!(image_media_type("shot.PNG"), Some("image/png"));
+        assert_eq!(image_media_type("notes.pdf"), None);
+        assert_eq!(encode_base64(b"hello"), "aGVsbG8=");
+        assert_eq!(encode_base64(b"\x89PNG"), "iVBORw==");
+    }
+}
+
+fn image_media_type(path: &str) -> Option<&'static str> {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+        Some("image/jpeg")
+    } else if lower.ends_with(".png") {
+        Some("image/png")
+    } else if lower.ends_with(".webp") {
+        Some("image/webp")
+    } else if lower.ends_with(".gif") {
+        Some("image/gif")
+    } else {
+        None
+    }
+}
+
+fn extract_attached_image_paths(text: &str, out: &mut Vec<String>) {
+    for line in text.lines() {
+        let Some((_, rest)) = line.split_once("attached:") else { continue };
+        let trimmed = rest.trim();
+        let raw = trimmed.rsplit_once(" (").map_or(trimmed, |(p, _)| p).trim();
+        if raw.is_empty() || image_media_type(raw).is_none() {
+            continue;
+        }
+        if !out.iter().any(|p| p == raw) {
+            out.push(raw.to_string());
+        }
+    }
+}
+
+fn resolve_attachment_path(root: &str, path: &str) -> String {
+    let p = std::path::Path::new(path);
+    if p.is_absolute() || path.starts_with('/') || (path.len() >= 2 && path.as_bytes()[1] == b':') {
+        path.to_string()
+    } else {
+        format!("{}/{}", root.trim_end_matches(['/', '\\']), path)
+    }
+}
+
+fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
 }
