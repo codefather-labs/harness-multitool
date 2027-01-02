@@ -3437,6 +3437,8 @@ impl Live {
                     object.remove("context_chosen");
                     if let Some(window) = known {
                         object.insert("context_window".to_string(), serde_json::json!(window));
+                    } else {
+                        object.remove("context_window");
                     }
                 }
             }

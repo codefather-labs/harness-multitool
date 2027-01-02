@@ -567,19 +567,14 @@ impl DaemonHost {
         if window.sessions.running(tab) || window.asking.contains_key(&tab) {
             return Err("a run is on in this conversation: its adapter can be changed when it ends".to_string());
         }
-        {
-            let choices = window.choices.lock().expect("choices");
-            if choices.get(&tab) == Some(&choice) && window.sessions.session_of(tab).is_some() {
-                // No-op switch to the exact same (provider, model): never needlessly rebind/compact (journal#3309).
-                return Ok(json!({"ok": true}));
-            }
-        }
         window.choices.lock().expect("choices").insert(tab, choice.clone());
         if let Some(session) = window.sessions.session_of(tab) {
             let mut stored = self.conversations.lock().expect("conversations");
             stored.insert(session.to_string(), choice);
             self.save_conversations(&stored);
         }
+        // Always rebind so updated settings (e.g. context_window, prompt_load, hooks_off) take
+        // effect on this tab AND `FromSession::Synced` is guaranteed to clear the TUI overlay.
         Ok(json!({"ok": window.sessions.rebind(tab)}))
     }
 

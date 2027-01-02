@@ -515,6 +515,44 @@ pub fn list_models(base_url: &str, token: &str) -> Result<Vec<ListedModel>, Stri
     read_models(request, base_url)
 }
 
+/// Cached `/api/show` `*.context_length` lookup for an Ollama model (journal#3309).
+/// Keeps a process-wide cache keyed by `(normalized_base_url, model)` so repeated
+/// `Settings::context_window()` calls are O(1) without blocking on the network.
+pub fn ollama_model_context_length(base_url: &str, model: &str, key: &str) -> Option<u64> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    let base = harness_provider_ollama::normalize_base_url(base_url);
+    let cache_key = (base.clone(), model.to_string());
+    let cache = ollama_ctx_cache();
+    if let Ok(guard) = cache.lock()
+        && let Some(&ctx) = guard.get(&cache_key)
+    {
+        return Some(ctx);
+    }
+    let mut show = agent(3).post(&format!("{base}/api/show"));
+    if !key.is_empty() {
+        show = show.header("authorization", &format!("Bearer {key}"));
+    }
+    let body = show
+        .send_json(serde_json::json!({"model": model}))
+        .ok()
+        .and_then(|mut r| r.body_mut().read_json::<Value>().ok())?;
+    let own = body["model_info"]
+        .as_object()
+        .and_then(|info| info.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64()))?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, own);
+    }
+    Some(own)
+}
+
+fn ollama_ctx_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, String), u64>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, String), u64>>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// The models pulled into an Ollama server (CON-190), from its own API: /api/tags for the list,
 /// /api/show for each one's capabilities and context length. `context` is the window a row runs it
 /// with: its own length, never more than `cap`. `key`, when not empty, goes as `Authorization:
@@ -522,6 +560,7 @@ pub fn list_models(base_url: &str, token: &str) -> Result<Vec<ListedModel>, Stri
 pub fn list_ollama_models(base_url: &str, cap: u64, key: &str) -> Result<Vec<ListedModel>, String> {
     let base = base_url.trim_end_matches('/');
     let base = base.strip_suffix("/v1").or_else(|| base.strip_suffix("/api")).unwrap_or(base);
+    let normalized = harness_provider_ollama::normalize_base_url(base);
     let bearer = (!key.is_empty()).then(|| format!("Bearer {key}"));
     let mut tags = agent(15).get(&format!("{base}/api/tags"));
     if let Some(b) = &bearer {
@@ -548,6 +587,11 @@ pub fn list_ollama_models(base_url: &str, cap: u64, key: &str) -> Result<Vec<Lis
             .unwrap_or(Value::Null);
         let capabilities: Vec<String> = show["capabilities"].as_array().into_iter().flatten().filter_map(|c| c.as_str().map(str::to_string)).collect();
         let own = show["model_info"].as_object().and_then(|info| info.iter().find(|(k, _)| k.ends_with(".context_length")).and_then(|(_, v)| v.as_u64()));
+        if let Some(ctx) = own
+            && let Ok(mut guard) = ollama_ctx_cache().lock()
+        {
+            guard.insert((normalized.clone(), id.to_string()), ctx);
+        }
         let size = m["details"]["parameter_size"].as_str().unwrap_or_default().to_string();
         // Report the model's true context_length from /api/show (e.g. 262k / 1M); `cap` is only
         // the fallback when /api/show omits *.context_length (journal#3309).

@@ -240,15 +240,27 @@ impl Settings {
         if row.is_some_and(|p| p["kind"] == harness_backend_opencode::NAME && p["context_chosen"] != true) {
             return harness_backend_opencode::model_context_window(&self.model);
         }
-        // An Ollama row runs its model with the window it is sent (CON-190).
+        if row.is_some_and(|p| p["kind"] == "ollama") {
+            let base = row
+                .and_then(|p| p["base_url"].as_str())
+                .unwrap_or(harness_provider_ollama::DEFAULT_BASE_URL);
+            let live = harness_auth_chatgpt::ollama_model_context_length(base, &self.model, "");
+            if row.is_some_and(|p| p["context_chosen"] == true)
+                && let Some(chosen) = row.and_then(|p| p["context_window"].as_u64())
+            {
+                return live.map_or(chosen, |own| own.min(chosen));
+            }
+            if let Some(own) = live {
+                return own;
+            }
+            return row.and_then(|p| p["context_window"].as_u64()).unwrap_or(harness_provider_ollama::DEFAULT_CONTEXT);
+        }
         let usual = if self.provider == "anthropic" {
             1_000_000
         } else if row.is_some_and(|p| p["kind"] == harness_backend_agy::NAME) {
             harness_backend_agy::model_context_window(&self.model)
         } else if row.is_some_and(|p| p["kind"] == harness_backend_opencode::NAME) {
             harness_backend_opencode::model_context_window(&self.model)
-        } else if row.is_some_and(|p| p["kind"] == "ollama") {
-            harness_provider_ollama::DEFAULT_CONTEXT
         } else {
             128_000
         };
@@ -710,8 +722,17 @@ fn registry(settings: &Settings, root: &str, data_dir: &str, note: Option<String
             } else if kind == "ollama" {
                 let max_concurrent = cx.settings["max_concurrent"].as_u64().map(|n| n as usize);
                 let acquirer = Rc::new(DaemonOllamaSlotAcquirer { data_dir: ollama_data_dir.clone(), max_concurrent });
+                // Unless the user explicitly pinned a ceiling (`context_chosen == true`), drop any
+                // stale saved `context_window` so `Ollama::num_ctx` always uses the model's real
+                // `/api/show` `context_length` instead of a leftover 65536 cap (journal#3309).
+                let mut ollama_settings = cx.settings.clone();
+                if ollama_settings["context_chosen"] != true
+                    && let Some(obj) = ollama_settings.as_object_mut()
+                {
+                    obj.remove("context_window");
+                }
                 Rc::new(
-                    harness_provider_ollama::Ollama::new(&provider_name, cx.platform.net.clone(), cx.settings)
+                    harness_provider_ollama::Ollama::new(&provider_name, cx.platform.net.clone(), &ollama_settings)
                         .with_auth(auth)
                         .with_slot_acquirer(acquirer),
                 )
